@@ -1,14 +1,49 @@
 # gs-tiled-depth
 
-Standalone command-line tool for reconstructing triangle meshes from 3D Gaussian Splatting PLY scenes with tiled virtual depth. Run the setup and command examples from this repository's root directory.
+Standalone command-line tool for reconstructing triangle meshes from 3D Gaussian
+Splatting (3DGS) PLY scenes with tiled virtual depth.
 
-The reconstruction is designed for large scenes. It divides a scene into overlapping horizontal tiles, renders virtual depth for each tile, integrates the depth observations into one shared sparse TSDF, and extracts a single mesh from the fused volume. This lets neighboring tiles contribute to the same surface, with the configured voxel size controlling mesh detail.
+## Key strengths
+
+- **Single-file scene input.** A trained 3DGS PLY in the standard Graphdeco
+  layout is the only required scene file. The pipeline generates its own camera
+  views, so it can reconstruct compatible PLY exports from capture services,
+  marketplaces, and third-party tools without source images, camera poses, or
+  calibration files.
+- **Tiled rendering for large scenes.** Overlapping horizontal tiles limit
+  each render to the Gaussians relevant to that region. The pipeline processes
+  tile depth frames one tile at a time during rendering and fusion.
+- **One fused mesh.** Neighboring tiles contribute depth observations to
+  the same voxels in a world-aligned sparse TSDF. Marching Cubes extracts the
+  mesh directly from the shared volume.
+- **Mesh controls for physics use.** Before fusion, optional filters can
+  require support from multiple views, smooth depth at the voxel scale, remove
+  floaters, and thin Gaussians. After extraction, optional cleaning, hole
+  filling, boundary-preserving smoothing, and quadric-error simplification help
+  prepare the mesh for collider use. Set the voxel size to control detail and
+  a target face count to guide simplification toward a triangle budget.
+- **USD export for simulation workflows.** USD keeps the mesh in the source
+  scene's coordinate frame and records the configured up axis and meters per
+  unit. Match these settings in the destination stage when using the mesh as
+  static collider geometry in Isaac Sim.
+- **Measurable results.** The `--report` JSON records vertex and face counts,
+  boundary and non-manifold edge counts, watertight status, peak PyTorch GPU
+  memory allocation, and peak process resident memory.
+- **Resumable rendering.** SHA-256-verified tile checkpoints let interrupted
+  runs reuse completed depth renders with the same input, configuration, and
+  work directory. A file lock prevents concurrent access to the same run's
+  checkpoint directory.
+- **Permissive licensing.** The project is MIT licensed. The third-party
+  license summary is bundled with the package and covers the runtime
+  dependencies, including OpenUSD and NVIDIA CUDA terms.
+  [Third-party software licenses](THIRD-PARTY-LICENSES.md)
 
 ## Requirements and setup
 
 - Linux x86_64, Python 3.12, `uv`, and an NVIDIA GPU with a CUDA-compatible PyTorch installation.
-- The Python project is MIT licensed. Third-party licenses are installed with the package and must be preserved when redistributing dependencies.
 - `gsplat` compiles its CUDA kernels on the first run. Match `TORCH_CUDA_ARCH_LIST` to the installed CUDA Toolkit and GPU. For example, CUDA Toolkit 12.5 can target an RTX 3060 with `8.6`, while this environment's RTX 5060 Ti was tested with `9.0+PTX` because nvcc 12.5 does not recognize `compute_120`.
+
+Run the setup and command examples from the repository root.
 
 ```bash
 uv sync --locked
@@ -137,13 +172,14 @@ The reconstructed mesh, viewed in Blender:
 ```mermaid
 flowchart TD
     A[3DGS PLY] --> B[Read Gaussian data and preserve source coordinates]
-    B --> C["Floater removal [optional]"]
-    C --> D["Gaussian thinning [optional]"]
-    D --> E[Select overlapping horizontal tiles]
+    B --> C[Select overlapping horizontal tiles]
+    C --> D["Floater removal [optional]"]
+    D --> E["Gaussian thinning [optional]"]
     E --> F[Render virtual depth and alpha per view]
-    F --> G["Voxel-scale depth filter [optional]"]
+    F --> O["Multi-view observation filter [optional]"]
+    O --> G["Voxel-scale depth filter [optional]"]
     G --> H[Integrate all tile depths into one shared sparse TSDF]
-    H --> I[Extract one complete mesh with Marching Cubes]
+    H --> I[Extract one triangle mesh with Marching Cubes]
     I --> J["Mesh cleaning [optional]"]
     J --> K["Hole filling [optional]"]
     K --> L["Mesh smoothing [optional]"]
@@ -151,47 +187,42 @@ flowchart TD
     M --> N[Set light-gray appearance and export]
 ```
 
-The pipeline runs optional stages only when their YAML `enabled` value is `true`. Each postprocessing stage can also be run by itself on an existing mesh.
+Most optional stages use an `enabled` flag in YAML. The multi-view observation
+filter is controlled by `min_observations`. Each mesh postprocessing stage can
+also run by itself on an existing mesh.
 
 | Process | What it does |
 | --- | --- |
 | Read Gaussian PLY | Reads Gaussian positions, rotations, scales, and opacity while retaining the input coordinate frame. |
+| Tile selection | Divides the scene into horizontal regions with overlap so adjacent regions observe common geometry. |
 | Floater removal `[optional]` | Removes low-opacity Gaussians with too few nearby neighbors before rendering. |
 | Gaussian thinning `[optional]` | Keeps the highest-ranked Gaussians in each spatial cell to reduce rendering work. Ranking can use opacity or opacity multiplied by scale volume. |
-| Tile selection | Divides the scene into horizontal regions with overlap so adjacent regions observe common geometry. |
 | Virtual depth rendering | Places virtual cameras around each tile and renders expected depth and alpha from the Gaussians. |
+| Multi-view observation filter `[optional]` | Keeps depth samples whose voxel is observed in at least `min_observations` views within the tile. This filter runs when `min_observations` is greater than 1. |
 | Voxel filter `[optional]` | Smooths depth samples at a scale derived from the configured voxel size before TSDF integration. |
 | TSDF integration | Fuses all tile depth samples into one world-aligned sparse TSDF volume, so neighboring tiles update common boundary voxels. |
-| Mesh extraction | Extracts one complete triangle surface from the shared TSDF with Marching Cubes. |
+| Mesh extraction | Extracts one triangle mesh from the shared TSDF with Marching Cubes. |
 | Mesh cleaning `[optional]` | Removes duplicate and degenerate faces, unreferenced vertices, and components or triangles below configured area limits. |
 | Hole filling `[optional]` | Fills small closed boundary loops that satisfy both edge-count and diameter limits. |
 | Mesh smoothing `[optional]` | Reduces fine surface roughness with Taubin smoothing while optionally preserving open boundaries. |
 | Mesh simplification `[optional]` | Reduces triangle count with quadric-error edge collapses. |
 | Appearance and export | Applies the configured light-gray color where supported and writes the selected mesh format. |
 
-The four mesh postprocessing stages can also run independently on an existing
-mesh:
-
-```mermaid
-flowchart LR
-    A[Existing triangle mesh] --> B[Run one selected command]
-    B --> C[Processed mesh]
-```
-
-```bash
-uv run gs-tiled-depth reconstruct /path/to/scene.ply \
-  --config pipeline_config.sample.ja.yaml \
-  --output /path/to/scene.usdc \
-  --device cuda:0 \
-  --work-dir /path/to/checkpoints \
-  --report /path/to/scene-report.json
-```
+## Output formats and reporting
 
 The output extension selects the mesh format. Supported formats are binary USD (`.usdc`), USD (`.usd`), text USD (`.usda`), PLY, GLB, OBJ, and STL. If the output argument has no extension, `.usdc` is appended. Existing outputs require `--overwrite`.
 
-USD records a default prim, mesh bounds, subdivision scheme, double-sided rendering, up axis, and meters per unit. Vertex coordinates remain in the input scene's coordinate frame. When adding the asset to an existing USD stage, configure that stage with the same up axis and meters per unit to place it without an automatic scale or axis conversion. Non-USD formats store vertex coordinates but do not carry a standardized stage unit convention.
+USD records a default prim, mesh bounds, subdivision scheme, double-sided
+rendering, up axis, and meters per unit. Mesh points are stored relative to the
+mesh bounds center, and the root prim's translation places them in the input
+scene's coordinate frame. Match the destination stage's up axis and meters per
+unit to place the asset without axis or scale conversion.
 
-The CLI reports stages, completed tile counts, checkpoints, and elapsed time to stdout. It emits a heartbeat during long operations. `--report` saves tile counts, timing, GPU memory peak, output bounds, TSDF volume count, boundary-edge count, non-manifold-edge count, and watertight status as JSON. All tile depths feed one TSDF volume, so there is no separate tile-mesh stitching stage. A result can retain open boundaries; the hole-filling stage only fills loops within its configured edge-count and diameter limits.
+The CLI reports stages, tile progress, checkpoints, and elapsed time to stdout.
+It emits a heartbeat during long operations. The reconstruction report includes
+per-tile counts and timings, source and mesh bounds, topology metrics, and peak
+memory measurements. Pass `--report` to save the JSON to a file. Successful runs
+print the report to stdout when this option is omitted.
 
 ## Run one mesh postprocessing stage
 
@@ -202,7 +233,8 @@ uv run gs-tiled-depth smooth mesh.usdc --config pipeline_config.sample.ja.yaml -
 uv run gs-tiled-depth simplify mesh.usdc --config pipeline_config.sample.ja.yaml --output light.glb
 ```
 
-The standalone command runs its named stage once, even if that stage's `enabled` option is false. `enabled` controls inclusion in the `reconstruct` pipeline.
+Each standalone command runs its named stage once. The `enabled` setting
+controls whether that stage runs as part of `reconstruct`.
 
 ## Development
 
