@@ -75,9 +75,9 @@ pipelines:
     hole_filling:
       # Find closed loops along open mesh boundaries and triangulate the region inside each accepted loop.
       # Both edge-count and diameter caps help avoid closing intentional openings. The standalone command is fill-holes.
-      enabled: false               # true / false. Set true to fill eligible holes during reconstruction.
-      max_boundary_edges: 64       # Integer >= 3. Higher values allow loops with more edges to be considered.
-      max_diameter: 0.2            # Finite number > 0, in input-coordinate units. Higher values allow larger loops.
+      enabled: true                # true / false. Set true to fill eligible holes during reconstruction.
+      max_boundary_edges: 32       # Integer >= 3. Higher values allow loops with more edges to be considered.
+      max_diameter: 0.1            # Finite number > 0, in input-coordinate units. Higher values allow larger loops.
 
     smoothing:
       # Move neighboring mesh vertices in small steps to reduce fine surface variation.

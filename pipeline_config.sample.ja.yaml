@@ -75,9 +75,9 @@ pipelines:
     hole_filling:
       # メッシュの開境界から閉じた輪を探し、その内部を三角形で塞ぎます。
       # 辺数と直径の両上限で意図的な開口を避けます。独立コマンドは fill-holes です。
-      enabled: false                # true / false。一括再構成で穴埋めする場合にtrueにします。
-      max_boundary_edges: 64         # 3以上の整数。上げると辺数が多い開口も埋める候補になります。
-      max_diameter: 0.2              # 0より大きい有限数、座標単位。上げると大きい開口も候補になります。
+      enabled: true                 # true / false。一括再構成で穴埋めする場合にtrueにします。
+      max_boundary_edges: 32         # 3以上の整数。上げると辺数が多い開口も埋める候補になります。
+      max_diameter: 0.1              # 0より大きい有限数、座標単位。上げると大きい開口も候補になります。
 
     smoothing:
       # メッシュの隣接頂点を少しずつ動かし、表面の細かな凹凸を抑えます。

@@ -33,7 +33,8 @@ Without `--config`, the CLI uses the Japanese sample. Pass
 Both sample configurations use the same pipeline settings. Cleaning is enabled
 with `min_component_area: 0.5` to remove disconnected components below that
 surface area. Simplification then uses `target_face_ratio: 0.1`, retaining about
-10% of the cleaned mesh faces. Hole filling and smoothing remain disabled.
+10% of the cleaned mesh faces. Hole filling is enabled with
+`max_boundary_edges: 32` and `max_diameter: 0.1`; smoothing remains disabled.
 On the full `direct.usdc` reference, this cleaning threshold reduced 28,412,597
 faces to 25,695,674 before simplification; the final mesh had 2,569,567 faces.
 These counts and the effect on small real objects depend on the input scene, so
