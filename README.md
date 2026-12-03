@@ -23,7 +23,7 @@ export TORCH_CUDA_ARCH_LIST='9.0+PTX'
 
 ## Reconstruct
 
-`pipeline_config.sample.yaml` is the Japanese recommended example. The English
+`pipeline_config.sample.ja.yaml` is the Japanese recommended example. The English
 version is `pipeline_config.sample.en.yaml`. Both explain every stage and
 setting, including accepted ranges, units, and the effect of changing a value.
 `scene.up_axis` is required and must match the input scene.
@@ -78,7 +78,7 @@ flowchart LR
 
 ```bash
 uv run gs-tiled-depth reconstruct /path/to/scene.ply \
-  --config pipeline_config.sample.yaml \
+  --config pipeline_config.sample.ja.yaml \
   --output /path/to/scene.usdc \
   --device cuda:0 \
   --work-dir /path/to/checkpoints \
@@ -94,10 +94,22 @@ The CLI reports stages, completed tile counts, checkpoints, and elapsed time to 
 ## Run one mesh postprocessing stage
 
 ```bash
-uv run gs-tiled-depth clean mesh.usdc --config pipeline_config.sample.yaml --output clean.ply
-uv run gs-tiled-depth fill-holes mesh.usdc --config pipeline_config.sample.yaml --output filled.usdc
-uv run gs-tiled-depth smooth mesh.usdc --config pipeline_config.sample.yaml --output smooth.usdc
-uv run gs-tiled-depth simplify mesh.usdc --config pipeline_config.sample.yaml --output light.glb
+uv run gs-tiled-depth clean mesh.usdc --config pipeline_config.sample.ja.yaml --output clean.ply
+uv run gs-tiled-depth fill-holes mesh.usdc --config pipeline_config.sample.ja.yaml --output filled.usdc
+uv run gs-tiled-depth smooth mesh.usdc --config pipeline_config.sample.ja.yaml --output smooth.usdc
+uv run gs-tiled-depth simplify mesh.usdc --config pipeline_config.sample.ja.yaml --output light.glb
 ```
 
 The standalone command runs its named stage once, even if that stage's `enabled` option is false. `enabled` controls inclusion in the `reconstruct` pipeline.
+
+## Development
+
+Run the test suite, the linter, and the formatter (ruff) from a synced environment:
+
+```sh
+uv run pytest
+uv run ruff check src tests
+uv run ruff format --check src tests
+```
+
+`ruff` configuration lives in `pyproject.toml` (`[tool.ruff]`). Auto-fixable lint findings can be applied with `uv run ruff check --fix src tests`, and formatting with `uv run ruff format src tests`.

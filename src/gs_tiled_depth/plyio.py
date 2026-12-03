@@ -2,18 +2,28 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-
 PLY_TYPES = {
-    "char": "i1", "int8": "i1", "uchar": "u1", "uint8": "u1",
-    "short": "i2", "int16": "i2", "ushort": "u2", "uint16": "u2",
-    "int": "i4", "int32": "i4", "uint": "u4", "uint32": "u4",
-    "float": "f4", "float32": "f4", "double": "f8", "float64": "f8",
+    "char": "i1",
+    "int8": "i1",
+    "uchar": "u1",
+    "uint8": "u1",
+    "short": "i2",
+    "int16": "i2",
+    "ushort": "u2",
+    "uint16": "u2",
+    "int": "i4",
+    "int32": "i4",
+    "uint": "u4",
+    "uint32": "u4",
+    "float": "f4",
+    "float32": "f4",
+    "double": "f8",
+    "float64": "f8",
 }
 
 
@@ -65,8 +75,19 @@ def _header(path: Path):
     if format_name not in {"binary_little_endian", "binary_big_endian", "ascii"}:
         raise ValueError(f"unsupported PLY format: {format_name}")
     names = {name for name, _ in properties}
-    required = {"x", "y", "z", "opacity", "scale_0", "scale_1", "scale_2",
-                "rot_0", "rot_1", "rot_2", "rot_3"}
+    required = {
+        "x",
+        "y",
+        "z",
+        "opacity",
+        "scale_0",
+        "scale_1",
+        "scale_2",
+        "rot_0",
+        "rot_1",
+        "rot_2",
+        "rot_3",
+    }
     missing = required - names
     if missing:
         raise ValueError(f"PLY is missing Gaussian properties: {', '.join(sorted(missing))}")
@@ -100,7 +121,9 @@ def read_gaussian_ply(path: str | Path) -> GaussianPly:
     else:
         records = np.memmap(source, dtype=dtype, mode="r", offset=body_offset, shape=(count,))
         columns = {name: records[name] for name, _ in properties}
-    positions = np.column_stack([np.asarray(columns[name], dtype=np.float64) for name in ("x", "y", "z")])
+    positions = np.column_stack(
+        [np.asarray(columns[name], dtype=np.float64) for name in ("x", "y", "z")]
+    )
     if not np.isfinite(positions).all():
         raise ValueError("PLY positions contain non-finite values")
     return GaussianPly(

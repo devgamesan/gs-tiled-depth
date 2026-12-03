@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
@@ -9,7 +10,6 @@ import os
 import resource
 import threading
 import time
-import fcntl
 from pathlib import Path
 
 import numpy as np
@@ -66,15 +66,17 @@ def _tile_candidates(data: GaussianPly, tile_bounds, horizontal, overlap, suppor
     chunk_size = 1_000_000
     for start in range(0, data.count, chunk_size):
         end = min(start + chunk_size, data.count)
-        scale_max = np.maximum.reduce([
-            data.columns[f"scale_{axis}"][start:end] for axis in range(3)
-        ])
+        scale_max = np.maximum.reduce(
+            [data.columns[f"scale_{axis}"][start:end] for axis in range(3)]
+        )
         support = np.exp(np.clip(scale_max, -20, 20)) * support_sigma + overlap
         first = data.columns["xyz"[horizontal[0]]][start:end]
         second = data.columns["xyz"[horizontal[1]]][start:end]
         keep[start:end] = (
-            (first + support >= x_min) & (first - support <= x_max)
-            & (second + support >= y_min) & (second - support <= y_max)
+            (first + support >= x_min)
+            & (first - support <= x_max)
+            & (second + support >= y_min)
+            & (second - support <= y_max)
         )
     return keep
 
@@ -90,9 +92,15 @@ def _filter_gaussians(data: GaussianPly, indices: np.ndarray, config: dict) -> n
         k = min(int(floater["min_neighbors"]) + 1, len(indices))
         distances, _ = cKDTree(positions).query(positions, k=k, workers=-1)
         if distances.ndim == 1:
-            neighbor_count = (distances[:, None] <= floater["neighbor_radius_voxels"] * settings["tsdf"]["voxel_size"]).sum(axis=1)
+            neighbor_count = (
+                distances[:, None]
+                <= floater["neighbor_radius_voxels"] * settings["tsdf"]["voxel_size"]
+            ).sum(axis=1)
         else:
-            neighbor_count = (distances[:, 1:] <= floater["neighbor_radius_voxels"] * settings["tsdf"]["voxel_size"]).sum(axis=1)
+            neighbor_count = (
+                distances[:, 1:]
+                <= floater["neighbor_radius_voxels"] * settings["tsdf"]["voxel_size"]
+            ).sum(axis=1)
         keep = (opacity > floater["opacity_max"]) | (neighbor_count >= floater["min_neighbors"])
         indices = indices[keep]
         positions = positions[keep]
@@ -128,16 +136,23 @@ def _camera_matrices(position: np.ndarray, target: np.ndarray, world_up: np.ndar
     return camera_to_world, np.linalg.inv(camera_to_world)
 
 
-def _surface_voxel_keys(depth: np.ndarray, valid: np.ndarray, camera_to_world: np.ndarray,
-                        intrinsics: np.ndarray, voxel_size: float) -> np.ndarray:
+def _surface_voxel_keys(
+    depth: np.ndarray,
+    valid: np.ndarray,
+    camera_to_world: np.ndarray,
+    intrinsics: np.ndarray,
+    voxel_size: float,
+) -> np.ndarray:
     rows, columns = np.nonzero(valid)
     z = depth[rows, columns]
-    camera_points = np.column_stack((
-        (columns - intrinsics[0, 2]) * z / intrinsics[0, 0],
-        (rows - intrinsics[1, 2]) * z / intrinsics[1, 1],
-        z,
-        np.ones(len(z)),
-    ))
+    camera_points = np.column_stack(
+        (
+            (columns - intrinsics[0, 2]) * z / intrinsics[0, 0],
+            (rows - intrinsics[1, 2]) * z / intrinsics[1, 1],
+            z,
+            np.ones(len(z)),
+        )
+    )
     world_points = (camera_points @ camera_to_world.T)[:, :3]
     return np.floor(world_points / voxel_size).astype(np.int64)
 
@@ -148,15 +163,18 @@ def _structured_keys(keys: np.ndarray) -> np.ndarray:
     return records
 
 
-def _filter_depth_image(depth: np.ndarray, valid: np.ndarray, settings: dict,
-                        tsdf_settings: dict, focal_y: float) -> np.ndarray:
+def _filter_depth_image(
+    depth: np.ndarray, valid: np.ndarray, settings: dict, tsdf_settings: dict, focal_y: float
+) -> np.ndarray:
     from scipy.ndimage import gaussian_filter
 
     if not valid.any():
         return depth
     median_depth = float(np.median(depth[valid]))
-    pixels_per_voxel = focal_y * float(tsdf_settings["voxel_size"]) / max(
-        median_depth, float(tsdf_settings["voxel_size"])
+    pixels_per_voxel = (
+        focal_y
+        * float(tsdf_settings["voxel_size"])
+        / max(median_depth, float(tsdf_settings["voxel_size"]))
     )
     sigma_pixels = float(settings["sigma_voxels"]) * pixels_per_voxel
     radius_pixels = int(math.ceil(float(settings["radius_voxels"]) * pixels_per_voxel))
@@ -169,8 +187,14 @@ def _filter_depth_image(depth: np.ndarray, valid: np.ndarray, settings: dict,
     return filtered
 
 
-def _render_tile(indices: np.ndarray, data: GaussianPly, tile_bbox, config: dict,
-                 device: torch.device, heartbeat: Heartbeat):
+def _render_tile(
+    indices: np.ndarray,
+    data: GaussianPly,
+    tile_bbox,
+    config: dict,
+    device: torch.device,
+    heartbeat: Heartbeat,
+):
     from gsplat import rasterization
 
     settings = config["pipelines"]["reconstruction"]
@@ -183,9 +207,13 @@ def _render_tile(indices: np.ndarray, data: GaussianPly, tile_bbox, config: dict
     fx = fy
     intrinsics = np.array([[fx, 0, width / 2], [0, fy, height / 2], [0, 0, 1]], dtype=np.float64)
     points = data.positions[indices].astype(np.float32)
-    scales_log = np.column_stack([data.columns[f"scale_{i}"][indices] for i in range(3)]).astype(np.float32)
+    scales_log = np.column_stack([data.columns[f"scale_{i}"][indices] for i in range(3)]).astype(
+        np.float32
+    )
     scales = np.exp(np.clip(scales_log, -20, 20))
-    quaternions = np.column_stack([data.columns[f"rot_{i}"][indices] for i in range(4)]).astype(np.float32)
+    quaternions = np.column_stack([data.columns[f"rot_{i}"][indices] for i in range(4)]).astype(
+        np.float32
+    )
     quaternion_lengths = np.linalg.norm(quaternions, axis=1, keepdims=True)
     quaternions = quaternions / np.maximum(quaternion_lengths, 1e-8)
     opacity = _sigmoid(data.columns["opacity"][indices])
@@ -213,10 +241,14 @@ def _render_tile(indices: np.ndarray, data: GaussianPly, tile_bbox, config: dict
     for index in range(views):
         elevation = math.radians(float(elevations[index % len(elevations)]))
         azimuth = 2 * math.pi * index / views
-        direction = math.cos(elevation) * (
-            math.cos(azimuth) * np.eye(3)[horizontal[0]]
-            + math.sin(azimuth) * np.eye(3)[horizontal[1]]
-        ) + math.sin(elevation) * world_up
+        direction = (
+            math.cos(elevation)
+            * (
+                math.cos(azimuth) * np.eye(3)[horizontal[0]]
+                + math.sin(azimuth) * np.eye(3)[horizontal[1]]
+            )
+            + math.sin(elevation) * world_up
+        )
         camera_position = scene_center + direction * camera_distance
         camera_to_world, world_to_camera = _camera_matrices(camera_position, scene_center, world_up)
         image, alpha, _ = rasterization(
@@ -225,7 +257,9 @@ def _render_tile(indices: np.ndarray, data: GaussianPly, tile_bbox, config: dict
             scales=scales_gpu,
             opacities=opacity_gpu,
             colors=torch.zeros((len(indices), 3), dtype=torch.float32, device=device),
-            viewmats=torch.as_tensor(world_to_camera, dtype=torch.float32, device=device).unsqueeze(0),
+            viewmats=torch.as_tensor(world_to_camera, dtype=torch.float32, device=device).unsqueeze(
+                0
+            ),
             Ks=torch.as_tensor(intrinsics, dtype=torch.float32, device=device).unsqueeze(0),
             width=width,
             height=height,
@@ -235,12 +269,20 @@ def _render_tile(indices: np.ndarray, data: GaussianPly, tile_bbox, config: dict
         )
         depth = image[0, ..., 0]
         alpha_image = alpha[0, ..., 0]
-        valid = torch.isfinite(depth) & (depth >= near) & (depth <= far) & (alpha_image >= depth_settings["min_alpha"])
+        valid = (
+            torch.isfinite(depth)
+            & (depth >= near)
+            & (depth <= far)
+            & (alpha_image >= depth_settings["min_alpha"])
+        )
         valid_array = valid.cpu().numpy()
         depth_array = torch.where(valid, depth, 0).float().cpu().numpy()
         if min_observations > 1 and valid_array.any():
             frame_keys = _surface_voxel_keys(
-                depth_array, valid_array, camera_to_world, intrinsics,
+                depth_array,
+                valid_array,
+                camera_to_world,
+                intrinsics,
                 float(tsdf_settings["voxel_size"]),
             )
             frame_voxel_keys.append(np.unique(frame_keys, axis=0))
@@ -254,28 +296,43 @@ def _render_tile(indices: np.ndarray, data: GaussianPly, tile_bbox, config: dict
         unique_keys, observation_counts = np.unique(_structured_keys(all_keys), return_counts=True)
         accepted_frames = []
         for depth_array, valid_array, world_to_camera, far in observation_frames:
-            keys = _surface_voxel_keys(depth_array, valid_array, np.linalg.inv(world_to_camera),
-                                       intrinsics, float(tsdf_settings["voxel_size"]))
+            keys = _surface_voxel_keys(
+                depth_array,
+                valid_array,
+                np.linalg.inv(world_to_camera),
+                intrinsics,
+                float(tsdf_settings["voxel_size"]),
+            )
             observed = observation_counts[np.searchsorted(unique_keys, _structured_keys(keys))]
             accepted = np.zeros(valid_array.shape, dtype=bool)
             accepted[np.nonzero(valid_array)] = observed >= min_observations
             if accepted.any():
                 if voxel_filter["enabled"]:
-                    depth_array = _filter_depth_image(depth_array, accepted, voxel_filter,
-                                                      tsdf_settings, fy)
+                    depth_array = _filter_depth_image(
+                        depth_array, accepted, voxel_filter, tsdf_settings, fy
+                    )
                 accepted_frames.append((np.where(accepted, depth_array, 0), world_to_camera, far))
     else:
         accepted_frames = []
         for depth_array, valid_array, world_to_camera, far in observation_frames:
             if voxel_filter["enabled"]:
-                depth_array = _filter_depth_image(depth_array, valid_array, voxel_filter,
-                                                  tsdf_settings, fy)
+                depth_array = _filter_depth_image(
+                    depth_array, valid_array, voxel_filter, tsdf_settings, fy
+                )
             accepted_frames.append((depth_array, world_to_camera, far))
 
     if not observation_frames:
         accepted_frames = []
-    depths = np.stack([frame[0] for frame in accepted_frames]).astype(np.float32) if accepted_frames else np.empty((0, height, width), dtype=np.float32)
-    world_to_cameras = np.stack([frame[1] for frame in accepted_frames]).astype(np.float64) if accepted_frames else np.empty((0, 4, 4), dtype=np.float64)
+    depths = (
+        np.stack([frame[0] for frame in accepted_frames]).astype(np.float32)
+        if accepted_frames
+        else np.empty((0, height, width), dtype=np.float32)
+    )
+    world_to_cameras = (
+        np.stack([frame[1] for frame in accepted_frames]).astype(np.float64)
+        if accepted_frames
+        else np.empty((0, 4, 4), dtype=np.float64)
+    )
     fars = np.asarray([frame[2] for frame in accepted_frames], dtype=np.float32)
     return {"depths": depths, "world_to_camera": world_to_cameras, "fars": fars}
 
@@ -305,9 +362,13 @@ def _integrate_tile_frames(volume, checkpoint: Path, config: dict, heartbeat: He
         depths = frames["depths"]
         matrices = frames["world_to_camera"]
         fars = frames["fars"]
-        for index, (depth, world_to_camera, far) in enumerate(zip(depths, matrices, fars), start=1):
+        for index, (depth, world_to_camera, far) in enumerate(
+            zip(depths, matrices, fars, strict=True), start=1
+        ):
             valid = depth > 0
-            _integrate_depth_frame(volume, black, depth, valid, intrinsic, world_to_camera, float(far))
+            _integrate_depth_frame(
+                volume, black, depth, valid, intrinsic, world_to_camera, float(far)
+            )
             heartbeat.set(f"共通 TSDF 融合 {checkpoint.name} 視点 {index}/{len(depths)}")
 
 
@@ -316,7 +377,9 @@ def _checkpoint_run_directory(base: Path, identity: dict) -> Path:
     return base / "gs-tiled-depth" / run_hash
 
 
-def _integrate_depth_frame(volume, black, depth_array, valid_array, intrinsic, world_to_camera, far):
+def _integrate_depth_frame(
+    volume, black, depth_array, valid_array, intrinsic, world_to_camera, far
+):
     import open3d as o3d
 
     accepted_depth = np.where(valid_array, depth_array, 0).astype(np.float32)
@@ -373,9 +436,16 @@ def _save_tile(checkpoint: Path, key: str, frames: dict[str, np.ndarray]):
     os.replace(marker_temp, checkpoint / "done.json")
 
 
-def reconstruct(input_path: str | Path, output_path: str | Path, config: dict, *, device_name="cuda:0",
-                work_dir: str | Path | None = None, report_path: str | Path | None = None,
-                overwrite: bool = False) -> dict:
+def reconstruct(
+    input_path: str | Path,
+    output_path: str | Path,
+    config: dict,
+    *,
+    device_name="cuda:0",
+    work_dir: str | Path | None = None,
+    report_path: str | Path | None = None,
+    overwrite: bool = False,
+) -> dict:
     source = Path(input_path).resolve()
     output = Path(output_path).resolve()
     if source == output:
@@ -417,8 +487,9 @@ def reconstruct(input_path: str | Path, output_path: str | Path, config: dict, *
         tile_specs = []
         for a in range(grid_min[0], grid_max[0] + 1):
             for b in range(grid_min[1], grid_max[1] + 1):
-                tile_specs.append((a, b, a * tile_size, (a + 1) * tile_size,
-                                   b * tile_size, (b + 1) * tile_size))
+                tile_specs.append(
+                    (a, b, a * tile_size, (a + 1) * tile_size, b * tile_size, (b + 1) * tile_size)
+                )
         if work_dir is None:
             checkpoint_base = output.parent / f".{output.stem}.gs-tiled-depth-work"
         else:
@@ -462,28 +533,41 @@ def reconstruct(input_path: str | Path, output_path: str | Path, config: dict, *
                     continue
                 indices = _filter_gaussians(data, indices, config)
                 if len(indices) == 0:
-                    _log(f"[tile {tile_number}/{len(tile_specs)}] 前処理後に Gaussian が残らないためスキップ")
+                    _log(
+                        f"[tile {tile_number}/{len(tile_specs)}] 前処理後に Gaussian が残らないためスキップ"
+                    )
                     continue
                 _log(f"[tile {tile_number}/{len(tile_specs)}] Gaussian={len(indices):,}")
-                key_material = json.dumps({"identity": identity, "tile": [a, b]}, sort_keys=True).encode()
+                key_material = json.dumps(
+                    {"identity": identity, "tile": [a, b]}, sort_keys=True
+                ).encode()
                 tile_key = hashlib.sha256(key_material).hexdigest()
                 tile_checkpoint = checkpoint_root / f"tile-{a}-{b}"
                 tile_started = time.perf_counter()
                 cached = _load_tile(tile_checkpoint, tile_key)
                 if cached is not None:
                     frames = cached
-                    _log(f"[tile {tile_number}/{len(tile_specs)}] checkpoint 再利用 depth_frames={len(frames['depths'])}")
+                    _log(
+                        f"[tile {tile_number}/{len(tile_specs)}] checkpoint 再利用 depth_frames={len(frames['depths'])}"
+                    )
                 else:
                     heartbeat.set(f"タイル {tile_number}/{len(tile_specs)} 深度描画・TSDF融合")
-                    frames = _render_tile(indices, data, (x0, x1, y0, y1), config, device, heartbeat)
+                    frames = _render_tile(
+                        indices, data, (x0, x1, y0, y1), config, device, heartbeat
+                    )
                     _save_tile(tile_checkpoint, tile_key, frames)
-                    _log(f"[tile {tile_number}/{len(tile_specs)}] 深度完了 frames={len(frames['depths'])} time={time.perf_counter()-tile_started:.1f}s")
+                    _log(
+                        f"[tile {tile_number}/{len(tile_specs)}] 深度完了 frames={len(frames['depths'])} time={time.perf_counter() - tile_started:.1f}s"
+                    )
                 active_tiles.append((a, b, tile_checkpoint))
-                report["tiles"].append({
-                    "tile": [a, b], "gaussian_count": int(len(indices)),
-                    "depth_frame_count": int(len(frames["depths"])),
-                    "elapsed_seconds": time.perf_counter() - tile_started,
-                })
+                report["tiles"].append(
+                    {
+                        "tile": [a, b],
+                        "gaussian_count": int(len(indices)),
+                        "depth_frame_count": int(len(frames["depths"])),
+                        "elapsed_seconds": time.perf_counter() - tile_started,
+                    }
+                )
             _log("[TSDF] 全タイルの深度を共通ボリュームへ融合")
             heartbeat.set("共通疎 TSDF の初期化")
             volume = _create_tsdf_volume(config)
@@ -494,27 +578,40 @@ def reconstruct(input_path: str | Path, output_path: str | Path, config: dict, *
             fused_mesh = volume.extract_triangle_mesh()
             if not fused_mesh.has_triangles():
                 raise RuntimeError("TSDF reconstruction produced no mesh faces")
-            mesh = mesh_from_arrays(np.asarray(fused_mesh.vertices), np.asarray(fused_mesh.triangles))
+            mesh = mesh_from_arrays(
+                np.asarray(fused_mesh.vertices), np.asarray(fused_mesh.triangles)
+            )
             heartbeat.set("境界・非多様体辺を計測")
             mesh = apply_pipeline(mesh, config, log=_log)
             unique_edge_counts = np.bincount(mesh.edges_unique_inverse)
             output.parent.mkdir(parents=True, exist_ok=True)
             heartbeat.set("メッシュの色設定と出力")
             save_mesh_atomic(mesh, output, config, overwrite=overwrite)
-            report.update({
-                "status": "completed", "elapsed_seconds": time.perf_counter() - started,
-                "vertex_count": len(mesh.vertices), "face_count": len(mesh.faces),
-                "mesh_sha256": _mesh_checksum(np.asarray(mesh.vertices), np.asarray(mesh.faces)),
-                "gpu_peak_memory_bytes": int(torch.cuda.max_memory_allocated(device)),
-                "cpu_peak_rss_bytes": int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024),
-                "tile_count": len(active_tiles),
-                "tsdf_volume_count": 1,
-                "boundary_edge_count": int(np.count_nonzero(unique_edge_counts == 1)),
-                "non_manifold_edge_count": int(np.count_nonzero(unique_edge_counts > 2)),
-                "watertight": bool(mesh.is_watertight),
-                "source_bounds": {"minimum": mins.tolist(), "maximum": maxs.tolist()},
-                "mesh_bounds": {"minimum": np.asarray(mesh.bounds[0]).tolist(), "maximum": np.asarray(mesh.bounds[1]).tolist()},
-            })
+            report.update(
+                {
+                    "status": "completed",
+                    "elapsed_seconds": time.perf_counter() - started,
+                    "vertex_count": len(mesh.vertices),
+                    "face_count": len(mesh.faces),
+                    "mesh_sha256": _mesh_checksum(
+                        np.asarray(mesh.vertices), np.asarray(mesh.faces)
+                    ),
+                    "gpu_peak_memory_bytes": int(torch.cuda.max_memory_allocated(device)),
+                    "cpu_peak_rss_bytes": int(
+                        resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+                    ),
+                    "tile_count": len(active_tiles),
+                    "tsdf_volume_count": 1,
+                    "boundary_edge_count": int(np.count_nonzero(unique_edge_counts == 1)),
+                    "non_manifold_edge_count": int(np.count_nonzero(unique_edge_counts > 2)),
+                    "watertight": bool(mesh.is_watertight),
+                    "source_bounds": {"minimum": mins.tolist(), "maximum": maxs.tolist()},
+                    "mesh_bounds": {
+                        "minimum": np.asarray(mesh.bounds[0]).tolist(),
+                        "maximum": np.asarray(mesh.bounds[1]).tolist(),
+                    },
+                }
+            )
         finally:
             fcntl.flock(descriptor, fcntl.LOCK_UN)
             os.close(descriptor)
@@ -522,5 +619,7 @@ def reconstruct(input_path: str | Path, output_path: str | Path, config: dict, *
         report_path = Path(report_path)
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    _log(f"[done] {output} vertices={report['vertex_count']:,} faces={report['face_count']:,} time={report['elapsed_seconds']:.1f}s")
+    _log(
+        f"[done] {output} vertices={report['vertex_count']:,} faces={report['face_count']:,} time={report['elapsed_seconds']:.1f}s"
+    )
     return report

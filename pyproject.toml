@@ -28,9 +28,28 @@ gs-tiled-depth = "gs_tiled_depth.cli:main"
 packages = ["src/gs_tiled_depth"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"pipeline_config.sample.yaml" = "gs_tiled_depth/pipeline_config.sample.yaml"
+"pipeline_config.sample.ja.yaml" = "gs_tiled_depth/pipeline_config.sample.ja.yaml"
 "pipeline_config.sample.en.yaml" = "gs_tiled_depth/pipeline_config.sample.en.yaml"
 "THIRD-PARTY-LICENSES.md" = "gs_tiled_depth-0.1.0.dist-info/licenses/THIRD-PARTY-LICENSES.md"
 
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["dist"]
+
+[tool.ruff.lint]
+select = [
+    "E4", # pycodestyle: import 関連のエラー
+    "E7", # pycodestyle: ステートメント関連のエラー
+    "E9", # pycodestyle: ランタイムエラー
+    "F",  # pyflakes: 未使用の変数・import、未定義名など
+    "I",  # isort: import のソート・整理
+    "B",  # flake8-bugbear: よくあるバグのパターン検出
+    "UP", # pyupgrade: Python 3.12 向けのモダンな書き方への更新
+]
+
 [dependency-groups]
-dev = ["pytest>=8.3,<9"]
+dev = [
+    "pytest>=8.3,<9",
+    "ruff>=0.14,<1",
+]

@@ -9,7 +9,6 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
-
 MESH_EXTENSIONS = {".ply", ".obj", ".stl", ".glb", ".usd", ".usda", ".usdc"}
 
 
@@ -35,13 +34,17 @@ def _mesh_from_usd(path: Path) -> trimesh.Trimesh:
                 faces.append(indices[offset : offset + 3])
             elif count > 3:
                 for index in range(1, count - 1):
-                    faces.append([indices[offset], indices[offset + index], indices[offset + index + 1]])
+                    faces.append(
+                        [indices[offset], indices[offset + index], indices[offset + index + 1]]
+                    )
             offset += count
         if faces:
             transform = np.asarray(cache.GetLocalToWorldTransform(prim), dtype=np.float64).T
             homogeneous = np.column_stack((points, np.ones(len(points))))
             world_points = (homogeneous @ transform.T)[:, :3]
-            meshes.append(trimesh.Trimesh(vertices=world_points, faces=np.asarray(faces), process=False))
+            meshes.append(
+                trimesh.Trimesh(vertices=world_points, faces=np.asarray(faces), process=False)
+            )
     if not meshes:
         raise ValueError("USD stage contains no triangle meshes")
     return trimesh.util.concatenate(meshes)
@@ -131,8 +134,9 @@ def save_mesh(mesh: trimesh.Trimesh, path: str | Path, config: dict) -> None:
     output.export(target)
 
 
-def save_mesh_atomic(mesh: trimesh.Trimesh, path: str | Path, config: dict,
-                     *, overwrite: bool = False) -> None:
+def save_mesh_atomic(
+    mesh: trimesh.Trimesh, path: str | Path, config: dict, *, overwrite: bool = False
+) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".{target.stem}.{uuid.uuid4().hex}.tmp{target.suffix}")

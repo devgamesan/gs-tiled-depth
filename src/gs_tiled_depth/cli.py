@@ -14,7 +14,6 @@ from .meshio import MESH_EXTENSIONS, load_mesh, save_mesh_atomic, usd_scene_sett
 from .meshops import clean_mesh, fill_holes, simplify_mesh, smooth_mesh
 from .reconstruct import reconstruct
 
-
 STAGE_OPERATIONS = {
     "clean": ("cleaning", clean_mesh),
     "fill-holes": ("hole_filling", fill_holes),
@@ -29,10 +28,18 @@ def _output_path(value: str) -> Path:
 
 
 def _common_options(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--config", type=Path, default=sample_config_path(),
-                        help="pipeline YAML configuration (default: bundled sample)")
-    parser.add_argument("--output", required=True, type=_output_path,
-                        help="output mesh path; extension selects format, defaults to .usdc")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=sample_config_path(),
+        help="pipeline YAML configuration (default: bundled sample)",
+    )
+    parser.add_argument(
+        "--output",
+        required=True,
+        type=_output_path,
+        help="output mesh path; extension selects format, defaults to .usdc",
+    )
     parser.add_argument("--overwrite", action="store_true", help="replace an existing output file")
 
 
@@ -44,15 +51,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"gs-tiled-depth {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    reconstruct_parser = commands.add_parser("reconstruct", help="reconstruct a mesh from Gaussian PLY")
+    reconstruct_parser = commands.add_parser(
+        "reconstruct", help="reconstruct a mesh from Gaussian PLY"
+    )
     reconstruct_parser.add_argument("input", type=Path, help="Graphdeco Gaussian PLY")
     _common_options(reconstruct_parser)
-    reconstruct_parser.add_argument("--device", default="cuda:0", help="CUDA device, for example cuda:0")
-    reconstruct_parser.add_argument("--work-dir", type=Path, help="checkpoint directory for resumable tile processing")
+    reconstruct_parser.add_argument(
+        "--device", default="cuda:0", help="CUDA device, for example cuda:0"
+    )
+    reconstruct_parser.add_argument(
+        "--work-dir", type=Path, help="checkpoint directory for resumable tile processing"
+    )
     reconstruct_parser.add_argument("--report", type=Path, help="write JSON run report")
 
     for name in STAGE_OPERATIONS:
-        stage_parser = commands.add_parser(name, help=f"run the {name} mesh postprocessing step only")
+        stage_parser = commands.add_parser(
+            name, help=f"run the {name} mesh postprocessing step only"
+        )
         stage_parser.add_argument("input", type=Path, help="input mesh file")
         _common_options(stage_parser)
     return parser
@@ -80,8 +95,11 @@ def _run_stage(args, config: dict) -> None:
         mesh = operation(mesh, settings)
     _log(f"[{stage_name}] 完了 vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
     save_config = config
-    if (source.suffix.lower() in {".usd", ".usda", ".usdc"}
-            and output.suffix.lower() in {".usd", ".usda", ".usdc"}):
+    if source.suffix.lower() in {".usd", ".usda", ".usdc"} and output.suffix.lower() in {
+        ".usd",
+        ".usda",
+        ".usdc",
+    }:
         save_config = copy.deepcopy(config)
         save_config["scene"].update(usd_scene_settings(source))
     save_mesh_atomic(mesh, output, save_config, overwrite=args.overwrite)
@@ -99,8 +117,13 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(args.config)
         if args.command == "reconstruct":
             result = reconstruct(
-                args.input, args.output, config, device_name=args.device,
-                work_dir=args.work_dir, report_path=args.report, overwrite=args.overwrite,
+                args.input,
+                args.output,
+                config,
+                device_name=args.device,
+                work_dir=args.work_dir,
+                report_path=args.report,
+                overwrite=args.overwrite,
             )
             if args.report is None:
                 _log(json.dumps(result, ensure_ascii=False, indent=2))

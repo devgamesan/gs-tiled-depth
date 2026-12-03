@@ -22,7 +22,11 @@ def clean_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
         minimum_component_area = float(settings["min_component_area"])
         if minimum_component_area > 0 and len(result.faces):
             components = result.split(only_watertight=False)
-            kept = [component for component in components if float(component.area) >= minimum_component_area]
+            kept = [
+                component
+                for component in components
+                if float(component.area) >= minimum_component_area
+            ]
             result = trimesh.util.concatenate(kept) if kept else trimesh.Trimesh()
     return result
 
@@ -95,9 +99,11 @@ def _triangulate_simple_loop(points_2d: np.ndarray) -> list[tuple[int, int, int]
                 if candidate in {previous, current, following}:
                     continue
                 p = points_2d[candidate]
-                crosses = (cross(a, b, p) * orientation >= -1e-10,
-                           cross(b, c, p) * orientation >= -1e-10,
-                           cross(c, a, p) * orientation >= -1e-10)
+                crosses = (
+                    cross(a, b, p) * orientation >= -1e-10,
+                    cross(b, c, p) * orientation >= -1e-10,
+                    cross(c, a, p) * orientation >= -1e-10,
+                )
                 if all(crosses):
                     inside = True
                     break
@@ -143,13 +149,21 @@ def smooth_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
     vertex_count = len(result.vertices)
     if vertex_count == 0:
         return result
-    edges = np.concatenate((result.faces[:, [0, 1]], result.faces[:, [1, 2]], result.faces[:, [2, 0]]))
+    edges = np.concatenate(
+        (result.faces[:, [0, 1]], result.faces[:, [1, 2]], result.faces[:, [2, 0]])
+    )
     directed = np.concatenate((edges, edges[:, ::-1]))
-    adjacency = coo_matrix((np.ones(len(directed)), (directed[:, 0], directed[:, 1])),
-                           shape=(vertex_count, vertex_count)).tocsr()
+    adjacency = coo_matrix(
+        (np.ones(len(directed)), (directed[:, 0], directed[:, 1])),
+        shape=(vertex_count, vertex_count),
+    ).tocsr()
     adjacency.data[:] = 1.0
     degrees = np.asarray(adjacency.sum(axis=1)).ravel()
-    boundary_vertices = np.unique(np.concatenate(_boundary_edges(result.faces))) if settings["preserve_boundary"] and len(result.faces) else np.empty(0, dtype=np.int64)
+    boundary_vertices = (
+        np.unique(np.concatenate(_boundary_edges(result.faces)))
+        if settings["preserve_boundary"] and len(result.faces)
+        else np.empty(0, dtype=np.int64)
+    )
     fixed = np.zeros(vertex_count, dtype=bool)
     fixed[boundary_vertices] = True
     vertices = np.asarray(result.vertices).copy()
@@ -175,7 +189,11 @@ def simplify_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
     if len(mesh.faces) < 4:
         return mesh.copy()
     target = settings.get("target_face_count")
-    target_count = int(target) if target is not None else max(4, int(len(mesh.faces) * float(settings["target_face_ratio"])))
+    target_count = (
+        int(target)
+        if target is not None
+        else max(4, int(len(mesh.faces) * float(settings["target_face_ratio"])))
+    )
     target_count = max(4, min(target_count, len(mesh.faces) - 1))
     import fast_simplification
 
@@ -201,6 +219,10 @@ def apply_pipeline(mesh: trimesh.Trimesh, config: dict, *, log=print) -> trimesh
         stage = settings[name]
         if stage["enabled"]:
             log(f"[{name}] 開始")
-            result = operation(result, stage, log=log) if name == "hole_filling" else operation(result, stage)
+            result = (
+                operation(result, stage, log=log)
+                if name == "hole_filling"
+                else operation(result, stage)
+            )
             log(f"[{name}] 完了 vertices={len(result.vertices)} faces={len(result.faces)}")
     return result
