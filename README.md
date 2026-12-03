@@ -23,12 +23,33 @@ export TORCH_CUDA_ARCH_LIST='9.0+PTX'
 
 ## Reconstruct
 
-`pipeline_config.sample.ja.yaml` is the Japanese recommended example. The English
+`pipeline_config.sample.ja.yaml` is the Japanese sample configuration. The English
 version is `pipeline_config.sample.en.yaml`. Both explain every stage and
 setting, including accepted ranges, units, and the effect of changing a value.
 `scene.up_axis` is required and must match the input scene.
 Without `--config`, the CLI uses the Japanese sample. Pass
 `--config pipeline_config.sample.en.yaml` to use the English-commented version.
+
+Both sample configurations use the same pipeline settings. The sample enables
+mesh simplification with `target_face_ratio: 0.1`, retaining about 10% of the
+extracted mesh faces. Cleaning, hole filling, and smoothing remain disabled.
+This setting follows the 90% face-reduction trial on the full `direct.usdc`
+scene, which reduced 28,412,597 faces to 2,841,259. That result had 69,518
+non-manifold edges, so inspect topology and object outlines for each dataset;
+the output count and quality depend on the input mesh.
+
+Run a profile by passing its configuration file:
+
+```bash
+uv run gs-tiled-depth reconstruct /path/to/scene.ply \
+  --config pipeline_config.sample.ja.yaml \
+  --output /path/to/scene_recommended.usdc \
+  --device cuda:0 \
+  --work-dir /path/to/scene-work \
+  --report /path/to/scene-recommended-report.json
+```
+
+Use `pipeline_config.sample.en.yaml` for the English-commented version.
 
 ## Pipeline flow
 

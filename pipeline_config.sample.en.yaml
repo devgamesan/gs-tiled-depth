@@ -4,6 +4,7 @@
 # -> extract one complete mesh with Marching Cubes -> clean -> fill holes
 # -> smooth -> simplify -> set appearance and export
 # Stages with enabled: false are skipped by the one-shot reconstruct command.
+# This sample retains 10% of extracted faces (about 90% reduction).
 # All numbers must be finite. Distances use input-coordinate units; areas use squared units.
 # Values measured in voxels are relative to tsdf.voxel_size.
 # Input path, output path, and output format are command-line arguments, not YAML settings.
@@ -90,8 +91,8 @@ pipelines:
     simplification:
       # Collapse edges with low quadric error to reduce triangle count while approximating the original surface.
       # Use this to reduce file size or rendering cost. The standalone command is simplify.
-      enabled: false               # true / false. Include simplification in one-shot reconstruction when true.
-      target_face_ratio: 0.5       # Finite number > 0 and <= 1. Lower values make a smaller mesh but increase contour error.
+      enabled: true                # true / false. Include simplification in one-shot reconstruction when true.
+      target_face_ratio: 0.1       # Finite number > 0 and <= 1. Retain 10% of faces (about 90% reduction); lower values increase contour loss.
       target_face_count: null      # null or integer >= 1. An integer target takes precedence over the face ratio.
 
     appearance:
