@@ -4,7 +4,7 @@
 # -> extract one complete mesh with Marching Cubes -> clean -> fill holes
 # -> smooth -> simplify -> set appearance and export
 # Stages with enabled: false are skipped by the one-shot reconstruct command.
-# This sample retains 10% of extracted faces (about 90% reduction).
+# This sample removes disconnected components below area 0.5, then retains 10% of faces (about 90% reduction).
 # All numbers must be finite. Distances use input-coordinate units; areas use squared units.
 # Values measured in voxels are relative to tsdf.voxel_size.
 # Input path, output path, and output format are command-line arguments, not YAML settings.
@@ -68,8 +68,8 @@ pipelines:
     cleaning:
       # Remove duplicate faces, zero-area triangles, and unreferenced vertices after extraction.
       # Set area thresholds to remove small components or triangles. The standalone command is clean.
-      enabled: false               # true / false. Include this stage in one-shot reconstruction when true.
-      min_component_area: 0.0      # Finite number >= 0, in squared input-coordinate units. Larger values remove smaller components.
+      enabled: true                # true / false. Include this stage in one-shot reconstruction when true.
+      min_component_area: 0.5      # Finite number >= 0, in squared input-coordinate units. Removes smaller disconnected components; high values can remove real small objects.
       min_triangle_area: 0.0       # Finite number >= 0, in squared input-coordinate units. Larger values remove more small triangles.
 
     hole_filling:
@@ -92,7 +92,7 @@ pipelines:
       # Collapse edges with low quadric error to reduce triangle count while approximating the original surface.
       # Use this to reduce file size or rendering cost. The standalone command is simplify.
       enabled: true                # true / false. Include simplification in one-shot reconstruction when true.
-      target_face_ratio: 0.1       # Finite number > 0 and <= 1. Retain 10% of faces (about 90% reduction); lower values increase contour loss.
+      target_face_ratio: 0.1       # Finite number > 0 and <= 1. Retain 10% after enabled cleaning (about 90% reduction); lower values increase contour loss.
       target_face_count: null      # null or integer >= 1. An integer target takes precedence over the face ratio.
 
     appearance:

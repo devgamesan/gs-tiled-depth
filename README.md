@@ -30,13 +30,14 @@ setting, including accepted ranges, units, and the effect of changing a value.
 Without `--config`, the CLI uses the Japanese sample. Pass
 `--config pipeline_config.sample.en.yaml` to use the English-commented version.
 
-Both sample configurations use the same pipeline settings. The sample enables
-mesh simplification with `target_face_ratio: 0.1`, retaining about 10% of the
-extracted mesh faces. Cleaning, hole filling, and smoothing remain disabled.
-This setting follows the 90% face-reduction trial on the full `direct.usdc`
-scene, which reduced 28,412,597 faces to 2,841,259. That result had 69,518
-non-manifold edges, so inspect topology and object outlines for each dataset;
-the output count and quality depend on the input mesh.
+Both sample configurations use the same pipeline settings. Cleaning is enabled
+with `min_component_area: 0.5` to remove disconnected components below that
+surface area. Simplification then uses `target_face_ratio: 0.1`, retaining about
+10% of the cleaned mesh faces. Hole filling and smoothing remain disabled.
+On the full `direct.usdc` reference, this cleaning threshold reduced 28,412,597
+faces to 25,695,674 before simplification; the final mesh had 2,569,567 faces.
+These counts and the effect on small real objects depend on the input scene, so
+inspect the resulting silhouettes and topology for each dataset.
 
 Run a profile by passing its configuration file:
 
