@@ -1,0 +1,99 @@
+# Pipeline order
+# Read PLY -> remove floaters -> thin Gaussians -> select tiles
+# -> render virtual depth -> voxel-scale depth filter -> fuse all tile depths into one shared TSDF
+# -> extract one complete mesh with Marching Cubes -> clean -> fill holes
+# -> smooth -> simplify -> set appearance and export
+# Stages with enabled: false are skipped by the one-shot reconstruct command.
+# All numbers must be finite. Distances use input-coordinate units; areas use squared units.
+# Values measured in voxels are relative to tsdf.voxel_size.
+# Input path, output path, and output format are command-line arguments, not YAML settings.
+
+scene:
+  up_axis: Y                       # Required: Y or Z. Set the input scene's up direction. Coordinates are not rotated.
+  meters_per_unit: 1.0             # Must be > 0. Records how many meters one input-coordinate unit represents in USD; does not change vertices.
+
+pipelines:
+  reconstruction:
+    floater_removal:
+      # Before depth rendering, remove low-opacity Gaussians that have too few neighbors nearby.
+      # Use this to reduce isolated noise that would otherwise become mesh fragments. Thin real parts may also be removed.
+      enabled: false               # true / false. Set true to enable removal using the limits below.
+      opacity_max: 0.1             # 0 to 1. Lower values target only more transparent Gaussians; higher values remove more points.
+      neighbor_radius_voxels: 3    # Finite number > 0, in voxels. A larger radius makes points less likely to count as isolated.
+      min_neighbors: 3             # Integer >= 1. Raising this makes more points count as isolated.
+
+    gaussian_thinning:
+      # After floater removal, rank Gaussians in spatial cells and cap how many are passed to rendering.
+      # Use this to reduce render time or GPU memory. Aggressive thinning can erase fine details.
+      enabled: false               # true / false. Set true to limit the number of Gaussians kept per cell.
+      cell_size_voxels: 1          # Finite number > 0, in voxels. A larger cell makes more space share one point limit.
+      max_per_cell: 8              # Integer >= 1. Lower values reduce rendering work but may remove more shape detail.
+      # opacity is opacity alone. opacity_scale_volume is opacity multiplied by the product of the three Gaussian scales.
+      # Keep points with the highest score. The latter tends to favor Gaussians that cover more space.
+      priority: opacity            # opacity or opacity_scale_volume.
+
+    tiling:
+      # Divide the scene into horizontal tiles perpendicular to the up axis, then select Gaussians for each tile.
+      # Overlapping neighboring tiles see shared geometry, which helps match their independently rendered surfaces.
+      tile_size: 10.0              # Finite number > 0, in input-coordinate units. Larger tiles increase work per tile.
+      overlap: 1.0                 # Finite number >= 0, in input-coordinate units. More overlap increases coverage and compute.
+      support_sigma: 3.0           # Finite number > 0, as a standard-deviation multiplier. Larger values include more Gaussians.
+
+    virtual_depth:
+      # Place virtual cameras around each tile and use gsplat to render expected depth and alpha for every view.
+      # Only depths whose alpha meets min_alpha are passed into TSDF integration.
+      views: 16                    # Integer >= 4 and >= the number of elevations. More views improve coverage and take longer.
+      resolution: [768, 768]       # [width, height], each integer >= 32 pixels. Higher resolution preserves detail and uses more GPU.
+      vertical_fov_degrees: 60     # Finite number > 0 and < 179 degrees. A wider field sees more area but uses fewer pixels per detail.
+      elevation_degrees: [15, 35, 55, 75] # One or more unique angles strictly between -90 and 90 degrees. Higher angles see more top surfaces.
+      camera_margin: 1.1           # Finite multiplier >= 1. A larger margin leaves more image border and makes the object smaller.
+      min_alpha: 0.5               # 0 to 1. Higher values reject weak observations but can also remove translucent parts.
+
+    tsdf:
+      # Fuse accepted depth views from every tile into one sparse signed-distance volume around the observed surfaces.
+      # Neighboring tiles update the same voxels, so extraction does not create artificial tile-boundary cuts.
+      voxel_size: 0.0390625        # Finite number > 0, in input-coordinate units. Finer voxels preserve detail but use more time and memory.
+      truncation_voxels: 4.0       # Finite number > 0, in voxels. A larger band blends observations across a wider surface distance.
+      min_observations: 1          # Integer >= 1. Higher values reject surfaces supported by fewer views.
+
+    voxel_filter:
+      # After depth rendering, smooth each depth image over a pixel radius derived from the configured voxel width.
+      # Use this to reduce pixel noise before TSDF integration. Stronger filtering can round edges and thin parts.
+      enabled: false               # true / false. Set true to filter depth images at the voxel scale.
+      sigma_voxels: 0.65           # Finite number > 0, in voxels. Larger values smooth more noise and more fine detail.
+      radius_voxels: 2              # Integer >= 1, in voxels. A larger radius includes a wider neighborhood in the filter.
+
+  mesh_postprocess:
+    cleaning:
+      # Remove duplicate faces, zero-area triangles, and unreferenced vertices after extraction.
+      # Set area thresholds to remove small components or triangles. The standalone command is clean.
+      enabled: false               # true / false. Include this stage in one-shot reconstruction when true.
+      min_component_area: 0.0      # Finite number >= 0, in squared input-coordinate units. Larger values remove smaller components.
+      min_triangle_area: 0.0       # Finite number >= 0, in squared input-coordinate units. Larger values remove more small triangles.
+
+    hole_filling:
+      # Find closed loops along open mesh boundaries and triangulate the region inside each accepted loop.
+      # Both edge-count and diameter caps help avoid closing intentional openings. The standalone command is fill-holes.
+      enabled: false               # true / false. Set true to fill eligible holes during reconstruction.
+      max_boundary_edges: 64       # Integer >= 3. Higher values allow loops with more edges to be considered.
+      max_diameter: 0.2            # Finite number > 0, in input-coordinate units. Higher values allow larger loops.
+
+    smoothing:
+      # Move neighboring mesh vertices in small steps to reduce fine surface variation.
+      # Taubin smoothing counteracts shrinkage. The standalone command is smooth.
+      enabled: false               # true / false. Include smoothing in one-shot reconstruction when true.
+      iterations: 5                # Integer >= 1. More iterations smooth more, including small shape details.
+      lambda: 0.5                  # Finite number > 0 and < 1. Larger values make each forward step stronger.
+      mu: -0.53                    # Finite number >= -1 and < -lambda. A more negative value increases shrinkage correction.
+      preserve_boundary: true      # true / false. When true, keep vertices along open mesh boundaries fixed.
+
+    simplification:
+      # Collapse edges with low quadric error to reduce triangle count while approximating the original surface.
+      # Use this to reduce file size or rendering cost. The standalone command is simplify.
+      enabled: false               # true / false. Include simplification in one-shot reconstruction when true.
+      target_face_ratio: 0.5       # Finite number > 0 and <= 1. Lower values make a smaller mesh but increase contour error.
+      target_face_count: null      # null or integer >= 1. An integer target takes precedence over the face ratio.
+
+    appearance:
+      # Set the display color for the whole output mesh. Gaussian color transfer is not included in version 1.
+      color_srgb: [0.72, 0.72, 0.72] # Red, green, blue each 0 to 1. Lower values produce a darker gray.

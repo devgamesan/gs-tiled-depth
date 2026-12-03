@@ -1,0 +1,112 @@
+"""Command line entry point for standalone tiled Gaussian depth reconstruction."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import sys
+from pathlib import Path
+
+from . import __version__
+from .config import load_config, sample_config_path
+from .meshio import MESH_EXTENSIONS, load_mesh, save_mesh_atomic, usd_scene_settings
+from .meshops import clean_mesh, fill_holes, simplify_mesh, smooth_mesh
+from .reconstruct import reconstruct
+
+
+STAGE_OPERATIONS = {
+    "clean": ("cleaning", clean_mesh),
+    "fill-holes": ("hole_filling", fill_holes),
+    "smooth": ("smoothing", smooth_mesh),
+    "simplify": ("simplification", simplify_mesh),
+}
+
+
+def _output_path(value: str) -> Path:
+    path = Path(value)
+    return path if path.suffix else path.with_suffix(".usdc")
+
+
+def _common_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--config", type=Path, default=sample_config_path(),
+                        help="pipeline YAML configuration (default: bundled sample)")
+    parser.add_argument("--output", required=True, type=_output_path,
+                        help="output mesh path; extension selects format, defaults to .usdc")
+    parser.add_argument("--overwrite", action="store_true", help="replace an existing output file")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="gs-tiled-depth",
+        description="Build and refine meshes from tiled virtual depth rendered from 3DGS PLY.",
+    )
+    parser.add_argument("--version", action="version", version=f"gs-tiled-depth {__version__}")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    reconstruct_parser = commands.add_parser("reconstruct", help="reconstruct a mesh from Gaussian PLY")
+    reconstruct_parser.add_argument("input", type=Path, help="Graphdeco Gaussian PLY")
+    _common_options(reconstruct_parser)
+    reconstruct_parser.add_argument("--device", default="cuda:0", help="CUDA device, for example cuda:0")
+    reconstruct_parser.add_argument("--work-dir", type=Path, help="checkpoint directory for resumable tile processing")
+    reconstruct_parser.add_argument("--report", type=Path, help="write JSON run report")
+
+    for name in STAGE_OPERATIONS:
+        stage_parser = commands.add_parser(name, help=f"run the {name} mesh postprocessing step only")
+        stage_parser.add_argument("input", type=Path, help="input mesh file")
+        _common_options(stage_parser)
+    return parser
+
+
+def _run_stage(args, config: dict) -> None:
+    source = args.input.resolve()
+    output = args.output.resolve()
+    if source == output:
+        raise ValueError("input and output paths must differ")
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    if output.exists() and not args.overwrite:
+        raise FileExistsError(f"output exists (pass --overwrite): {output}")
+    if output.suffix.lower() not in MESH_EXTENSIONS:
+        raise ValueError(f"unsupported output format: {output.suffix}")
+    _log(f"[input] {source}")
+    mesh = load_mesh(source)
+    stage_name, operation = STAGE_OPERATIONS[args.command]
+    settings = config["pipelines"]["mesh_postprocess"][stage_name]
+    _log(f"[{stage_name}] 開始 vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
+    if args.command == "fill-holes":
+        mesh = operation(mesh, settings, log=_log)
+    else:
+        mesh = operation(mesh, settings)
+    _log(f"[{stage_name}] 完了 vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
+    save_config = config
+    if (source.suffix.lower() in {".usd", ".usda", ".usdc"}
+            and output.suffix.lower() in {".usd", ".usda", ".usdc"}):
+        save_config = copy.deepcopy(config)
+        save_config["scene"].update(usd_scene_settings(source))
+    save_mesh_atomic(mesh, output, save_config, overwrite=args.overwrite)
+    _log(f"[done] {output}")
+
+
+def _log(message: str) -> None:
+    print(message, flush=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        config = load_config(args.config)
+        if args.command == "reconstruct":
+            result = reconstruct(
+                args.input, args.output, config, device_name=args.device,
+                work_dir=args.work_dir, report_path=args.report, overwrite=args.overwrite,
+            )
+            if args.report is None:
+                _log(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            _run_stage(args, config)
+    except (ValueError, FileNotFoundError, FileExistsError, OSError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr, flush=True)
+        return 2
+    return 0

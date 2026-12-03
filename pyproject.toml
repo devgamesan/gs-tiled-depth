@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "gs-tiled-depth"
+version = "0.1.0"
+description = "Standalone tiled virtual-depth reconstruction for 3D Gaussian Splatting PLY files"
+requires-python = ">=3.12,<3.13"
+license = "MIT"
+readme = "README.md"
+dependencies = [
+  "fast-simplification>=0.1.12,<1",
+  "numpy>=1.26,<3",
+  "open3d==0.19.0",
+  "PyYAML>=6.0,<7",
+  "scipy>=1.14,<2",
+  "torch==2.8.0",
+  "trimesh>=4.6,<5",
+  "gsplat==1.5.3",
+  "usd-core>=25.5,<27",
+]
+
+[project.scripts]
+gs-tiled-depth = "gs_tiled_depth.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gs_tiled_depth"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"pipeline_config.sample.yaml" = "gs_tiled_depth/pipeline_config.sample.yaml"
+"pipeline_config.sample.en.yaml" = "gs_tiled_depth/pipeline_config.sample.en.yaml"
+"THIRD-PARTY-LICENSES.md" = "gs_tiled_depth-0.1.0.dist-info/licenses/THIRD-PARTY-LICENSES.md"
+
+[dependency-groups]
+dev = ["pytest>=8.3,<9"]
