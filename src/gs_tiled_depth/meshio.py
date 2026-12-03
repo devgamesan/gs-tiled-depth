@@ -129,9 +129,12 @@ def save_mesh(mesh: trimesh.Trimesh, path: str | Path, config: dict) -> None:
         return
     color = np.asarray(config["pipelines"]["mesh_postprocess"]["appearance"]["color_srgb"])
     rgba = np.rint(np.append(color, 1.0) * 255).astype(np.uint8)
-    output = mesh.copy()
-    output.visual.vertex_colors = np.tile(rgba, (len(output.vertices), 1))
-    output.export(target)
+    original_visual = mesh.visual.copy()
+    try:
+        mesh.visual.vertex_colors = np.tile(rgba, (len(mesh.vertices), 1))
+        mesh.export(target)
+    finally:
+        mesh.visual = original_visual
 
 
 def save_mesh_atomic(

@@ -107,6 +107,8 @@ def test_read_gaussian_ply_keeps_world_coordinates(tmp_path, binary):
     expected = write_gaussian_ply(path, binary=binary)
     cloud = read_gaussian_ply(path)
     np.testing.assert_allclose(cloud.positions[0], expected[0, :3])
+    np.testing.assert_allclose(cloud.minimum, expected[:, :3].min(axis=0))
+    np.testing.assert_allclose(cloud.maximum, expected[:, :3].max(axis=0))
     assert cloud.count == 4
     assert len(cloud.source_sha256) == 64
 
@@ -122,6 +124,33 @@ def test_duplicate_triangle_cleanup_and_hole_fill():
     assert len(filled.faces) == 4
     assert filled.is_watertight
     assert filled.is_winding_consistent
+
+
+def test_noop_mesh_stages_return_original_mesh():
+    mesh = trimesh.creation.box()
+    cleaned = clean_mesh(mesh, {"min_triangle_area": 0.0, "min_component_area": 0.0})
+    unfilled = fill_holes(mesh, {"max_boundary_edges": 8, "max_diameter": 2.0})
+    unsmoothed = smooth_mesh(
+        mesh, {"iterations": 0, "lambda": 0.5, "mu": -0.53, "preserve_boundary": True}
+    )
+    assert cleaned is mesh
+    assert unfilled is mesh
+    assert unsmoothed is mesh
+
+    vertices_only = trimesh.Trimesh(vertices=[[0, 0, 0]], faces=[], process=False)
+    cleaned_vertices_only = clean_mesh(
+        vertices_only, {"min_triangle_area": 0.0, "min_component_area": 0.0}
+    )
+    assert len(cleaned_vertices_only.vertices) == 0
+
+
+def test_non_usd_export_restores_original_visual(tmp_path):
+    mesh = trimesh.creation.box()
+    original_colors = np.tile([10, 20, 30, 255], (len(mesh.vertices), 1))
+    mesh.visual.vertex_colors = original_colors
+    original_visual = mesh.visual.copy()
+    save_mesh(mesh, tmp_path / "colored.ply", sample_config())
+    assert np.array_equal(mesh.visual.vertex_colors, original_visual.vertex_colors)
 
 
 def test_smoothing_preserves_open_boundary_and_simplification_reduces_faces():
