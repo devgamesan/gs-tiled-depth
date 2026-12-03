@@ -56,6 +56,41 @@ For a Blackwell GPU on a CUDA Toolkit 12.5 environment, set the architecture bef
 export TORCH_CUDA_ARCH_LIST='9.0+PTX'
 ```
 
+### Docker
+
+A Dockerfile builds an image that removes the per-GPU setup above: it ships CUDA 12.8, pins Python 3.12 and `uv`, sets `TORCH_CUDA_ARCH_LIST="8.6;8.9;12.0+PTX"` for RTX 30xx, 40xx, and 50xx GPUs, and precompiles the `gsplat` CUDA kernels at build time so the first container run does not JIT-compile. The container runs as root, so files it writes under the mounted directory are owned by root on the host, and the mount must be writable by root.
+
+Prerequisites: an NVIDIA driver and [nvidia-container-toolkit](https://docs.nvidia.com/data-center/cloud-native/container-toolkit/latest/install-guide.html) with `--gpus all` support.
+
+Build the image from the repository root:
+
+```bash
+docker build -t gs-tiled-depth .
+```
+
+Run a command inside a directory mounted at `/work`. Omitting `--config` uses
+the bundled outdoor sample that ships inside the image:
+
+```bash
+docker run --rm --gpus all -v "$PWD:/work" gs-tiled-depth \
+  reconstruct /work/scene.ply \
+  --output /work/scene.usdc \
+  --device cuda:0 \
+  --work-dir /work/scene-work \
+  --report /work/scene-report.json
+```
+
+A config file from the mounted directory works too (`--config /work/pipeline_config.sample.outdoor.ja.yaml`).
+
+Print the CLI help:
+
+```bash
+docker run --rm --gpus all --entrypoint uv gs-tiled-depth \
+  run gs-tiled-depth --help
+```
+
+To restrict the run to a specific GPU, replace `--gpus all` with, for example, `--gpus '"device=0"'`.
+
 ## Reconstruct
 
 The sample configuration is a starting point for outdoor scenes. It has
