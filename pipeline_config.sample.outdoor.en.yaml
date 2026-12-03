@@ -1,3 +1,4 @@
+# Outdoor scene sample
 # Pipeline order
 # Read PLY -> remove floaters -> thin Gaussians -> select tiles
 # -> render virtual depth -> voxel-scale depth filter -> fuse all tile depths into one shared TSDF

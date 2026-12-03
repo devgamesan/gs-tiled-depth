@@ -55,14 +55,13 @@ export TORCH_CUDA_ARCH_LIST='9.0+PTX'
 
 ## Reconstruct
 
-`pipeline_config.sample.ja.yaml` is the Japanese sample configuration. The English
-version is `pipeline_config.sample.en.yaml`. Both explain every stage and
-setting, including accepted ranges, units, and the effect of changing a value.
-`scene.up_axis` is required and must match the input scene.
-Without `--config`, the CLI uses the Japanese sample. Pass
-`--config pipeline_config.sample.en.yaml` to use the English-commented version.
+The sample configuration is a starting point for outdoor scenes. It has
+Japanese comments in `pipeline_config.sample.outdoor.ja.yaml` and English
+comments in `pipeline_config.sample.outdoor.en.yaml`. Both versions explain
+the settings, including accepted ranges and units. Set `scene.up_axis` to match
+the input scene. The CLI uses the Japanese-commented outdoor sample by default.
 
-Both sample configurations use the same pipeline settings. Cleaning is enabled
+Both files use the same pipeline settings. Cleaning is enabled
 with `min_component_area: 0.5` to remove disconnected components below that
 surface area. Hole filling then considers closed boundary loops with at most
 32 edges and a diameter of at most 0.1 input-coordinate units. Smoothing is
@@ -76,18 +75,18 @@ smoothing profile produced a 2,577,065-face mesh after simplification. These
 counts and the effect on small real objects depend on the input scene, so
 inspect the resulting silhouettes and topology for each dataset.
 
-Run a profile by passing its configuration file:
+Run reconstruction with the outdoor sample:
 
 ```bash
 uv run gs-tiled-depth reconstruct /path/to/scene.ply \
-  --config pipeline_config.sample.ja.yaml \
+  --config pipeline_config.sample.outdoor.ja.yaml \
   --output /path/to/scene_recommended.usdc \
   --device cuda:0 \
   --work-dir /path/to/scene-work \
   --report /path/to/scene-recommended-report.json
 ```
 
-Use `pipeline_config.sample.en.yaml` for the English-commented version.
+Use `pipeline_config.sample.outdoor.en.yaml` for the English-commented version.
 
 ## Pipeline flow
 
@@ -137,7 +136,7 @@ flowchart LR
 
 ```bash
 uv run gs-tiled-depth reconstruct /path/to/scene.ply \
-  --config pipeline_config.sample.ja.yaml \
+  --config pipeline_config.sample.outdoor.ja.yaml \
   --output /path/to/scene.usdc \
   --device cuda:0 \
   --work-dir /path/to/checkpoints \
@@ -153,10 +152,10 @@ The CLI reports stages, completed tile counts, checkpoints, and elapsed time to 
 ## Run one mesh postprocessing stage
 
 ```bash
-uv run gs-tiled-depth clean mesh.usdc --config pipeline_config.sample.ja.yaml --output clean.ply
-uv run gs-tiled-depth fill-holes mesh.usdc --config pipeline_config.sample.ja.yaml --output filled.usdc
-uv run gs-tiled-depth smooth mesh.usdc --config pipeline_config.sample.ja.yaml --output smooth.usdc
-uv run gs-tiled-depth simplify mesh.usdc --config pipeline_config.sample.ja.yaml --output light.glb
+uv run gs-tiled-depth clean mesh.usdc --config pipeline_config.sample.outdoor.ja.yaml --output clean.ply
+uv run gs-tiled-depth fill-holes mesh.usdc --config pipeline_config.sample.outdoor.ja.yaml --output filled.usdc
+uv run gs-tiled-depth smooth mesh.usdc --config pipeline_config.sample.outdoor.ja.yaml --output smooth.usdc
+uv run gs-tiled-depth simplify mesh.usdc --config pipeline_config.sample.outdoor.ja.yaml --output light.glb
 ```
 
 The standalone command runs its named stage once, even if that stage's `enabled` option is false. `enabled` controls inclusion in the `reconstruct` pipeline.

@@ -28,8 +28,8 @@ gs-tiled-depth = "gs_tiled_depth.cli:main"
 packages = ["src/gs_tiled_depth"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"pipeline_config.sample.ja.yaml" = "gs_tiled_depth/pipeline_config.sample.ja.yaml"
-"pipeline_config.sample.en.yaml" = "gs_tiled_depth/pipeline_config.sample.en.yaml"
+"pipeline_config.sample.outdoor.ja.yaml" = "gs_tiled_depth/pipeline_config.sample.outdoor.ja.yaml"
+"pipeline_config.sample.outdoor.en.yaml" = "gs_tiled_depth/pipeline_config.sample.outdoor.en.yaml"
 "THIRD-PARTY-LICENSES.md" = "gs_tiled_depth-0.1.0.dist-info/licenses/THIRD-PARTY-LICENSES.md"
 
 [tool.ruff]
