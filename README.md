@@ -4,6 +4,38 @@ Standalone command-line tool for reconstructing triangle meshes from 3D Gaussian
 
 The reconstruction is designed for large scenes. It divides a scene into overlapping horizontal tiles, renders virtual depth for each tile, integrates the depth observations into one shared sparse TSDF, and extracts a single mesh from the fused volume. This lets neighboring tiles contribute to the same surface, with the configured voxel size controlling mesh detail.
 
+## Key strengths
+
+- **Start from a single 3DGS PLY.** A compatible trained Gaussian PLY is the
+  only scene file required. The tool generates its own virtual views, so you
+  can reconstruct a mesh without the original images, camera poses, or
+  calibration data.
+- **Tiled rendering for large scenes.** Overlapping horizontal tiles let the
+  renderer process one region at a time, reducing the amount of scene data
+  needed on the GPU for each rendering pass.
+- **One fused mesh without stitching.** Depth observations from all tiles feed
+  one world-aligned sparse TSDF volume. Neighboring tiles contribute to the
+  same voxels where they overlap, and the mesh is extracted from that shared
+  volume.
+- **Mesh controls for collider workflows.** Voxel size controls reconstruction
+  detail. Optional stages include multi-view filtering, depth smoothing,
+  floater removal, Gaussian thinning, mesh cleaning, limited hole filling, and
+  boundary-preserving smoothing. Quadric-error simplification accepts a target
+  face count or ratio.
+- **USD export with explicit scene units.** USD export preserves the input
+  vertex coordinates and records the configured up axis and meters per unit.
+  Use matching settings in the destination stage to keep the mesh at its
+  original scale and orientation.
+- **Measurable results.** The `--report` JSON records vertex and face counts,
+  boundary and non-manifold edge counts, watertight status, peak PyTorch GPU
+  memory allocation, and peak process resident memory.
+- **Resumable depth rendering.** Rerun with the same input, configuration, and
+  work directory to reuse completed tile depth frames after SHA-256
+  verification. A file lock prevents concurrent access to the same run's
+  checkpoints.
+- **MIT-licensed project.** See [third-party licenses](THIRD-PARTY-LICENSES.md)
+  for dependency terms and redistribution notices.
+
 ## Requirements and setup
 
 - Linux x86_64, Python 3.12, `uv`, and an NVIDIA GPU with a CUDA-compatible PyTorch installation.
