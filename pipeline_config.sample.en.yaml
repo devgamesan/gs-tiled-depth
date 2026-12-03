@@ -82,7 +82,7 @@ pipelines:
     smoothing:
       # Move neighboring mesh vertices in small steps to reduce fine surface variation.
       # Taubin smoothing counteracts shrinkage. The standalone command is smooth.
-      enabled: false               # true / false. Include smoothing in one-shot reconstruction when true.
+      enabled: true                # true / false. Include smoothing in one-shot reconstruction when true.
       iterations: 5                # Integer >= 1. More iterations smooth more, including small shape details.
       lambda: 0.5                  # Finite number > 0 and < 1. Larger values make each forward step stronger.
       mu: -0.53                    # Finite number >= -1 and < -lambda. A more negative value increases shrinkage correction.

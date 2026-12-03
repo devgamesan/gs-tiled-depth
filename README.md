@@ -32,12 +32,16 @@ Without `--config`, the CLI uses the Japanese sample. Pass
 
 Both sample configurations use the same pipeline settings. Cleaning is enabled
 with `min_component_area: 0.5` to remove disconnected components below that
-surface area. Simplification then uses `target_face_ratio: 0.1`, retaining about
-10% of the cleaned mesh faces. Hole filling is enabled with
-`max_boundary_edges: 32` and `max_diameter: 0.1`; smoothing remains disabled.
-On the full `direct.usdc` reference, this cleaning threshold reduced 28,412,597
-faces to 25,695,674 before simplification; the final mesh had 2,569,567 faces.
-These counts and the effect on small real objects depend on the input scene, so
+surface area. Hole filling then considers closed boundary loops with at most
+32 edges and a diameter of at most 0.1 input-coordinate units. Smoothing is
+enabled with five Taubin iterations (`lambda: 0.5`, `mu: -0.53`) while preserving
+open boundaries. Simplification retains about 10% of the faces after these
+stages with `target_face_ratio: 0.1`.
+
+On the full `direct.usdc` reference, cleaning reduced 28,412,597 faces to
+25,695,674; mild hole filling added 74,976 faces, and the five-iteration
+smoothing profile produced a 2,577,065-face mesh after simplification. These
+counts and the effect on small real objects depend on the input scene, so
 inspect the resulting silhouettes and topology for each dataset.
 
 Run a profile by passing its configuration file:
