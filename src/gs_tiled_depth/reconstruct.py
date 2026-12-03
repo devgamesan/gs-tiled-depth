@@ -83,7 +83,7 @@ def _tile_candidates(data: GaussianPly, tile_bounds, horizontal, overlap, suppor
 
 def _filter_gaussians(data: GaussianPly, indices: np.ndarray, config: dict) -> np.ndarray:
     settings = config["pipelines"]["reconstruction"]
-    positions = data.positions[indices]
+    positions = data.positions_at(indices)
     if settings["floater_removal"]["enabled"] and len(indices) > 1:
         from scipy.spatial import cKDTree
 
@@ -206,7 +206,7 @@ def _render_tile(
     fy = height / (2 * math.tan(fov_y / 2))
     fx = fy
     intrinsics = np.array([[fx, 0, width / 2], [0, fy, height / 2], [0, 0, 1]], dtype=np.float64)
-    points = data.positions[indices].astype(np.float32)
+    points = data.positions_at(indices).astype(np.float32)
     scales_log = np.column_stack([data.columns[f"scale_{i}"][indices] for i in range(3)]).astype(
         np.float32
     )
@@ -418,7 +418,7 @@ def _load_tile(checkpoint: Path, expected_hash: str):
         if marker.get("key") != expected_hash or _sha256_file(mesh_file) != marker.get("sha256"):
             return None
         with np.load(mesh_file) as data:
-            return {name: data[name].copy() for name in ("depths", "world_to_camera", "fars")}
+            return {name: data[name] for name in ("depths", "world_to_camera", "fars")}
     except (OSError, ValueError, KeyError, json.JSONDecodeError):
         return None
 
@@ -581,6 +581,7 @@ def reconstruct(
             mesh = mesh_from_arrays(
                 np.asarray(fused_mesh.vertices), np.asarray(fused_mesh.triangles)
             )
+            del volume, fused_mesh
             heartbeat.set("境界・非多様体辺を計測")
             mesh = apply_pipeline(mesh, config, log=_log)
             unique_edge_counts = np.bincount(mesh.edges_unique_inverse)
@@ -604,7 +605,9 @@ def reconstruct(
                     "tsdf_volume_count": 1,
                     "boundary_edge_count": int(np.count_nonzero(unique_edge_counts == 1)),
                     "non_manifold_edge_count": int(np.count_nonzero(unique_edge_counts > 2)),
-                    "watertight": bool(mesh.is_watertight),
+                    "watertight": bool(
+                        len(unique_edge_counts) > 0 and np.all(unique_edge_counts == 2)
+                    ),
                     "source_bounds": {"minimum": mins.tolist(), "maximum": maxs.tolist()},
                     "mesh_bounds": {
                         "minimum": np.asarray(mesh.bounds[0]).tolist(),

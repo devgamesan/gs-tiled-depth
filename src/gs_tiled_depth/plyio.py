@@ -40,6 +40,9 @@ class GaussianPly:
     def positions(self) -> np.ndarray:
         return np.column_stack((self.columns["x"], self.columns["y"], self.columns["z"]))
 
+    def positions_at(self, indices: np.ndarray) -> np.ndarray:
+        return np.column_stack([self.columns[axis][indices] for axis in ("x", "y", "z")])
+
 
 def _header(path: Path):
     properties: list[tuple[str, str]] = []
@@ -121,18 +124,24 @@ def read_gaussian_ply(path: str | Path) -> GaussianPly:
     else:
         records = np.memmap(source, dtype=dtype, mode="r", offset=body_offset, shape=(count,))
         columns = {name: records[name] for name, _ in properties}
-    positions = np.column_stack(
-        [np.asarray(columns[name], dtype=np.float64) for name in ("x", "y", "z")]
-    )
-    if not np.isfinite(positions).all():
-        raise ValueError("PLY positions contain non-finite values")
+    minimum = np.full(3, np.inf, dtype=np.float64)
+    maximum = np.full(3, -np.inf, dtype=np.float64)
+    axes = tuple(np.asarray(columns[name]) for name in ("x", "y", "z"))
+    chunk_size = 1_000_000
+    for start in range(0, count, chunk_size):
+        stop = min(start + chunk_size, count)
+        positions = np.column_stack([axis[start:stop] for axis in axes])
+        if not np.isfinite(positions).all():
+            raise ValueError("PLY positions contain non-finite values")
+        minimum = np.minimum(minimum, positions.min(axis=0))
+        maximum = np.maximum(maximum, positions.max(axis=0))
     return GaussianPly(
         path=source,
         count=count,
         columns=columns,
         source_sha256=_file_sha256(source),
-        minimum=positions.min(axis=0),
-        maximum=positions.max(axis=0),
+        minimum=minimum,
+        maximum=maximum,
     )
 
 

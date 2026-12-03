@@ -8,26 +8,41 @@ from scipy.sparse import coo_matrix
 
 
 def clean_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
-    result = mesh.copy()
-    if len(result.faces):
-        ordered = np.sort(result.faces, axis=1)
-        _, unique_indices = np.unique(ordered, axis=0, return_index=True)
-        result.update_faces(np.isin(np.arange(len(result.faces)), unique_indices))
-        result.update_faces(result.nondegenerate_faces())
+    if not len(mesh.faces):
+        if not len(mesh.vertices):
+            return mesh
+        result = mesh.copy()
         result.remove_unreferenced_vertices()
-        minimum_area = float(settings["min_triangle_area"])
-        if minimum_area > 0:
-            result.update_faces(result.area_faces >= minimum_area)
-            result.remove_unreferenced_vertices()
-        minimum_component_area = float(settings["min_component_area"])
-        if minimum_component_area > 0 and len(result.faces):
-            components = result.split(only_watertight=False)
-            kept = [
-                component
-                for component in components
-                if float(component.area) >= minimum_component_area
-            ]
-            result = trimesh.util.concatenate(kept) if kept else trimesh.Trimesh()
+        return result
+
+    ordered = np.sort(mesh.faces, axis=1)
+    _, unique_indices = np.unique(ordered, axis=0, return_index=True)
+    keep_faces = np.zeros(len(mesh.faces), dtype=bool)
+    keep_faces[unique_indices] = True
+    keep_faces &= mesh.nondegenerate_faces()
+    minimum_area = float(settings["min_triangle_area"])
+    if minimum_area > 0:
+        keep_faces &= mesh.area_faces >= minimum_area
+
+    minimum_component_area = float(settings["min_component_area"])
+    needs_component_filter = minimum_component_area > 0 and np.any(keep_faces)
+    faces_removed = not keep_faces.all()
+    if not faces_removed and not needs_component_filter:
+        referenced_vertices = np.zeros(len(mesh.vertices), dtype=bool)
+        for axis in range(3):
+            referenced_vertices[mesh.faces[:, axis]] = True
+        if referenced_vertices.all():
+            return mesh
+
+    result = mesh.copy()
+    result.update_faces(keep_faces)
+    result.remove_unreferenced_vertices()
+    if needs_component_filter and len(result.faces):
+        components = result.split(only_watertight=False)
+        kept = [
+            component for component in components if float(component.area) >= minimum_component_area
+        ]
+        result = trimesh.util.concatenate(kept) if kept else trimesh.Trimesh()
     return result
 
 
@@ -120,7 +135,7 @@ def _triangulate_simple_loop(points_2d: np.ndarray) -> list[tuple[int, int, int]
 
 
 def fill_holes(mesh: trimesh.Trimesh, settings: dict, log=lambda message: None) -> trimesh.Trimesh:
-    result = mesh.copy()
+    result = mesh
     faces_to_add = []
     maximum_edges = int(settings["max_boundary_edges"])
     maximum_diameter = float(settings["max_diameter"])
@@ -140,23 +155,29 @@ def fill_holes(mesh: trimesh.Trimesh, settings: dict, log=lambda message: None) 
             continue
         faces_to_add.extend(tuple(fill_loop[index] for index in face) for face in triangles)
     if faces_to_add:
+        result = mesh.copy()
         result.faces = np.vstack((result.faces, np.asarray(faces_to_add, dtype=np.int64)))
     return result
 
 
 def smooth_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
+    if int(settings["iterations"]) <= 0 or len(mesh.vertices) == 0:
+        return mesh
     result = mesh.copy()
     vertex_count = len(result.vertices)
-    if vertex_count == 0:
-        return result
-    edges = np.concatenate(
-        (result.faces[:, [0, 1]], result.faces[:, [1, 2]], result.faces[:, [2, 0]])
-    )
-    directed = np.concatenate((edges, edges[:, ::-1]))
+    edge_dtype = np.int32 if vertex_count <= np.iinfo(np.int32).max else np.int64
+    face_count = len(result.faces)
+    directed = np.empty((face_count * 6, 2), dtype=edge_dtype)
+    for edge_index, (start, end) in enumerate(((0, 1), (1, 2), (2, 0))):
+        forward = slice(edge_index * face_count, (edge_index + 1) * face_count)
+        reverse = slice((edge_index + 3) * face_count, (edge_index + 4) * face_count)
+        directed[forward] = result.faces[:, [start, end]]
+        directed[reverse] = result.faces[:, [end, start]]
     adjacency = coo_matrix(
         (np.ones(len(directed)), (directed[:, 0], directed[:, 1])),
         shape=(vertex_count, vertex_count),
     ).tocsr()
+    del directed
     adjacency.data[:] = 1.0
     degrees = np.asarray(adjacency.sum(axis=1)).ravel()
     boundary_vertices = (
