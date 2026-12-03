@@ -2,6 +2,8 @@
 
 Standalone command-line tool for reconstructing triangle meshes from 3D Gaussian Splatting PLY scenes with tiled virtual depth. Run the setup and command examples from this repository's root directory.
 
+The reconstruction is designed for large scenes. It divides a scene into overlapping horizontal tiles, renders virtual depth for each tile, integrates the depth observations into one shared sparse TSDF, and extracts a single mesh from the fused volume. This lets neighboring tiles contribute to the same surface, with the configured voxel size controlling mesh detail.
+
 ## Requirements and setup
 
 - Linux x86_64, Python 3.12, `uv`, and an NVIDIA GPU with a CUDA-compatible PyTorch installation.
