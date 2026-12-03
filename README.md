@@ -57,6 +57,81 @@ uv run gs-tiled-depth reconstruct /path/to/scene.ply \
 
 Use `pipeline_config.sample.en.yaml` for the English-commented version.
 
+## Example: mesh from a published SuperSplat scene
+
+The following example builds a mesh from a publicly published Gaussian splat
+scene.
+
+![Overview of the published SuperSplat scene](docs/images/3dgs_scene_1.png)
+![Close-up view of the published scene](docs/images/3dgs_scene_2.png)
+
+### Source data
+
+- Title: Gold King Mine Ghost Town - Lower Truck Loop - Jerome, Arizona
+- Author: Paolo Tosolini ([@tosolini](https://playcanvas.com/user/tosolini))
+- Source scene: <https://superspl.at/scene/bb5062d1> (hosted on
+  [SuperSplat](https://superspl.at))
+- License: [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
+- Capture: XGRIDS PortalCam, processed with LCC Studio (as listed on the scene
+  page)
+
+### Download the 3DGS PLY
+
+1. Open the scene page and sign in to a PlayCanvas account. Downloading
+   requires login.
+2. Open the download dialog, accept the CC BY 4.0 terms, and save the archive.
+3. Extract the archive. This tool reads the standard (Graphdeco layout)
+   Gaussian PLY with `x`, `y`, `z`, `opacity`, `scale_0` through `scale_2`, and
+   `rot_0` through `rot_3` properties. If the download provides SuperSplat's
+   compressed PLY instead, import it into the
+   [SuperSplat editor](https://playcanvas.com/supersplat) and export it as a
+   regular PLY.
+
+### Preprocess the 3DGS PLY
+
+The published scene also contains sky and other floating Gaussians that do
+not belong to the ground. The example mesh in this section was reconstructed
+from a cleaned version of the PLY: sky and stray Gaussians were deleted in
+the [SuperSplat editor](https://playcanvas.com/supersplat), and the scene was
+cropped down to the ground surface before running the pipeline. Removing
+these Gaussians beforehand keeps the reconstruction focused on the ground and
+avoids rebuilding the sky as a surface.
+
+### Attribution
+
+CC BY 4.0 requires crediting the author when redistributing the scene or a
+mesh derived from it. The download dialog on the scene page can copy this
+attribution text:
+
+> "Gold King Mine Ghost Town - Lower Truck Loop - Jerome, Arizona" by Paolo
+> Tosolini (https://playcanvas.com/user/tosolini)
+> Source: https://superspl.at/scene/bb5062d1
+> Licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)
+
+Keep this credit next to any redistributed mesh or rendered output built from
+the scene.
+
+### Run the reconstruction
+
+Set `scene.up_axis` (and `scene.meters_per_unit`) in the configuration to
+match the preprocessed scene, then run:
+
+```bash
+uv run gs-tiled-depth reconstruct /path/to/gold_king_mine.ply \
+  --config pipeline_config.sample.ja.yaml \
+  --output /path/to/gold_king_mine.usdc \
+  --device cuda:0 \
+  --work-dir /path/to/gold-king-mine-work \
+  --report /path/to/gold-king-mine-report.json
+```
+
+### Result
+
+The reconstructed mesh, viewed in Blender:
+
+![Overview of the reconstructed mesh](docs/images/mesh_scene_1.png)
+![Close-up view of the reconstructed mesh](docs/images/mesh_scene_2.png)
+
 ## Pipeline flow
 
 ```mermaid
