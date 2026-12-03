@@ -32,7 +32,7 @@ def _common_options(parser: argparse.ArgumentParser) -> None:
         "--config",
         type=Path,
         default=sample_config_path(),
-        help="pipeline YAML configuration (default: bundled sample)",
+        help="pipeline YAML configuration (default: bundled outdoor sample)",
     )
     parser.add_argument(
         "--output",

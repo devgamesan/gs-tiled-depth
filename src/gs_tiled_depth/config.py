@@ -322,7 +322,7 @@ def _validate(config: dict[str, Any]) -> None:
 
 
 def sample_config_path() -> Path:
-    packaged_sample = Path(__file__).with_name("pipeline_config.sample.ja.yaml")
+    packaged_sample = Path(__file__).with_name("pipeline_config.sample.outdoor.ja.yaml")
     if packaged_sample.is_file():
         return packaged_sample
-    return Path(__file__).parents[2] / "pipeline_config.sample.ja.yaml"
+    return Path(__file__).parents[2] / "pipeline_config.sample.outdoor.ja.yaml"

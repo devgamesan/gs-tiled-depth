@@ -25,7 +25,7 @@ PROJECT_ROOT = Path(__file__).parents[1]
 
 
 def sample_config():
-    return load_config(PROJECT_ROOT / "pipeline_config.sample.ja.yaml")
+    return load_config(PROJECT_ROOT / "pipeline_config.sample.outdoor.ja.yaml")
 
 
 def write_gaussian_ply(path: Path, *, binary: bool = True):
@@ -60,15 +60,15 @@ def test_sample_config_and_range_validation(tmp_path):
     config = sample_config()
     assert config["scene"]["up_axis"] == "Y"
     invalid = tmp_path / "invalid.yaml"
-    text = (PROJECT_ROOT / "pipeline_config.sample.ja.yaml").read_text(encoding="utf-8")
+    text = (PROJECT_ROOT / "pipeline_config.sample.outdoor.ja.yaml").read_text(encoding="utf-8")
     invalid.write_text(text.replace("priority: opacity", "priority: random"), encoding="utf-8")
     with pytest.raises(ValueError, match="opacity_scale_volume"):
         load_config(invalid)
 
 
 def test_english_sample_config_matches_japanese_values():
-    japanese = load_config(PROJECT_ROOT / "pipeline_config.sample.ja.yaml")
-    english = load_config(PROJECT_ROOT / "pipeline_config.sample.en.yaml")
+    japanese = load_config(PROJECT_ROOT / "pipeline_config.sample.outdoor.ja.yaml")
+    english = load_config(PROJECT_ROOT / "pipeline_config.sample.outdoor.en.yaml")
     assert english == japanese
 
 
@@ -217,7 +217,7 @@ def test_usd_postprocess_preserves_input_stage_axis_and_units(tmp_path):
                 "clean",
                 str(source),
                 "--config",
-                str(PROJECT_ROOT / "pipeline_config.sample.ja.yaml"),
+                str(PROJECT_ROOT / "pipeline_config.sample.outdoor.ja.yaml"),
                 "--output",
                 str(output),
             ]
@@ -228,7 +228,7 @@ def test_usd_postprocess_preserves_input_stage_axis_and_units(tmp_path):
 
 
 def test_cli_postprocess_requires_separate_output_and_refuses_overwrite(tmp_path):
-    config = PROJECT_ROOT / "pipeline_config.sample.ja.yaml"
+    config = PROJECT_ROOT / "pipeline_config.sample.outdoor.ja.yaml"
     source = tmp_path / "input.ply"
     mesh = trimesh.creation.box()
     mesh.export(source)
@@ -268,7 +268,7 @@ def test_small_cuda_reconstruction_preserves_source_coordinate_frame(tmp_path):
     with source.open("wb") as stream:
         stream.write(header.encode())
         stream.write(values.astype("<f4").tobytes())
-    config = yaml.safe_load((PROJECT_ROOT / "pipeline_config.sample.ja.yaml").read_text())
+    config = yaml.safe_load((PROJECT_ROOT / "pipeline_config.sample.outdoor.ja.yaml").read_text())
     config["scene"]["up_axis"] = "Z"
     reconstruction_config = config["pipelines"]["reconstruction"]
     reconstruction_config["tiling"].update({"tile_size": 4.0, "overlap": 0.5})
