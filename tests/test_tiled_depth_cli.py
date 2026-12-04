@@ -83,6 +83,126 @@ def test_sample_config_and_range_validation(tmp_path):
         load_config(invalid)
 
 
+@pytest.mark.parametrize("mode", ["2d", "3d"])
+def test_tiling_mode_configuration_and_vertical_ranges(tmp_path, mode):
+    config = sample_config()
+    tiling = config["pipelines"]["reconstruction"]["tiling"]
+    tiling["mode"] = mode
+    if mode == "3d":
+        tiling["vertical_tile_size"] = 5.0
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert load_config(path)["pipelines"]["reconstruction"]["tiling"]["mode"] == mode
+
+    for setting, value in (
+        ("mode", "4d"),
+        ("vertical_overlap", -0.1),
+        ("vertical_grid_origin", float("inf")),
+    ):
+        invalid = yaml.safe_load(yaml.safe_dump(config))
+        invalid["pipelines"]["reconstruction"]["tiling"][setting] = value
+        path.write_text(yaml.safe_dump(invalid), encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_config(path)
+
+    if mode == "3d":
+        invalid = yaml.safe_load(yaml.safe_dump(config))
+        invalid["pipelines"]["reconstruction"]["tiling"]["vertical_tile_size"] = 0
+        path.write_text(yaml.safe_dump(invalid), encoding="utf-8")
+        with pytest.raises(ValueError, match="vertical_tile_size"):
+            load_config(path)
+
+
+def test_3d_tile_grid_selection_and_vertical_clipping():
+    from gs_tiled_depth.stitched import (
+        _tile_core_count_3d,
+        _tile_gaussian_buckets_3d,
+        _tile_gaussian_indices_3d,
+        _tile_grid_3d,
+    )
+    from gs_tiled_depth.tile_mesh import clip_tile
+
+    tiles = _tile_grid_3d(
+        np.asarray((0.0, 0.0, -0.5)),
+        np.asarray((1.0, 1.0, 2.5)),
+        2.0,
+        1.0,
+        np.asarray((0.0, 0.0)),
+        0.0,
+    )
+    assert set(tiles) == {(0, 0, -1), (0, 0, 0), (0, 0, 1), (0, 0, 2)}
+    assert np.isneginf(tiles[(0, 0, -1)][2][0])
+    assert np.isposinf(tiles[(0, 0, 2)][3][2])
+
+    positions = np.asarray([[0.5, 0.5, 0.2], [0.5, 0.5, 1.2], [0.5, 0.5, 2.2]])
+    lower, upper = tiles[(0, 0, 1)][:2]
+    assert _tile_core_count_3d(positions, lower, upper) == 1
+    np.testing.assert_array_equal(
+        _tile_gaussian_indices_3d(positions, lower, upper, np.asarray((0, 0, 0.3))),
+        [1, 2],
+    )
+    core_counts, buckets = _tile_gaussian_buckets_3d(
+        positions,
+        np.asarray((0.0, 0.0, 0.0)),
+        np.asarray((2.0, 2.0, 1.0)),
+        np.asarray((0.0, 0.0, 0.3)),
+    )
+    assert core_counts[(0, 0, 1)] == 1
+    np.testing.assert_array_equal(buckets[(0, 0, 1)], [1, 2])
+
+    vertices = np.asarray(
+        [[0.2, 0.2, 0.5], [0.8, 0.2, 1.5], [0.2, 0.8, 1.5]], dtype=float
+    )
+    clipped_vertices, clipped_faces = clip_tile(
+        vertices,
+        np.asarray([[0, 1, 2]]),
+        np.asarray((-np.inf, -np.inf, -np.inf)),
+        np.asarray((np.inf, np.inf, 1.0)),
+    )
+    assert len(clipped_faces) == 1
+    assert np.max(clipped_vertices[:, 2]) <= 1.0
+
+
+def test_3d_tile_join_welds_vertical_seam_and_corner():
+    from gs_tiled_depth.tile_mesh import join_tiles
+
+    lower_points = np.asarray([[0, 0, 1], [1, 0, 1], [0, 1, 0]], dtype=float)
+    upper_points = np.asarray([[0, 0, 1.0001], [1, 0, 1.0001], [0, 1, 2]], dtype=float)
+    infinite = np.asarray((-np.inf, -np.inf, -np.inf))
+    upper = np.asarray((np.inf, np.inf, 1.0))
+    lower = np.asarray((0.0, 0.0, 1.0))
+    top = np.asarray((np.inf, np.inf, np.inf))
+    vertices, faces, metrics = join_tiles(
+        {
+            (0, 0, 0): (lower_points, np.asarray([[0, 1, 2]]), infinite, upper),
+            (0, 0, 1): (upper_points, np.asarray([[0, 1, 2]]), lower, top),
+        },
+        1.0,
+        match_tolerance_voxels=0.25,
+        plane_tolerance_voxels=0.001,
+    )
+    assert len(vertices) == 4
+    assert len(faces) == 2
+    assert metrics["welded_pairs"] == 2
+    assert metrics["seam_boundary_edges"] == 0
+
+    corner = np.asarray((1.0, 1.0, 1.0))
+    parts = {}
+    for tile in np.ndindex((2, 2, 2)):
+        points = np.asarray(
+            [corner, corner + (0.2, 0, 0), corner + (0, 0.2, 0)], dtype=float
+        )
+        tile_lower = np.asarray(tile, dtype=float)
+        tile_upper = tile_lower + 1
+        clip_lower = np.where(tile_lower == 0, -np.inf, tile_lower)
+        clip_upper = np.where(tile_upper == 2, np.inf, tile_upper)
+        parts[tile] = (points, np.asarray([[0, 1, 2]]), clip_lower, clip_upper)
+    vertices, faces, metrics = join_tiles(parts, 1.0)
+    assert len(vertices) < 24
+    assert len(faces) > 0
+    assert metrics["welded_pairs"] > 0
+
+
 def test_english_sample_config_is_the_default():
     assert sample_config().get("scene")
     assert sample_config_path().name == "pipeline_config.sample.en.yaml"
@@ -457,9 +577,12 @@ def test_gaussian_rotation_is_converted_with_the_input_up_axis():
     assert np.allclose(z_up_rotation, source_rotation)
 
 
-@pytest.mark.parametrize("up_axis", ["Y", "Z"])
+@pytest.mark.parametrize(
+    ("up_axis", "tiling_mode"),
+    [("Y", "2d"), ("Z", "2d"), ("Y", "3d"), ("Z", "3d")],
+)
 def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
-    tmp_path, monkeypatch, up_axis
+    tmp_path, monkeypatch, up_axis, tiling_mode
 ):
     from gs_tiled_depth import stitched
 
@@ -481,7 +604,6 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
             )
         },
     )
-
     render_calls = []
 
     def fake_render(data, indices, *args):
@@ -525,12 +647,16 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     config["scene"].update({"up_axis": up_axis, "meters_per_unit": 0.01})
     reconstruction = config["pipelines"]["reconstruction"]
     reconstruction["tiling"].update({"tile_size": 100.0, "overlap": 0.0})
+    reconstruction["tiling"]["mode"] = tiling_mode
+    if tiling_mode == "3d":
+        reconstruction["tiling"]["vertical_tile_size"] = 100.0
     for stage in config["pipelines"]["mesh_postprocess"].values():
         if "enabled" in stage:
             stage["enabled"] = False
     config_path = tmp_path / "config.yaml"
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
     output = tmp_path / "mesh.usdc"
+    report_path = tmp_path / "report.json"
     checkpoint_dir = tmp_path / "checkpoints"
 
     assert (
@@ -546,6 +672,8 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
                 "cuda:0",
                 "--work-dir",
                 str(checkpoint_dir),
+                "--report",
+                str(report_path),
             ]
         )
         == 0
@@ -557,7 +685,36 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
         expected_center = expected_center @ stitched._UP_Y_TO_Z
     assert np.allclose(mesh.bounds.mean(axis=0), expected_center, atol=1e-5)
     assert usd_scene_settings(output) == {"up_axis": up_axis, "meters_per_unit": 0.01}
-    assert render_calls == [up_axis]
+    assert render_calls and set(render_calls) == {up_axis}
+    first_render_count = len(render_calls)
+    report = yaml.safe_load(report_path.read_text(encoding="utf-8"))
+    assert report["tiling_mode"] == tiling_mode
+    assert len(report["tiles"][0]["tile"]) == (3 if tiling_mode == "3d" else 2)
+
+    cached_report_path = tmp_path / "cached-report.json"
+    assert (
+        main(
+            [
+                "reconstruct",
+                str(source),
+                "--config",
+                str(config_path),
+                "--output",
+                str(tmp_path / "cached.usdc"),
+                "--device",
+                "cuda:0",
+                "--work-dir",
+                str(checkpoint_dir),
+                "--report",
+                str(cached_report_path),
+            ]
+        )
+        == 0
+    )
+    cached_report = yaml.safe_load(cached_report_path.read_text(encoding="utf-8"))
+    assert cached_report["checkpoint_reused_tiles"] == cached_report["tile_count"]
+    assert cached_report["stitched_checkpoint_reused"] is True
+    assert len(render_calls) == first_render_count
 
     other_axis = "Z" if up_axis == "Y" else "Y"
     config["scene"]["up_axis"] = other_axis
@@ -579,7 +736,8 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
         )
         == 0
     )
-    assert render_calls == [up_axis, other_axis]
+    assert len(render_calls) > first_render_count
+    assert set(render_calls[first_render_count:]) == {other_axis}
 
 
 @pytest.mark.skipif(

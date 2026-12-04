@@ -100,6 +100,23 @@ Z-up internal frame and converts the result back to the input coordinate frame.
 The CLI uses this sample by default.
 
 Tile count is derived from the PLY bounds, tile size, and optional grid anchor.
+Set `pipelines.reconstruction.tiling.mode` to `2d` or `3d`. The default is
+`2d`, which preserves horizontal tiling. In `3d`, `vertical_tile_size` is
+required and must be finite and greater than zero. `vertical_overlap` must be
+finite and non-negative, and `vertical_grid_origin` must be finite. Both are
+optional and default to zero. These vertical values use the input-coordinate
+units and apply along `scene.up_axis`. The vertical grid planes are located at
+`vertical_grid_origin + k * vertical_tile_size`. For example, to divide a Y-up
+scene into 3-unit floors aligned to height 1.2, use:
+
+```yaml
+tiling:
+  mode: 3d
+  vertical_tile_size: 3.0
+  vertical_overlap: 0.3
+  vertical_grid_origin: 1.2
+```
+
 Tile size, overlap, number of views, image resolution, voxel size, camera
 clipping, and seam-welding tolerances are configurable. The default view layout
 is Fibonacci, matching the reference reconstruction.
@@ -232,17 +249,20 @@ The reconstructed mesh, viewed in Blender:
 ```mermaid
 flowchart TD
     A[3DGS PLY] --> B[Normalize into internal Z-up frame]
-    B --> C[Select overlapping horizontal tiles]
-    C --> D[Per tile: render Fibonacci depth and alpha views]
-    D --> E[Integrate accepted depths into the tile TSDF]
-    E --> F[Extract mesh and clip at shared tile boundaries]
-    F --> G[Load tile meshes and weld matching boundary vertices]
-    G --> H[Restore input coordinate frame]
-    H --> J["Mesh cleaning [optional]"]
-    J --> K["Hole filling [optional]"]
-    K --> L["Mesh smoothing [optional]"]
-    L --> M["Mesh simplification [optional]"]
-    M --> N[Set light-gray appearance and export]
+    B --> C{Tiling mode}
+    C -->|2d| D[Select overlapping horizontal tiles]
+    C -->|3d| E[Select overlapping XYZ tiles]
+    D --> F[Per tile: render Fibonacci depth and alpha views]
+    E --> F
+    F --> G[Integrate accepted depths into the tile TSDF]
+    G --> H[Extract mesh and clip at shared tile boundaries]
+    H --> I[Load tile meshes and weld matching boundary vertices]
+    I --> J[Restore input coordinate frame]
+    J --> K["Mesh cleaning [optional]"]
+    K --> L["Hole filling [optional]"]
+    L --> M["Mesh smoothing [optional]"]
+    M --> N["Mesh simplification [optional]"]
+    N --> O[Set light-gray appearance and export]
 ```
 
 On resume, matching clipped tile meshes are loaded from the checkpoint and the
@@ -252,7 +272,7 @@ themselves on an existing mesh.
 | Process | What it does |
 | --- | --- |
 | Read Gaussian PLY | Reads Gaussian positions, rotations, scales, and opacity, then maps Y-up or Z-up input into the internal Z-up frame. |
-| Tile selection | Divides the scene into horizontal regions with overlap so adjacent regions render shared geometry. |
+| Tile selection | Divides the scene into overlapping horizontal regions in 2D mode or XYZ regions in 3D mode. |
 | Virtual depth rendering | Places Fibonacci-distributed cameras around each tile and renders expected depth and alpha from the Gaussians. |
 | TSDF integration | Integrates depths whose alpha meets `min_alpha` into the tile's sparse TSDF volume. |
 | Mesh extraction and clipping | Extracts each tile mesh and clips it at shared tile boundaries. Outer scene boundaries are not capped. |
