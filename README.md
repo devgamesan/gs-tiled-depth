@@ -48,17 +48,18 @@ Splatting (3DGS) PLY scenes with tiled virtual depth.
 
 For the three validated scenes and the sample settings, **32 GB of system RAM
 is the bare minimum, and 64 GB is recommended**. Five recent low-RAM runs
-peaked between 9.91 and 22.29 GiB RSS. The previous Trogir 2D run peaked at
-29.18 GiB before the memory reductions. Trogir 2D was not completed with the
-current implementation, so the RAM recommendation remains based on that higher
-measurement. A 32 GB machine leaves little room for the OS at that peak. Run
-only one reconstruction at a time and close other memory-heavy applications.
+peaked between 9.91 and 22.29 GiB RSS. The previous highest peak came from a
+2D run before the memory reductions and measured 29.18 GiB. That case was not
+completed with the current implementation, so the RAM recommendation remains
+based on the higher measurement. A 32 GB machine leaves little room for the OS
+at that peak. Run only one reconstruction at a time and close other
+memory-heavy applications.
 The 32 GB minimum is an estimate from the measured peak, not a run validated on
 a 32 GB machine. The measurements used 16 views at 768 × 768 resolution, a
 10-unit horizontal tile size, 1-unit horizontal overlap, and (in 3D mode) a
-5-unit vertical tile size with 1-unit overlap. Running the Trogir 3D and Tucson
-2D reconstructions concurrently exhausted system memory on the 64 GB validation
-host. Larger scenes or different reconstruction settings may need more RAM.
+5-unit vertical tile size with 1-unit overlap. Running two reconstructions
+concurrently exhausted system memory on the 64 GB validation host. Larger
+scenes or different reconstruction settings may need more RAM.
 
 Run the setup and command examples from the repository root.
 
