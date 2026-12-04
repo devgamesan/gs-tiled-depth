@@ -285,8 +285,8 @@ Successful runs print the report to stdout when this option is omitted.
 During simplification, large meshes temporarily use memory-mapped vertex and
 face arrays. Reconstruction stores these temporary arrays in the checkpoint run
 directory; standalone simplification uses a scratch folder beside the output.
-Leave disk space for these arrays (about 1.8 GB for the Trogir test mesh). The
-temporary arrays are removed when simplification finishes.
+Leave disk space for these arrays (about 1.8 GB for a mesh with a few million
+faces). The temporary arrays are removed when simplification finishes.
 
 ## Run one mesh postprocessing stage
 
