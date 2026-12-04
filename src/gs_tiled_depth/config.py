@@ -269,9 +269,7 @@ def _validate(config: dict[str, Any]) -> None:
                     minimum,
                     minimum_inclusive=False,
                 )
-    if (anchor_values["grid_anchor_center"] is None) != (
-        anchor_values["grid_anchor_size"] is None
-    ):
+    if (anchor_values["grid_anchor_center"] is None) != (anchor_values["grid_anchor_size"] is None):
         raise ValueError("tiling.grid_anchor_center and grid_anchor_size must be set together")
     _finite_number(
         tiling.get("weld_match_tolerance_voxels", 0.25),

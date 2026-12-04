@@ -1,30 +1,31 @@
 # General scene sample configuration
 # Pipeline order
-# Read PLY -> select overlapping tiles -> render virtual depth from Fibonacci-distributed views
+# Read PLY -> normalize to internal Z-up -> select overlapping tiles
+# -> render virtual depth from Fibonacci-distributed views
 # -> fuse each tile into its own TSDF -> clip tile meshes to their cores -> weld seams
-# -> clean -> fill holes
+# -> restore the input coordinate frame -> clean -> fill holes
 # -> smooth -> simplify -> set appearance and export
-# Keep the input filters disabled to preserve the reference mesh quality; enabled postprocessing stages run after the tiles are joined.
+# Input filters must remain disabled in the current reconstruction route; enabled postprocessing stages run after the tiles are joined.
 # This sample removes disconnected components below area 0.5, then retains 10% of faces (about 90% reduction).
 # All numbers must be finite. Distances use input-coordinate units; areas use squared units.
 # Values measured in voxels are relative to tsdf.voxel_size.
 # Input path, output path, and output format are command-line arguments, not YAML settings.
 
 scene:
-  up_axis: Y                       # Required: Y or Z. Set the input scene's up direction. Coordinates are not rotated.
+  up_axis: Y                       # Required: Y or Z. Set the input scene's up direction; output remains in the input coordinate frame.
   meters_per_unit: 1.0             # Must be > 0. Records how many meters one input-coordinate unit represents in USD; does not change vertices.
 
 pipelines:
   reconstruction:
     floater_removal:
-      # Retained for compatibility with older configs. The high-quality route uses every source Gaussian; keep disabled.
+      # Retained for compatibility with older configs. The current route uses every source Gaussian; keep disabled.
       enabled: false               # Must remain false for this reconstruction route.
       opacity_max: 0.1             # 0 to 1. Lower values target only more transparent Gaussians; higher values remove more points.
       neighbor_radius_voxels: 3    # Finite number > 0, in voxels. A larger radius makes points less likely to count as isolated.
       min_neighbors: 3             # Integer >= 1. Raising this makes more points count as isolated.
 
     gaussian_thinning:
-      # Retained for compatibility with older configs. Thinning can erase shape detail; keep disabled.
+      # Retained for compatibility with older configs. The current route uses every source Gaussian; keep disabled.
       enabled: false               # Must remain false for this reconstruction route.
       cell_size_voxels: 1          # Finite number > 0, in voxels. A larger cell makes more space share one point limit.
       max_per_cell: 8              # Integer >= 1. Lower values reduce rendering work but may remove more shape detail.
@@ -62,7 +63,7 @@ pipelines:
       min_observations: 1          # Retained for compatibility with older configs; reference fusion integrates all accepted views.
 
     voxel_filter:
-      # Retained for compatibility with older configs. Depth filtering rounds edges and can remove thin parts; keep disabled.
+      # Retained for compatibility with older configs. The current route does not support depth filtering.
       enabled: false               # Must remain false for this reconstruction route.
       sigma_voxels: 0.65           # Finite number > 0, in voxels. Larger values smooth more noise and more fine detail.
       radius_voxels: 2              # Integer >= 1, in voxels. A larger radius includes a wider neighborhood in the filter.
