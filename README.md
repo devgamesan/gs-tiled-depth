@@ -43,6 +43,20 @@ Splatting (3DGS) PLY scenes with tiled virtual depth.
 - Linux x86_64, Python 3.12, `uv`, an NVIDIA GPU, a CUDA-compatible PyTorch installation, CUDA Toolkit with `nvcc`, and a host C++ compiler.
 - `gsplat` compiles its CUDA kernels on the first run. Match `TORCH_CUDA_ARCH_LIST` to the installed CUDA Toolkit and GPU. For example, CUDA Toolkit 12.5 can target an RTX 3060 with `8.6`, while this environment's RTX 5060 Ti was tested with `9.0+PTX` because nvcc 12.5 does not recognize `compute_120`.
 
+### System RAM
+
+For the three validated scenes and the sample settings, **32 GB of system RAM
+is the bare minimum; 64 GB is recommended**. The largest measured process peak
+RSS was 29.18 GiB; the other eight runs ranged from 10.29 to 28.60 GiB. A 32 GB
+machine leaves little room for the OS at that peak, so run only one
+reconstruction at a time and close other memory-heavy applications. The
+32 GB minimum is an estimate from the measured peak, not a run validated on a
+32 GB machine. These runs used 16 views at 768 × 768 resolution, a 10-unit
+horizontal tile size, 1-unit horizontal overlap, and (in 3D mode) a 5-unit
+vertical tile size with 1-unit overlap. Running the Trogir 3D and Tucson 2D
+reconstructions concurrently exhausted system memory on the 64 GB validation
+host. Larger scenes or different reconstruction settings may need more RAM.
+
 Run the setup and command examples from the repository root.
 
 ```bash
@@ -100,6 +114,23 @@ Z-up internal frame and converts the result back to the input coordinate frame.
 The CLI uses this sample by default.
 
 Tile count is derived from the PLY bounds, tile size, and optional grid anchor.
+Set `pipelines.reconstruction.tiling.mode` to `2d` or `3d`. The default is
+`2d`, which preserves horizontal tiling. In `3d`, `vertical_tile_size` is
+required and must be finite and greater than zero. `vertical_overlap` must be
+finite and non-negative, and `vertical_grid_origin` must be finite. The sample
+uses a 5-unit vertical tile size, 1-unit overlap, and grid origin 0; the same
+values were used for the sample-scene runs. These values use input-coordinate
+units and apply along `scene.up_axis`. The vertical grid planes are located at
+`vertical_grid_origin + k * vertical_tile_size`. For example:
+
+```yaml
+tiling:
+  mode: 3d
+  vertical_tile_size: 5.0
+  vertical_overlap: 1.0
+  vertical_grid_origin: 0.0
+```
+
 Tile size, overlap, number of views, image resolution, voxel size, camera
 clipping, and seam-welding tolerances are configurable. The default view layout
 is Fibonacci, matching the reference reconstruction.
@@ -232,17 +263,20 @@ The reconstructed mesh, viewed in Blender:
 ```mermaid
 flowchart TD
     A[3DGS PLY] --> B[Normalize into internal Z-up frame]
-    B --> C[Select overlapping horizontal tiles]
-    C --> D[Per tile: render Fibonacci depth and alpha views]
-    D --> E[Integrate accepted depths into the tile TSDF]
-    E --> F[Extract mesh and clip at shared tile boundaries]
-    F --> G[Load tile meshes and weld matching boundary vertices]
-    G --> H[Restore input coordinate frame]
-    H --> J["Mesh cleaning [optional]"]
-    J --> K["Hole filling [optional]"]
-    K --> L["Mesh smoothing [optional]"]
-    L --> M["Mesh simplification [optional]"]
-    M --> N[Set light-gray appearance and export]
+    B --> C{Tiling mode}
+    C -->|2d| D[Select overlapping horizontal tiles]
+    C -->|3d| E[Select overlapping XYZ tiles]
+    D --> F[Per tile: render Fibonacci depth and alpha views]
+    E --> F
+    F --> G[Integrate accepted depths into the tile TSDF]
+    G --> H[Extract mesh and clip at shared tile boundaries]
+    H --> I[Load tile meshes and weld matching boundary vertices]
+    I --> J[Restore input coordinate frame]
+    J --> K["Mesh cleaning [optional]"]
+    K --> L["Hole filling [optional]"]
+    L --> M["Mesh smoothing [optional]"]
+    M --> N["Mesh simplification [optional]"]
+    N --> O[Set light-gray appearance and export]
 ```
 
 On resume, matching clipped tile meshes are loaded from the checkpoint and the
@@ -252,7 +286,7 @@ themselves on an existing mesh.
 | Process | What it does |
 | --- | --- |
 | Read Gaussian PLY | Reads Gaussian positions, rotations, scales, and opacity, then maps Y-up or Z-up input into the internal Z-up frame. |
-| Tile selection | Divides the scene into horizontal regions with overlap so adjacent regions render shared geometry. |
+| Tile selection | Divides the scene into overlapping horizontal regions in 2D mode or XYZ regions in 3D mode. |
 | Virtual depth rendering | Places Fibonacci-distributed cameras around each tile and renders expected depth and alpha from the Gaussians. |
 | TSDF integration | Integrates depths whose alpha meets `min_alpha` into the tile's sparse TSDF volume. |
 | Mesh extraction and clipping | Extracts each tile mesh and clips it at shared tile boundaries. Outer scene boundaries are not capped. |

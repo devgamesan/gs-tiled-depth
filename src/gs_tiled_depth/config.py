@@ -42,8 +42,12 @@ SAMPLE_DEFAULTS: dict[str, Any] = {
                 "priority": "opacity",
             },
             "tiling": {
+                "mode": "2d",
                 "tile_size": 10.0,
                 "overlap": 1.0,
+                "vertical_tile_size": 5.0,
+                "vertical_overlap": 1.0,
+                "vertical_grid_origin": 0.0,
                 "support_sigma": 3.0,
                 "grid_anchor_center": None,
                 "grid_anchor_size": None,
@@ -201,8 +205,12 @@ def _validate(config: dict[str, Any]) -> None:
         reconstruction.get("tiling"),
         "tiling",
         {
+            "mode",
             "tile_size",
             "overlap",
+            "vertical_tile_size",
+            "vertical_overlap",
+            "vertical_grid_origin",
             "support_sigma",
             "grid_anchor_center",
             "grid_anchor_size",
@@ -253,6 +261,25 @@ def _validate(config: dict[str, Any]) -> None:
         raise ValueError("gaussian_thinning.priority must be opacity or opacity_scale_volume")
     _finite_number(tiling.get("tile_size"), "tiling.tile_size", 0, minimum_inclusive=False)
     _finite_number(tiling.get("overlap"), "tiling.overlap", 0)
+    mode = tiling.get("mode", "2d")
+    if not isinstance(mode, str) or mode not in {"2d", "3d"}:
+        raise ValueError("tiling.mode must be 2d or 3d")
+    vertical_tile_size = tiling.get("vertical_tile_size")
+    if mode == "3d" and vertical_tile_size is None:
+        raise ValueError("tiling.vertical_tile_size is required when tiling.mode is 3d")
+    if vertical_tile_size is not None:
+        _finite_number(
+            vertical_tile_size,
+            "tiling.vertical_tile_size",
+            0,
+            minimum_inclusive=False,
+        )
+    _finite_number(tiling.get("vertical_overlap", 0.0), "tiling.vertical_overlap", 0)
+    _finite_number(
+        tiling.get("vertical_grid_origin", 0.0),
+        "tiling.vertical_grid_origin",
+        -float("inf"),
+    )
     _finite_number(tiling.get("support_sigma"), "tiling.support_sigma", 0, minimum_inclusive=False)
     anchor_values = {}
     for key in ("grid_anchor_center", "grid_anchor_size"):

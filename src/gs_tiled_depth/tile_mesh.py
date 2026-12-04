@@ -9,9 +9,9 @@ from trimesh.intersections import slice_faces_plane
 
 
 def clip_tile(vertices, faces, lower, upper):
-    """Keep mesh faces inside a two-axis tile core without adding caps."""
+    """Keep mesh faces inside a tile core without adding caps."""
     vertices = np.asarray(vertices, dtype=np.float64)
-    for axis in range(2):
+    for axis in range(len(lower)):
         normal = np.eye(3)[axis]
         for bound, keep_direction in ((lower[axis], 1), (upper[axis], -1)):
             if np.isfinite(bound) and len(faces):
@@ -88,23 +88,32 @@ def join_tiles(
     owners = {}
     pairs_found = 0
     interfaces = []
+    dimensions = len(next(iter(bounds))) if bounds else 2
     for tile, (_, high) in bounds.items():
-        for axis, delta in enumerate(((1, 0), (0, 1))):
-            neighbor = (tile[0] + delta[0], tile[1] + delta[1])
+        for axis in range(dimensions):
+            neighbor = tuple(value + (index == axis) for index, value in enumerate(tile))
             if neighbor not in bounds:
                 continue
             plane = high[axis]
-            interfaces.append((axis, plane, bounds[tile][0][1 - axis], high[1 - axis]))
+            other_axes = [index for index in range(dimensions) if index != axis]
+            face_bounds = [(index, bounds[tile][0][index], high[index]) for index in other_axes]
+            interfaces.append((axis, plane, face_bounds))
             candidates = []
             for key in (tile, neighbor):
                 ids = np.unique(boundary[key]) + offsets[key]
                 candidates.append(ids[_on_plane(points[ids], axis, plane, epsilon)])
             left, right = candidates
             matches = _mutual_matches(points[left], points[right], match_tolerance)
-            for crossing in (bounds[tile][0][1 - axis], high[1 - axis]):
-                if np.isfinite(crossing):
-                    on_left = _on_plane(points[left[matches[:, 0]]], 1 - axis, crossing, epsilon)
-                    on_right = _on_plane(points[right[matches[:, 1]]], 1 - axis, crossing, epsilon)
+            for other_axis, low, upper in face_bounds:
+                for crossing in (low, upper):
+                    if not np.isfinite(crossing):
+                        continue
+                    on_left = _on_plane(
+                        points[left[matches[:, 0]]], other_axis, crossing, epsilon
+                    )
+                    on_right = _on_plane(
+                        points[right[matches[:, 1]]], other_axis, crossing, epsilon
+                    )
                     matches = matches[on_left == on_right]
             for first_match, second_match in matches:
                 first = int(left[first_match])
@@ -133,11 +142,14 @@ def join_tiles(
     triangles = compact.reshape(-1, 3)
     edges = points[_boundary_edges(triangles)]
     on_seam = np.zeros(len(edges), dtype=bool)
-    for axis, plane, low, high in interfaces:
-        along = edges[..., 1 - axis]
-        on_seam |= _on_plane(edges, axis, plane, epsilon).all(axis=1) & (
-            (along >= low - epsilon) & (along <= high + epsilon)
-        ).all(axis=1)
+    for axis, plane, face_bounds in interfaces:
+        within_face = np.ones(len(edges), dtype=bool)
+        for other_axis, low, high in face_bounds:
+            within_face &= (
+                (edges[..., other_axis] >= low - epsilon)
+                & (edges[..., other_axis] <= high + epsilon)
+            ).all(axis=1)
+        on_seam |= _on_plane(edges, axis, plane, epsilon).all(axis=1) & within_face
     return (
         points,
         triangles,
