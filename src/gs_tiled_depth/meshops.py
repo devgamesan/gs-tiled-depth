@@ -519,16 +519,24 @@ def simplify_mesh(
 
 
 def apply_pipeline(
-    mesh: trimesh.Trimesh,
+    mesh: trimesh.Trimesh | None,
     config: dict,
     *,
     log=print,
     stage_changed: Callable[[str], None] | None = None,
     scratch_dir: str | Path | None = None,
     stage_elapsed_seconds: dict[str, float] | None = None,
+    mesh_source: Callable[[], trimesh.Trimesh] | None = None,
 ) -> trimesh.Trimesh:
     settings = config["pipelines"]["mesh_postprocess"]
-    result = mesh
+    if mesh_source is None:
+        if mesh is None:
+            raise ValueError("mesh is required when mesh_source is not provided")
+        result = mesh
+    else:
+        if mesh is not None:
+            raise ValueError("mesh and mesh_source cannot both be provided")
+        result = mesh_source()
     stages = (
         ("cleaning", clean_mesh),
         ("hole_filling", fill_holes),
@@ -542,6 +550,7 @@ def apply_pipeline(
                 stage_changed(name)
             log(f"[{name}] 開始")
             stage_started = time.perf_counter()
+            previous = result
             try:
                 if name == "hole_filling":
                     result = operation(result, stage, log=log)
@@ -552,5 +561,8 @@ def apply_pipeline(
             finally:
                 if stage_elapsed_seconds is not None:
                     stage_elapsed_seconds[name] = time.perf_counter() - stage_started
+            if result is not previous:
+                del previous
+                gc.collect()
             log(f"[{name}] 完了 vertices={len(result.vertices)} faces={len(result.faces)}")
     return result

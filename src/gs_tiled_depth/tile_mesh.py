@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
+
 import numpy as np
 from scipy.spatial import cKDTree
 from trimesh import Trimesh
 from trimesh.intersections import slice_faces_plane
+
+_FACE_VALIDATION_BATCH_SIZE = 250_000
 
 
 def clip_tile(vertices, faces, lower, upper):
@@ -43,6 +47,19 @@ def _unique_faces(faces):
     return faces[np.sort(first)]
 
 
+def _nondegenerate_face_mask(points, faces):
+    valid = np.empty(len(faces), dtype=bool)
+    for start in range(0, len(faces), _FACE_VALIDATION_BATCH_SIZE):
+        stop = min(start + _FACE_VALIDATION_BATCH_SIZE, len(faces))
+        face_points = points[faces[start:stop]]
+        first, second, third = face_points.transpose(1, 0, 2)
+        valid[start:stop] = np.any(
+            np.cross(second - first, third - first) != 0,
+            axis=1,
+        )
+    return valid
+
+
 def _on_plane(vertices, axis, plane, epsilon):
     return np.abs(vertices[..., axis] - plane) <= epsilon
 
@@ -65,23 +82,73 @@ def join_tiles(
     plane_tolerance_voxels: float = 0.0001,
 ):
     """Weld reciprocal seam vertices between adjacent clipped tile meshes."""
-    vertices = []
-    faces = []
+    return _join_tiles_from_loader(
+        parts,
+        parts.__getitem__,
+        voxel_width,
+        match_tolerance_voxels=match_tolerance_voxels,
+        plane_tolerance_voxels=plane_tolerance_voxels,
+    )
+
+
+def join_tiles_from_loader(
+    tile_keys: Iterable,
+    load_part: Callable,
+    voxel_width,
+    *,
+    match_tolerance_voxels: float = 0.25,
+    plane_tolerance_voxels: float = 0.0001,
+):
+    """Join tiles from a loader while keeping at most one tile's arrays in memory."""
+    return _join_tiles_from_loader(
+        tile_keys,
+        load_part,
+        voxel_width,
+        match_tolerance_voxels=match_tolerance_voxels,
+        plane_tolerance_voxels=plane_tolerance_voxels,
+    )
+
+
+def _join_tiles_from_loader(
+    tile_keys,
+    load_part,
+    voxel_width,
+    *,
+    match_tolerance_voxels: float,
+    plane_tolerance_voxels: float,
+):
+    ordered_tiles = sorted(tile_keys)
     boundary = {}
     bounds = {}
     offsets = {}
     offset = 0
-    for tile, (points, triangles, lower, upper) in sorted(parts.items()):
-        triangles = _unique_faces(np.asarray(triangles, dtype=np.int64))
+    face_count = 0
+    for tile in ordered_tiles:
+        points, source_faces, lower, upper = load_part(tile)
+        triangles = _unique_faces(np.asarray(source_faces, dtype=np.int64))
         points = np.asarray(points, dtype=np.float64)
-        vertices.append(points)
-        faces.append(triangles + offset)
         boundary[tile] = _boundary_edges(triangles)
         bounds[tile] = (np.asarray(lower), np.asarray(upper))
         offsets[tile] = offset
         offset += len(points)
-    points = np.concatenate(vertices) if vertices else np.empty((0, 3))
-    triangles = np.concatenate(faces) if faces else np.empty((0, 3), dtype=np.int64)
+        face_count += len(triangles)
+
+    points = np.empty((offset, 3), dtype=np.float64)
+    triangles = np.empty((face_count, 3), dtype=np.int64)
+    face_offset = 0
+    for tile in ordered_tiles:
+        source_points, source_faces, _, _ = load_part(tile)
+        tile_faces = _unique_faces(np.asarray(source_faces, dtype=np.int64))
+        vertex_offset = offsets[tile]
+        points[vertex_offset : vertex_offset + len(source_points)] = source_points
+        next_face_offset = face_offset + len(tile_faces)
+        np.add(
+            tile_faces,
+            vertex_offset,
+            out=triangles[face_offset:next_face_offset],
+        )
+        face_offset = next_face_offset
+
     epsilon = voxel_width * plane_tolerance_voxels
     match_tolerance = voxel_width * match_tolerance_voxels
     parent = np.arange(len(points))
@@ -108,9 +175,7 @@ def join_tiles(
                 for crossing in (low, upper):
                     if not np.isfinite(crossing):
                         continue
-                    on_left = _on_plane(
-                        points[left[matches[:, 0]]], other_axis, crossing, epsilon
-                    )
+                    on_left = _on_plane(points[left[matches[:, 0]]], other_axis, crossing, epsilon)
                     on_right = _on_plane(
                         points[right[matches[:, 1]]], other_axis, crossing, epsilon
                     )
@@ -134,8 +199,7 @@ def join_tiles(
     for vertex in np.flatnonzero(parent != np.arange(len(parent))):
         parent[vertex] = parent[parent[vertex]]
     triangles = parent[triangles]
-    first, second, third = points[triangles].transpose(1, 0, 2)
-    valid = np.any(np.cross(second - first, third - first) != 0, axis=1)
+    valid = _nondegenerate_face_mask(points, triangles)
     triangles = _unique_faces(triangles[valid])
     referenced, compact = np.unique(triangles.reshape(-1), return_inverse=True)
     points = points[referenced]

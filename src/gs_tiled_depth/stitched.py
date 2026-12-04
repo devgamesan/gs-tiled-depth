@@ -18,7 +18,7 @@ from .meshio import MESH_EXTENSIONS, mesh_from_arrays, save_mesh_atomic
 from .meshops import apply_pipeline
 from .plyio import read_gaussian_ply
 from .reconstruct import _sigmoid
-from .tile_mesh import clip_tile, join_tiles
+from .tile_mesh import clip_tile, join_tiles_from_loader
 
 _UP_Y_TO_Z = np.asarray(
     (
@@ -157,9 +157,7 @@ def _tile_gaussian_buckets_3d(positions, origin, sizes, overlap):
     core_keys = np.floor((positions - origin) / sizes).astype(np.int32)
     order = np.lexsort((core_keys[:, 2], core_keys[:, 1], core_keys[:, 0]))
     sorted_keys = core_keys[order]
-    group_starts = np.flatnonzero(
-        np.r_[True, np.any(sorted_keys[1:] != sorted_keys[:-1], axis=1)]
-    )
+    group_starts = np.flatnonzero(np.r_[True, np.any(sorted_keys[1:] != sorted_keys[:-1], axis=1)])
     group_stops = np.r_[group_starts[1:], len(order)]
 
     reach = np.ceil(2.0 * overlap / sizes).astype(np.int64)
@@ -185,9 +183,7 @@ def _tile_gaussian_buckets_3d(positions, origin, sizes, overlap):
                     selected = np.all((points >= lower) & (points < upper), axis=1)
                     if np.any(selected):
                         buckets.setdefault(tile, []).append(indices[selected])
-    candidate_indices = {
-        tile: np.sort(np.concatenate(chunks)) for tile, chunks in buckets.items()
-    }
+    candidate_indices = {tile: np.sort(np.concatenate(chunks)) for tile, chunks in buckets.items()}
     return core_counts, candidate_indices
 
 
@@ -458,10 +454,16 @@ def reconstruct_stitched(
                 np.floor(normalized_minimum[:2] / normalized_tile_size) * normalized_tile_size
             )
         else:
-            horizontal_origin = np.round(
-                (normalized_anchor_center[:2] - np.asarray((0.0, normalized_anchor_size[1] / 2.0)))
-                / normalized_voxel_size
-            ) * normalized_voxel_size
+            horizontal_origin = (
+                np.round(
+                    (
+                        normalized_anchor_center[:2]
+                        - np.asarray((0.0, normalized_anchor_size[1] / 2.0))
+                    )
+                    / normalized_voxel_size
+                )
+                * normalized_voxel_size
+            )
         tiles = _tile_grid_3d(
             normalized_minimum,
             normalized_maximum,
@@ -613,9 +615,7 @@ def reconstruct_stitched(
                     valid_pixels = 0
                     status = "empty-core"
                     if should_render:
-                        indices = _tile_gaussian_indices(
-                            x, y, lower, upper, normalized_overlap
-                        )
+                        indices = _tile_gaussian_indices(x, y, lower, upper, normalized_overlap)
                         rendered_count = int(len(indices))
                 if not should_render:
                     vertices = np.empty((0, 3), dtype=np.float64)
@@ -663,6 +663,7 @@ def reconstruct_stitched(
             tile_reports.append(
                 {"tile": list(key), "checkpoint_reused": cached is not None, **tile_report}
             )
+            del cached, vertices, faces, tile_report
         if use_3d_tiling:
             del candidate_indices, core_counts
         report["tile_depth_generation_seconds"] = time.perf_counter() - tile_started
@@ -679,8 +680,9 @@ def reconstruct_stitched(
             vertices, faces, seam_metrics = stitched
             print("[stitch] reusing stitched mesh checkpoint", flush=True)
         else:
-            parts = {}
-            for key, tile_path in tile_paths.items():
+
+            def load_stitch_part(key):
+                tile_path = tile_paths[key]
                 cached = _load_tile(
                     tile_path,
                     hashlib.sha256(
@@ -689,18 +691,18 @@ def reconstruct_stitched(
                 )
                 if cached is None:
                     raise RuntimeError(f"invalid tile checkpoint: {tile_path}")
-                vertices, faces, _ = cached
                 _, _, clip_lower, clip_upper = tiles[key]
-                parts[key] = (vertices, faces, clip_lower, clip_upper)
-            vertices, faces, seam_metrics = join_tiles(
-                parts,
+                return cached[0], cached[1], clip_lower, clip_upper
+
+            vertices, faces, seam_metrics = join_tiles_from_loader(
+                tile_paths,
+                load_stitch_part,
                 normalized_voxel_size,
                 match_tolerance_voxels=weld_match_tolerance_voxels,
                 plane_tolerance_voxels=seam_plane_tolerance_voxels,
             )
             seam_metrics["seam_boundary_length"] /= normalization_scale
             _save_tile(stitched_path, stitched_key, vertices, faces, seam_metrics)
-            del parts
         report["stitching_seconds"] = time.perf_counter() - stitch_started
         # Match the reference import transform, then restore the source PLY frame.
         coordinate_transform = _UP_Y_TO_Z if up_axis == "Y" else np.eye(3)
@@ -718,12 +720,15 @@ def reconstruct_stitched(
 
         stage_elapsed: dict[str, float] = {}
         post_started = time.perf_counter()
+        mesh_owner = [mesh]
+        mesh = None
         mesh = apply_pipeline(
-            mesh,
+            None,
             config,
             log=lambda message: print(message, flush=True),
             scratch_dir=run_root,
             stage_elapsed_seconds=stage_elapsed,
+            mesh_source=mesh_owner.pop,
         )
         report["postprocess_elapsed_seconds"] = time.perf_counter() - post_started
         report["postprocess_stage_elapsed_seconds"] = stage_elapsed
@@ -736,9 +741,7 @@ def reconstruct_stitched(
                 "status": "completed",
                 "tiling_mode": "3d" if use_3d_tiling else "2d",
                 "tile_count": len(tiles),
-                "checkpoint_reused_tiles": sum(
-                    tile["checkpoint_reused"] for tile in tile_reports
-                ),
+                "checkpoint_reused_tiles": sum(tile["checkpoint_reused"] for tile in tile_reports),
                 "tiles": tile_reports,
                 "tile_cache_directory": str(run_root),
                 "elapsed_seconds": time.perf_counter() - started,
