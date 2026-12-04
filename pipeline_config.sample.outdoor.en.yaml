@@ -1,10 +1,10 @@
 # Outdoor scene sample
 # Pipeline order
-# Read PLY -> remove floaters -> thin Gaussians -> select tiles
-# -> render virtual depth -> voxel-scale depth filter -> fuse all tile depths into one shared TSDF
-# -> extract one complete mesh with Marching Cubes -> clean -> fill holes
+# Read PLY -> select overlapping tiles -> render virtual depth from Fibonacci-distributed views
+# -> fuse each tile into its own TSDF -> clip tile meshes to their cores -> weld seams
+# -> clean -> fill holes
 # -> smooth -> simplify -> set appearance and export
-# Stages with enabled: false are skipped by the one-shot reconstruct command.
+# Keep the input filters disabled to preserve the reference mesh quality; enabled postprocessing stages run after the tiles are joined.
 # This sample removes disconnected components below area 0.5, then retains 10% of faces (about 90% reduction).
 # All numbers must be finite. Distances use input-coordinate units; areas use squared units.
 # Values measured in voxels are relative to tsdf.voxel_size.
@@ -17,17 +17,15 @@ scene:
 pipelines:
   reconstruction:
     floater_removal:
-      # Before depth rendering, remove low-opacity Gaussians that have too few neighbors nearby.
-      # Use this to reduce isolated noise that would otherwise become mesh fragments. Thin real parts may also be removed.
-      enabled: false               # true / false. Set true to enable removal using the limits below.
+      # Retained for compatibility with older configs. The high-quality route uses every source Gaussian; keep disabled.
+      enabled: false               # Must remain false for this reconstruction route.
       opacity_max: 0.1             # 0 to 1. Lower values target only more transparent Gaussians; higher values remove more points.
       neighbor_radius_voxels: 3    # Finite number > 0, in voxels. A larger radius makes points less likely to count as isolated.
       min_neighbors: 3             # Integer >= 1. Raising this makes more points count as isolated.
 
     gaussian_thinning:
-      # After floater removal, rank Gaussians in spatial cells and cap how many are passed to rendering.
-      # Use this to reduce render time or GPU memory. Aggressive thinning can erase fine details.
-      enabled: false               # true / false. Set true to limit the number of Gaussians kept per cell.
+      # Retained for compatibility with older configs. Thinning can erase shape detail; keep disabled.
+      enabled: false               # Must remain false for this reconstruction route.
       cell_size_voxels: 1          # Finite number > 0, in voxels. A larger cell makes more space share one point limit.
       max_per_cell: 8              # Integer >= 1. Lower values reduce rendering work but may remove more shape detail.
       # opacity is opacity alone. opacity_scale_volume is opacity multiplied by the product of the three Gaussian scales.
@@ -39,29 +37,33 @@ pipelines:
       # Overlapping neighboring tiles see shared geometry, which helps match their independently rendered surfaces.
       tile_size: 10.0              # Finite number > 0, in input-coordinate units. Larger tiles increase work per tile.
       overlap: 1.0                 # Finite number >= 0, in input-coordinate units. More overlap increases coverage and compute.
-      support_sigma: 3.0           # Finite number > 0, as a standard-deviation multiplier. Larger values include more Gaussians.
+      support_sigma: 3.0           # Retained for compatibility with older configs; tile membership uses tile_size and overlap.
+      grid_anchor_center: null     # Optional [x, y, z] input-coordinate center; set with grid_anchor_size for exact grid alignment.
+      grid_anchor_size: null       # Optional [x, y, z] input-coordinate size; both anchor values must be set together.
+      weld_match_tolerance_voxels: 0.25 # Finite number > 0, in voxels. Larger values merge more seam vertices.
+      seam_plane_tolerance_voxels: 0.0001 # Finite number > 0, in voxels. Identifies vertices on tile planes.
 
     virtual_depth:
       # Place virtual cameras around each tile and use gsplat to render expected depth and alpha for every view.
       # Only depths whose alpha meets min_alpha are passed into TSDF integration.
-      views: 16                    # Integer >= 4 and >= the number of elevations. More views improve coverage and take longer.
+      views: 16                    # Integer >= 4. More Fibonacci-distributed views improve coverage and take longer.
       resolution: [768, 768]       # [width, height], each integer >= 32 pixels. Higher resolution preserves detail and uses more GPU.
       vertical_fov_degrees: 60     # Finite number > 0 and < 179 degrees. A wider field sees more area but uses fewer pixels per detail.
-      elevation_degrees: [15, 35, 55, 75] # One or more unique angles strictly between -90 and 90 degrees. Higher angles see more top surfaces.
-      camera_margin: 1.1           # Finite multiplier >= 1. A larger margin leaves more image border and makes the object smaller.
+      elevation_degrees: [15, 35, 55, 75] # Retained for compatibility with older configs; the reference route uses Fibonacci views.
+      camera_margin: 1.35          # Finite multiplier >= 1. Historical reference value; a larger margin makes the tile appear smaller.
+      clip_radius_factor: 1.15     # Finite number > 0. Radius factor used to set near/far camera clipping planes.
       min_alpha: 0.5               # 0 to 1. Higher values reject weak observations but can also remove translucent parts.
 
     tsdf:
-      # Fuse accepted depth views from every tile into one sparse signed-distance volume around the observed surfaces.
-      # Neighboring tiles update the same voxels, so extraction does not create artificial tile-boundary cuts.
+      # Fuse each tile's depth views into its own sparse signed-distance volume around the observed surfaces.
+      # The extracted tile meshes are clipped to their cores and matching seam vertices are welded.
       voxel_size: 0.0390625        # Finite number > 0, in input-coordinate units. Finer voxels preserve detail but use more time and memory.
       truncation_voxels: 4.0       # Finite number > 0, in voxels. A larger band blends observations across a wider surface distance.
-      min_observations: 1          # Integer >= 1. Higher values reject surfaces supported by fewer views.
+      min_observations: 1          # Retained for compatibility with older configs; reference fusion integrates all accepted views.
 
     voxel_filter:
-      # After depth rendering, smooth each depth image over a pixel radius derived from the configured voxel width.
-      # Use this to reduce pixel noise before TSDF integration. Stronger filtering can round edges and thin parts.
-      enabled: false               # true / false. Set true to filter depth images at the voxel scale.
+      # Retained for compatibility with older configs. Depth filtering rounds edges and can remove thin parts; keep disabled.
+      enabled: false               # Must remain false for this reconstruction route.
       sigma_voxels: 0.65           # Finite number > 0, in voxels. Larger values smooth more noise and more fine detail.
       radius_voxels: 2              # Integer >= 1, in voxels. A larger radius includes a wider neighborhood in the filter.
 

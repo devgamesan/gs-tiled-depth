@@ -8,6 +8,7 @@ import json
 import math
 import os
 import resource
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -28,6 +29,8 @@ class Heartbeat:
     def __init__(self, interval: float = 5.0):
         self.interval = interval
         self.stage = "initializing"
+        self.stage_peak_rss_bytes: dict[str, int] = {}
+        self.peak_rss_bytes = 0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
@@ -37,9 +40,23 @@ class Heartbeat:
 
     def set(self, stage: str):
         self.stage = stage
+        self._record_memory()
+
+    def _record_memory(self):
+        try:
+            with open("/proc/self/statm", encoding="ascii") as stream:
+                resident_pages = int(stream.read().split()[1])
+            rss = resident_pages * os.sysconf("SC_PAGE_SIZE")
+        except (OSError, IndexError, ValueError):
+            rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024)
+        self.peak_rss_bytes = max(self.peak_rss_bytes, rss)
+        self.stage_peak_rss_bytes[self.stage] = max(
+            self.stage_peak_rss_bytes.get(self.stage, 0), rss
+        )
 
     def _run(self):
         while not self._stop.wait(self.interval):
+            self._record_memory()
             _log(f"[{self.stage}] 処理中 ({int(self.interval)}秒経過)")
 
     def __exit__(self, *_):
@@ -372,6 +389,211 @@ def _integrate_tile_frames(volume, checkpoint: Path, config: dict, heartbeat: He
             heartbeat.set(f"共通 TSDF 融合 {checkpoint.name} 視点 {index}/{len(depths)}")
 
 
+def _depth_within_chunk(
+    depth: np.ndarray,
+    world_to_camera: np.ndarray,
+    intrinsic: np.ndarray,
+    horizontal: tuple[int, int],
+    bounds: tuple[float, float, float, float],
+    margin: float,
+) -> np.ndarray:
+    rows, columns = np.nonzero(depth > 0)
+    if len(rows) == 0:
+        return depth
+    z = depth[rows, columns]
+    camera_points = np.column_stack(
+        (
+            (columns - intrinsic[0, 2]) * z / intrinsic[0, 0],
+            (rows - intrinsic[1, 2]) * z / intrinsic[1, 1],
+            z,
+        )
+    )
+    camera_to_world = np.linalg.inv(world_to_camera)
+    world_points = camera_points @ camera_to_world[:3, :3].T + camera_to_world[:3, 3]
+    first, second = horizontal
+    x_min, x_max, y_min, y_max = bounds
+    inside = (
+        (world_points[:, first] >= x_min - margin)
+        & (world_points[:, first] <= x_max + margin)
+        & (world_points[:, second] >= y_min - margin)
+        & (world_points[:, second] <= y_max + margin)
+    )
+    if inside.all():
+        return depth
+    masked = np.zeros_like(depth)
+    masked[rows[inside], columns[inside]] = z[inside]
+    return masked
+
+
+def _integrate_chunk_frames(
+    volume,
+    checkpoints: list[Path],
+    config: dict,
+    chunk_bounds: tuple[float, float, float, float],
+    horizontal: tuple[int, int],
+    margin: float,
+    heartbeat: Heartbeat,
+) -> int:
+    import open3d as o3d
+
+    width, height = map(int, config["pipelines"]["reconstruction"]["virtual_depth"]["resolution"])
+    depth_settings = config["pipelines"]["reconstruction"]["virtual_depth"]
+    fov_y = math.radians(float(depth_settings["vertical_fov_degrees"]))
+    fy = height / (2 * math.tan(fov_y / 2))
+    intrinsic = o3d.camera.PinholeCameraIntrinsic(width, height, fy, fy, width / 2, height / 2)
+    black = o3d.geometry.Image(np.zeros((height, width, 3), dtype=np.uint8))
+    integrated = 0
+    for checkpoint in checkpoints:
+        with np.load(checkpoint / "depth.npz") as frames:
+            depths = frames["depths"]
+            matrices = frames["world_to_camera"]
+            fars = frames["fars"]
+            for index, (depth, matrix, far) in enumerate(
+                zip(depths, matrices, fars, strict=True), start=1
+            ):
+                masked = _depth_within_chunk(
+                    depth, matrix, intrinsic.intrinsic_matrix, horizontal, chunk_bounds, margin
+                )
+                if np.any(masked):
+                    valid = masked > 0
+                    _integrate_depth_frame(
+                        volume, black, masked, valid, intrinsic, matrix, float(far)
+                    )
+                    integrated += 1
+                heartbeat.set(f"TSDF区画融合 {checkpoint.name} 視点 {index}/{len(depths)}")
+    return integrated
+
+
+def _chunk_bounds(minimum: float, maximum: float, chunk_size: float):
+    first = math.floor(minimum / chunk_size) * chunk_size
+    last = math.ceil(maximum / chunk_size) * chunk_size
+    if last <= first:
+        last = first + chunk_size
+    count = max(1, int(round((last - first) / chunk_size)))
+    return [
+        (first + index * chunk_size, first + (index + 1) * chunk_size) for index in range(count)
+    ]
+
+
+def _save_owned_chunk_mesh(mesh, bounds, horizontal, path: Path) -> bool:
+    vertices = np.asarray(mesh.vertices)
+    faces = np.asarray(mesh.triangles)
+    if len(faces) == 0:
+        return False
+    first, second = horizontal
+    x_min, x_max, y_min, y_max = bounds
+    centroids_first = (
+        vertices[faces[:, 0], first] + vertices[faces[:, 1], first] + vertices[faces[:, 2], first]
+    ) / 3
+    centroids_second = (
+        vertices[faces[:, 0], second]
+        + vertices[faces[:, 1], second]
+        + vertices[faces[:, 2], second]
+    ) / 3
+    keep = (
+        (centroids_first >= x_min)
+        & (centroids_first < x_max)
+        & (centroids_second >= y_min)
+        & (centroids_second < y_max)
+    )
+    del centroids_first, centroids_second
+    kept = faces[keep]
+    if len(kept) == 0:
+        return False
+    used, inverse = np.unique(kept.reshape(-1), return_inverse=True)
+    path.mkdir(parents=True, exist_ok=True)
+    np.save(path / "vertices.npy", vertices[used])
+    np.save(path / "faces.npy", inverse.reshape(-1, 3))
+    return True
+
+
+def _chunk_mesh_is_cached(path: Path) -> bool:
+    vertices_path = path / "vertices.npy"
+    faces_path = path / "faces.npy"
+    if not vertices_path.is_file() or not faces_path.is_file():
+        return False
+    try:
+        vertices = np.load(vertices_path, mmap_mode="r")
+        faces = np.load(faces_path, mmap_mode="r")
+        valid = (
+            vertices.ndim == 2
+            and vertices.shape[1] == 3
+            and faces.ndim == 2
+            and faces.shape[1] == 3
+            and len(vertices) > 0
+            and len(faces) > 0
+        )
+        del vertices, faces
+        return valid
+    except (OSError, ValueError):
+        return False
+
+
+def _assemble_chunk_meshes(chunk_paths, chunk_bounds, horizontal, voxel_size, work_dir):
+    vertex_total = 0
+    face_total = 0
+    for path in chunk_paths:
+        vertices = np.load(path / "vertices.npy", mmap_mode="r")
+        faces = np.load(path / "faces.npy", mmap_mode="r")
+        vertex_total += len(vertices)
+        face_total += len(faces)
+        del vertices, faces
+    if face_total == 0:
+        return mesh_from_arrays(np.empty((0, 3)), np.empty((0, 3), dtype=np.int64))
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    vertices_out = np.lib.format.open_memmap(
+        work_dir / "vertices.npy", mode="w+", dtype=np.float64, shape=(vertex_total, 3)
+    )
+    faces_out = np.lib.format.open_memmap(
+        work_dir / "faces.npy", mode="w+", dtype=np.int64, shape=(face_total, 3)
+    )
+    seam_vertices: dict[tuple[int, int, int], int] = {}
+    vertex_cursor = 0
+    face_cursor = 0
+    precision = max(voxel_size * 1e-5, 1e-8)
+    for path, bounds in zip(chunk_paths, chunk_bounds, strict=True):
+        source_vertices = np.load(path / "vertices.npy", mmap_mode="r")
+        source_faces = np.load(path / "faces.npy", mmap_mode="r")
+        x_min, x_max, y_min, y_max = bounds
+        first, second = horizontal
+        used = np.unique(source_faces.reshape(-1))
+        points = source_vertices[used]
+        remap = np.empty(len(source_vertices), dtype=np.int64)
+        remap.fill(-1)
+        seam = (
+            (np.abs(points[:, first] - x_min) <= voxel_size * 1.5)
+            | (np.abs(points[:, first] - x_max) <= voxel_size * 1.5)
+            | (np.abs(points[:, second] - y_min) <= voxel_size * 1.5)
+            | (np.abs(points[:, second] - y_max) <= voxel_size * 1.5)
+        )
+        for local_index, point in zip(used[seam], points[seam], strict=True):
+            key = tuple(np.rint(point / precision).astype(np.int64))
+            output_index = seam_vertices.get(key)
+            if output_index is None:
+                output_index = vertex_cursor
+                seam_vertices[key] = output_index
+                vertices_out[vertex_cursor] = point
+                vertex_cursor += 1
+            remap[local_index] = output_index
+        interior_ids = used[~seam]
+        interior_points = points[~seam]
+        interior_start = vertex_cursor
+        interior_stop = interior_start + len(interior_ids)
+        vertices_out[interior_start:interior_stop] = interior_points
+        remap[interior_ids] = np.arange(interior_start, interior_stop, dtype=np.int64)
+        vertex_cursor = interior_stop
+        chunk_faces = remap[source_faces]
+        face_stop = face_cursor + len(source_faces)
+        faces_out[face_cursor:face_stop] = chunk_faces
+        face_cursor = face_stop
+        del source_vertices, source_faces, used, points, remap, seam, chunk_faces
+    del vertices_out, faces_out
+    vertices = np.load(work_dir / "vertices.npy", mmap_mode="r")[:vertex_cursor]
+    faces = np.load(work_dir / "faces.npy", mmap_mode="r")[:face_cursor]
+    return mesh_from_arrays(vertices, faces)
+
+
 def _checkpoint_run_directory(base: Path, identity: dict) -> Path:
     run_hash = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return base / "gs-tiled-depth" / run_hash
@@ -472,9 +694,11 @@ def reconstruct(
     torch.cuda.set_device(device)
     report = {"input": str(source), "output": str(output), "tiles": [], "started_at": time.time()}
     started = time.perf_counter()
+    stage_elapsed_seconds: dict[str, float] = {}
     with Heartbeat() as heartbeat:
         heartbeat.set("PLY読み込み・座標索引")
         _log(f"[PLY] Gaussian 読込開始: {source}")
+        input_started = time.perf_counter()
         data = read_gaussian_ply(source)
         input_hash = data.source_sha256
         _log(f"[PLY] {data.count:,} Gaussian, SHA-256={data.source_sha256[:16]}…")
@@ -490,6 +714,7 @@ def reconstruct(
                 tile_specs.append(
                     (a, b, a * tile_size, (a + 1) * tile_size, b * tile_size, (b + 1) * tile_size)
                 )
+        stage_elapsed_seconds["input_read_and_partitioning"] = time.perf_counter() - input_started
         if work_dir is None:
             checkpoint_base = output.parent / f".{output.stem}.gs-tiled-depth-work"
         else:
@@ -523,6 +748,7 @@ def reconstruct(
             tiling = config["pipelines"]["reconstruction"]["tiling"]
             overlap = float(tiling["overlap"])
             support_sigma = float(tiling["support_sigma"])
+            tile_started_all = time.perf_counter()
             for tile_number, (a, b, x0, x1, y0, y1) in enumerate(tile_specs, start=1):
                 heartbeat.set(f"タイル {tile_number}/{len(tile_specs)} Gaussian抽出")
                 bounds = (x0, x1, y0, y1)
@@ -568,26 +794,103 @@ def reconstruct(
                         "elapsed_seconds": time.perf_counter() - tile_started,
                     }
                 )
-            _log("[TSDF] 全タイルの深度を共通ボリュームへ融合")
-            heartbeat.set("共通疎 TSDF の初期化")
-            volume = _create_tsdf_volume(config)
-            for a, b, tile_checkpoint in active_tiles:
-                _log(f"[TSDF] タイル ({a}, {b}) 深度フレームを融合")
-                _integrate_tile_frames(volume, tile_checkpoint, config, heartbeat)
-            heartbeat.set("共通 TSDF から全体メッシュを抽出")
-            fused_mesh = volume.extract_triangle_mesh()
-            if not fused_mesh.has_triangles():
-                raise RuntimeError("TSDF reconstruction produced no mesh faces")
-            mesh = mesh_from_arrays(
-                np.asarray(fused_mesh.vertices), np.asarray(fused_mesh.triangles)
+            stage_elapsed_seconds["tile_depth_generation"] = time.perf_counter() - tile_started_all
+            voxel_size = float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"])
+            volume_unit = voxel_size * 16
+            chunk_size = max(tile_size, round(30.0 / volume_unit) * volume_unit)
+            first_chunks = _chunk_bounds(mins[horizontal[0]], maxs[horizontal[0]], chunk_size)
+            second_chunks = _chunk_bounds(mins[horizontal[1]], maxs[horizontal[1]], chunk_size)
+            truncation = voxel_size * float(
+                config["pipelines"]["reconstruction"]["tsdf"]["truncation_voxels"]
             )
-            del volume, fused_mesh
-            heartbeat.set("境界・非多様体辺を計測")
-            mesh = apply_pipeline(mesh, config, log=_log)
+            chunk_root = checkpoint_root / "tsdf-chunks-v1"
+            chunk_root.mkdir(parents=True, exist_ok=True)
+            chunk_paths = []
+            owned_bounds = []
+            tsdf_started = time.perf_counter()
+            for first_index, (x_min, x_max) in enumerate(first_chunks):
+                for second_index, (y_min, y_max) in enumerate(second_chunks):
+                    bounds = (x_min, x_max, y_min, y_max)
+                    chunk_number = first_index * len(second_chunks) + second_index + 1
+                    chunk_path = chunk_root / f"chunk-{first_index}-{second_index}"
+                    if _chunk_mesh_is_cached(chunk_path):
+                        _log(f"[TSDF] 区画 {chunk_number} チェックポイントを再利用")
+                        chunk_paths.append(chunk_path)
+                        owned_bounds.append(bounds)
+                        continue
+                    _log(
+                        f"[TSDF] 区画 {chunk_number}/{len(first_chunks) * len(second_chunks)} "
+                        f"融合・抽出 bounds={bounds}"
+                    )
+                    heartbeat.set(f"TSDF区画 {chunk_number} の初期化")
+                    volume = _create_tsdf_volume(config)
+                    frame_count = _integrate_chunk_frames(
+                        volume,
+                        [entry[2] for entry in active_tiles],
+                        config,
+                        bounds,
+                        horizontal,
+                        truncation + voxel_size,
+                        heartbeat,
+                    )
+                    if frame_count == 0:
+                        del volume
+                        continue
+                    heartbeat.set(f"TSDF区画 {chunk_number} メッシュ抽出")
+                    fused_mesh = volume.extract_triangle_mesh()
+                    del volume
+                    if not fused_mesh.has_triangles():
+                        del fused_mesh
+                        continue
+                    if _save_owned_chunk_mesh(fused_mesh, bounds, horizontal, chunk_path):
+                        chunk_paths.append(chunk_path)
+                        owned_bounds.append(bounds)
+                    del fused_mesh
+
+            stage_elapsed_seconds["tsdf_chunk_fusion_and_extraction"] = (
+                time.perf_counter() - tsdf_started
+            )
+            assembly_started = time.perf_counter()
+            mesh = _assemble_chunk_meshes(
+                chunk_paths,
+                owned_bounds,
+                horizontal,
+                voxel_size,
+                checkpoint_root / "mesh-assembly",
+            )
+            if not mesh.faces.size:
+                raise RuntimeError("TSDF reconstruction produced no mesh faces")
+            stage_elapsed_seconds["mesh_assembly"] = time.perf_counter() - assembly_started
+            heartbeat.set("後処理")
+            postprocess_elapsed_seconds: dict[str, float] = {}
+            mesh = apply_pipeline(
+                mesh,
+                config,
+                log=_log,
+                stage_changed=lambda name: heartbeat.set(f"後処理/{name}"),
+                scratch_dir=checkpoint_root,
+                stage_elapsed_seconds=postprocess_elapsed_seconds,
+            )
+            stage_elapsed_seconds.update(
+                {f"mesh_{name}": elapsed for name, elapsed in postprocess_elapsed_seconds.items()}
+            )
+            export_started = time.perf_counter()
             unique_edge_counts = np.bincount(mesh.edges_unique_inverse)
             output.parent.mkdir(parents=True, exist_ok=True)
             heartbeat.set("メッシュの色設定と出力")
             save_mesh_atomic(mesh, output, config, overwrite=overwrite)
+            stage_elapsed_seconds["mesh_validation_and_export"] = (
+                time.perf_counter() - export_started
+            )
+            chunk_work_bytes = sum(
+                path.stat().st_size
+                for directory in (chunk_root, checkpoint_root / "mesh-assembly")
+                if directory.exists()
+                for path in directory.rglob("*")
+                if path.is_file()
+            )
+            shutil.rmtree(chunk_root, ignore_errors=True)
+            shutil.rmtree(checkpoint_root / "mesh-assembly", ignore_errors=True)
             report.update(
                 {
                     "status": "completed",
@@ -599,10 +902,17 @@ def reconstruct(
                     ),
                     "gpu_peak_memory_bytes": int(torch.cuda.max_memory_allocated(device)),
                     "cpu_peak_rss_bytes": int(
-                        resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+                        max(
+                            resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
+                            heartbeat.peak_rss_bytes,
+                        )
                     ),
+                    "stage_peak_rss_bytes": heartbeat.stage_peak_rss_bytes,
+                    "stage_elapsed_seconds": stage_elapsed_seconds,
+                    "chunk_work_disk_bytes": int(chunk_work_bytes),
                     "tile_count": len(active_tiles),
-                    "tsdf_volume_count": 1,
+                    "tsdf_volume_count": len(chunk_paths),
+                    "tsdf_chunk_size": chunk_size,
                     "boundary_edge_count": int(np.count_nonzero(unique_edge_counts == 1)),
                     "non_manifold_edge_count": int(np.count_nonzero(unique_edge_counts > 2)),
                     "watertight": bool(

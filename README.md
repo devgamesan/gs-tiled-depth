@@ -13,12 +13,10 @@ Splatting (3DGS) PLY scenes with tiled virtual depth.
 - **Tiled rendering for large scenes.** Overlapping horizontal tiles limit
   each render to the Gaussians relevant to that region. The pipeline processes
   tile depth frames one tile at a time during rendering and fusion.
-- **One fused mesh.** Neighboring tiles contribute depth observations to
-  the same voxels in a world-aligned sparse TSDF. Marching Cubes extracts the
-  mesh directly from the shared volume.
-- **Mesh controls for physics use.** Before fusion, optional filters can
-  require support from multiple views, smooth depth at the voxel scale, remove
-  floaters, and thin Gaussians. After extraction, optional cleaning, hole
+- **One continuous mesh.** Each overlapping tile is meshed independently,
+  clipped to its core, and joined by welding matching vertices along shared
+  seams. This is the reference route that preserves the vehicle contours.
+- **Mesh controls for physics use.** After extraction, optional cleaning, hole
   filling, boundary-preserving smoothing, and quadric-error simplification help
   prepare the mesh for collider use. Set the voxel size to control detail and
   a target face count to guide simplification toward a triangle budget.
@@ -26,9 +24,9 @@ Splatting (3DGS) PLY scenes with tiled virtual depth.
   scene's coordinate frame and records the configured up axis and meters per
   unit. Match these settings in the destination stage when using the mesh as
   static collider geometry in Isaac Sim.
-- **Measurable results.** The `--report` JSON records vertex and face counts,
-  boundary and non-manifold edge counts, watertight status, peak PyTorch GPU
-  memory allocation, and peak process resident memory.
+- **Measurable results.** The `--report` JSON records input hash, per-tile
+  Gaussian and face counts, seam metrics, mesh counts, elapsed time, and peak
+  CPU and PyTorch GPU memory.
 - **Resumable rendering.** SHA-256-verified tile checkpoints let interrupted
   runs reuse completed depth renders with the same input, configuration, and
   work directory. A file lock prevents concurrent access to the same run's
@@ -98,6 +96,11 @@ Japanese comments in `pipeline_config.sample.outdoor.ja.yaml` and English
 comments in `pipeline_config.sample.outdoor.en.yaml`. Both versions explain
 the settings, including accepted ranges and units. Set `scene.up_axis` to match
 the input scene. The CLI uses the Japanese-commented outdoor sample by default.
+
+Tile count is derived from the PLY bounds, tile size, and optional grid anchor.
+Tile size, overlap, number of views, image resolution, voxel size, camera
+clipping, and seam-welding tolerances are configurable. The default view layout
+is Fibonacci, matching the reference reconstruction.
 
 Both files use the same pipeline settings. Cleaning is enabled
 with `min_component_area: 0.5` to remove disconnected components below that
@@ -187,7 +190,7 @@ match the preprocessed scene, then run:
 
 ```bash
 uv run gs-tiled-depth reconstruct /path/to/gold_king_mine.ply \
-  --config pipeline_config.sample.outdoor.ja.yaml \
+  --config pipeline_config.gold-king-mine-reference.ja.yaml \
   --output /path/to/gold_king_mine.usdc \
   --device cuda:0 \
   --work-dir /path/to/gold-king-mine-work \
@@ -207,35 +210,27 @@ The reconstructed mesh, viewed in Blender:
 flowchart TD
     A[3DGS PLY] --> B[Read Gaussian data and preserve source coordinates]
     B --> C[Select overlapping horizontal tiles]
-    C --> D["Floater removal [optional]"]
-    D --> E["Gaussian thinning [optional]"]
-    E --> F[Render virtual depth and alpha per view]
-    F --> O["Multi-view observation filter [optional]"]
-    O --> G["Voxel-scale depth filter [optional]"]
-    G --> H[Integrate all tile depths into one shared sparse TSDF]
-    H --> I[Extract one triangle mesh with Marching Cubes]
-    I --> J["Mesh cleaning [optional]"]
+    C --> D[Render Fibonacci virtual depth views per tile]
+    D --> E[Integrate each tile into its own sparse TSDF]
+    E --> F[Extract and clip each tile mesh to its core]
+    F --> G[Weld matching seam vertices]
+    G --> J["Mesh cleaning [optional]"]
     J --> K["Hole filling [optional]"]
     K --> L["Mesh smoothing [optional]"]
     L --> M["Mesh simplification [optional]"]
     M --> N[Set light-gray appearance and export]
 ```
 
-Most optional stages use an `enabled` flag in YAML. The multi-view observation
-filter is controlled by `min_observations`. Each mesh postprocessing stage can
-also run by itself on an existing mesh.
+Mesh postprocessing stages can also run by themselves on an existing mesh.
 
 | Process | What it does |
 | --- | --- |
 | Read Gaussian PLY | Reads Gaussian positions, rotations, scales, and opacity while retaining the input coordinate frame. |
 | Tile selection | Divides the scene into horizontal regions with overlap so adjacent regions observe common geometry. |
-| Floater removal `[optional]` | Removes low-opacity Gaussians with too few nearby neighbors before rendering. |
-| Gaussian thinning `[optional]` | Keeps the highest-ranked Gaussians in each spatial cell to reduce rendering work. Ranking can use opacity or opacity multiplied by scale volume. |
-| Virtual depth rendering | Places virtual cameras around each tile and renders expected depth and alpha from the Gaussians. |
-| Multi-view observation filter `[optional]` | Keeps depth samples whose voxel is observed in at least `min_observations` views within the tile. This filter runs when `min_observations` is greater than 1. |
-| Voxel filter `[optional]` | Smooths depth samples at a scale derived from the configured voxel size before TSDF integration. |
-| TSDF integration | Fuses all tile depth samples into one world-aligned sparse TSDF volume, so neighboring tiles update common boundary voxels. |
-| Mesh extraction | Extracts one triangle mesh from the shared TSDF with Marching Cubes. |
+| Virtual depth rendering | Places Fibonacci-distributed cameras around each tile and renders expected depth and alpha from the Gaussians. |
+| TSDF integration | Fuses each tile's depth views into its own sparse TSDF volume. |
+| Mesh extraction and clipping | Extracts each tile mesh and clips it to the non-overlapping core region. |
+| Seam welding | Joins matching boundary vertices between adjacent clipped tiles. |
 | Mesh cleaning `[optional]` | Removes duplicate and degenerate faces, unreferenced vertices, and components or triangles below configured area limits. |
 | Hole filling `[optional]` | Fills small closed boundary loops that satisfy both edge-count and diameter limits. |
 | Mesh smoothing `[optional]` | Reduces fine surface roughness with Taubin smoothing while optionally preserving open boundaries. |
@@ -271,10 +266,21 @@ scene's coordinate frame. Match the destination stage's up axis and meters per
 unit to place the asset without axis or scale conversion.
 
 The CLI reports stages, tile progress, checkpoints, and elapsed time to stdout.
-It emits a heartbeat during long operations. The reconstruction report includes
-per-tile counts and timings, source and mesh bounds, topology metrics, and peak
-memory measurements. Pass `--report` to save the JSON to a file. Successful runs
-print the report to stdout when this option is omitted.
+The reconstruction report includes the input hash, reconstruction settings,
+per-tile Gaussian and face counts, seam metrics, raw and final mesh counts, and
+peak memory measurements. Pass `--report` to save the JSON to a file.
+Successful runs print the report to stdout when this option is omitted.
+
+During reconstruction and the standalone `simplify` command, large meshes
+temporarily use memory-mapped vertex and face arrays. Reconstruction stores
+them in the checkpoint run directory; standalone simplification uses a scratch
+folder beside the output. Leave disk space for these arrays (about 1.8 GB for
+the Trogir test mesh); the temporary files are removed when simplification
+finishes.
+
+Mesh cleaning and hole filling sort packed 64-bit edge keys while retaining
+the source edge positions needed by adjacency and boundary processing. This
+keeps the mesh data unchanged while avoiding the slower structured-record sort.
 
 ## Run one mesh postprocessing stage
 

@@ -1,0 +1,568 @@
+"""Reference-compatible per-tile direct-depth reconstruction for Y-up PLYs."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import math
+import os
+import resource
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from .meshio import MESH_EXTENSIONS, mesh_from_arrays, save_mesh_atomic
+from .meshops import apply_pipeline
+from .plyio import read_gaussian_ply
+from .reconstruct import _sigmoid
+from .tile_mesh import clip_tile, join_tiles
+
+_UP_Y_TO_Z = np.asarray(
+    (
+        (1.0, 0.0, 0.0),
+        (0.0, 2.220446049250313e-16, -0.9999999999999998),
+        (0.0, 0.9999999999999998, 2.220446049250313e-16),
+    ),
+    dtype=np.float64,
+)
+_UP_Y_TO_Z_QUATERNION = np.asarray((math.sqrt(0.5), math.sqrt(0.5), 0.0, 0.0))
+
+
+def _fibonacci_directions(count: int) -> np.ndarray:
+    indices = np.arange(count, dtype=np.float64) + 0.5
+    z = 1.0 - 2.0 * indices / count
+    azimuth = math.pi * (3.0 - math.sqrt(5.0)) * indices
+    radius = np.sqrt(1.0 - z * z)
+    return np.column_stack((radius * np.cos(azimuth), radius * np.sin(azimuth), z))
+
+
+def _camera_matrices(position: np.ndarray, target: np.ndarray):
+    forward = target - position
+    forward /= np.linalg.norm(forward)
+    up = np.asarray((0.0, 0.0, 1.0))
+    if abs(float(np.dot(forward, up))) > 0.98:
+        up = np.asarray((0.0, 1.0, 0.0))
+    right = np.cross(forward, up)
+    right /= np.linalg.norm(right)
+    down = np.cross(forward, right)
+    camera_to_world = np.eye(4, dtype=np.float64)
+    camera_to_world[:3, :3] = np.column_stack((right, down, forward))
+    camera_to_world[:3, 3] = position
+    return camera_to_world, np.linalg.inv(camera_to_world)
+
+
+def _normalize_scene_bounds(data):
+    minimum, maximum = data.minimum, data.maximum
+    rotated_minimum = np.asarray((minimum[0], -maximum[2], minimum[1]), dtype=np.float64)
+    rotated_maximum = np.asarray((maximum[0], -minimum[2], maximum[1]), dtype=np.float64)
+    scene_center = (rotated_minimum + rotated_maximum) / 2.0
+    scale = 2.0 / float(np.max(rotated_maximum - rotated_minimum))
+    return scene_center, scale, (rotated_minimum - scene_center) * scale, (
+        rotated_maximum - scene_center
+    ) * scale
+
+
+def _tile_grid(minimum, maximum, tile_size, voxel_size, anchor_center, anchor_size):
+    horizontal_minimum = np.asarray((minimum[0], minimum[1]))
+    horizontal_maximum = np.asarray((maximum[0], maximum[1]))
+    if anchor_center is None:
+        origin = np.floor(horizontal_minimum / tile_size) * tile_size
+    else:
+        origin = np.round(
+            (anchor_center[:2] - np.asarray((0.0, anchor_size[1] / 2.0))) / voxel_size
+        ) * voxel_size
+    low = np.floor((horizontal_minimum - origin) / tile_size).astype(int)
+    high = np.floor((horizontal_maximum - origin) / tile_size).astype(int)
+    tiles = {}
+    for first in range(low[0], high[0] + 1):
+        for second in range(low[1], high[1] + 1):
+            key = (first, second)
+            lower = origin + np.asarray(key, dtype=np.float64) * tile_size
+            upper = origin + (np.asarray(key, dtype=np.float64) + 1.0) * tile_size
+            key_array = np.asarray(key)
+            clip_lower = np.where(key_array == low, -np.inf, lower)
+            clip_upper = np.where(key_array == high, np.inf, upper)
+            tiles[key] = (lower, upper, clip_lower, clip_upper)
+    return tiles
+
+
+def _tile_core_count(x, y, lower, upper) -> int:
+    return int(
+        np.count_nonzero(
+            (x >= lower[0]) & (x < upper[0]) & (y >= lower[1]) & (y < upper[1])
+        )
+    )
+
+
+def _tile_gaussian_indices(x, y, lower, upper, overlap) -> np.ndarray:
+    keep = (
+        (x >= lower[0] - overlap)
+        & (x < upper[0] + overlap)
+        & (y >= lower[1] - overlap)
+        & (y < upper[1] + overlap)
+    )
+    return np.flatnonzero(keep)
+
+
+def _transformed_quaternions(data, indices) -> np.ndarray:
+    source = np.column_stack([data.columns[f"rot_{axis}"][indices] for axis in range(4)]).astype(np.float64)
+    source /= np.maximum(np.linalg.norm(source, axis=1, keepdims=True), 1e-8)
+    w, x, y, z = source.T
+    scale = math.sqrt(0.5)
+    transformed = np.column_stack(
+        (scale * (w - x), scale * (w + x), scale * (y - z), scale * (y + z))
+    )
+    transformed /= np.maximum(np.linalg.norm(transformed, axis=1, keepdims=True), 1e-8)
+    return transformed.astype(np.float32, copy=False)
+
+
+@torch.inference_mode()
+def _render_tile_mesh(
+    data,
+    indices,
+    normalization_center,
+    normalization_scale,
+    voxel_size,
+    truncation_voxels,
+    views,
+    resolution,
+    fov_degrees,
+    alpha_threshold,
+    camera_margin,
+    clip_radius_factor,
+    device,
+):
+    import open3d as o3d
+    from gsplat import rasterization
+
+    source_points = data.positions_at(indices).astype(np.float64, copy=False)
+    rotated_points = source_points @ _UP_Y_TO_Z.T
+    points = ((rotated_points - normalization_center) * normalization_scale).astype(np.float32)
+    del source_points, rotated_points
+    scales_log = np.column_stack(
+        [data.columns[f"scale_{axis}"][indices] for axis in range(3)]
+    ).astype(np.float64)
+    scales = (np.exp(scales_log) * normalization_scale).astype(np.float32)
+    del scales_log
+    quaternions = _transformed_quaternions(data, indices)
+    opacity_logits = np.asarray(data.columns["opacity"][indices], dtype=np.float64)
+    opacity = _sigmoid(opacity_logits).astype(np.float32)
+    del opacity_logits
+    target = (points.min(axis=0) + points.max(axis=0)) / 2.0
+    extent = points.max(axis=0) - points.min(axis=0)
+    scene_radius = max(float(np.linalg.norm(extent)) / 2.0, 1e-5)
+    camera_distance = scene_radius * camera_margin / math.sin(math.radians(fov_degrees) / 2.0)
+    near = max(camera_distance - scene_radius * clip_radius_factor, 1e-5)
+    far = camera_distance + scene_radius * clip_radius_factor
+    width, height = map(int, resolution)
+    focal = height / (2.0 * math.tan(math.radians(fov_degrees) / 2.0))
+    intrinsic_matrix = np.asarray(
+        ((focal, 0.0, width / 2.0), (0.0, focal, height / 2.0), (0.0, 0.0, 1.0)),
+        dtype=np.float64,
+    )
+    intrinsic = o3d.camera.PinholeCameraIntrinsic(
+        width, height, focal, focal, width / 2.0, height / 2.0
+    )
+    volume = o3d.pipelines.integration.ScalableTSDFVolume(
+        voxel_length=voxel_size,
+        sdf_trunc=voxel_size * truncation_voxels,
+        color_type=o3d.pipelines.integration.TSDFVolumeColorType.NoColor,
+    )
+    color = o3d.geometry.Image(np.zeros((height, width, 3), dtype=np.uint8))
+    directions = _fibonacci_directions(views)
+    cameras = [
+        _camera_matrices(target + direction * camera_distance, target) for direction in directions
+    ]
+    target_device = torch.device(device)
+    points_gpu = torch.as_tensor(points, device=target_device)
+    scales_gpu = torch.as_tensor(scales, device=target_device)
+    quaternions_gpu = torch.as_tensor(quaternions, device=target_device)
+    opacity_gpu = torch.as_tensor(opacity, device=target_device)
+    colors_gpu = torch.zeros((len(indices), 3), dtype=torch.float32, device=target_device)
+    intrinsics_gpu = torch.as_tensor(
+        intrinsic_matrix, dtype=torch.float32, device=target_device
+    ).unsqueeze(0)
+    valid_depth_pixels = 0
+    for view_number, (_, world_to_camera) in enumerate(cameras, start=1):
+        rendered, alpha, _ = rasterization(
+            means=points_gpu,
+            quats=quaternions_gpu,
+            scales=scales_gpu,
+            opacities=opacity_gpu,
+            colors=colors_gpu,
+            viewmats=torch.as_tensor(
+                world_to_camera, dtype=torch.float32, device=target_device
+            ).unsqueeze(0),
+            Ks=intrinsics_gpu,
+            width=width,
+            height=height,
+            near_plane=near,
+            far_plane=far,
+            render_mode="ED",
+        )
+        depth = rendered[0, ..., 0]
+        valid = (
+            torch.isfinite(depth)
+            & (depth >= near)
+            & (depth <= far)
+            & (alpha[0, ..., 0] >= alpha_threshold)
+        )
+        depth_array = torch.where(valid, depth, 0.0).to(torch.float32).cpu().numpy()
+        valid_count = int(np.count_nonzero(depth_array))
+        valid_depth_pixels += valid_count
+        if valid_count:
+            rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
+                color,
+                o3d.geometry.Image(np.ascontiguousarray(depth_array)),
+                depth_scale=1.0,
+                depth_trunc=far,
+                convert_rgb_to_intensity=False,
+            )
+            volume.integrate(rgbd, intrinsic, world_to_camera)
+        del rendered, alpha, depth, valid, depth_array
+    del points_gpu, scales_gpu, quaternions_gpu, opacity_gpu, colors_gpu, intrinsics_gpu
+    if not valid_depth_pixels:
+        del volume
+        return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), 0
+    mesh = volume.extract_triangle_mesh()
+    del volume
+    if not mesh.has_triangles():
+        return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
+    return (
+        np.asarray(mesh.vertices, dtype=np.float64),
+        np.asarray(mesh.triangles, dtype=np.int64),
+        valid_depth_pixels,
+    )
+
+
+def _save_tile(path: Path, key: str, vertices, faces, metrics):
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with temporary.open("wb") as stream:
+            np.savez(
+                stream,
+                vertices=np.asarray(vertices, dtype=np.float64),
+                faces=np.asarray(faces, dtype=np.int64),
+                cache_key=np.asarray(key),
+                metadata=np.asarray(json.dumps(metrics, ensure_ascii=False)),
+            )
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _load_tile(path: Path, key: str):
+    try:
+        with np.load(path, allow_pickle=False) as archive:
+            if str(archive["cache_key"].item()) != key:
+                return None
+            return (
+                archive["vertices"].copy(),
+                archive["faces"].copy(),
+                json.loads(str(archive["metadata"].item())),
+            )
+    except (OSError, ValueError, KeyError, json.JSONDecodeError):
+        return None
+
+
+def reconstruct_stitched(
+    input_path: str | Path,
+    output_path: str | Path,
+    config: dict,
+    *,
+    device_name: str = "cuda:0",
+    work_dir: str | Path | None = None,
+    report_path: str | Path | None = None,
+    overwrite: bool = False,
+) -> dict:
+    """Recreate the historical clipped-and-welded direct-depth mesh from PLY."""
+    source = Path(input_path).resolve()
+    output = Path(output_path).resolve()
+    if source == output:
+        raise ValueError("input and output paths must differ")
+    if output.suffix.lower() not in MESH_EXTENSIONS:
+        raise ValueError(f"unsupported output format: {output.suffix}")
+    if config["scene"]["up_axis"] != "Y":
+        raise ValueError("stitched direct-depth reconstruction currently requires Y-up input")
+    if output.exists() and not overwrite:
+        raise FileExistsError(f"output exists (pass --overwrite): {output}")
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    if not torch.cuda.is_available():
+        raise RuntimeError("stitched direct-depth reconstruction requires CUDA")
+    device = torch.device(device_name)
+    if device.type != "cuda" or (device.index is not None and device.index >= torch.cuda.device_count()):
+        raise ValueError(f"CUDA device is unavailable: {device_name}")
+    torch.cuda.set_device(device)
+
+    reconstruction = config["pipelines"]["reconstruction"]
+    tiling = reconstruction["tiling"]
+    depth = reconstruction["virtual_depth"]
+    tsdf = reconstruction["tsdf"]
+    anchor_center = tiling.get("grid_anchor_center")
+    anchor_size = tiling.get("grid_anchor_size")
+    if any(
+        reconstruction[name]["enabled"]
+        for name in ("floater_removal", "gaussian_thinning", "voxel_filter")
+    ):
+        raise ValueError("stitched direct-depth mode requires pre-render filters to be disabled")
+    if report_path is not None and Path(report_path).resolve() in {source, output}:
+        raise ValueError("report path must differ from input and output paths")
+    if work_dir is not None and output.is_relative_to(Path(work_dir).resolve()):
+        raise ValueError("output file cannot be inside the tile checkpoint directory")
+
+    tile_size = float(tiling["tile_size"])
+    overlap = float(tiling["overlap"])
+    voxel_size = float(tsdf["voxel_size"])
+    views = int(depth["views"])
+    resolution = tuple(map(int, depth["resolution"]))
+    fov_degrees = float(depth["vertical_fov_degrees"])
+    alpha_threshold = float(depth["min_alpha"])
+    camera_margin = float(depth["camera_margin"])
+    clip_radius_factor = float(depth["clip_radius_factor"])
+    truncation_voxels = float(tsdf["truncation_voxels"])
+    weld_match_tolerance_voxels = float(tiling["weld_match_tolerance_voxels"])
+    seam_plane_tolerance_voxels = float(tiling["seam_plane_tolerance_voxels"])
+
+    report: dict = {
+        "input": str(source),
+        "output": str(output),
+        "method": "direct virtual depth per overlapping tile, clipped and seam-welded",
+        "status": "running",
+    }
+    started = time.perf_counter()
+    data = read_gaussian_ply(source)
+    report["input_sha256"] = data.source_sha256
+    normalization_center, normalization_scale, normalized_minimum, normalized_maximum = (
+        _normalize_scene_bounds(data)
+    )
+    normalized_tile_size = tile_size * normalization_scale
+    normalized_overlap = overlap * normalization_scale
+    normalized_voxel_size = voxel_size * normalization_scale
+    if anchor_center is not None:
+        normalized_anchor_center = (
+            _UP_Y_TO_Z @ np.asarray(anchor_center, dtype=np.float64) - normalization_center
+        ) * normalization_scale
+        normalized_anchor_size = (
+            np.abs(_UP_Y_TO_Z) @ np.asarray(anchor_size, dtype=np.float64)
+        ) * normalization_scale
+    else:
+        normalized_anchor_center = None
+        normalized_anchor_size = None
+    tiles = _tile_grid(
+        normalized_minimum,
+        normalized_maximum,
+        normalized_tile_size,
+        normalized_voxel_size,
+        normalized_anchor_center,
+        normalized_anchor_size,
+    )
+    generation = {
+        "algorithm": 3,
+        "input_sha256": data.source_sha256,
+        "tile_size": tile_size,
+        "overlap": overlap,
+        "voxel_size": voxel_size,
+        "views": views,
+        "resolution": list(resolution),
+        "fov_degrees": fov_degrees,
+        "alpha_threshold": alpha_threshold,
+        "camera_margin": camera_margin,
+        "clip_radius_factor": clip_radius_factor,
+        "truncation_voxels": truncation_voxels,
+        "grid_anchor_center": list(anchor_center) if anchor_center is not None else None,
+        "grid_anchor_size": list(anchor_size) if anchor_size is not None else None,
+        "weld_match_tolerance_voxels": weld_match_tolerance_voxels,
+        "seam_plane_tolerance_voxels": seam_plane_tolerance_voxels,
+        "normalization_scale": normalization_scale,
+        "normalization_center": normalization_center.tolist(),
+        "normalized_tile_size": normalized_tile_size,
+        "normalized_overlap": normalized_overlap,
+        "normalized_voxel_size": normalized_voxel_size,
+    }
+    run_hash = hashlib.sha256(json.dumps(generation, sort_keys=True).encode()).hexdigest()
+    cache_root = (
+        Path(work_dir).resolve()
+        if work_dir is not None
+        else output.parent / f".{output.name}.stitched-work"
+    )
+    run_root = cache_root / run_hash
+    run_root.mkdir(parents=True, exist_ok=True)
+    lock_path = run_root / ".lock"
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        os.close(descriptor)
+        raise RuntimeError(f"tile checkpoint is already in use: {run_root}") from exc
+
+    try:
+        x = np.empty(data.count, dtype=np.float32)
+        y = np.empty(data.count, dtype=np.float32)
+        for chunk_start in range(0, data.count, 1_000_000):
+            chunk_stop = min(chunk_start + 1_000_000, data.count)
+            positions = np.column_stack(
+                (
+                    data.columns["x"][chunk_start:chunk_stop],
+                    data.columns["y"][chunk_start:chunk_stop],
+                    data.columns["z"][chunk_start:chunk_stop],
+                )
+            ).astype(np.float64)
+            rotated = positions @ _UP_Y_TO_Z.T
+            normalized = (rotated - normalization_center) * normalization_scale
+            x[chunk_start:chunk_stop] = normalized[:, 0]
+            y[chunk_start:chunk_stop] = normalized[:, 1]
+            del positions, rotated, normalized
+        tile_reports = []
+        tile_paths = {}
+        torch.cuda.reset_peak_memory_stats(device.index)
+        tile_started = time.perf_counter()
+        for key, (lower, upper, clip_lower, clip_upper) in sorted(tiles.items()):
+            tile_name = f"tile-{key[0]}-{key[1]}.npz"
+            tile_path = run_root / tile_name
+            cache_key = hashlib.sha256(
+                json.dumps({"run": run_hash, "tile": key}, sort_keys=True).encode()
+            ).hexdigest()
+            cached = _load_tile(tile_path, cache_key) if tile_path.exists() else None
+            if cached is not None:
+                vertices, faces, tile_report = cached
+                print(f"[tile {key}] checkpoint reused faces={len(faces):,}", flush=True)
+            else:
+                core_count = _tile_core_count(x, y, lower, upper)
+                if core_count == 0:
+                    vertices = np.empty((0, 3), dtype=np.float64)
+                    faces = np.empty((0, 3), dtype=np.int64)
+                    valid_pixels = 0
+                    status = "empty-core"
+                    rendered_count = 0
+                else:
+                    indices = _tile_gaussian_indices(
+                        x, y, lower, upper, normalized_overlap
+                    )
+                    print(
+                        f"[tile {key}] core={core_count:,} rendered={len(indices):,}",
+                        flush=True,
+                    )
+                    tile_start = time.perf_counter()
+                    vertices, faces, valid_pixels = _render_tile_mesh(
+                        data,
+                        indices,
+                        normalization_center,
+                        normalization_scale,
+                        normalized_voxel_size,
+                        truncation_voxels,
+                        views,
+                        resolution,
+                        fov_degrees,
+                        alpha_threshold,
+                        camera_margin,
+                        clip_radius_factor,
+                        str(device),
+                    )
+                    vertices, faces = clip_tile(vertices, faces, clip_lower, clip_upper)
+                    rendered_count = int(len(indices))
+                    status = "completed" if len(faces) else "empty-after-clip"
+                    tile_elapsed = time.perf_counter() - tile_start
+                    del indices
+                    torch.cuda.empty_cache()
+                tile_report = {
+                    "status": status,
+                    "core_gaussians": core_count,
+                    "rendered_gaussians": rendered_count,
+                    "valid_depth_pixels": int(valid_pixels),
+                    "faces": int(len(faces)),
+                    "elapsed_seconds": time.perf_counter() - tile_start
+                    if core_count
+                    else 0.0,
+                    "gpu_peak_memory_bytes": int(torch.cuda.max_memory_allocated(device)),
+                }
+                _save_tile(tile_path, cache_key, vertices, faces, tile_report)
+                print(f"[tile {key}] {status} faces={len(faces):,}", flush=True)
+            tile_paths[key] = tile_path
+            tile_reports.append({"tile": list(key), **tile_report})
+        report["tile_depth_generation_seconds"] = time.perf_counter() - tile_started
+
+        print(f"[stitch] joining {len(tile_paths)} clipped tiles", flush=True)
+        parts = {}
+        for key, tile_path in tile_paths.items():
+            cached = _load_tile(tile_path, hashlib.sha256(
+                json.dumps({"run": run_hash, "tile": key}, sort_keys=True).encode()
+            ).hexdigest())
+            if cached is None:
+                raise RuntimeError(f"invalid tile checkpoint: {tile_path}")
+            vertices, faces, _ = cached
+            _, _, clip_lower, clip_upper = tiles[key]
+            parts[key] = (vertices, faces, clip_lower, clip_upper)
+        stitch_started = time.perf_counter()
+        vertices, faces, seam_metrics = join_tiles(
+            parts,
+            normalized_voxel_size,
+            match_tolerance_voxels=weld_match_tolerance_voxels,
+            plane_tolerance_voxels=seam_plane_tolerance_voxels,
+        )
+        report["stitching_seconds"] = time.perf_counter() - stitch_started
+        seam_metrics["seam_boundary_length"] /= normalization_scale
+        del parts
+        # Match the reference import transform, then restore the source PLY frame.
+        source_vertices = (vertices / normalization_scale + normalization_center) @ _UP_Y_TO_Z
+        source_vertices = source_vertices.astype(np.float32).astype(np.float64)
+        mesh = mesh_from_arrays(source_vertices, faces)
+        report["raw_vertices"] = int(len(mesh.vertices))
+        report["raw_faces"] = int(len(mesh.faces))
+        report.update(seam_metrics)
+        del vertices, faces, source_vertices, data, x, y
+
+        stage_elapsed: dict[str, float] = {}
+        post_started = time.perf_counter()
+        mesh = apply_pipeline(
+            mesh,
+            config,
+            log=lambda message: print(message, flush=True),
+            scratch_dir=run_root,
+            stage_elapsed_seconds=stage_elapsed,
+        )
+        report["postprocess_elapsed_seconds"] = time.perf_counter() - post_started
+        report["postprocess_stage_elapsed_seconds"] = stage_elapsed
+        report["output_vertices"] = int(len(mesh.vertices))
+        report["output_faces"] = int(len(mesh.faces))
+        output.parent.mkdir(parents=True, exist_ok=True)
+        save_mesh_atomic(mesh, output, config, overwrite=overwrite)
+        report.update(
+            {
+                "status": "completed",
+                "tile_count": len(tiles),
+                "tiles": tile_reports,
+                "tile_cache_directory": str(run_root),
+                "elapsed_seconds": time.perf_counter() - started,
+                "cpu_peak_rss_bytes": int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024),
+                "gpu_peak_memory_bytes": int(
+                    max(
+                        int(torch.cuda.max_memory_allocated(device)),
+                        max(
+                            (item["gpu_peak_memory_bytes"] for item in tile_reports),
+                            default=0,
+                        ),
+                    )
+                ),
+                "reconstruction_settings": generation,
+                "stitch_tolerance": voxel_size * weld_match_tolerance_voxels,
+                "seam_match_tolerance": voxel_size * seam_plane_tolerance_voxels,
+            }
+        )
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+    if report_path is not None:
+        report_target = Path(report_path)
+        report_target.parent.mkdir(parents=True, exist_ok=True)
+        report_target.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(
+        f"[done] {output} vertices={report['output_vertices']:,} "
+        f"faces={report['output_faces']:,} time={report['elapsed_seconds']:.1f}s",
+        flush=True,
+    )
+    return report

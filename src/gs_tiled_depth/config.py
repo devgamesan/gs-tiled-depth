@@ -41,13 +41,22 @@ SAMPLE_DEFAULTS: dict[str, Any] = {
                 "max_per_cell": 8,
                 "priority": "opacity",
             },
-            "tiling": {"tile_size": 10.0, "overlap": 1.0, "support_sigma": 3.0},
+            "tiling": {
+                "tile_size": 10.0,
+                "overlap": 1.0,
+                "support_sigma": 3.0,
+                "grid_anchor_center": None,
+                "grid_anchor_size": None,
+                "weld_match_tolerance_voxels": 0.25,
+                "seam_plane_tolerance_voxels": 0.0001,
+            },
             "virtual_depth": {
                 "views": 16,
                 "resolution": [768, 768],
                 "vertical_fov_degrees": 60.0,
                 "elevation_degrees": [15.0, 35.0, 55.0, 75.0],
-                "camera_margin": 1.1,
+                "camera_margin": 1.35,
+                "clip_radius_factor": 1.15,
                 "min_alpha": 0.5,
             },
             "tsdf": {
@@ -163,7 +172,14 @@ def _validate(config: dict[str, Any]) -> None:
     reconstruction = _expect_mapping(
         pipelines.get("reconstruction"),
         "pipelines.reconstruction",
-        {"floater_removal", "gaussian_thinning", "tiling", "virtual_depth", "tsdf", "voxel_filter"},
+        {
+            "floater_removal",
+            "gaussian_thinning",
+            "tiling",
+            "virtual_depth",
+            "tsdf",
+            "voxel_filter",
+        },
     )
     mesh = _expect_mapping(
         pipelines.get("mesh_postprocess"),
@@ -182,7 +198,17 @@ def _validate(config: dict[str, Any]) -> None:
         {"enabled", "cell_size_voxels", "max_per_cell", "priority"},
     )
     tiling = _expect_mapping(
-        reconstruction.get("tiling"), "tiling", {"tile_size", "overlap", "support_sigma"}
+        reconstruction.get("tiling"),
+        "tiling",
+        {
+            "tile_size",
+            "overlap",
+            "support_sigma",
+            "grid_anchor_center",
+            "grid_anchor_size",
+            "weld_match_tolerance_voxels",
+            "seam_plane_tolerance_voxels",
+        },
     )
     depth = _expect_mapping(
         reconstruction.get("virtual_depth"),
@@ -193,6 +219,7 @@ def _validate(config: dict[str, Any]) -> None:
             "vertical_fov_degrees",
             "elevation_degrees",
             "camera_margin",
+            "clip_radius_factor",
             "min_alpha",
         },
     )
@@ -227,6 +254,37 @@ def _validate(config: dict[str, Any]) -> None:
     _finite_number(tiling.get("tile_size"), "tiling.tile_size", 0, minimum_inclusive=False)
     _finite_number(tiling.get("overlap"), "tiling.overlap", 0)
     _finite_number(tiling.get("support_sigma"), "tiling.support_sigma", 0, minimum_inclusive=False)
+    anchor_values = {}
+    for key in ("grid_anchor_center", "grid_anchor_size"):
+        vector = tiling.get(key)
+        anchor_values[key] = vector
+        if vector is not None:
+            if not isinstance(vector, list) or len(vector) != 3:
+                raise ValueError(f"tiling.{key} must contain three numbers")
+            for index, component in enumerate(vector):
+                minimum = 0 if key == "grid_anchor_size" else -float("inf")
+                _finite_number(
+                    component,
+                    f"tiling.{key}[{index}]",
+                    minimum,
+                    minimum_inclusive=False,
+                )
+    if (anchor_values["grid_anchor_center"] is None) != (
+        anchor_values["grid_anchor_size"] is None
+    ):
+        raise ValueError("tiling.grid_anchor_center and grid_anchor_size must be set together")
+    _finite_number(
+        tiling.get("weld_match_tolerance_voxels", 0.25),
+        "tiling.weld_match_tolerance_voxels",
+        0,
+        minimum_inclusive=False,
+    )
+    _finite_number(
+        tiling.get("seam_plane_tolerance_voxels", 0.0001),
+        "tiling.seam_plane_tolerance_voxels",
+        0,
+        minimum_inclusive=False,
+    )
     views = _integer(depth.get("views"), "virtual_depth.views", 4)
     resolution = depth.get("resolution")
     if not isinstance(resolution, list) or len(resolution) != 2:
@@ -262,6 +320,12 @@ def _validate(config: dict[str, Any]) -> None:
             maximum_inclusive=False,
         )
     _finite_number(depth.get("camera_margin"), "virtual_depth.camera_margin", 1)
+    _finite_number(
+        depth.get("clip_radius_factor", 1.15),
+        "virtual_depth.clip_radius_factor",
+        0,
+        minimum_inclusive=False,
+    )
     _finite_number(depth.get("min_alpha"), "virtual_depth.min_alpha", 0, maximum=1)
     _finite_number(tsdf.get("voxel_size"), "tsdf.voxel_size", 0, minimum_inclusive=False)
     _finite_number(
