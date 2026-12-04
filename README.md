@@ -43,6 +43,17 @@ Splatting (3DGS) PLY scenes with tiled virtual depth.
 - Linux x86_64, Python 3.12, `uv`, an NVIDIA GPU, a CUDA-compatible PyTorch installation, CUDA Toolkit with `nvcc`, and a host C++ compiler.
 - `gsplat` compiles its CUDA kernels on the first run. Match `TORCH_CUDA_ARCH_LIST` to the installed CUDA Toolkit and GPU. For example, CUDA Toolkit 12.5 can target an RTX 3060 with `8.6`, while this environment's RTX 5060 Ti was tested with `9.0+PTX` because nvcc 12.5 does not recognize `compute_120`.
 
+### System RAM
+
+For the three validated scenes and the sample settings, use a machine with at
+least **64 GB of system RAM** and run one reconstruction at a time. The largest
+measured process peak RSS was 29.18 GiB; the other eight runs ranged from 10.29
+to 28.60 GiB. These runs used 16 views at 768 × 768 resolution, a 10-unit
+horizontal tile size, 1-unit horizontal overlap, and (in 3D mode) a 5-unit
+vertical tile size with 1-unit overlap. Running the Trogir 3D and Tucson 2D
+reconstructions concurrently exhausted system memory on the validation host.
+Larger scenes or different reconstruction settings may need more RAM.
+
 Run the setup and command examples from the repository root.
 
 ```bash
