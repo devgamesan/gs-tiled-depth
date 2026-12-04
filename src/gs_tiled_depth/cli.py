@@ -12,7 +12,7 @@ from . import __version__
 from .config import load_config, sample_config_path
 from .meshio import MESH_EXTENSIONS, load_mesh, save_mesh_atomic, usd_scene_settings
 from .meshops import clean_mesh, fill_holes, simplify_mesh, smooth_mesh
-from .reconstruct import reconstruct
+from .stitched import reconstruct_stitched as reconstruct
 
 STAGE_OPERATIONS = {
     "clean": ("cleaning", clean_mesh),
@@ -91,6 +91,11 @@ def _run_stage(args, config: dict) -> None:
     _log(f"[{stage_name}] 開始 vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
     if args.command == "fill-holes":
         mesh = operation(mesh, settings, log=_log)
+    elif args.command == "simplify":
+        scratch_dir = output.parent / f".{output.name}.scratch"
+        mesh = operation(mesh, settings, scratch_dir=scratch_dir, log=_log)
+        if scratch_dir.exists() and not any(scratch_dir.iterdir()):
+            scratch_dir.rmdir()
     else:
         mesh = operation(mesh, settings)
     _log(f"[{stage_name}] 完了 vertices={len(mesh.vertices)} faces={len(mesh.faces)}")

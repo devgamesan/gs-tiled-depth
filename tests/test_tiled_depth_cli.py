@@ -12,10 +12,26 @@ import yaml
 from gs_tiled_depth.cli import main
 from gs_tiled_depth.config import load_config
 from gs_tiled_depth.meshio import load_mesh, save_mesh, save_mesh_atomic, usd_scene_settings
-from gs_tiled_depth.meshops import clean_mesh, fill_holes, simplify_mesh, smooth_mesh
+from gs_tiled_depth.meshops import (
+    _boundary_edges,
+    _boundary_loops,
+    _edge_records,
+    _face_adjacency_pairs,
+    _singleton_edges,
+    _sorted_edge_keys,
+    _sorted_edge_keys_and_indices,
+    _unique_edge_mask,
+    _unique_face_keep_mask,
+    clean_mesh,
+    fill_holes,
+    simplify_mesh,
+    smooth_mesh,
+)
 from gs_tiled_depth.plyio import read_gaussian_ply
 from gs_tiled_depth.reconstruct import (
+    _assemble_chunk_meshes,
     _checkpoint_run_directory,
+    _depth_within_chunk,
     _load_tile,
     _save_tile,
     reconstruct,
@@ -126,6 +142,106 @@ def test_duplicate_triangle_cleanup_and_hole_fill():
     assert filled.is_winding_consistent
 
 
+def test_cleaning_filters_components_without_filling_their_holes():
+    vertices = np.array(
+        [
+            [0, 0, 0],
+            [1, 0, 0],
+            [0, 1, 0],
+            [0, 0, 1],
+            [4, 0, 0],
+            [4.1, 0, 0],
+            [4, 0.1, 0],
+            [4, 0, 0.1],
+        ],
+        dtype=float,
+    )
+    faces = np.array(
+        [
+            [0, 2, 1],
+            [0, 1, 3],
+            [1, 2, 3],
+            [2, 0, 3],
+            [4, 6, 5],
+            [4, 5, 7],
+            [5, 6, 7],
+            [6, 4, 7],
+        ]
+    )
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+
+    cleaned = clean_mesh(mesh, {"min_triangle_area": 0.0, "min_component_area": 0.5})
+
+    assert len(cleaned.faces) == 4
+    assert len(cleaned.vertices) == 4
+    assert cleaned.is_watertight
+
+
+def test_packed_edge_groups_match_trimesh_adjacency_and_boundary_edges():
+    faces = np.array(
+        [
+            [0, 1, 2],
+            [1, 0, 3],
+            [0, 1, 4],
+            [5, 6, 7],
+            [8, 9, 10],
+            [9, 8, 11],
+        ],
+        dtype=np.int64,
+    )
+    expected = trimesh.graph.face_adjacency(faces=faces)
+    actual = _face_adjacency_pairs(faces, 12)
+    np.testing.assert_array_equal(actual, expected)
+
+    directed = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
+    undirected = np.sort(directed, axis=1)
+    unique, counts = np.unique(undirected, axis=0, return_counts=True)
+    expected_boundary = unique[counts == 1]
+    np.testing.assert_array_equal(_boundary_edges(faces)[0], expected_boundary)
+
+    square_faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+    assert _boundary_loops(square_faces) == [[0, 1, 2, 3]]
+
+
+def test_packed_face_deduplication_keeps_first_occurrence():
+    faces = np.array([[2, 0, 1], [3, 4, 5], [1, 2, 0], [0, 1, 2]], dtype=np.int64)
+    keep = _unique_face_keep_mask(faces, 6)
+    np.testing.assert_array_equal(np.flatnonzero(keep), [0, 1])
+
+
+def test_chunk_depth_mask_and_seam_assembly(tmp_path):
+    depth = np.ones((2, 2), dtype=np.float32)
+    intrinsic = np.array([[1.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    masked = _depth_within_chunk(
+        depth,
+        np.eye(4),
+        intrinsic,
+        (0, 2),
+        (-0.5, 0.5, 0.0, 2.0),
+        0.0,
+    )
+    np.testing.assert_array_equal(masked, [[0.0, 1.0], [0.0, 1.0]])
+
+    chunks = [tmp_path / "left", tmp_path / "right"]
+    left_vertices = np.array([[-1, 0, 0], [0, 0, 0], [0, 0, 1]], dtype=float)
+    right_vertices = np.array([[0, 0, 0], [1, 0, 0], [0, 0, 1]], dtype=float)
+    for path, vertices in zip(chunks, (left_vertices, right_vertices), strict=True):
+        path.mkdir()
+        np.save(path / "vertices.npy", vertices)
+        np.save(path / "faces.npy", [[0, 1, 2]])
+
+    merged = _assemble_chunk_meshes(
+        chunks,
+        [(-1, 0, 0, 1), (0, 1, 0, 1)],
+        (0, 2),
+        0.1,
+        tmp_path / "assembly",
+    )
+
+    assert len(merged.vertices) == 4
+    assert len(merged.face_adjacency) == 1
+
+
 def test_noop_mesh_stages_return_original_mesh():
     mesh = trimesh.creation.box()
     cleaned = clean_mesh(mesh, {"min_triangle_area": 0.0, "min_component_area": 0.0})
@@ -165,6 +281,89 @@ def test_smoothing_preserves_open_boundary_and_simplification_reduces_faces():
     np.testing.assert_allclose(smoothed.vertices, open_mesh.vertices)
     result = simplify_mesh(mesh, {"target_face_ratio": 0.5, "target_face_count": None})
     assert len(result.faces) < len(mesh.faces)
+
+
+def test_disk_backed_simplification_matches_in_memory_output(tmp_path):
+    mesh = trimesh.creation.icosphere(subdivisions=2)
+    settings = {"target_face_ratio": 0.5, "target_face_count": None}
+    expected = simplify_mesh(mesh.copy(), settings)
+    actual = simplify_mesh(mesh.copy(), settings, scratch_dir=tmp_path, log=lambda _: None)
+
+    np.testing.assert_array_equal(actual.vertices, expected.vertices)
+    np.testing.assert_array_equal(actual.faces, expected.faces)
+    assert not list(tmp_path.glob(".simplification-input-*"))
+
+
+def test_simplify_cli_uses_and_cleans_file_backed_scratch(tmp_path):
+    source = tmp_path / "input.ply"
+    output = tmp_path / "simplified.ply"
+    config_path = tmp_path / "config.yaml"
+    config = sample_config()
+    config["pipelines"]["mesh_postprocess"]["simplification"]["target_face_ratio"] = 0.5
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    save_mesh(trimesh.creation.icosphere(subdivisions=2), source, config)
+
+    assert (
+        main(["simplify", str(source), "--config", str(config_path), "--output", str(output)]) == 0
+    )
+    assert output.is_file()
+    assert not (tmp_path / ".simplified.ply.scratch").exists()
+
+
+def test_smoothing_keeps_duplicate_neighbor_edges_with_compact_sparse_values():
+    from scipy.sparse import coo_matrix
+
+    faces = np.tile([[0, 1, 2]], (256, 1))
+    mesh = trimesh.Trimesh(vertices=[[0, 0, 0], [2, 0, 0], [0, 1, 0]], faces=faces, process=False)
+    vertex_count = len(mesh.vertices)
+    directed = np.empty((len(mesh.faces) * 6, 2), dtype=np.int32)
+    face_count = len(mesh.faces)
+    for edge_index, (start, end) in enumerate(((0, 1), (1, 2), (2, 0))):
+        forward = slice(edge_index * face_count, (edge_index + 1) * face_count)
+        reverse = slice((edge_index + 3) * face_count, (edge_index + 4) * face_count)
+        directed[forward] = mesh.faces[:, [start, end]]
+        directed[reverse] = mesh.faces[:, [end, start]]
+    reference_adjacency = coo_matrix(
+        (np.ones(len(directed)), (directed[:, 0], directed[:, 1])),
+        shape=(vertex_count, vertex_count),
+    ).tocsr()
+    reference_adjacency.data[:] = 1.0
+    degrees = np.asarray(reference_adjacency.sum(axis=1)).ravel()
+    reference_vertices = mesh.vertices.copy()
+    for coefficient in (0.5, -0.53):
+        average = reference_adjacency @ reference_vertices / np.maximum(degrees[:, None], 1.0)
+        reference_vertices += coefficient * (average - reference_vertices)
+
+    result = smooth_mesh(
+        mesh,
+        {"iterations": 1, "lambda": 0.5, "mu": -0.53, "preserve_boundary": False},
+    )
+
+    np.testing.assert_allclose(result.vertices, reference_vertices)
+
+
+def test_sorted_edge_keys_match_compact_edge_records():
+    mesh = trimesh.creation.icosphere(subdivisions=2)
+    records = _edge_records(mesh.faces, len(mesh.vertices))
+    keys = _sorted_edge_keys(mesh.faces)
+    sorted_keys_with_indices, edge_order = _sorted_edge_keys_and_indices(mesh.faces)
+
+    np.testing.assert_array_equal(keys, records["key"])
+    np.testing.assert_array_equal(sorted_keys_with_indices, records["key"])
+    face_count = len(mesh.faces)
+    original_keys = np.empty(face_count * 3, dtype=np.uint64)
+    for edge_index, (first, second) in enumerate(((0, 1), (1, 2), (2, 0))):
+        low = np.minimum(mesh.faces[:, first], mesh.faces[:, second]).astype(np.uint64)
+        high = np.maximum(mesh.faces[:, first], mesh.faces[:, second]).astype(np.uint64)
+        original_keys[edge_index * face_count : (edge_index + 1) * face_count] = (low << 32) | high
+    np.testing.assert_array_equal(original_keys[edge_order], sorted_keys_with_indices)
+    unique = np.ones(len(keys), dtype=bool)
+    unique[1:] = keys[1:] != keys[:-1]
+    singletons = np.ones(len(keys), dtype=bool)
+    singletons[1:] &= keys[1:] != keys[:-1]
+    singletons[:-1] &= keys[:-1] != keys[1:]
+    np.testing.assert_array_equal(keys[unique], records["key"][_unique_edge_mask(records)])
+    np.testing.assert_array_equal(keys[singletons], records["key"][_singleton_edges(records)])
 
 
 def test_stl_import_merges_triangle_soup_vertices(tmp_path):
@@ -308,7 +507,7 @@ def test_small_cuda_reconstruction_preserves_source_coordinate_frame(tmp_path):
     )
     assert result["face_count"] > 0
     assert (tmp_path / "report.json").exists()
-    assert result["tsdf_volume_count"] == 1
+    assert result["tsdf_volume_count"] >= 1
     produced = load_mesh(output)
     assert produced.bounds.min() >= -1.5
     assert produced.bounds.max() <= 1.5

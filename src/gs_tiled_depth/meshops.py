@@ -2,9 +2,155 @@
 
 from __future__ import annotations
 
+import gc
+import shutil
+import tempfile
+import time
+from collections.abc import Callable
+from pathlib import Path
+
 import numpy as np
 import trimesh
 from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
+
+_FACE_BATCH_SIZE = 250_000
+_UINT32_MAX = np.iinfo(np.uint32).max
+
+
+def _edge_records(faces: np.ndarray, vertex_count: int) -> np.ndarray:
+    """Sort packed undirected edges with their original face-edge positions."""
+    face_count = len(faces)
+    record_dtype = np.dtype([("key", np.uint64), ("edge_id", np.uint32)])
+    records = np.empty(face_count * 3, dtype=record_dtype)
+    pairs = ((0, 1), (1, 2), (2, 0))
+    for edge_index, (first, second) in enumerate(pairs):
+        edge_start = edge_index * face_count
+        for start in range(0, face_count, _FACE_BATCH_SIZE):
+            stop = min(start + _FACE_BATCH_SIZE, face_count)
+            first_vertices = faces[start:stop, first].astype(np.uint64, copy=False)
+            second_vertices = faces[start:stop, second].astype(np.uint64, copy=False)
+            low = np.minimum(first_vertices, second_vertices)
+            high = np.maximum(first_vertices, second_vertices)
+            records["key"][edge_start + start : edge_start + stop] = (low << 32) | high
+            records["edge_id"][edge_start + start : edge_start + stop] = (
+                edge_index * face_count + np.arange(start, stop, dtype=np.uint32)
+            )
+    records.sort(order=("key", "edge_id"), kind="quicksort")
+    return records
+
+
+def _sorted_edge_keys(faces: np.ndarray) -> np.ndarray:
+    """Return sorted packed undirected edges without carrying edge indices."""
+    face_count = len(faces)
+    keys = np.empty(face_count * 3, dtype=np.uint64)
+    for edge_index, (first, second) in enumerate(((0, 1), (1, 2), (2, 0))):
+        edge_start = edge_index * face_count
+        for start in range(0, face_count, _FACE_BATCH_SIZE):
+            stop = min(start + _FACE_BATCH_SIZE, face_count)
+            first_vertices = faces[start:stop, first].astype(np.uint64, copy=False)
+            second_vertices = faces[start:stop, second].astype(np.uint64, copy=False)
+            low = np.minimum(first_vertices, second_vertices)
+            high = np.maximum(first_vertices, second_vertices)
+            keys[edge_start + start : edge_start + stop] = (low << 32) | high
+    keys.sort(kind="quicksort")
+    return keys
+
+
+def _sorted_edge_keys_and_indices(faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Sort edge keys and return their source positions for face lookup."""
+    face_count = len(faces)
+    keys = np.empty(face_count * 3, dtype=np.uint64)
+    for edge_index, (first, second) in enumerate(((0, 1), (1, 2), (2, 0))):
+        edge_start = edge_index * face_count
+        for start in range(0, face_count, _FACE_BATCH_SIZE):
+            stop = min(start + _FACE_BATCH_SIZE, face_count)
+            first_vertices = faces[start:stop, first].astype(np.uint64, copy=False)
+            second_vertices = faces[start:stop, second].astype(np.uint64, copy=False)
+            low = np.minimum(first_vertices, second_vertices)
+            high = np.maximum(first_vertices, second_vertices)
+            keys[edge_start + start : edge_start + stop] = (low << 32) | high
+    order = np.argsort(keys, kind="quicksort")
+    # Sort the key buffer in place instead of making a second 64-bit array via
+    # fancy indexing. The index permutation still maps sorted positions back
+    # to the original face-edge positions, including groups of equal keys.
+    keys.sort(kind="quicksort")
+    return keys, order
+
+
+def _singleton_edges(records: np.ndarray) -> np.ndarray:
+    keys = records["key"]
+    singleton = np.ones(len(records), dtype=bool)
+    singleton[1:] &= keys[1:] != keys[:-1]
+    singleton[:-1] &= keys[:-1] != keys[1:]
+    return singleton
+
+
+def _unique_edge_mask(records: np.ndarray) -> np.ndarray:
+    keys = records["key"]
+    first = np.ones(len(records), dtype=bool)
+    first[1:] = keys[1:] != keys[:-1]
+    return first
+
+
+def _face_adjacency_pairs(faces: np.ndarray, vertex_count: int) -> np.ndarray:
+    """Return face pairs sharing edges, matching Trimesh's exactly-two-edge rule."""
+    if len(faces) == 0:
+        return np.empty((0, 2), dtype=np.int32)
+    if vertex_count > _UINT32_MAX or len(faces) * 3 > _UINT32_MAX:
+        return trimesh.graph.face_adjacency(faces=faces)
+
+    sorted_keys, edge_order = _sorted_edge_keys_and_indices(faces)
+    matching_next = sorted_keys[1:] == sorted_keys[:-1]
+    pair_start = matching_next.copy()
+    pair_start[1:] &= ~matching_next[:-1]
+    pair_start[:-1] &= ~matching_next[1:]
+    starts = np.flatnonzero(pair_start)
+    face_count = len(faces)
+    pairs = np.empty((len(starts), 2), dtype=np.int32)
+    pairs[:, 0] = edge_order[starts] % face_count
+    pairs[:, 1] = edge_order[starts + 1] % face_count
+    pairs.sort(axis=1)
+    return pairs
+
+
+def _unique_face_keep_mask(faces: np.ndarray, vertex_count: int) -> np.ndarray:
+    if vertex_count > _UINT32_MAX or len(faces) > _UINT32_MAX:
+        ordered = np.sort(faces, axis=1)
+        _, unique_indices = np.unique(ordered, axis=0, return_index=True)
+        keep = np.zeros(len(faces), dtype=bool)
+        keep[unique_indices] = True
+        return keep
+
+    dtype = np.dtype([("a", np.uint32), ("b", np.uint32), ("c", np.uint32), ("face", np.uint32)])
+    records = np.empty(len(faces), dtype=dtype)
+    for start in range(0, len(faces), _FACE_BATCH_SIZE):
+        stop = min(start + _FACE_BATCH_SIZE, len(faces))
+        canonical = np.sort(faces[start:stop], axis=1)
+        records["a"][start:stop] = canonical[:, 0]
+        records["b"][start:stop] = canonical[:, 1]
+        records["c"][start:stop] = canonical[:, 2]
+        records["face"][start:stop] = np.arange(start, stop, dtype=np.uint32)
+    records.sort(order=("a", "b", "c", "face"), kind="quicksort")
+    first = np.ones(len(records), dtype=bool)
+    first[1:] = (
+        (records["a"][1:] != records["a"][:-1])
+        | (records["b"][1:] != records["b"][:-1])
+        | (records["c"][1:] != records["c"][:-1])
+    )
+    keep = np.zeros(len(faces), dtype=bool)
+    keep[records["face"][first]] = True
+    return keep
+
+
+def _face_geometry(vertices: np.ndarray, faces: np.ndarray):
+    """Yield face areas and validity flags without materializing all face coordinates."""
+    for start in range(0, len(faces), _FACE_BATCH_SIZE):
+        stop = min(start + _FACE_BATCH_SIZE, len(faces))
+        triangles = vertices[faces[start:stop]]
+        areas = trimesh.triangles.area(triangles)
+        nondegenerate = trimesh.triangles.nondegenerate(triangles, areas=areas)
+        yield start, stop, areas, nondegenerate
 
 
 def clean_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
@@ -15,42 +161,84 @@ def clean_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
         result.remove_unreferenced_vertices()
         return result
 
-    ordered = np.sort(mesh.faces, axis=1)
-    _, unique_indices = np.unique(ordered, axis=0, return_index=True)
-    keep_faces = np.zeros(len(mesh.faces), dtype=bool)
-    keep_faces[unique_indices] = True
-    keep_faces &= mesh.nondegenerate_faces()
+    faces = np.asarray(mesh.faces)
+    keep_faces = _unique_face_keep_mask(faces, len(mesh.vertices))
     minimum_area = float(settings["min_triangle_area"])
-    if minimum_area > 0:
-        keep_faces &= mesh.area_faces >= minimum_area
+    for start, stop, areas, nondegenerate in _face_geometry(mesh.vertices, faces):
+        keep_faces[start:stop] &= nondegenerate
+        if minimum_area > 0:
+            keep_faces[start:stop] &= areas >= minimum_area
+        del areas, nondegenerate
 
     minimum_component_area = float(settings["min_component_area"])
     needs_component_filter = minimum_component_area > 0 and np.any(keep_faces)
-    faces_removed = not keep_faces.all()
-    if not faces_removed and not needs_component_filter:
+    if keep_faces.all() and not needs_component_filter:
         referenced_vertices = np.zeros(len(mesh.vertices), dtype=bool)
-        for axis in range(3):
-            referenced_vertices[mesh.faces[:, axis]] = True
+        referenced_vertices[faces] = True
         if referenced_vertices.all():
             return mesh
 
-    result = mesh.copy()
-    result.update_faces(keep_faces)
-    result.remove_unreferenced_vertices()
-    if needs_component_filter and len(result.faces):
-        components = result.split(only_watertight=False)
-        kept = [
-            component for component in components if float(component.area) >= minimum_component_area
-        ]
-        result = trimesh.util.concatenate(kept) if kept else trimesh.Trimesh()
-    return result
+    filtered_faces = faces[keep_faces]
+    if needs_component_filter and len(filtered_faces):
+        adjacency = _face_adjacency_pairs(filtered_faces, len(mesh.vertices))
+        edge_count = len(adjacency)
+        index_dtype = np.int32 if len(filtered_faces) <= np.iinfo(np.int32).max else np.int64
+        rows = np.empty(edge_count * 2, dtype=index_dtype)
+        columns = np.empty(edge_count * 2, dtype=index_dtype)
+        rows[:edge_count] = adjacency[:, 0]
+        rows[edge_count:] = adjacency[:, 1]
+        columns[:edge_count] = adjacency[:, 1]
+        columns[edge_count:] = adjacency[:, 0]
+        graph = coo_matrix(
+            (
+                np.ones(edge_count * 2, dtype=np.uint8),
+                (rows, columns),
+            ),
+            shape=(len(filtered_faces), len(filtered_faces)),
+        ).tocsr()
+        del adjacency, rows, columns
+        component_count, component_ids = connected_components(graph, directed=False)
+        del graph
+        component_areas = np.zeros(component_count, dtype=np.float64)
+        for start, stop, areas, _ in _face_geometry(mesh.vertices, filtered_faces):
+            component_areas += np.bincount(
+                component_ids[start:stop], weights=areas, minlength=component_count
+            )
+            del areas
+        filtered_faces = filtered_faces[component_areas[component_ids] >= minimum_component_area]
+        del component_ids, component_areas
+
+    referenced = np.zeros(len(mesh.vertices), dtype=bool)
+    referenced[filtered_faces] = True
+    remap = np.full(len(mesh.vertices), -1, dtype=np.int64)
+    remap[referenced] = np.arange(np.count_nonzero(referenced), dtype=np.int64)
+    compact_vertices = np.asarray(mesh.vertices)[referenced]
+    compact_faces = remap[filtered_faces]
+    return trimesh.Trimesh(vertices=compact_vertices, faces=compact_faces, process=False)
 
 
 def _boundary_loops(faces: np.ndarray) -> list[list[int]]:
-    directed = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
-    undirected = np.sort(directed, axis=1)
-    _, inverse, counts = np.unique(undirected, axis=0, return_inverse=True, return_counts=True)
-    boundary_edges = directed[counts[inverse] == 1]
+    if len(faces) == 0:
+        return []
+    if len(faces) * 3 > _UINT32_MAX or int(faces.max(initial=0)) > _UINT32_MAX:
+        directed = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
+        undirected = np.sort(directed, axis=1)
+        _, inverse, counts = np.unique(undirected, axis=0, return_inverse=True, return_counts=True)
+        boundary_edges = directed[counts[inverse] == 1]
+    else:
+        sorted_keys, edge_order = _sorted_edge_keys_and_indices(faces)
+        singleton = np.ones(len(sorted_keys), dtype=bool)
+        singleton[1:] &= sorted_keys[1:] != sorted_keys[:-1]
+        singleton[:-1] &= sorted_keys[:-1] != sorted_keys[1:]
+        boundary_ids = np.sort(edge_order[singleton])
+        del sorted_keys, edge_order, singleton
+        face_count = len(faces)
+        face_ids = boundary_ids % face_count
+        edge_kinds = boundary_ids // face_count
+        boundary_edges = np.empty((len(boundary_ids), 2), dtype=faces.dtype)
+        for edge_kind, pair in enumerate(((0, 1), (1, 2), (2, 0))):
+            selected = edge_kinds == edge_kind
+            boundary_edges[selected] = faces[face_ids[selected]][:, pair]
     outgoing: dict[int, int] = {}
     incoming: dict[int, int] = {}
     invalid_vertices: set[int] = set()
@@ -165,26 +353,63 @@ def smooth_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
         return mesh
     result = mesh.copy()
     vertex_count = len(result.vertices)
-    edge_dtype = np.int32 if vertex_count <= np.iinfo(np.int32).max else np.int64
-    face_count = len(result.faces)
-    directed = np.empty((face_count * 6, 2), dtype=edge_dtype)
-    for edge_index, (start, end) in enumerate(((0, 1), (1, 2), (2, 0))):
-        forward = slice(edge_index * face_count, (edge_index + 1) * face_count)
-        reverse = slice((edge_index + 3) * face_count, (edge_index + 4) * face_count)
-        directed[forward] = result.faces[:, [start, end]]
-        directed[reverse] = result.faces[:, [end, start]]
-    adjacency = coo_matrix(
-        (np.ones(len(directed)), (directed[:, 0], directed[:, 1])),
-        shape=(vertex_count, vertex_count),
-    ).tocsr()
-    del directed
-    adjacency.data[:] = 1.0
+    boundary_vertices = np.empty(0, dtype=np.int64)
+    if vertex_count > _UINT32_MAX or len(result.faces) * 3 > _UINT32_MAX:
+        edge_dtype = np.int32 if vertex_count <= np.iinfo(np.int32).max else np.int64
+        face_count = len(result.faces)
+        directed = np.empty((face_count * 6, 2), dtype=edge_dtype)
+        for edge_index, (start, end) in enumerate(((0, 1), (1, 2), (2, 0))):
+            forward = slice(edge_index * face_count, (edge_index + 1) * face_count)
+            reverse = slice((edge_index + 3) * face_count, (edge_index + 4) * face_count)
+            directed[forward] = result.faces[:, [start, end]]
+            directed[reverse] = result.faces[:, [end, start]]
+        adjacency = coo_matrix(
+            (np.ones(len(directed), dtype=np.uint8), (directed[:, 0], directed[:, 1])),
+            shape=(vertex_count, vertex_count),
+        ).tocsr()
+        del directed
+        adjacency.data[:] = 1
+    else:
+        edge_keys = _sorted_edge_keys(result.faces)
+        unique_mask = np.ones(len(edge_keys), dtype=bool)
+        unique_mask[1:] = edge_keys[1:] != edge_keys[:-1]
+        unique_keys = edge_keys[unique_mask]
+        if settings["preserve_boundary"]:
+            singleton_mask = np.ones(len(edge_keys), dtype=bool)
+            singleton_mask[1:] &= edge_keys[1:] != edge_keys[:-1]
+            singleton_mask[:-1] &= edge_keys[:-1] != edge_keys[1:]
+            boundary_keys = edge_keys[singleton_mask]
+            boundary_vertices = np.unique(
+                np.concatenate(
+                    (
+                        (boundary_keys >> 32).astype(np.int64),
+                        (boundary_keys & _UINT32_MAX).astype(np.int64),
+                    )
+                )
+            )
+        else:
+            boundary_vertices = np.empty(0, dtype=np.int64)
+        del edge_keys, unique_mask
+        edge_count = len(unique_keys)
+        edge_dtype = np.int32 if vertex_count <= np.iinfo(np.int32).max else np.int64
+        left = (unique_keys >> 32).astype(edge_dtype)
+        right = (unique_keys & _UINT32_MAX).astype(edge_dtype)
+        rows = np.empty(edge_count * 2, dtype=edge_dtype)
+        columns = np.empty(edge_count * 2, dtype=edge_dtype)
+        rows[:edge_count] = left
+        rows[edge_count:] = right
+        columns[:edge_count] = right
+        columns[edge_count:] = left
+        adjacency = coo_matrix(
+            (np.ones(edge_count * 2, dtype=np.uint8), (rows, columns)),
+            shape=(vertex_count, vertex_count),
+        ).tocsr()
+        del unique_keys, left, right, rows, columns
     degrees = np.asarray(adjacency.sum(axis=1)).ravel()
-    boundary_vertices = (
-        np.unique(np.concatenate(_boundary_edges(result.faces)))
-        if settings["preserve_boundary"] and len(result.faces)
-        else np.empty(0, dtype=np.int64)
-    )
+    if settings["preserve_boundary"] and (
+        vertex_count > _UINT32_MAX or len(result.faces) * 3 > _UINT32_MAX
+    ):
+        boundary_vertices = np.unique(np.concatenate(_boundary_edges(result.faces)))
     fixed = np.zeros(vertex_count, dtype=bool)
     fixed[boundary_vertices] = True
     vertices = np.asarray(result.vertices).copy()
@@ -200,13 +425,38 @@ def smooth_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
 
 
 def _boundary_edges(faces: np.ndarray) -> list[np.ndarray]:
-    edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
-    edges.sort(axis=1)
-    unique, counts = np.unique(edges, axis=0, return_counts=True)
-    return [unique[counts == 1]]
+    if len(faces) * 3 > _UINT32_MAX or int(faces.max(initial=0)) > _UINT32_MAX:
+        edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
+        edges.sort(axis=1)
+        unique, counts = np.unique(edges, axis=0, return_counts=True)
+        return [unique[counts == 1]]
+    sorted_keys, _ = _sorted_edge_keys_and_indices(faces)
+    singleton = np.ones(len(sorted_keys), dtype=bool)
+    singleton[1:] &= sorted_keys[1:] != sorted_keys[:-1]
+    singleton[:-1] &= sorted_keys[:-1] != sorted_keys[1:]
+    boundary_keys = sorted_keys[singleton]
+    left = (boundary_keys >> 32).astype(np.int64)
+    right = (boundary_keys & _UINT32_MAX).astype(np.int64)
+    return [np.column_stack((left, right))]
 
 
-def simplify_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
+def _copy_array_to_memmap(source: np.ndarray, path: Path, dtype: np.dtype) -> np.memmap:
+    mapped = np.lib.format.open_memmap(path, mode="w+", dtype=dtype, shape=source.shape)
+    for start in range(0, len(source), _FACE_BATCH_SIZE):
+        stop = min(start + _FACE_BATCH_SIZE, len(source))
+        np.copyto(mapped[start:stop], source[start:stop], casting="unsafe")
+    mapped.flush()
+    return mapped
+
+
+def simplify_mesh(
+    mesh: trimesh.Trimesh,
+    settings: dict,
+    *,
+    scratch_dir: str | Path | None = None,
+    log=print,
+) -> trimesh.Trimesh:
+    """Simplify a mesh; ``scratch_dir`` enables file-backed, consuming input mode."""
     if len(mesh.faces) < 4:
         return mesh.copy()
     target = settings.get("target_face_count")
@@ -218,16 +468,65 @@ def simplify_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
     target_count = max(4, min(target_count, len(mesh.faces) - 1))
     import fast_simplification
 
-    vertices, faces = fast_simplification.simplify(
-        np.asarray(mesh.vertices, dtype=np.float64),
-        np.asarray(mesh.faces, dtype=np.int32),
-        target_count=target_count,
-    )
+    # Trimesh and fast_simplification keep their input arrays alive for the
+    # whole native call. On large meshes, use file-backed arrays so the kernel
+    # can reclaim their pages while the native simplifier allocates its mesh.
+    if scratch_dir is None:
+        vertices, faces = fast_simplification.simplify(
+            np.asarray(mesh.vertices, dtype=np.float64),
+            # Keep Trimesh's int64 face indices; converting to int32 creates a
+            # second face array that remains alive for the native call.
+            np.asarray(mesh.faces, dtype=np.int64),
+            target_count=target_count,
+        )
+    else:
+        scratch_root = Path(scratch_dir)
+        scratch_root.mkdir(parents=True, exist_ok=True)
+        for stale in scratch_root.glob(".simplification-input-*"):
+            if stale.is_dir():
+                shutil.rmtree(stale, ignore_errors=True)
+        source_vertices = np.asarray(mesh.vertices, dtype=np.float64)
+        source_faces = np.asarray(mesh.faces, dtype=np.int64)
+        log("[simplification] 入力配列を一時ファイルへ複製")
+        with tempfile.TemporaryDirectory(
+            prefix=".simplification-input-", dir=scratch_root
+        ) as temporary_directory:
+            mapped_vertices = _copy_array_to_memmap(
+                source_vertices,
+                Path(temporary_directory) / "vertices.npy",
+                np.dtype(np.float64),
+            )
+            mapped_faces = _copy_array_to_memmap(
+                source_faces,
+                Path(temporary_directory) / "faces.npy",
+                np.dtype(np.int64),
+            )
+            # The reconstruction pipeline consumes its intermediate mesh.
+            # Detach the in-memory arrays before entering the native call.
+            mesh.vertices = None
+            mesh.faces = None
+            del source_vertices, source_faces
+            gc.collect()
+            log("[simplification] 元配列を解放、公開APIで簡略化開始")
+            vertices, faces = fast_simplification.simplify(
+                mapped_vertices,
+                mapped_faces,
+                target_count=target_count,
+            )
+            del mapped_vertices, mapped_faces
     result = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
     return result
 
 
-def apply_pipeline(mesh: trimesh.Trimesh, config: dict, *, log=print) -> trimesh.Trimesh:
+def apply_pipeline(
+    mesh: trimesh.Trimesh,
+    config: dict,
+    *,
+    log=print,
+    stage_changed: Callable[[str], None] | None = None,
+    scratch_dir: str | Path | None = None,
+    stage_elapsed_seconds: dict[str, float] | None = None,
+) -> trimesh.Trimesh:
     settings = config["pipelines"]["mesh_postprocess"]
     result = mesh
     stages = (
@@ -239,11 +538,19 @@ def apply_pipeline(mesh: trimesh.Trimesh, config: dict, *, log=print) -> trimesh
     for name, operation in stages:
         stage = settings[name]
         if stage["enabled"]:
+            if stage_changed is not None:
+                stage_changed(name)
             log(f"[{name}] 開始")
-            result = (
-                operation(result, stage, log=log)
-                if name == "hole_filling"
-                else operation(result, stage)
-            )
+            stage_started = time.perf_counter()
+            try:
+                if name == "hole_filling":
+                    result = operation(result, stage, log=log)
+                elif name == "simplification" and scratch_dir is not None:
+                    result = operation(result, stage, scratch_dir=scratch_dir, log=log)
+                else:
+                    result = operation(result, stage)
+            finally:
+                if stage_elapsed_seconds is not None:
+                    stage_elapsed_seconds[name] = time.perf_counter() - stage_started
             log(f"[{name}] 完了 vertices={len(result.vertices)} faces={len(result.faces)}")
     return result
