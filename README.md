@@ -107,11 +107,9 @@ enabled with five Taubin iterations (`lambda: 0.5`, `mu: -0.53`) while preservin
 open boundaries. Simplification retains about 10% of the faces after these
 stages with `target_face_ratio: 0.1`.
 
-On the full `direct.usdc` reference, cleaning reduced 28,412,597 faces to
-25,695,674; mild hole filling added 74,976 faces, and the five-iteration
-smoothing profile produced a 2,577,065-face mesh after simplification. These
-counts and the effect on small real objects depend on the input scene, so
-inspect the resulting silhouettes and topology for each dataset.
+These post-processing steps can affect small objects and thin features
+differently depending on the input scene. Inspect the resulting silhouettes
+and topology for each dataset before using the mesh downstream.
 
 Run reconstruction with the outdoor sample:
 
