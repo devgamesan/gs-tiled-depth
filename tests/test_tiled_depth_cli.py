@@ -204,8 +204,13 @@ def test_3d_tile_join_welds_vertical_seam_and_corner():
 
 
 def test_english_sample_config_is_the_default():
-    assert sample_config().get("scene")
+    config = sample_config()
+    assert config.get("scene")
     assert sample_config_path().name == "pipeline_config.sample.en.yaml"
+    tiling = config["pipelines"]["reconstruction"]["tiling"]
+    assert tiling["vertical_tile_size"] == 5.0
+    assert tiling["vertical_overlap"] == 1.0
+    assert tiling["vertical_grid_origin"] == 0.0
 
 
 def test_checkpoint_runs_are_isolated_and_preserve_other_workdir_files(tmp_path):

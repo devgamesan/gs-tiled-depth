@@ -103,18 +103,18 @@ Tile count is derived from the PLY bounds, tile size, and optional grid anchor.
 Set `pipelines.reconstruction.tiling.mode` to `2d` or `3d`. The default is
 `2d`, which preserves horizontal tiling. In `3d`, `vertical_tile_size` is
 required and must be finite and greater than zero. `vertical_overlap` must be
-finite and non-negative, and `vertical_grid_origin` must be finite. Both are
-optional and default to zero. These vertical values use the input-coordinate
+finite and non-negative, and `vertical_grid_origin` must be finite. The sample
+uses a 5-unit vertical tile size, 1-unit overlap, and grid origin 0; the same
+values were used for the sample-scene runs. These values use input-coordinate
 units and apply along `scene.up_axis`. The vertical grid planes are located at
-`vertical_grid_origin + k * vertical_tile_size`. For example, to divide a Y-up
-scene into 3-unit floors aligned to height 1.2, use:
+`vertical_grid_origin + k * vertical_tile_size`. For example:
 
 ```yaml
 tiling:
   mode: 3d
-  vertical_tile_size: 3.0
-  vertical_overlap: 0.3
-  vertical_grid_origin: 1.2
+  vertical_tile_size: 5.0
+  vertical_overlap: 1.0
+  vertical_grid_origin: 0.0
 ```
 
 Tile size, overlap, number of views, image resolution, voxel size, camera
