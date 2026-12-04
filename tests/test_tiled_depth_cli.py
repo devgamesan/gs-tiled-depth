@@ -150,9 +150,7 @@ def test_3d_tile_grid_selection_and_vertical_clipping():
     assert core_counts[(0, 0, 1)] == 1
     np.testing.assert_array_equal(buckets[(0, 0, 1)], [1, 2])
 
-    vertices = np.asarray(
-        [[0.2, 0.2, 0.5], [0.8, 0.2, 1.5], [0.2, 0.8, 1.5]], dtype=float
-    )
+    vertices = np.asarray([[0.2, 0.2, 0.5], [0.8, 0.2, 1.5], [0.2, 0.8, 1.5]], dtype=float)
     clipped_vertices, clipped_faces = clip_tile(
         vertices,
         np.asarray([[0, 1, 2]]),
@@ -189,9 +187,7 @@ def test_3d_tile_join_welds_vertical_seam_and_corner():
     corner = np.asarray((1.0, 1.0, 1.0))
     parts = {}
     for tile in np.ndindex((2, 2, 2)):
-        points = np.asarray(
-            [corner, corner + (0.2, 0, 0), corner + (0, 0.2, 0)], dtype=float
-        )
+        points = np.asarray([corner, corner + (0.2, 0, 0), corner + (0, 0.2, 0)], dtype=float)
         tile_lower = np.asarray(tile, dtype=float)
         tile_upper = tile_lower + 1
         clip_lower = np.where(tile_lower == 0, -np.inf, tile_lower)
@@ -201,6 +197,53 @@ def test_3d_tile_join_welds_vertical_seam_and_corner():
     assert len(vertices) < 24
     assert len(faces) > 0
     assert metrics["welded_pairs"] > 0
+
+
+def test_streamed_tile_join_loads_sorted_tiles_twice_and_matches_join_tiles():
+    from gs_tiled_depth.tile_mesh import join_tiles, join_tiles_from_loader
+
+    parts = {
+        (1, 0): (
+            np.asarray([[1, 0, 0], [2, 0, 0], [1, 1, 0]], dtype=float),
+            np.asarray([[0, 1, 2]], dtype=np.int64),
+            np.asarray((1.0, -np.inf)),
+            np.asarray((np.inf, np.inf)),
+        ),
+        (0, 0): (
+            np.asarray([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=float),
+            np.asarray([[0, 1, 2]], dtype=np.int64),
+            np.asarray((-np.inf, -np.inf)),
+            np.asarray((1.0, np.inf)),
+        ),
+    }
+    expected = join_tiles(parts, 1.0)
+    calls = []
+
+    def load_part(tile):
+        calls.append(tile)
+        return parts[tile]
+
+    actual = join_tiles_from_loader(reversed(tuple(parts)), load_part, 1.0)
+
+    assert calls == [(0, 0), (1, 0), (0, 0), (1, 0)]
+    np.testing.assert_array_equal(actual[0], expected[0])
+    np.testing.assert_array_equal(actual[1], expected[1])
+    assert actual[2] == expected[2]
+
+
+def test_nondegenerate_face_mask_is_identical_across_batch_boundary():
+    from gs_tiled_depth.tile_mesh import _nondegenerate_face_mask
+
+    points = np.asarray([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float64)
+    faces = np.tile(np.asarray([[0, 1, 2]], dtype=np.int64), (250_002, 1))
+    faces[249_999] = (0, 1, 1)
+    faces[250_000] = (0, 0, 1)
+
+    valid = _nondegenerate_face_mask(points, faces)
+
+    expected = np.ones(len(faces), dtype=bool)
+    expected[249_999:250_001] = False
+    np.testing.assert_array_equal(valid, expected)
 
 
 def test_english_sample_config_is_the_default():
@@ -417,6 +460,39 @@ def test_disk_backed_simplification_matches_in_memory_output(tmp_path):
     np.testing.assert_array_equal(actual.vertices, expected.vertices)
     np.testing.assert_array_equal(actual.faces, expected.faces)
     assert not list(tmp_path.glob(".simplification-input-*"))
+
+
+def test_apply_pipeline_releases_owned_mesh_after_stage_replaces_it(monkeypatch):
+    import weakref
+
+    from gs_tiled_depth import meshops
+
+    config = sample_config()
+    stages = config["pipelines"]["mesh_postprocess"]
+    for name, stage in stages.items():
+        if isinstance(stage, dict) and "enabled" in stage:
+            stage["enabled"] = name == "cleaning"
+
+    mesh = trimesh.creation.icosphere(subdivisions=1)
+    original_mesh = weakref.ref(mesh)
+    owner = [mesh]
+    del mesh
+
+    def replace_mesh(source, settings):
+        assert len(source.faces) > 0
+        return trimesh.creation.box()
+
+    monkeypatch.setattr(meshops, "clean_mesh", replace_mesh)
+    result = meshops.apply_pipeline(
+        None,
+        config,
+        log=lambda _: None,
+        mesh_source=owner.pop,
+    )
+
+    assert len(result.faces) == 12
+    assert owner == []
+    assert original_mesh() is None
 
 
 def test_simplify_cli_uses_and_cleans_file_backed_scratch(tmp_path):

@@ -16,7 +16,8 @@ Splatting (3DGS) PLY scenes with tiled virtual depth.
 - **One mesh file from tiled reconstruction.** Each overlapping tile is meshed
   independently, clipped at shared tile boundaries, and joined by welding
   matching boundary vertices. The join can leave unmatched seam edges, which
-  the run report measures. All tile meshes are loaded together for the join.
+  the run report measures. Tile checkpoints are read one at a time during the
+  join to limit temporary system memory.
 - **Mesh controls for physics use.** After extraction, optional cleaning, hole
   filling, boundary-preserving smoothing, and quadric-error simplification help
   prepare the mesh for collider use. Set the voxel size to control detail and
@@ -46,15 +47,17 @@ Splatting (3DGS) PLY scenes with tiled virtual depth.
 ### System RAM
 
 For the three validated scenes and the sample settings, **32 GB of system RAM
-is the bare minimum; 64 GB is recommended**. The largest measured process peak
-RSS was 29.18 GiB; the other eight runs ranged from 10.29 to 28.60 GiB. A 32 GB
-machine leaves little room for the OS at that peak, so run only one
-reconstruction at a time and close other memory-heavy applications. The
-32 GB minimum is an estimate from the measured peak, not a run validated on a
-32 GB machine. These runs used 16 views at 768 × 768 resolution, a 10-unit
-horizontal tile size, 1-unit horizontal overlap, and (in 3D mode) a 5-unit
-vertical tile size with 1-unit overlap. Running the Trogir 3D and Tucson 2D
-reconstructions concurrently exhausted system memory on the 64 GB validation
+is the bare minimum, and 64 GB is recommended**. Five recent low-RAM runs
+peaked between 9.91 and 22.29 GiB RSS. The previous Trogir 2D run peaked at
+29.18 GiB before the memory reductions. Trogir 2D was not completed with the
+current implementation, so the RAM recommendation remains based on that higher
+measurement. A 32 GB machine leaves little room for the OS at that peak. Run
+only one reconstruction at a time and close other memory-heavy applications.
+The 32 GB minimum is an estimate from the measured peak, not a run validated on
+a 32 GB machine. The measurements used 16 views at 768 × 768 resolution, a
+10-unit horizontal tile size, 1-unit horizontal overlap, and (in 3D mode) a
+5-unit vertical tile size with 1-unit overlap. Running the Trogir 3D and Tucson
+2D reconstructions concurrently exhausted system memory on the 64 GB validation
 host. Larger scenes or different reconstruction settings may need more RAM.
 
 Run the setup and command examples from the repository root.
