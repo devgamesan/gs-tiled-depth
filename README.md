@@ -67,7 +67,7 @@ docker build -t gs-tiled-depth .
 ```
 
 Run a command inside a directory mounted at `/work`. Omitting `--config` uses
-the bundled outdoor sample that ships inside the image:
+the bundled sample configuration that ships inside the image:
 
 ```bash
 docker run --rm --gpus all -v "$PWD:/work" gs-tiled-depth \
@@ -78,7 +78,7 @@ docker run --rm --gpus all -v "$PWD:/work" gs-tiled-depth \
   --report /work/scene-report.json
 ```
 
-A config file from the mounted directory works too (`--config /work/pipeline_config.sample.outdoor.ja.yaml`).
+A config file from the mounted directory works too (`--config /work/pipeline_config.sample.en.yaml`).
 
 Print the CLI help:
 
@@ -91,18 +91,17 @@ To restrict the run to a specific GPU, replace `--gpus all` with, for example, `
 
 ## Reconstruct
 
-The sample configuration is a starting point for outdoor scenes. It has
-Japanese comments in `pipeline_config.sample.outdoor.ja.yaml` and English
-comments in `pipeline_config.sample.outdoor.en.yaml`. Both versions explain
-the settings, including accepted ranges and units. Set `scene.up_axis` to match
-the input scene. The CLI uses the Japanese-commented outdoor sample by default.
+The sample configuration is a starting point for indoor and outdoor scenes.
+The English-commented `pipeline_config.sample.en.yaml` explains the settings,
+including accepted ranges and units. Set `scene.up_axis` to match the input
+scene. The CLI uses this sample by default.
 
 Tile count is derived from the PLY bounds, tile size, and optional grid anchor.
 Tile size, overlap, number of views, image resolution, voxel size, camera
 clipping, and seam-welding tolerances are configurable. The default view layout
 is Fibonacci, matching the reference reconstruction.
 
-Both files use the same pipeline settings. Cleaning is enabled
+The sample uses the following pipeline settings. Cleaning is enabled
 with `min_component_area: 0.5` to remove disconnected components below that
 surface area. Hole filling then considers closed boundary loops with at most
 32 edges and a diameter of at most 0.1 input-coordinate units. Smoothing is
@@ -116,18 +115,16 @@ smoothing profile produced a 2,577,065-face mesh after simplification. These
 counts and the effect on small real objects depend on the input scene, so
 inspect the resulting silhouettes and topology for each dataset.
 
-Run reconstruction with the outdoor sample:
+Run reconstruction with the sample configuration:
 
 ```bash
 uv run gs-tiled-depth reconstruct /path/to/scene.ply \
-  --config pipeline_config.sample.outdoor.ja.yaml \
+  --config pipeline_config.sample.en.yaml \
   --output /path/to/scene_recommended.usdc \
   --device cuda:0 \
   --work-dir /path/to/scene-work \
   --report /path/to/scene-recommended-report.json
 ```
-
-Use `pipeline_config.sample.outdoor.en.yaml` for the English-commented version.
 
 ## Example: mesh from a published SuperSplat scene
 
@@ -248,7 +245,7 @@ flowchart LR
 
 ```bash
 uv run gs-tiled-depth reconstruct /path/to/scene.ply \
-  --config pipeline_config.sample.outdoor.ja.yaml \
+  --config pipeline_config.sample.en.yaml \
   --output /path/to/scene.usdc \
   --device cuda:0 \
   --work-dir /path/to/checkpoints \
@@ -285,10 +282,10 @@ keeps the mesh data unchanged while avoiding the slower structured-record sort.
 ## Run one mesh postprocessing stage
 
 ```bash
-uv run gs-tiled-depth clean mesh.usdc --config pipeline_config.sample.outdoor.ja.yaml --output clean.ply
-uv run gs-tiled-depth fill-holes mesh.usdc --config pipeline_config.sample.outdoor.ja.yaml --output filled.usdc
-uv run gs-tiled-depth smooth mesh.usdc --config pipeline_config.sample.outdoor.ja.yaml --output smooth.usdc
-uv run gs-tiled-depth simplify mesh.usdc --config pipeline_config.sample.outdoor.ja.yaml --output light.glb
+uv run gs-tiled-depth clean mesh.usdc --config pipeline_config.sample.en.yaml --output clean.ply
+uv run gs-tiled-depth fill-holes mesh.usdc --config pipeline_config.sample.en.yaml --output filled.usdc
+uv run gs-tiled-depth smooth mesh.usdc --config pipeline_config.sample.en.yaml --output smooth.usdc
+uv run gs-tiled-depth simplify mesh.usdc --config pipeline_config.sample.en.yaml --output light.glb
 ```
 
 Each standalone command runs its named stage once. The `enabled` setting

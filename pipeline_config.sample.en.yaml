@@ -1,4 +1,4 @@
-# Outdoor scene sample
+# General scene sample configuration
 # Pipeline order
 # Read PLY -> select overlapping tiles -> render virtual depth from Fibonacci-distributed views
 # -> fuse each tile into its own TSDF -> clip tile meshes to their cores -> weld seams
