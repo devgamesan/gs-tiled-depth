@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -434,6 +435,151 @@ def test_cli_postprocess_requires_separate_output_and_refuses_overwrite(tmp_path
     assert main(["clean", str(source), "--config", str(config), "--output", str(output)]) == 0
     assert output.exists()
     assert main(["clean", str(source), "--config", str(config), "--output", str(output)]) == 2
+
+
+def test_gaussian_rotation_is_converted_with_the_input_up_axis():
+    from scipy.spatial.transform import Rotation
+
+    from gs_tiled_depth.stitched import _UP_Y_TO_Z, _transformed_quaternions
+
+    source_quaternion = np.asarray([0.5, 0.5, 0.5, 0.5])
+    data = SimpleNamespace(
+        columns={f"rot_{axis}": np.asarray([source_quaternion[axis]]) for axis in range(4)}
+    )
+    indices = np.asarray([0])
+    y_up_quaternion = _transformed_quaternions(data, indices, "Y")[0]
+    z_up_quaternion = _transformed_quaternions(data, indices, "Z")[0]
+
+    source_rotation = Rotation.from_quat(source_quaternion[[1, 2, 3, 0]]).as_matrix()
+    y_up_rotation = Rotation.from_quat(y_up_quaternion[[1, 2, 3, 0]]).as_matrix()
+    z_up_rotation = Rotation.from_quat(z_up_quaternion[[1, 2, 3, 0]]).as_matrix()
+    assert np.allclose(y_up_rotation, _UP_Y_TO_Z @ source_rotation)
+    assert np.allclose(z_up_rotation, source_rotation)
+
+
+@pytest.mark.parametrize("up_axis", ["Y", "Z"])
+def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
+    tmp_path, monkeypatch, up_axis
+):
+    from gs_tiled_depth import stitched
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda device=None: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device=None: 0)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        stitched,
+        "_tile_grid",
+        lambda *args: {
+            (0, 0): (
+                np.asarray((-np.inf, -np.inf)),
+                np.asarray((np.inf, np.inf)),
+                np.asarray((-np.inf, -np.inf)),
+                np.asarray((np.inf, np.inf)),
+            )
+        },
+    )
+
+    render_calls = []
+
+    def fake_render(data, indices, *args):
+        render_calls.append(args[-1])
+        vertices = np.asarray(
+            [[-0.5, -0.5, -0.5], [0.5, -0.5, 0.5], [-0.5, 0.5, 0.5]],
+            dtype=np.float64,
+        )
+        return vertices, np.asarray([[0, 1, 2]], dtype=np.int64), 3
+
+    monkeypatch.setattr(stitched, "_render_tile_mesh", fake_render)
+
+    source = tmp_path / "scene.ply"
+    z_up_positions = np.asarray(
+        [[10, 20, 30], [12, 20, 30], [10, 24, 30], [10, 20, 35]], dtype=np.float32
+    )
+    if up_axis == "Y":
+        positions = z_up_positions @ stitched._UP_Y_TO_Z
+    else:
+        positions = z_up_positions
+    count = len(positions)
+    values = np.column_stack(
+        (
+            positions,
+            np.full(count, 4.0),
+            np.full((count, 3), -2.2),
+            np.tile([1.0, 0.0, 0.0, 0.0], (count, 1)),
+        )
+    ).astype("<f4")
+    header = (
+        "ply\nformat binary_little_endian 1.0\n"
+        f"element vertex {count}\n"
+        "property float x\nproperty float y\nproperty float z\nproperty float opacity\n"
+        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        "end_header\n"
+    )
+    source.write_bytes(header.encode() + values.tobytes())
+
+    config = sample_config()
+    config["scene"].update({"up_axis": up_axis, "meters_per_unit": 0.01})
+    reconstruction = config["pipelines"]["reconstruction"]
+    reconstruction["tiling"].update({"tile_size": 100.0, "overlap": 0.0})
+    for stage in config["pipelines"]["mesh_postprocess"].values():
+        if "enabled" in stage:
+            stage["enabled"] = False
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    output = tmp_path / "mesh.usdc"
+    checkpoint_dir = tmp_path / "checkpoints"
+
+    assert (
+        main(
+            [
+                "reconstruct",
+                str(source),
+                "--config",
+                str(config_path),
+                "--output",
+                str(output),
+                "--device",
+                "cuda:0",
+                "--work-dir",
+                str(checkpoint_dir),
+            ]
+        )
+        == 0
+    )
+
+    mesh = load_mesh(output)
+    expected_center = (z_up_positions.min(axis=0) + z_up_positions.max(axis=0)) / 2
+    if up_axis == "Y":
+        expected_center = expected_center @ stitched._UP_Y_TO_Z
+    assert np.allclose(mesh.bounds.mean(axis=0), expected_center, atol=1e-5)
+    assert usd_scene_settings(output) == {"up_axis": up_axis, "meters_per_unit": 0.01}
+    assert render_calls == [up_axis]
+
+    other_axis = "Z" if up_axis == "Y" else "Y"
+    config["scene"]["up_axis"] = other_axis
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert (
+        main(
+            [
+                "reconstruct",
+                str(source),
+                "--config",
+                str(config_path),
+                "--output",
+                str(tmp_path / "other-axis.usdc"),
+                "--device",
+                "cuda:0",
+                "--work-dir",
+                str(checkpoint_dir),
+            ]
+        )
+        == 0
+    )
+    assert render_calls == [up_axis, other_axis]
 
 
 @pytest.mark.skipif(

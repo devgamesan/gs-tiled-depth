@@ -13,9 +13,10 @@ Splatting (3DGS) PLY scenes with tiled virtual depth.
 - **Tiled rendering for large scenes.** Overlapping horizontal tiles limit
   each render to the Gaussians relevant to that region. The pipeline processes
   tile depth frames one tile at a time during rendering and fusion.
-- **One continuous mesh.** Each overlapping tile is meshed independently,
-  clipped to its core, and joined by welding matching vertices along shared
-  seams. This is the reference route that preserves the vehicle contours.
+- **One mesh file from tiled reconstruction.** Each overlapping tile is meshed
+  independently, clipped at shared tile boundaries, and joined by welding
+  matching boundary vertices. The join can leave unmatched seam edges, which
+  the run report measures. All tile meshes are loaded together for the join.
 - **Mesh controls for physics use.** After extraction, optional cleaning, hole
   filling, boundary-preserving smoothing, and quadric-error simplification help
   prepare the mesh for collider use. Set the voxel size to control detail and
@@ -27,10 +28,11 @@ Splatting (3DGS) PLY scenes with tiled virtual depth.
 - **Measurable results.** The `--report` JSON records input hash, per-tile
   Gaussian and face counts, seam metrics, mesh counts, elapsed time, and peak
   CPU and PyTorch GPU memory.
-- **Resumable rendering.** SHA-256-verified tile checkpoints let interrupted
-  runs reuse completed depth renders with the same input, configuration, and
-  work directory. A file lock prevents concurrent access to the same run's
-  checkpoint directory.
+- **Resumable tile processing.** Checkpoints store clipped tile meshes and a
+  cache key derived from the input SHA-256 and rendering settings. Interrupted
+  runs can reuse matching tiles, then repeat stitching and postprocessing. A
+  file lock prevents concurrent access to the same run's checkpoint directory.
+  Without `--work-dir`, checkpoints are stored beside the output mesh.
 - **Permissive licensing.** The project is MIT licensed. The third-party
   license summary is bundled with the package and covers the runtime
   dependencies, including OpenUSD and NVIDIA CUDA terms.
@@ -38,7 +40,7 @@ Splatting (3DGS) PLY scenes with tiled virtual depth.
 
 ## Requirements and setup
 
-- Linux x86_64, Python 3.12, `uv`, and an NVIDIA GPU with a CUDA-compatible PyTorch installation.
+- Linux x86_64, Python 3.12, `uv`, an NVIDIA GPU, a CUDA-compatible PyTorch installation, CUDA Toolkit with `nvcc`, and a host C++ compiler.
 - `gsplat` compiles its CUDA kernels on the first run. Match `TORCH_CUDA_ARCH_LIST` to the installed CUDA Toolkit and GPU. For example, CUDA Toolkit 12.5 can target an RTX 3060 with `8.6`, while this environment's RTX 5060 Ti was tested with `9.0+PTX` because nvcc 12.5 does not recognize `compute_120`.
 
 Run the setup and command examples from the repository root.
@@ -91,10 +93,11 @@ To restrict the run to a specific GPU, replace `--gpus all` with, for example, `
 
 ## Reconstruct
 
-The sample configuration is a starting point for indoor and outdoor scenes.
-The English-commented `pipeline_config.sample.en.yaml` explains the settings,
-including accepted ranges and units. Set `scene.up_axis` to match the input
-scene. The CLI uses this sample by default.
+The English-commented `pipeline_config.sample.en.yaml` is a starting point for
+indoor and outdoor scenes. It explains settings, accepted ranges, and units.
+Set `scene.up_axis` to `Y` or `Z` to match the input PLY. Reconstruction uses a
+Z-up internal frame and converts the result back to the input coordinate frame.
+The CLI uses this sample by default.
 
 Tile count is derived from the PLY bounds, tile size, and optional grid anchor.
 Tile size, overlap, number of views, image resolution, voxel size, camera
@@ -109,9 +112,14 @@ enabled with five Taubin iterations (`lambda: 0.5`, `mu: -0.53`) while preservin
 open boundaries. Simplification retains about 10% of the faces after these
 stages with `target_face_ratio: 0.1`.
 
-These post-processing steps can affect small objects and thin features
-differently depending on the input scene. Inspect the resulting silhouettes
-and topology for each dataset before using the mesh downstream.
+The configured input filters (`floater_removal`, `gaussian_thinning`, and
+`voxel_filter`) must remain disabled for this reconstruction route. Their
+settings are retained for compatibility. The `support_sigma`,
+`elevation_degrees`, and `min_observations` values are also retained for
+compatibility and are not used by the current route. Cleaning, hole filling,
+smoothing, and simplification are optional during reconstruction and can affect
+small objects and thin features. Inspect the resulting silhouettes and topology
+for each dataset before downstream use.
 
 Run reconstruction with the sample configuration:
 
@@ -151,8 +159,8 @@ scene.
    Gaussian PLY with `x`, `y`, `z`, `opacity`, `scale_0` through `scale_2`, and
    `rot_0` through `rot_3` properties. If the download provides SuperSplat's
    compressed PLY instead, import it into the
-   [SuperSplat editor](https://playcanvas.com/supersplat) and export it as a
-   regular PLY.
+   [SuperSplat editor](https://playcanvas.com/supersplat) and export PLY with
+   `Compress PLY` disabled and `Classic 3DGS Layout` enabled.
 
 ### Preprocess the 3DGS PLY
 
@@ -174,18 +182,38 @@ attribution text:
 > Tosolini (https://playcanvas.com/user/tosolini)
 > Source: https://superspl.at/scene/bb5062d1
 > Licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)
+> Changes: removed sky and stray Gaussians, cropped the scene to the ground,
+> and reconstructed a mesh.
 
 Keep this credit next to any redistributed mesh or rendered output built from
 the scene.
 
 ### Run the reconstruction
 
-Set `scene.up_axis` (and `scene.meters_per_unit`) in the configuration to
-match the preprocessed scene, then run:
+Copy the general sample configuration, then set `scene.up_axis` and the grid
+anchor values for this example:
+
+```bash
+cp pipeline_config.sample.en.yaml /path/to/gold_king_mine.yaml
+```
+
+```yaml
+scene:
+  up_axis: Y
+
+pipelines:
+  reconstruction:
+    tiling:
+      grid_anchor_center: [1.0, -1.0, -6.0]
+      grid_anchor_size: [10.0, 6.0, 10.0]
+```
+
+Keep the remaining sample settings, and adjust `scene.meters_per_unit` if the
+source coordinate units require it. Then run:
 
 ```bash
 uv run gs-tiled-depth reconstruct /path/to/gold_king_mine.ply \
-  --config pipeline_config.gold-king-mine-reference.ja.yaml \
+  --config /path/to/gold_king_mine.yaml \
   --output /path/to/gold_king_mine.usdc \
   --device cuda:0 \
   --work-dir /path/to/gold-king-mine-work \
@@ -203,56 +231,44 @@ The reconstructed mesh, viewed in Blender:
 
 ```mermaid
 flowchart TD
-    A[3DGS PLY] --> B[Read Gaussian data and preserve source coordinates]
+    A[3DGS PLY] --> B[Normalize into internal Z-up frame]
     B --> C[Select overlapping horizontal tiles]
-    C --> D[Render Fibonacci virtual depth views per tile]
-    D --> E[Integrate each tile into its own sparse TSDF]
-    E --> F[Extract and clip each tile mesh to its core]
-    F --> G[Weld matching seam vertices]
-    G --> J["Mesh cleaning [optional]"]
+    C --> D[Per tile: render Fibonacci depth and alpha views]
+    D --> E[Integrate accepted depths into the tile TSDF]
+    E --> F[Extract mesh and clip at shared tile boundaries]
+    F --> G[Load tile meshes and weld matching boundary vertices]
+    G --> H[Restore input coordinate frame]
+    H --> J["Mesh cleaning [optional]"]
     J --> K["Hole filling [optional]"]
     K --> L["Mesh smoothing [optional]"]
     L --> M["Mesh simplification [optional]"]
     M --> N[Set light-gray appearance and export]
 ```
 
-Mesh postprocessing stages can also run by themselves on an existing mesh.
+On resume, matching clipped tile meshes are loaded from the checkpoint and the
+pipeline continues with stitching. Mesh postprocessing stages can also run by
+themselves on an existing mesh.
 
 | Process | What it does |
 | --- | --- |
-| Read Gaussian PLY | Reads Gaussian positions, rotations, scales, and opacity while retaining the input coordinate frame. |
-| Tile selection | Divides the scene into horizontal regions with overlap so adjacent regions observe common geometry. |
+| Read Gaussian PLY | Reads Gaussian positions, rotations, scales, and opacity, then maps Y-up or Z-up input into the internal Z-up frame. |
+| Tile selection | Divides the scene into horizontal regions with overlap so adjacent regions render shared geometry. |
 | Virtual depth rendering | Places Fibonacci-distributed cameras around each tile and renders expected depth and alpha from the Gaussians. |
-| TSDF integration | Fuses each tile's depth views into its own sparse TSDF volume. |
-| Mesh extraction and clipping | Extracts each tile mesh and clips it to the non-overlapping core region. |
-| Seam welding | Joins matching boundary vertices between adjacent clipped tiles. |
+| TSDF integration | Integrates depths whose alpha meets `min_alpha` into the tile's sparse TSDF volume. |
+| Mesh extraction and clipping | Extracts each tile mesh and clips it at shared tile boundaries. Outer scene boundaries are not capped. |
+| Seam welding | Joins matching boundary vertices between adjacent clipped tiles. Unmatched seam edges can remain and are reported. |
+| Coordinate restoration | Converts the stitched mesh from the internal Z-up frame to the source coordinate frame before postprocessing. |
 | Mesh cleaning `[optional]` | Removes duplicate and degenerate faces, unreferenced vertices, and components or triangles below configured area limits. |
 | Hole filling `[optional]` | Fills small closed boundary loops that satisfy both edge-count and diameter limits. |
 | Mesh smoothing `[optional]` | Reduces fine surface roughness with Taubin smoothing while optionally preserving open boundaries. |
 | Mesh simplification `[optional]` | Reduces triangle count with quadric-error edge collapses. |
 | Appearance and export | Applies the configured light-gray color where supported and writes the selected mesh format. |
 
-The four mesh postprocessing stages can also run independently on an existing
-mesh:
-
-```mermaid
-flowchart LR
-    A[Existing triangle mesh] --> B[Run one selected command]
-    B --> C[Processed mesh]
-```
-
-```bash
-uv run gs-tiled-depth reconstruct /path/to/scene.ply \
-  --config pipeline_config.sample.en.yaml \
-  --output /path/to/scene.usdc \
-  --device cuda:0 \
-  --work-dir /path/to/checkpoints \
-  --report /path/to/scene-report.json
-```
+The standalone postprocessing commands and their options are shown below.
 
 ## Output formats and reporting
 
-The output extension selects the mesh format. Supported formats are binary USD (`.usdc`), USD (`.usd`), text USD (`.usda`), PLY, GLB, OBJ, and STL. If the output argument has no extension, `.usdc` is appended. Existing outputs require `--overwrite`.
+The output extension selects the mesh format. Supported formats are binary USD (`.usdc`), USD (`.usd`), text USD (`.usda`), PLY, GLB, OBJ, and STL. If the output argument has no extension, `.usdc` is appended. Existing mesh outputs require `--overwrite`. An existing report file is overwritten when `--report` is used.
 
 USD records a default prim, mesh bounds, subdivision scheme, double-sided
 rendering, up axis, and meters per unit. Mesh points are stored relative to the
@@ -266,16 +282,11 @@ per-tile Gaussian and face counts, seam metrics, raw and final mesh counts, and
 peak memory measurements. Pass `--report` to save the JSON to a file.
 Successful runs print the report to stdout when this option is omitted.
 
-During reconstruction and the standalone `simplify` command, large meshes
-temporarily use memory-mapped vertex and face arrays. Reconstruction stores
-them in the checkpoint run directory; standalone simplification uses a scratch
-folder beside the output. Leave disk space for these arrays (about 1.8 GB for
-the Trogir test mesh); the temporary files are removed when simplification
-finishes.
-
-Mesh cleaning and hole filling sort packed 64-bit edge keys while retaining
-the source edge positions needed by adjacency and boundary processing. This
-keeps the mesh data unchanged while avoiding the slower structured-record sort.
+During simplification, large meshes temporarily use memory-mapped vertex and
+face arrays. Reconstruction stores these temporary arrays in the checkpoint run
+directory; standalone simplification uses a scratch folder beside the output.
+Leave disk space for these arrays (about 1.8 GB for the Trogir test mesh). The
+temporary arrays are removed when simplification finishes.
 
 ## Run one mesh postprocessing stage
 

@@ -138,10 +138,14 @@ def join_tiles(
         on_seam |= _on_plane(edges, axis, plane, epsilon).all(axis=1) & (
             (along >= low - epsilon) & (along <= high + epsilon)
         ).all(axis=1)
-    return points, triangles, {
-        "welded_pairs": pairs_found,
-        "seam_boundary_edges": int(on_seam.sum()),
-        "seam_boundary_length": float(
-            np.linalg.norm(edges[on_seam, 1] - edges[on_seam, 0], axis=1).sum()
-        ),
-    }
+    return (
+        points,
+        triangles,
+        {
+            "welded_pairs": pairs_found,
+            "seam_boundary_edges": int(on_seam.sum()),
+            "seam_boundary_length": float(
+                np.linalg.norm(edges[on_seam, 1] - edges[on_seam, 0], axis=1).sum()
+            ),
+        },
+    )
