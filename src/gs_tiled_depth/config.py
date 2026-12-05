@@ -101,6 +101,7 @@ def _validate(config: dict[str, Any]) -> None:
         {
             "floater_removal",
             "tiling",
+            "tile_simplification",
             "virtual_depth",
             "tsdf",
         },
@@ -142,6 +143,25 @@ def _validate(config: dict[str, Any]) -> None:
             "seam_plane_tolerance_voxels",
         },
     )
+    tile_simplification = reconstruction.get("tile_simplification")
+    if tile_simplification is not None:
+        tile_simplification = _expect_mapping(
+            tile_simplification,
+            "tile_simplification",
+            {"enabled", "target_face_ratio", "preserve_border"},
+        )
+        _boolean(tile_simplification.get("enabled"), "tile_simplification.enabled")
+        _finite_number(
+            tile_simplification.get("target_face_ratio"),
+            "tile_simplification.target_face_ratio",
+            0,
+            minimum_inclusive=False,
+            maximum=1,
+        )
+        _boolean(
+            tile_simplification.get("preserve_border", True),
+            "tile_simplification.preserve_border",
+        )
     depth = _expect_mapping(
         reconstruction.get("virtual_depth"),
         "virtual_depth",

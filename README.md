@@ -19,9 +19,9 @@ Import the mesh into your simulator and configure its collision properties there
   output. Its report includes seam measurements and mesh topology counts for
   the stitched mesh, enabled postprocessing stages, and final output.
 - **Adjust reconstruction and postprocessing.** Configure voxel size and
-  optional floater removal, cleaning, hole filling, smoothing, and
-  simplification. Set a target face ratio or face count to guide mesh
-  simplification.
+  optional floater removal, per-tile simplification, cleaning, hole filling,
+  smoothing, and final simplification. Set target face ratios to control both
+  simplification stages.
 
 ## Example
 
@@ -120,6 +120,22 @@ Omit `--config` to use the bundled sample, which defaults to Y-up.
   smooth the surface, and simplify the result. The sample enables all four
   stages and aims to keep about 10% of the faces present before simplification.
   Set `simplification.target_face_count` to use a triangle count instead.
+- To reduce memory needed while joining, enable
+  `pipelines.reconstruction.tile_simplification` and set its target face ratio.
+  This stage simplifies each clipped tile before the stitch.
+
+To simplify each clipped tile to about 25% before stitching, use the
+[25% per-tile sample configuration](pipeline_config.tile_simplification_25.sample.yaml):
+
+```bash
+cp pipeline_config.tile_simplification_25.sample.yaml config-25.yaml
+uv run gs-tiled-depth reconstruct /path/to/scene.ply \
+  --config config-25.yaml \
+  --output /path/to/scene.usdc
+```
+
+The face ratio is an approximate target for each tile. Preserving open tile
+borders can retain additional faces so neighboring tiles remain stitchable.
 
 If an older YAML reports an unknown setting, start from the current sample
 and copy over the settings you use.
@@ -131,9 +147,10 @@ and copy over the settings you use.
 For each tile, the tool fuses depth samples that meet the opacity threshold
 into a truncated signed distance field (TSDF) and extracts a surface mesh.
 The overlap gives neighboring tiles shared input near their edges. After
-extraction, the tool clips each mesh at the shared tile boundaries and welds
-matching vertices. The report records the count and total length of remaining
-boundary edges along tile seams.
+extraction, the tool clips each mesh at the shared tile boundaries, optionally
+simplifies each tile while retaining its open borders, and welds matching
+vertices. The report records per-tile simplification counts and time, along
+with the count and total length of remaining boundary edges along tile seams.
 
 Rerunning with the same input, reconstruction settings, and work directory
 reuses matching tile and stitched-mesh checkpoints. If the output mesh already

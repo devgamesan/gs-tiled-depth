@@ -17,7 +17,7 @@ import torch
 from .meshio import MESH_EXTENSIONS, mesh_from_arrays, save_mesh_atomic
 from .meshops import apply_pipeline, edge_topology_counts
 from .plyio import read_gaussian_ply
-from .tile_mesh import clip_tile, join_tiles_from_loader
+from .tile_mesh import clip_tile, join_tiles_from_loader, simplify_tile_mesh
 
 _UP_Y_TO_Z = np.asarray(
     (
@@ -553,6 +553,10 @@ def reconstruct_stitched(
 
     reconstruction = config["pipelines"]["reconstruction"]
     tiling = reconstruction["tiling"]
+    tile_simplification = reconstruction.get("tile_simplification", {})
+    tile_simplification_enabled = tile_simplification.get("enabled", False)
+    tile_simplification_ratio = float(tile_simplification.get("target_face_ratio", 1.0))
+    tile_simplification_preserve_border = tile_simplification.get("preserve_border", True)
     use_3d_tiling = tiling.get("mode", "2d") == "3d"
     depth = reconstruction["virtual_depth"]
     tsdf = reconstruction["tsdf"]
@@ -582,6 +586,11 @@ def reconstruct_stitched(
         "method": "direct virtual depth per overlapping tile, clipped and seam-welded",
         "status": "running",
         "scene_settings": config["scene"],
+        "tile_simplification_settings": {
+            "enabled": tile_simplification_enabled,
+            "target_face_ratio": tile_simplification_ratio,
+            "preserve_border": tile_simplification_preserve_border,
+        },
         "mesh_postprocess_settings": config["pipelines"]["mesh_postprocess"],
     }
     started = time.perf_counter()
@@ -728,6 +737,12 @@ def reconstruct_stitched(
             "algorithm": 5,
             **reconstruction["floater_removal"],
         }
+    if tile_simplification_enabled:
+        generation["tile_simplification"] = {
+            "algorithm": 1,
+            "target_face_ratio": tile_simplification_ratio,
+            "preserve_border": tile_simplification_preserve_border,
+        }
     if up_axis == "Z":
         generation["up_axis"] = "Z"
     run_hash = hashlib.sha256(json.dumps(generation, sort_keys=True).encode()).hexdigest()
@@ -864,6 +879,19 @@ def reconstruct_stitched(
                     status = "completed" if len(faces) else "empty-after-clip"
                     del indices
                     torch.cuda.empty_cache()
+                faces_before_tile_simplification = int(len(faces))
+                tile_simplification_seconds = 0.0
+                if tile_simplification_enabled:
+                    simplify_started_at = time.perf_counter()
+                    vertices, faces = simplify_tile_mesh(
+                        vertices,
+                        faces,
+                        tile_simplification_ratio,
+                        preserve_border=tile_simplification_preserve_border,
+                    )
+                    tile_simplification_seconds = time.perf_counter() - simplify_started_at
+                    if faces_before_tile_simplification and not len(faces):
+                        status = "empty-after-tile-simplification"
                 tile_report = {
                     "status": status,
                     "core_gaussians": core_count,
@@ -873,8 +901,23 @@ def reconstruct_stitched(
                     "elapsed_seconds": time.perf_counter() - tile_started_at,
                     "gpu_peak_memory_bytes": int(torch.cuda.max_memory_allocated(device)),
                 }
+                if tile_simplification_enabled:
+                    tile_report.update(
+                        {
+                            "faces_before_tile_simplification": faces_before_tile_simplification,
+                            "faces_after_tile_simplification": int(len(faces)),
+                            "tile_simplification_seconds": tile_simplification_seconds,
+                        }
+                    )
                 _save_tile(tile_path, cache_key, vertices, faces, tile_report)
-                print(f"[tile {key}] {status} faces={len(faces):,}", flush=True)
+                if tile_simplification_enabled:
+                    print(
+                        f"[tile {key}] {status} faces={faces_before_tile_simplification:,}"
+                        f"->{len(faces):,} simplified",
+                        flush=True,
+                    )
+                else:
+                    print(f"[tile {key}] {status} faces={len(faces):,}", flush=True)
             candidate_indices.pop(key, None)
             core_counts.pop(key, None)
             tile_paths[key] = tile_path
@@ -885,6 +928,18 @@ def reconstruct_stitched(
         if use_3d_tiling:
             del candidate_indices, core_counts
         report["tile_depth_generation_seconds"] = time.perf_counter() - tile_started
+        if tile_simplification_enabled:
+            report["tile_simplification_elapsed_seconds"] = sum(
+                tile.get("tile_simplification_seconds", 0.0) for tile in tile_reports
+            )
+            report["tile_simplification_input_faces"] = sum(
+                tile.get("faces_before_tile_simplification", tile["faces"])
+                for tile in tile_reports
+            )
+            report["tile_simplification_output_faces"] = sum(
+                tile.get("faces_after_tile_simplification", tile["faces"])
+                for tile in tile_reports
+            )
 
         print(f"[stitch] joining {len(tile_paths)} clipped tiles", flush=True)
         stitch_started = time.perf_counter()
