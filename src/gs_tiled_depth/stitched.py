@@ -17,7 +17,6 @@ import torch
 from .meshio import MESH_EXTENSIONS, mesh_from_arrays, save_mesh_atomic
 from .meshops import apply_pipeline
 from .plyio import read_gaussian_ply
-from .reconstruct import _sigmoid
 from .tile_mesh import clip_tile, join_tiles_from_loader
 
 _UP_Y_TO_Z = np.asarray(
@@ -29,6 +28,11 @@ _UP_Y_TO_Z = np.asarray(
     dtype=np.float64,
 )
 _UP_Y_TO_Z_QUATERNION = np.asarray((math.sqrt(0.5), math.sqrt(0.5), 0.0, 0.0))
+
+
+def _sigmoid(values: np.ndarray) -> np.ndarray:
+    values = np.asarray(values, dtype=np.float32)
+    return 1.0 / (1.0 + np.exp(-np.clip(values, -80, 80)))
 
 
 def _fibonacci_directions(count: int) -> np.ndarray:
@@ -54,8 +58,7 @@ def _camera_matrices(position: np.ndarray, target: np.ndarray):
     return camera_to_world, np.linalg.inv(camera_to_world)
 
 
-def _normalize_scene_bounds(data, up_axis: str):
-    minimum, maximum = data.minimum, data.maximum
+def _normalize_scene_bounds(minimum, maximum, up_axis: str):
     if up_axis == "Y":
         rotated_minimum = np.asarray((minimum[0], -maximum[2], minimum[1]), dtype=np.float64)
         rotated_maximum = np.asarray((maximum[0], -minimum[2], maximum[1]), dtype=np.float64)
@@ -152,7 +155,7 @@ def _tile_gaussian_indices_3d(positions, lower, upper, overlap) -> np.ndarray:
     return np.flatnonzero(keep)
 
 
-def _tile_gaussian_buckets_3d(positions, origin, sizes, overlap):
+def _tile_gaussian_buckets_3d(positions, origin, sizes, overlap, source_indices=None):
     """Assign each Gaussian to its core tile and every overlapping tile."""
     core_keys = np.floor((positions - origin) / sizes).astype(np.int32)
     order = np.lexsort((core_keys[:, 2], core_keys[:, 1], core_keys[:, 0]))
@@ -184,7 +187,104 @@ def _tile_gaussian_buckets_3d(positions, origin, sizes, overlap):
                     if np.any(selected):
                         buckets.setdefault(tile, []).append(indices[selected])
     candidate_indices = {tile: np.sort(np.concatenate(chunks)) for tile, chunks in buckets.items()}
+    if source_indices is not None:
+        candidate_indices = {
+            tile: source_indices[indices] for tile, indices in candidate_indices.items()
+        }
     return core_counts, candidate_indices
+
+
+def _tile_gaussian_buckets_2d(x, y, origin, tile_size, overlap, source_indices=None):
+    """Assign each Gaussian to its core tile and every overlapping tile."""
+    positions = np.column_stack((x, y))
+    sizes = np.asarray((tile_size, tile_size), dtype=np.float64)
+    core_keys = np.floor((positions - origin) / sizes).astype(np.int32)
+    order = np.lexsort((core_keys[:, 1], core_keys[:, 0]))
+    sorted_keys = core_keys[order]
+    group_starts = np.flatnonzero(np.r_[True, np.any(sorted_keys[1:] != sorted_keys[:-1], axis=1)])
+    group_stops = np.r_[group_starts[1:], len(order)]
+
+    reach = np.ceil(2.0 * overlap / sizes).astype(np.int64)
+    ranges = [range(-limit, limit + 1) for limit in reach]
+    buckets: dict[tuple[int, int], list[np.ndarray]] = {}
+    core_counts = {}
+    for start, stop in zip(group_starts, group_stops, strict=True):
+        core_tile = tuple(map(int, sorted_keys[start]))
+        core_counts[core_tile] = int(stop - start)
+        indices = order[start:stop]
+        points = positions[indices]
+        for x_offset in ranges[0]:
+            for y_offset in ranges[1]:
+                tile = (core_tile[0] + x_offset, core_tile[1] + y_offset)
+                lower = origin + np.asarray(tile) * sizes - overlap
+                upper = origin + (np.asarray(tile) + 1) * sizes + overlap
+                selected = np.all((points >= lower) & (points < upper), axis=1)
+                if np.any(selected):
+                    buckets.setdefault(tile, []).append(indices[selected])
+    candidate_indices = {tile: np.sort(np.concatenate(chunks)) for tile, chunks in buckets.items()}
+    if source_indices is not None:
+        candidate_indices = {
+            tile: source_indices[indices] for tile, indices in candidate_indices.items()
+        }
+    return core_counts, candidate_indices
+
+
+def _filter_floater_gaussians(data, settings, voxel_size):
+    floater = settings["floater_removal"]
+    input_minimum = data.minimum.copy()
+    input_maximum = data.maximum.copy()
+    if not floater["enabled"]:
+        return None, input_minimum, input_maximum, 0, 0
+
+    low_opacity_chunks = []
+    for start in range(0, data.count, 1_000_000):
+        stop = min(start + 1_000_000, data.count)
+        opacity = _sigmoid(data.columns["opacity"][start:stop])
+        low_opacity_chunks.append(np.flatnonzero(opacity <= floater["opacity_max"]) + start)
+    low_opacity_indices = np.concatenate(low_opacity_chunks)
+    if not len(low_opacity_indices):
+        if not np.any(input_maximum > input_minimum):
+            raise ValueError("floater removal left Gaussians with no spatial extent")
+        return None, input_minimum, input_maximum, 0, 0
+
+    positions = np.empty((data.count, 3), dtype=np.float64)
+    for axis_index, axis in enumerate(("x", "y", "z")):
+        positions[:, axis_index] = data.columns[axis]
+    from scipy.spatial import cKDTree
+
+    tree = cKDTree(positions)
+    radius = floater["neighbor_radius_voxels"] * voxel_size
+    keep = np.ones(data.count, dtype=bool)
+    neighbor_counts = np.empty(len(low_opacity_indices), dtype=np.int64)
+    for start in range(0, len(low_opacity_indices), 250_000):
+        stop = min(start + 250_000, len(low_opacity_indices))
+        neighbor_counts[start:stop] = (
+            tree.query_ball_point(
+                positions[low_opacity_indices[start:stop]],
+                r=np.nextafter(radius, np.inf),
+                return_length=True,
+                workers=-1,
+            )
+            - 1
+        )
+    keep[low_opacity_indices] = neighbor_counts >= floater["min_neighbors"]
+    retained_indices = np.flatnonzero(keep)
+    if not len(retained_indices):
+        raise ValueError("floater removal removed every Gaussian")
+
+    minimum = np.full(3, np.inf, dtype=np.float64)
+    maximum = np.full(3, -np.inf, dtype=np.float64)
+    for start in range(0, len(retained_indices), 250_000):
+        retained_positions = positions[retained_indices[start : start + 250_000]]
+        minimum = np.minimum(minimum, retained_positions.min(axis=0))
+        maximum = np.maximum(maximum, retained_positions.max(axis=0))
+    if not np.any(maximum > minimum):
+        raise ValueError("floater removal left Gaussians with no spatial extent")
+
+    removed_count = data.count - len(retained_indices)
+    if not removed_count:
+        return None, input_minimum, input_maximum, 0, len(low_opacity_indices)
+    return retained_indices, minimum, maximum, removed_count, len(low_opacity_indices)
 
 
 def _transformed_quaternions(data, indices, up_axis: str) -> np.ndarray:
@@ -392,11 +492,10 @@ def reconstruct_stitched(
     tsdf = reconstruction["tsdf"]
     anchor_center = tiling.get("grid_anchor_center")
     anchor_size = tiling.get("grid_anchor_size")
-    if any(
-        reconstruction[name]["enabled"]
-        for name in ("floater_removal", "gaussian_thinning", "voxel_filter")
-    ):
-        raise ValueError("stitched direct-depth mode requires pre-render filters to be disabled")
+    if reconstruction["gaussian_thinning"]["enabled"] or reconstruction["voxel_filter"]["enabled"]:
+        raise ValueError(
+            "stitched direct-depth mode requires thinning and voxel filters to be disabled"
+        )
     if report_path is not None and Path(report_path).resolve() in {source, output}:
         raise ValueError("report path must differ from input and output paths")
     if work_dir is not None and output.is_relative_to(Path(work_dir).resolve()):
@@ -420,12 +519,39 @@ def reconstruct_stitched(
         "output": str(output),
         "method": "direct virtual depth per overlapping tile, clipped and seam-welded",
         "status": "running",
+        "scene_settings": config["scene"],
+        "mesh_postprocess_settings": config["pipelines"]["mesh_postprocess"],
     }
     started = time.perf_counter()
     data = read_gaussian_ply(source)
     report["input_sha256"] = data.source_sha256
+    (
+        active_indices,
+        scene_minimum,
+        scene_maximum,
+        removed_count,
+        low_opacity_count,
+    ) = _filter_floater_gaussians(data, reconstruction, voxel_size)
+    report.update(
+        {
+            "input_gaussians": data.count,
+            "low_opacity_gaussians": (
+                low_opacity_count if reconstruction["floater_removal"]["enabled"] else None
+            ),
+            "removed_gaussians": removed_count,
+            "retained_gaussians": data.count - removed_count,
+            "input_bounds": {
+                "minimum": data.minimum.tolist(),
+                "maximum": data.maximum.tolist(),
+            },
+            "retained_bounds": {
+                "minimum": scene_minimum.tolist(),
+                "maximum": scene_maximum.tolist(),
+            },
+        }
+    )
     normalization_center, normalization_scale, normalized_minimum, normalized_maximum = (
-        _normalize_scene_bounds(data, up_axis)
+        _normalize_scene_bounds(scene_minimum, scene_maximum, up_axis)
     )
     normalized_tile_size = tile_size * normalization_scale
     normalized_overlap = overlap * normalization_scale
@@ -524,6 +650,12 @@ def reconstruct_stitched(
                 "normalized_vertical_grid_origin": normalized_vertical_origin,
             }
         )
+    if reconstruction["floater_removal"]["enabled"]:
+        generation["algorithm"] = 6 if use_3d_tiling else 5
+        generation["floater_removal"] = {
+            "algorithm": 1,
+            **reconstruction["floater_removal"],
+        }
     if up_axis == "Z":
         generation["up_axis"] = "Z"
     run_hash = hashlib.sha256(json.dumps(generation, sort_keys=True).encode()).hexdigest()
@@ -543,20 +675,26 @@ def reconstruct_stitched(
         raise RuntimeError(f"tile checkpoint is already in use: {run_root}") from exc
 
     try:
+        active_count = data.count if active_indices is None else len(active_indices)
         if use_3d_tiling:
-            normalized_positions = np.empty((data.count, 3), dtype=np.float32)
+            normalized_positions = np.empty((active_count, 3), dtype=np.float32)
         else:
-            x = np.empty(data.count, dtype=np.float32)
-            y = np.empty(data.count, dtype=np.float32)
-        for chunk_start in range(0, data.count, 1_000_000):
-            chunk_stop = min(chunk_start + 1_000_000, data.count)
-            positions = np.column_stack(
-                (
-                    data.columns["x"][chunk_start:chunk_stop],
-                    data.columns["y"][chunk_start:chunk_stop],
-                    data.columns["z"][chunk_start:chunk_stop],
-                )
-            ).astype(np.float64)
+            x = np.empty(active_count, dtype=np.float32)
+            y = np.empty(active_count, dtype=np.float32)
+        for chunk_start in range(0, active_count, 1_000_000):
+            chunk_stop = min(chunk_start + 1_000_000, active_count)
+            if active_indices is None:
+                source_indices = slice(chunk_start, chunk_stop)
+                positions = np.column_stack(
+                    (
+                        data.columns["x"][source_indices],
+                        data.columns["y"][source_indices],
+                        data.columns["z"][source_indices],
+                    )
+                ).astype(np.float64)
+            else:
+                source_indices = active_indices[chunk_start:chunk_stop]
+                positions = data.positions_at(source_indices).astype(np.float64)
             coordinate_transform = _UP_Y_TO_Z if up_axis == "Y" else np.eye(3)
             rotated = positions @ coordinate_transform.T
             normalized = (rotated - normalization_center) * normalization_scale
@@ -583,13 +721,23 @@ def reconstruct_stitched(
                 tile_origin,
                 tile_sizes,
                 normalized_overlaps,
+                active_indices,
             )
             del normalized_positions
+        else:
+            first_key = next(iter(tiles))
+            origin = tiles[first_key][0] - np.asarray(first_key) * normalized_tile_size
+            core_counts, candidate_indices = _tile_gaussian_buckets_2d(
+                x, y, origin, normalized_tile_size, normalized_overlap, active_indices
+            )
+            del x, y
+        tile_keys = sorted(tiles.keys() & candidate_indices.keys())
         tile_reports = []
         tile_paths = {}
         torch.cuda.reset_peak_memory_stats(device.index)
         tile_started = time.perf_counter()
-        for key, (lower, upper, clip_lower, clip_upper) in sorted(tiles.items()):
+        for key in tile_keys:
+            lower, upper, clip_lower, clip_upper = tiles[key]
             tile_name = f"tile-{'-'.join(map(str, key))}.npz"
             tile_path = run_root / tile_name
             cache_key = hashlib.sha256(
@@ -609,14 +757,12 @@ def reconstruct_stitched(
                     valid_pixels = 0
                     status = "empty-candidates"
                 else:
-                    core_count = _tile_core_count(x, y, lower, upper)
+                    core_count = core_counts.get(key, 0)
+                    indices = candidate_indices[key]
                     should_render = core_count > 0
-                    rendered_count = 0
+                    rendered_count = int(len(indices)) if should_render else 0
                     valid_pixels = 0
                     status = "empty-core"
-                    if should_render:
-                        indices = _tile_gaussian_indices(x, y, lower, upper, normalized_overlap)
-                        rendered_count = int(len(indices))
                 if not should_render:
                     vertices = np.empty((0, 3), dtype=np.float64)
                     faces = np.empty((0, 3), dtype=np.int64)
@@ -657,8 +803,8 @@ def reconstruct_stitched(
                 }
                 _save_tile(tile_path, cache_key, vertices, faces, tile_report)
                 print(f"[tile {key}] {status} faces={len(faces):,}", flush=True)
-            if use_3d_tiling:
-                candidate_indices.pop(key, None)
+            candidate_indices.pop(key, None)
+            core_counts.pop(key, None)
             tile_paths[key] = tile_path
             tile_reports.append(
                 {"tile": list(key), "checkpoint_reused": cached is not None, **tile_report}
@@ -715,8 +861,6 @@ def reconstruct_stitched(
         report["raw_faces"] = int(len(mesh.faces))
         report.update(seam_metrics)
         del vertices, faces, source_vertices, data
-        if not use_3d_tiling:
-            del x, y
 
         stage_elapsed: dict[str, float] = {}
         post_started = time.perf_counter()
@@ -740,7 +884,8 @@ def reconstruct_stitched(
             {
                 "status": "completed",
                 "tiling_mode": "3d" if use_3d_tiling else "2d",
-                "tile_count": len(tiles),
+                "tile_count": len(tile_reports),
+                "grid_tile_count": len(tiles),
                 "checkpoint_reused_tiles": sum(tile["checkpoint_reused"] for tile in tile_reports),
                 "tiles": tile_reports,
                 "tile_cache_directory": str(run_root),

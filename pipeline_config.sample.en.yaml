@@ -5,7 +5,7 @@
 # -> fuse each tile into its own TSDF -> clip tile meshes to their cores -> weld seams
 # -> restore the input coordinate frame -> clean -> fill holes
 # -> smooth -> simplify -> set appearance and export
-# Input filters must remain disabled in the current reconstruction route; enabled postprocessing stages run after the tiles are joined.
+# Floater removal is optional and runs once across the complete source scene before tiling.
 # This sample removes disconnected components below area 0.5, then retains 10% of faces (about 90% reduction).
 # All numbers must be finite. Distances use input-coordinate units; areas use squared units.
 # Values measured in voxels are relative to tsdf.voxel_size.
@@ -18,11 +18,10 @@ scene:
 pipelines:
   reconstruction:
     floater_removal:
-      # Retained for compatibility with older configs. The current route uses every source Gaussian; keep disabled.
-      enabled: false               # Must remain false for this reconstruction route.
-      opacity_max: 0.1             # 0 to 1. Lower values target only more transparent Gaussians; higher values remove more points.
-      neighbor_radius_voxels: 3    # Finite number > 0, in voxels. A larger radius makes points less likely to count as isolated.
-      min_neighbors: 3             # Integer >= 1. Raising this makes more points count as isolated.
+      enabled: false               # When enabled, remove low-opacity points with fewer than min_neighbors nearby points.
+      opacity_max: 0.1             # 0 to 1. Points at or below this sigmoid opacity are checked for isolation.
+      neighbor_radius_voxels: 3    # Finite number > 0, in voxels. Radius uses tsdf.voxel_size and input coordinates.
+      min_neighbors: 3             # Integer >= 1. Counts other points within neighbor_radius_voxels.
 
     gaussian_thinning:
       # Retained for compatibility with older configs. The current route uses every source Gaussian; keep disabled.
