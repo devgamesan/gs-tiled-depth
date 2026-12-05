@@ -262,37 +262,47 @@ def _filter_floater_gaussians(data, settings, voxel_size):
         positions[:, axis_index] = data.columns[axis]
     from scipy.spatial import cKDTree
 
-    tree = cKDTree(positions)
     radius = floater["neighbor_radius_voxels"] * voxel_size
     keep = np.ones(data.count, dtype=bool)
     min_neighbors = floater["min_neighbors"]
-    for start in range(0, len(low_opacity_indices), 250_000):
-        stop = min(start + 250_000, len(low_opacity_indices))
-        neighbor_counts = (
-            tree.query_ball_point(
-                positions[low_opacity_indices[start:stop]],
-                r=np.nextafter(radius, np.inf),
-                return_length=True,
-                workers=-1,
+    if len(low_opacity_indices):
+        tree = cKDTree(positions)
+        for start in range(0, len(low_opacity_indices), 250_000):
+            stop = min(start + 250_000, len(low_opacity_indices))
+            neighbor_counts = (
+                tree.query_ball_point(
+                    positions[low_opacity_indices[start:stop]],
+                    r=np.nextafter(radius, np.inf),
+                    return_length=True,
+                    workers=-1,
+                )
+                - 1
             )
-            - 1
-        )
-        keep[low_opacity_indices[start:stop][neighbor_counts < min_neighbors]] = False
+            keep[low_opacity_indices[start:stop][neighbor_counts < min_neighbors]] = False
+        del tree
 
-    scale_radius = floater.get("isolated_scale_neighbor_radius_voxels", 6.0) * voxel_size
-    scale_min_neighbors = floater.get("isolated_scale_min_neighbors", 5)
-    for start in range(0, len(large_scale_indices), 250_000):
-        stop = min(start + 250_000, len(large_scale_indices))
-        neighbor_counts = (
-            tree.query_ball_point(
-                positions[large_scale_indices[start:stop]],
-                r=np.nextafter(scale_radius, np.inf),
-                return_length=True,
-                workers=-1,
-            )
-            - 1
-        )
-        keep[large_scale_indices[start:stop][neighbor_counts < scale_min_neighbors]] = False
+    scale_radius = floater.get("isolated_scale_neighbor_radius_voxels", 12.0) * voxel_size
+    scale_min_neighbors = floater.get("isolated_scale_min_neighbors", 1)
+    if len(large_scale_indices):
+        large_scale_mask = np.zeros(data.count, dtype=bool)
+        large_scale_mask[large_scale_indices] = True
+        support_positions = positions[~large_scale_mask]
+        if len(support_positions):
+            scale_tree = cKDTree(support_positions)
+            for start in range(0, len(large_scale_indices), 250_000):
+                stop = min(start + 250_000, len(large_scale_indices))
+                neighbor_counts = (
+                    scale_tree.query_ball_point(
+                        positions[large_scale_indices[start:stop]],
+                        r=np.nextafter(scale_radius, np.inf),
+                        return_length=True,
+                        workers=-1,
+                    )
+                    - 1
+                )
+                keep[
+                    large_scale_indices[start:stop][neighbor_counts < scale_min_neighbors]
+                ] = False
     retained_indices = np.flatnonzero(keep)
     if not len(retained_indices):
         raise ValueError("floater removal removed every Gaussian")
@@ -696,7 +706,7 @@ def reconstruct_stitched(
     if reconstruction["floater_removal"]["enabled"]:
         generation["algorithm"] = 6 if use_3d_tiling else 5
         generation["floater_removal"] = {
-            "algorithm": 3,
+            "algorithm": 4,
             **reconstruction["floater_removal"],
         }
     if up_axis == "Z":

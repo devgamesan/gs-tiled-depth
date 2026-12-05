@@ -35,8 +35,8 @@ SAMPLE_DEFAULTS: dict[str, Any] = {
                 "neighbor_radius_voxels": 3.0,
                 "min_neighbors": 3,
                 "isolated_scale_threshold_voxels": 4.0,
-                "isolated_scale_neighbor_radius_voxels": 6.0,
-                "isolated_scale_min_neighbors": 5,
+                "isolated_scale_neighbor_radius_voxels": 12.0,
+                "isolated_scale_min_neighbors": 1,
             },
             "gaussian_thinning": {
                 "enabled": False,
@@ -268,13 +268,13 @@ def _validate(config: dict[str, Any]) -> None:
         minimum_inclusive=False,
     )
     _finite_number(
-        floater.get("isolated_scale_neighbor_radius_voxels", 6.0),
+        floater.get("isolated_scale_neighbor_radius_voxels", 12.0),
         "floater_removal.isolated_scale_neighbor_radius_voxels",
         0,
         minimum_inclusive=False,
     )
     _integer(
-        floater.get("isolated_scale_min_neighbors", 5),
+        floater.get("isolated_scale_min_neighbors", 1),
         "floater_removal.isolated_scale_min_neighbors",
         1,
     )

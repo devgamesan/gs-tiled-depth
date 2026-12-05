@@ -23,8 +23,8 @@ pipelines:
       neighbor_radius_voxels: 3    # Finite number > 0, in voxels. Radius uses tsdf.voxel_size and input coordinates.
       min_neighbors: 3             # Integer >= 1. Counts other points within neighbor_radius_voxels.
       isolated_scale_threshold_voxels: 4  # Check larger unsupported Gaussians regardless of opacity.
-      isolated_scale_neighbor_radius_voxels: 6 # Separate, wider support radius for large Gaussians.
-      isolated_scale_min_neighbors: 5  # Separate support count to preserve thin structures.
+      isolated_scale_neighbor_radius_voxels: 12 # Search regular-size Gaussians for support.
+      isolated_scale_min_neighbors: 1  # Large Gaussians do not support each other alone.
 
     gaussian_thinning:
       # Retained for compatibility with older configs. The current route uses every source Gaussian; keep disabled.
