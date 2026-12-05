@@ -35,6 +35,8 @@ SAMPLE_DEFAULTS: dict[str, Any] = {
                 "neighbor_radius_voxels": 3.0,
                 "min_neighbors": 3,
                 "isolated_scale_threshold_voxels": 4.0,
+                "isolated_scale_neighbor_radius_voxels": 6.0,
+                "isolated_scale_min_neighbors": 5,
             },
             "gaussian_thinning": {
                 "enabled": False,
@@ -201,6 +203,8 @@ def _validate(config: dict[str, Any]) -> None:
             "neighbor_radius_voxels",
             "min_neighbors",
             "isolated_scale_threshold_voxels",
+            "isolated_scale_neighbor_radius_voxels",
+            "isolated_scale_min_neighbors",
         },
     )
     thinning = _expect_mapping(
@@ -262,6 +266,17 @@ def _validate(config: dict[str, Any]) -> None:
         "floater_removal.isolated_scale_threshold_voxels",
         0,
         minimum_inclusive=False,
+    )
+    _finite_number(
+        floater.get("isolated_scale_neighbor_radius_voxels", 6.0),
+        "floater_removal.isolated_scale_neighbor_radius_voxels",
+        0,
+        minimum_inclusive=False,
+    )
+    _integer(
+        floater.get("isolated_scale_min_neighbors", 5),
+        "floater_removal.isolated_scale_min_neighbors",
+        1,
     )
     _finite_number(
         thinning.get("cell_size_voxels"),

@@ -154,11 +154,13 @@ selection. A Gaussian is removed when its sigmoid opacity is at or below
 `neighbor_radius_voxels × tsdf.voxel_size`. It also checks Gaussians whose
 largest activated scale reaches
 `isolated_scale_threshold_voxels × tsdf.voxel_size`, regardless of opacity,
-and removes them if they have fewer than `min_neighbors` neighbors in that
-radius. This second check targets large unsupported splats that opacity alone
-misses. The report records input, removed, and retained Gaussian counts,
-candidate counts for both checks, and the retained scene bounds. These settings
-are part of the checkpoint identity.
+and removes them if they have fewer than `isolated_scale_min_neighbors`
+neighbors within `isolated_scale_neighbor_radius_voxels × tsdf.voxel_size`.
+The separate support settings let larger splats use a wider neighborhood while
+preserving the ordinary low-opacity floater threshold. The report records
+input, removed, and retained Gaussian counts, candidate counts for both checks,
+and the retained scene bounds. These settings are part of the checkpoint
+identity.
 
 The configured input filters `gaussian_thinning` and `voxel_filter` remain
 disabled for this reconstruction route. The `support_sigma`,

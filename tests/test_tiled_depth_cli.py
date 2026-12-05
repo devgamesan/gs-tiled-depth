@@ -320,17 +320,26 @@ def test_floater_removal_uses_scene_neighbors_and_recomputes_bounds(tmp_path):
 
 def test_floater_removal_catches_isolated_large_gaussians_even_at_high_opacity(tmp_path):
     positions = np.asarray(
-        [[0, 0, 0], [0.1, 0, 0], [0, 0.1, 0], [0.1, 0.1, 0], [5, 5, 5]],
+        [
+            [0, 0, 0],
+            [0.1, 0, 0],
+            [0, 0.1, 0],
+            [0.1, 0.1, 0],
+            [0.2, 0, 0],
+            [0.2, 0.1, 0],
+            [5, 5, 5],
+        ],
         dtype=np.float32,
     )
-    scales = np.full((5, 3), -2.2, dtype=np.float32)
-    scales[4] = 1.0  # exp(1) is larger than the 4-voxel threshold for this test.
+    scales = np.full((7, 3), -2.2, dtype=np.float32)
+    scales[5] = np.log(0.5)  # A broad surface splat with nearby structural support.
+    scales[6] = 1.0  # exp(1) is larger than the 4-voxel threshold for this test.
     values = np.column_stack(
         (
             positions,
-            np.full(5, 4.0, dtype=np.float32),
+            np.full(7, 4.0, dtype=np.float32),
             scales,
-            np.tile([1.0, 0.0, 0.0, 0.0], (5, 1)),
+            np.tile([1.0, 0.0, 0.0, 0.0], (7, 1)),
         )
     )
     source = tmp_path / "scene.ply"
@@ -344,12 +353,12 @@ def test_floater_removal_catches_isolated_large_gaussians_even_at_high_opacity(t
         stitched._filter_floater_gaussians(data, settings, 0.1)
     )
 
-    np.testing.assert_array_equal(retained, [0, 1, 2, 3])
+    np.testing.assert_array_equal(retained, [0, 1, 2, 3, 4, 5])
     np.testing.assert_array_equal(minimum, [0, 0, 0])
-    np.testing.assert_allclose(maximum, [0.1, 0.1, 0])
+    np.testing.assert_allclose(maximum, [0.2, 0.1, 0])
     assert removed == 1
     assert low_opacity_count == 0
-    assert large_scale_count == 1
+    assert large_scale_count == 2
 
 
 @pytest.mark.parametrize(
