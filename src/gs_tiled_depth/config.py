@@ -31,6 +31,8 @@ SAMPLE_DEFAULTS: dict[str, Any] = {
         "reconstruction": {
             "floater_removal": {
                 "enabled": False,
+                "low_opacity_enabled": True,
+                "isolated_scale_enabled": True,
                 "opacity_max": 0.1,
                 "neighbor_radius_voxels": 3.0,
                 "min_neighbors": 3,
@@ -199,6 +201,8 @@ def _validate(config: dict[str, Any]) -> None:
         "floater_removal",
         {
             "enabled",
+            "low_opacity_enabled",
+            "isolated_scale_enabled",
             "opacity_max",
             "neighbor_radius_voxels",
             "min_neighbors",
@@ -253,6 +257,8 @@ def _validate(config: dict[str, Any]) -> None:
 
     for section in (floater, thinning, voxel):
         _boolean(section.get("enabled"), "enabled")
+    _boolean(floater.get("low_opacity_enabled", True), "floater_removal.low_opacity_enabled")
+    _boolean(floater.get("isolated_scale_enabled", True), "floater_removal.isolated_scale_enabled")
     _finite_number(floater.get("opacity_max"), "floater_removal.opacity_max", 0, maximum=1)
     _finite_number(
         floater.get("neighbor_radius_voxels"),

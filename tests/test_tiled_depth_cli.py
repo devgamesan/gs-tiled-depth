@@ -363,6 +363,59 @@ def test_floater_removal_catches_isolated_large_gaussians_even_at_high_opacity(t
 
 
 @pytest.mark.parametrize(
+    ("low_enabled", "scale_enabled", "expected_retained"),
+    [
+        (True, False, [0, 1, 2, 3, 5]),
+        (False, True, [0, 1, 2, 3, 4]),
+        (False, False, None),
+    ],
+)
+def test_floater_removal_checks_can_be_enabled_independently(
+    tmp_path, low_enabled, scale_enabled, expected_retained
+):
+    positions = np.asarray(
+        [[0, 0, 0], [0.1, 0, 0], [0, 0.1, 0], [0.1, 0.1, 0], [5, 5, 5], [8, 8, 8]],
+        dtype=np.float32,
+    )
+    scales = np.full((6, 3), -2.2, dtype=np.float32)
+    scales[5] = 1.0
+    opacity = np.asarray([4, 4, 4, 4, -4, 4], dtype=np.float32)
+    values = np.column_stack(
+        (
+            positions,
+            opacity,
+            scales,
+            np.tile([1.0, 0.0, 0.0, 0.0], (6, 1)),
+        )
+    )
+    source = tmp_path / "scene.ply"
+    write_gaussian_ply(source, values=values)
+    data = read_gaussian_ply(source)
+    settings = sample_config()["pipelines"]["reconstruction"]
+    settings["floater_removal"].update(
+        {
+            "enabled": True,
+            "low_opacity_enabled": low_enabled,
+            "isolated_scale_enabled": scale_enabled,
+        }
+    )
+    settings["tsdf"]["voxel_size"] = 0.1
+
+    retained, _, _, removed, low_count, scale_count = stitched._filter_floater_gaussians(
+        data, settings, 0.1
+    )
+
+    if expected_retained is None:
+        assert retained is None
+        assert removed == 0
+    else:
+        np.testing.assert_array_equal(retained, expected_retained)
+        assert removed == 1
+    assert low_count == (1 if low_enabled else 0)
+    assert scale_count == (1 if scale_enabled else 0)
+
+
+@pytest.mark.parametrize(
     ("positions", "opacity_logits", "message"),
     [
         ([[0, 0, 0], [5, 5, 5]], [-4, -4], "removed every Gaussian"),

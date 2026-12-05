@@ -18,7 +18,9 @@ scene:
 pipelines:
   reconstruction:
     floater_removal:
-      enabled: false               # When enabled, remove low-opacity points with fewer than min_neighbors nearby points.
+      enabled: false               # Master switch for the two independent removal checks.
+      low_opacity_enabled: true    # Remove low-opacity isolated points.
+      isolated_scale_enabled: true # Remove unsupported large-scale points regardless of opacity.
       opacity_max: 0.1             # 0 to 1. Points at or below this sigmoid opacity are checked for isolation.
       neighbor_radius_voxels: 3    # Finite number > 0, in voxels. Radius uses tsdf.voxel_size and input coordinates.
       min_neighbors: 3             # Integer >= 1. Counts other points within neighbor_radius_voxels.

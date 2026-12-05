@@ -147,9 +147,11 @@ enabled with five Taubin iterations (`lambda: 0.5`, `mu: -0.53`) while preservin
 open boundaries. Simplification retains about 10% of the faces after these
 stages with `target_face_ratio: 0.1`.
 
-`floater_removal` is disabled in the sample. When enabled, the reconstruction
-checks low-opacity Gaussians once across the complete input scene before tile
-selection. A Gaussian is removed when its sigmoid opacity is at or below
+`floater_removal` is disabled in the sample by its master `enabled` switch.
+The `low_opacity_enabled` and `isolated_scale_enabled` checks can then be
+turned on or off independently. The low-opacity check runs once across the
+complete input scene before tile selection. A Gaussian is removed when its
+sigmoid opacity is at or below
 `opacity_max` and fewer than `min_neighbors` other Gaussians lie within
 `neighbor_radius_voxels × tsdf.voxel_size`. It also checks Gaussians whose
 largest activated scale reaches

@@ -236,22 +236,45 @@ def _filter_floater_gaussians(data, settings, voxel_size):
     if not floater["enabled"]:
         return None, input_minimum, input_maximum, 0, 0, 0
 
+    low_opacity_enabled = floater.get("low_opacity_enabled", True)
+    isolated_scale_enabled = floater.get("isolated_scale_enabled", True)
+    if not low_opacity_enabled and not isolated_scale_enabled:
+        if not np.any(input_maximum > input_minimum):
+            raise ValueError("floater removal left Gaussians with no spatial extent")
+        return None, input_minimum, input_maximum, 0, 0, 0
+
     low_opacity_chunks = []
     large_scale_chunks = []
-    scale_threshold_log = math.log(
-        floater.get("isolated_scale_threshold_voxels", 4.0) * voxel_size
+    scale_threshold_log = (
+        math.log(floater.get("isolated_scale_threshold_voxels", 4.0) * voxel_size)
+        if isolated_scale_enabled
+        else None
     )
     for start in range(0, data.count, 1_000_000):
         stop = min(start + 1_000_000, data.count)
-        opacity = _sigmoid(data.columns["opacity"][start:stop])
-        low_opacity_chunks.append(np.flatnonzero(opacity <= floater["opacity_max"]) + start)
-        largest_log_scale = np.maximum(
-            np.maximum(data.columns["scale_0"][start:stop], data.columns["scale_1"][start:stop]),
-            data.columns["scale_2"][start:stop],
-        )
-        large_scale_chunks.append(np.flatnonzero(largest_log_scale >= scale_threshold_log) + start)
-    low_opacity_indices = np.concatenate(low_opacity_chunks)
-    large_scale_indices = np.concatenate(large_scale_chunks)
+        if low_opacity_enabled:
+            opacity = _sigmoid(data.columns["opacity"][start:stop])
+            low_opacity_chunks.append(np.flatnonzero(opacity <= floater["opacity_max"]) + start)
+        if isolated_scale_enabled:
+            largest_log_scale = np.maximum(
+                np.maximum(
+                    data.columns["scale_0"][start:stop], data.columns["scale_1"][start:stop]
+                ),
+                data.columns["scale_2"][start:stop],
+            )
+            large_scale_chunks.append(
+                np.flatnonzero(largest_log_scale >= scale_threshold_log) + start
+            )
+    low_opacity_indices = (
+        np.concatenate(low_opacity_chunks)
+        if low_opacity_chunks
+        else np.empty(0, dtype=np.int64)
+    )
+    large_scale_indices = (
+        np.concatenate(large_scale_chunks)
+        if large_scale_chunks
+        else np.empty(0, dtype=np.int64)
+    )
     if not len(low_opacity_indices) and not len(large_scale_indices):
         if not np.any(input_maximum > input_minimum):
             raise ValueError("floater removal left Gaussians with no spatial extent")
@@ -586,10 +609,16 @@ def reconstruct_stitched(
         {
             "input_gaussians": data.count,
             "low_opacity_gaussians": (
-                low_opacity_count if reconstruction["floater_removal"]["enabled"] else None
+                low_opacity_count
+                if reconstruction["floater_removal"]["enabled"]
+                and reconstruction["floater_removal"].get("low_opacity_enabled", True)
+                else None
             ),
             "large_scale_gaussians": (
-                large_scale_count if reconstruction["floater_removal"]["enabled"] else None
+                large_scale_count
+                if reconstruction["floater_removal"]["enabled"]
+                and reconstruction["floater_removal"].get("isolated_scale_enabled", True)
+                else None
             ),
             "removed_gaussians": removed_count,
             "retained_gaussians": data.count - removed_count,
@@ -706,7 +735,7 @@ def reconstruct_stitched(
     if reconstruction["floater_removal"]["enabled"]:
         generation["algorithm"] = 6 if use_3d_tiling else 5
         generation["floater_removal"] = {
-            "algorithm": 4,
+            "algorithm": 5,
             **reconstruction["floater_removal"],
         }
     if up_axis == "Z":
