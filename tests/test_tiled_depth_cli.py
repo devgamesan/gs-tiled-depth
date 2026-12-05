@@ -10,6 +10,7 @@ import torch
 import trimesh
 import yaml
 
+from gs_tiled_depth import stitched
 from gs_tiled_depth.cli import main
 from gs_tiled_depth.config import load_config, sample_config_path
 from gs_tiled_depth.meshio import load_mesh, save_mesh, save_mesh_atomic, usd_scene_settings
@@ -29,14 +30,6 @@ from gs_tiled_depth.meshops import (
     smooth_mesh,
 )
 from gs_tiled_depth.plyio import read_gaussian_ply
-from gs_tiled_depth.reconstruct import (
-    _assemble_chunk_meshes,
-    _checkpoint_run_directory,
-    _depth_within_chunk,
-    _load_tile,
-    _save_tile,
-    reconstruct,
-)
 
 PROJECT_ROOT = Path(__file__).parents[1]
 
@@ -45,25 +38,27 @@ def sample_config():
     return load_config(PROJECT_ROOT / "pipeline_config.sample.en.yaml")
 
 
-def write_gaussian_ply(path: Path, *, binary: bool = True):
+def write_gaussian_ply(path: Path, *, binary: bool = True, values=None):
     header = (
         "ply\n"
         + ("format binary_little_endian 1.0\n" if binary else "format ascii 1.0\n")
-        + "element vertex 4\n"
+        + f"element vertex {len(values) if values is not None else 4}\n"
         + "property float x\nproperty float y\nproperty float z\n"
         + "property float opacity\nproperty float scale_0\nproperty float scale_1\nproperty float scale_2\n"
         + "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
         + "end_header\n"
     )
-    values = np.asarray(
-        [
-            [1, 2, 3, 0, -2, -2, -2, 1, 0, 0, 0],
-            [2, 3, 4, 1, -2, -2, -2, 1, 0, 0, 0],
-            [3, 4, 5, 2, -2, -2, -2, 1, 0, 0, 0],
-            [4, 5, 6, 3, -2, -2, -2, 1, 0, 0, 0],
-        ],
-        dtype=np.float32,
-    )
+    if values is None:
+        values = np.asarray(
+            [
+                [1, 2, 3, 0, -2, -2, -2, 1, 0, 0, 0],
+                [2, 3, 4, 1, -2, -2, -2, 1, 0, 0, 0],
+                [3, 4, 5, 2, -2, -2, -2, 1, 0, 0, 0],
+                [4, 5, 6, 3, -2, -2, -2, 1, 0, 0, 0],
+            ],
+            dtype=np.float32,
+        )
+    values = np.asarray(values, dtype=np.float32)
     with path.open("wb") as stream:
         stream.write(header.encode("ascii"))
         if binary:
@@ -256,35 +251,6 @@ def test_english_sample_config_is_the_default():
     assert tiling["vertical_grid_origin"] == 0.0
 
 
-def test_checkpoint_runs_are_isolated_and_preserve_other_workdir_files(tmp_path):
-    work_dir = tmp_path / "work"
-    work_dir.mkdir()
-    sentinel = work_dir / "input.ply"
-    sentinel.write_bytes(b"keep me")
-    first = _checkpoint_run_directory(work_dir, {"input": "a", "config": "1"})
-    second = _checkpoint_run_directory(work_dir, {"input": "b", "config": "2"})
-    first.mkdir(parents=True)
-    (first / "run.json").write_text('{"input":"a"}', encoding="utf-8")
-    second.mkdir(parents=True)
-    assert first != second
-    assert sentinel.read_bytes() == b"keep me"
-    assert (first / "run.json").is_file()
-
-
-def test_depth_checkpoint_roundtrip_and_checksum_rejection(tmp_path):
-    checkpoint = tmp_path / "tile"
-    frames = {
-        "depths": np.ones((1, 3, 4), dtype=np.float32),
-        "world_to_camera": np.eye(4, dtype=np.float64)[None, ...],
-        "fars": np.asarray([10], dtype=np.float32),
-    }
-    _save_tile(checkpoint, "expected", frames)
-    restored = _load_tile(checkpoint, "expected")
-    assert restored is not None
-    np.testing.assert_array_equal(restored["depths"], frames["depths"])
-    assert _load_tile(checkpoint, "different") is None
-
-
 @pytest.mark.parametrize("binary", [True, False])
 def test_read_gaussian_ply_keeps_world_coordinates(tmp_path, binary):
     path = tmp_path / "scene.ply"
@@ -295,6 +261,209 @@ def test_read_gaussian_ply_keeps_world_coordinates(tmp_path, binary):
     np.testing.assert_allclose(cloud.maximum, expected[:, :3].max(axis=0))
     assert cloud.count == 4
     assert len(cloud.source_sha256) == 64
+
+
+def test_floater_removal_uses_scene_neighbors_and_recomputes_bounds(tmp_path):
+    positions = np.asarray(
+        [[0, 0, 0], [0.1, 0, 0], [0, 0.1, 0], [0.1, 0.1, 0], [5, 5, 5]],
+        dtype=np.float32,
+    )
+    opacity_logits = np.asarray([4, 4, 4, -4, -4], dtype=np.float32)
+    values = np.column_stack(
+        (
+            positions,
+            opacity_logits,
+            np.full((5, 3), -2.2),
+            np.tile([1.0, 0.0, 0.0, 0.0], (5, 1)),
+        )
+    )
+    source = tmp_path / "scene.ply"
+    write_gaussian_ply(source, values=values)
+    data = read_gaussian_ply(source)
+    settings = sample_config()["pipelines"]["reconstruction"]
+    settings["floater_removal"].update(
+        {"enabled": True, "opacity_max": 0.1, "neighbor_radius_voxels": 3, "min_neighbors": 3}
+    )
+    settings["tsdf"]["voxel_size"] = 0.1
+
+    retained, minimum, maximum, removed, low_opacity_count, large_scale_count = (
+        stitched._filter_floater_gaussians(data, settings, 0.1)
+    )
+
+    np.testing.assert_array_equal(retained, [0, 1, 2, 3])
+    np.testing.assert_array_equal(minimum, [0, 0, 0])
+    np.testing.assert_allclose(maximum, [0.1, 0.1, 0])
+    assert removed == 1
+    assert low_opacity_count == 2
+    assert large_scale_count == 0
+
+    retained_positions = data.positions_at(retained)
+    _, buckets_2d = stitched._tile_gaussian_buckets_2d(
+        retained_positions[:, 0],
+        retained_positions[:, 1],
+        np.asarray([0.0, 0.0]),
+        0.1,
+        0.1,
+        retained,
+    )
+    _, buckets_3d = stitched._tile_gaussian_buckets_3d(
+        retained_positions,
+        np.asarray([0.0, 0.0, 0.0]),
+        np.asarray([0.1, 0.1, 0.1]),
+        np.asarray([0.1, 0.1, 0.1]),
+        retained,
+    )
+    assert all(4 not in indices for indices in (*buckets_2d.values(), *buckets_3d.values()))
+    assert sum(np.count_nonzero(indices == 1) for indices in buckets_2d.values()) > 1
+    assert sum(np.count_nonzero(indices == 1) for indices in buckets_3d.values()) > 1
+
+
+def test_floater_removal_catches_isolated_large_gaussians_even_at_high_opacity(tmp_path):
+    positions = np.asarray(
+        [
+            [0, 0, 0],
+            [0.1, 0, 0],
+            [0, 0.1, 0],
+            [0.1, 0.1, 0],
+            [0.2, 0, 0],
+            [0.2, 0.1, 0],
+            [5, 5, 5],
+            [5.05, 5, 5],
+        ],
+        dtype=np.float32,
+    )
+    scales = np.full((8, 3), -2.2, dtype=np.float32)
+    scales[5] = np.log(0.5)  # A broad surface splat with nearby structural support.
+    scales[6:] = 1.0  # exp(1) is larger than the 4-voxel threshold for this test.
+    values = np.column_stack(
+        (
+            positions,
+            np.full(8, 4.0, dtype=np.float32),
+            scales,
+            np.tile([1.0, 0.0, 0.0, 0.0], (8, 1)),
+        )
+    )
+    source = tmp_path / "scene.ply"
+    write_gaussian_ply(source, values=values)
+    data = read_gaussian_ply(source)
+    settings = sample_config()["pipelines"]["reconstruction"]
+    settings["floater_removal"]["enabled"] = True
+    settings["tsdf"]["voxel_size"] = 0.1
+
+    retained, minimum, maximum, removed, low_opacity_count, large_scale_count = (
+        stitched._filter_floater_gaussians(data, settings, 0.1)
+    )
+
+    np.testing.assert_array_equal(retained, [0, 1, 2, 3, 4, 5])
+    np.testing.assert_array_equal(minimum, [0, 0, 0])
+    np.testing.assert_allclose(maximum, [0.2, 0.1, 0])
+    assert removed == 2
+    assert low_opacity_count == 0
+    assert large_scale_count == 3
+
+
+@pytest.mark.parametrize(
+    ("low_enabled", "scale_enabled", "expected_retained"),
+    [
+        (True, False, [0, 1, 2, 3, 5]),
+        (False, True, [0, 1, 2, 3, 4]),
+        (False, False, None),
+    ],
+)
+def test_floater_removal_checks_can_be_enabled_independently(
+    tmp_path, low_enabled, scale_enabled, expected_retained
+):
+    positions = np.asarray(
+        [[0, 0, 0], [0.1, 0, 0], [0, 0.1, 0], [0.1, 0.1, 0], [5, 5, 5], [8, 8, 8]],
+        dtype=np.float32,
+    )
+    scales = np.full((6, 3), -2.2, dtype=np.float32)
+    scales[5] = 1.0
+    opacity = np.asarray([4, 4, 4, 4, -4, 4], dtype=np.float32)
+    values = np.column_stack(
+        (
+            positions,
+            opacity,
+            scales,
+            np.tile([1.0, 0.0, 0.0, 0.0], (6, 1)),
+        )
+    )
+    source = tmp_path / "scene.ply"
+    write_gaussian_ply(source, values=values)
+    data = read_gaussian_ply(source)
+    settings = sample_config()["pipelines"]["reconstruction"]
+    settings["floater_removal"].update(
+        {
+            "enabled": True,
+            "low_opacity_enabled": low_enabled,
+            "isolated_scale_enabled": scale_enabled,
+        }
+    )
+    settings["tsdf"]["voxel_size"] = 0.1
+
+    retained, _, _, removed, low_count, scale_count = stitched._filter_floater_gaussians(
+        data, settings, 0.1
+    )
+
+    if expected_retained is None:
+        assert retained is None
+        assert removed == 0
+    else:
+        np.testing.assert_array_equal(retained, expected_retained)
+        assert removed == 1
+    assert low_count == (1 if low_enabled else 0)
+    assert scale_count == (1 if scale_enabled else 0)
+
+
+@pytest.mark.parametrize(
+    ("positions", "opacity_logits", "message"),
+    [
+        ([[0, 0, 0], [5, 5, 5]], [-4, -4], "removed every Gaussian"),
+        ([[1, 1, 1], [1, 1, 1]], [4, 4], "no spatial extent"),
+    ],
+)
+def test_floater_removal_rejects_empty_or_degenerate_results(
+    tmp_path, positions, opacity_logits, message
+):
+    positions = np.asarray(positions, dtype=np.float32)
+    count = len(positions)
+    values = np.column_stack(
+        (
+            positions,
+            opacity_logits,
+            np.full((count, 3), -2.2),
+            np.tile([1.0, 0.0, 0.0, 0.0], (count, 1)),
+        )
+    )
+    source = tmp_path / "scene.ply"
+    write_gaussian_ply(source, values=values)
+    settings = sample_config()["pipelines"]["reconstruction"]
+    settings["floater_removal"]["enabled"] = True
+    settings["tsdf"]["voxel_size"] = 0.1
+
+    with pytest.raises(ValueError, match=message):
+        stitched._filter_floater_gaussians(read_gaussian_ply(source), settings, 0.1)
+
+
+def test_two_dimensional_buckets_match_per_tile_selection():
+    x = np.asarray([-1.0, -0.6, 0.0, 0.4, 0.9, 1.2, 2.5], dtype=np.float32)
+    y = np.asarray([0.0, 0.2, -0.3, 1.1, 0.8, 0.0, 2.0], dtype=np.float32)
+    origin = np.asarray([-1.0, -1.0])
+    size = 1.0
+    overlap = 0.2
+    core_counts, candidates = stitched._tile_gaussian_buckets_2d(x, y, origin, size, overlap)
+
+    for first in range(-1, 5):
+        for second in range(-1, 4):
+            lower = origin + np.asarray((first, second)) * size
+            upper = lower + size
+            key = (first, second)
+            expected_core = stitched._tile_core_count(x, y, lower, upper)
+            expected_candidates = stitched._tile_gaussian_indices(x, y, lower, upper, overlap)
+            assert core_counts.get(key, 0) == expected_core
+            np.testing.assert_array_equal(
+                candidates.get(key, np.empty(0, dtype=np.int64)), expected_candidates
+            )
 
 
 def test_duplicate_triangle_cleanup_and_hole_fill():
@@ -375,39 +544,6 @@ def test_packed_face_deduplication_keeps_first_occurrence():
     faces = np.array([[2, 0, 1], [3, 4, 5], [1, 2, 0], [0, 1, 2]], dtype=np.int64)
     keep = _unique_face_keep_mask(faces, 6)
     np.testing.assert_array_equal(np.flatnonzero(keep), [0, 1])
-
-
-def test_chunk_depth_mask_and_seam_assembly(tmp_path):
-    depth = np.ones((2, 2), dtype=np.float32)
-    intrinsic = np.array([[1.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
-    masked = _depth_within_chunk(
-        depth,
-        np.eye(4),
-        intrinsic,
-        (0, 2),
-        (-0.5, 0.5, 0.0, 2.0),
-        0.0,
-    )
-    np.testing.assert_array_equal(masked, [[0.0, 1.0], [0.0, 1.0]])
-
-    chunks = [tmp_path / "left", tmp_path / "right"]
-    left_vertices = np.array([[-1, 0, 0], [0, 0, 0], [0, 0, 1]], dtype=float)
-    right_vertices = np.array([[0, 0, 0], [1, 0, 0], [0, 0, 1]], dtype=float)
-    for path, vertices in zip(chunks, (left_vertices, right_vertices), strict=True):
-        path.mkdir()
-        np.save(path / "vertices.npy", vertices)
-        np.save(path / "faces.npy", [[0, 1, 2]])
-
-    merged = _assemble_chunk_meshes(
-        chunks,
-        [(-1, 0, 0, 1), (0, 1, 0, 1)],
-        (0, 2),
-        0.1,
-        tmp_path / "assembly",
-    )
-
-    assert len(merged.vertices) == 4
-    assert len(merged.face_adjacency) == 1
 
 
 def test_noop_mesh_stages_return_original_mesh():
@@ -673,18 +809,6 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda device=None: None)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device=None: 0)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    monkeypatch.setattr(
-        stitched,
-        "_tile_grid",
-        lambda *args: {
-            (0, 0): (
-                np.asarray((-np.inf, -np.inf)),
-                np.asarray((np.inf, np.inf)),
-                np.asarray((-np.inf, -np.inf)),
-                np.asarray((np.inf, np.inf)),
-            )
-        },
-    )
     render_calls = []
 
     def fake_render(data, indices, *args):
@@ -770,6 +894,9 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     first_render_count = len(render_calls)
     report = yaml.safe_load(report_path.read_text(encoding="utf-8"))
     assert report["tiling_mode"] == tiling_mode
+    assert report["input_gaussians"] == count
+    assert report["low_opacity_gaussians"] is None
+    assert report["mesh_postprocess_settings"] == config["pipelines"]["mesh_postprocess"]
     assert len(report["tiles"][0]["tile"]) == (3 if tiling_mode == "3d" else 2)
 
     cached_report_path = tmp_path / "cached-report.json"
@@ -797,7 +924,42 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     assert cached_report["stitched_checkpoint_reused"] is True
     assert len(render_calls) == first_render_count
 
+    floater = config["pipelines"]["reconstruction"]["floater_removal"]
+    floater["enabled"] = True
+    floater_call_count = len(render_calls)
+    for radius in (3.0, 4.0):
+        floater["neighbor_radius_voxels"] = radius
+        config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        output_path = tmp_path / f"floater-{radius}.usdc"
+        report_path = tmp_path / f"floater-{radius}.json"
+        assert (
+            main(
+                [
+                    "reconstruct",
+                    str(source),
+                    "--config",
+                    str(config_path),
+                    "--output",
+                    str(output_path),
+                    "--device",
+                    "cuda:0",
+                    "--work-dir",
+                    str(checkpoint_dir),
+                    "--report",
+                    str(report_path),
+                ]
+            )
+            == 0
+        )
+        report = yaml.safe_load(report_path.read_text(encoding="utf-8"))
+        assert report["removed_gaussians"] == 0
+        assert report["low_opacity_gaussians"] == 0
+        assert report["retained_gaussians"] == count
+    assert len(render_calls) > floater_call_count
+    assert len(render_calls) > floater_call_count + 1
+
     other_axis = "Z" if up_axis == "Y" else "Y"
+    first_render_count = len(render_calls)
     config["scene"]["up_axis"] = other_axis
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
     assert (
@@ -824,7 +986,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA is required for virtual-depth rendering"
 )
-def test_small_cuda_reconstruction_preserves_source_coordinate_frame(tmp_path):
+def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(tmp_path):
     count = 256
     index = np.arange(count)
     z = 1 - 2 * (index + 0.5) / count
@@ -869,7 +1031,7 @@ def test_small_cuda_reconstruction_preserves_source_coordinate_frame(tmp_path):
             "min_observations": 2,
         }
     )
-    reconstruction_config["voxel_filter"]["enabled"] = True
+    reconstruction_config["voxel_filter"]["enabled"] = False
     config_path = tmp_path / "test.yaml"
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
     output = tmp_path / "synthetic-output.ply"
@@ -881,7 +1043,7 @@ def test_small_cuda_reconstruction_preserves_source_coordinate_frame(tmp_path):
             "9.0+PTX" if properties.major >= 10 else f"{properties.major}.{properties.minor}"
         )
         os.environ["TORCH_CUDA_ARCH_LIST"] = architecture
-    result = reconstruct(
+    result = stitched.reconstruct_stitched(
         source,
         output,
         load_config(config_path),
@@ -889,9 +1051,8 @@ def test_small_cuda_reconstruction_preserves_source_coordinate_frame(tmp_path):
         work_dir=tmp_path / "checkpoints",
         report_path=tmp_path / "report.json",
     )
-    assert result["face_count"] > 0
+    assert result["output_faces"] > 0
     assert (tmp_path / "report.json").exists()
-    assert result["tsdf_volume_count"] >= 1
     produced = load_mesh(output)
     assert produced.bounds.min() >= -1.5
     assert produced.bounds.max() <= 1.5

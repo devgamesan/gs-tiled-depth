@@ -147,9 +147,27 @@ enabled with five Taubin iterations (`lambda: 0.5`, `mu: -0.53`) while preservin
 open boundaries. Simplification retains about 10% of the faces after these
 stages with `target_face_ratio: 0.1`.
 
-The configured input filters (`floater_removal`, `gaussian_thinning`, and
-`voxel_filter`) must remain disabled for this reconstruction route. Their
-settings are retained for compatibility. The `support_sigma`,
+`floater_removal` is disabled in the sample by its master `enabled` switch.
+The `low_opacity_enabled` and `isolated_scale_enabled` checks can then be
+turned on or off independently. The low-opacity check runs once across the
+complete input scene before tile selection. A Gaussian is removed when its
+sigmoid opacity is at or below
+`opacity_max` and fewer than `min_neighbors` other Gaussians lie within
+`neighbor_radius_voxels × tsdf.voxel_size`. It also checks Gaussians whose
+largest activated scale reaches
+`isolated_scale_threshold_voxels × tsdf.voxel_size`, regardless of opacity,
+and removes them if they have fewer than `isolated_scale_min_neighbors`
+normal-sized neighbors within
+`isolated_scale_neighbor_radius_voxels × tsdf.voxel_size`. Large Gaussians do
+not count as support for each other in this second check. Its separate wider
+radius and support count preserve large splats near ordinary-scale scene
+geometry, while the ordinary low-opacity floater threshold stays independent.
+The report records input, removed, and retained Gaussian counts, candidate
+counts for both checks, and the retained scene bounds. These settings are part
+of the checkpoint identity.
+
+The configured input filters `gaussian_thinning` and `voxel_filter` remain
+disabled for this reconstruction route. The `support_sigma`,
 `elevation_degrees`, and `min_observations` values are also retained for
 compatibility and are not used by the current route. Cleaning, hole filling,
 smoothing, and simplification are optional during reconstruction and can affect
