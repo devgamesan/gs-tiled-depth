@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="640" height="1178" viewBox="0 0 640 1178" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="1390" viewBox="0 0 640 1390" role="img" aria-labelledby="title desc">
   <title id="title">gs-tiled-depth reconstruction pipeline</title>
-  <desc id="desc">Read a trained Gaussian PLY, optionally remove floaters across the scene, normalize to Z-up, and select overlapping tiles. Render virtual depth and fuse it into a TSDF per tile. Clip and stitch tile meshes, restore the source frame, optionally refine the mesh, and export it.</desc>
+  <desc id="desc">Read a trained Gaussian PLY, optionally remove floaters across the scene, normalize to Z-up, and select overlapping tiles. Render virtual depth and fuse it into a TSDF per tile. Clip each mesh to its tile core, optionally simplify each tile, and stitch the meshes by welding seams. Restore the source frame, apply optional postprocessing, and export the mesh.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 8 8" markerWidth="7" markerHeight="7" refX="7" refY="4" orient="auto">
       <path d="M0 0l8 4-8 4z" fill="#526681"/>
@@ -25,7 +25,7 @@
     .step-box { fill: #fff; stroke: #c5d2e0; }
     .step { font-size: 13px; font-weight: 700; text-anchor: middle; }
   </style>
-  <rect width="640" height="1178" rx="18" fill="#f0f5fa"/>
+  <rect width="640" height="1390" rx="18" fill="#f0f5fa"/>
   <text class="heading" x="30" y="39">Reconstruction pipeline</text>
   <text class="subtitle" x="31" y="63">From trained 3D Gaussian Splats to a triangle mesh</text>
   <g>
@@ -288,12 +288,25 @@
   </g>
   <path class="connector" d="M320 735v15"/>
   <g>
-    <rect class="card" x="30" y="754" width="580" height="112" rx="12"/>
-    <text class="label" x="246" y="778">Tile meshes</text>
-    <text class="stage-title" x="246" y="805">Stitching</text>
-    <text class="detail" x="246" y="831">Clip neighboring meshes at shared planes.</text>
-    <text class="detail" x="246" y="851">Weld matching vertices along the seams.</text>
-    <g transform="translate(26 755) scale(.74)">
+    <rect class="card" x="30" y="754" width="580" height="76" rx="12"/>
+    <text class="stage-title" x="50" y="785">Clip each tile mesh</text>
+    <text class="detail" x="50" y="809">Trim each mesh to its tile core at the shared planes.</text>
+  </g>
+  <path class="connector" d="M320 833v15"/>
+  <g>
+    <rect class="card optional" x="30" y="852" width="580" height="92" rx="12"/>
+    <text class="label optional-label" x="50" y="876">Optional · per tile</text>
+    <text class="stage-title" x="50" y="904">Simplify each clipped tile</text>
+    <text class="detail" x="50" y="928">Reduce the face count. Keep open borders by default.</text>
+  </g>
+  <path class="connector" d="M320 947v15"/>
+  <g>
+    <rect class="card" x="30" y="966" width="580" height="112" rx="12"/>
+    <text class="label" x="246" y="990">Tile meshes</text>
+    <text class="stage-title" x="246" y="1017">Stitching</text>
+    <text class="detail" x="246" y="1043">Join the tiles into one mesh.</text>
+    <text class="detail" x="246" y="1063">Weld matching vertices along the seams.</text>
+    <g transform="translate(26 967) scale(.74)">
       <g transform="translate(-924 -220)">
         <polygon points="1003.0,245.0 1034.0,252.6 1012.0,280.5" fill="#dbeafe" stroke="#64748b" stroke-width="1.2" />
         <polygon points="1034.0,252.6 1043.0,282.8 1012.0,280.5" fill="#bfdbfe" stroke="#64748b" stroke-width="1.2" />
@@ -323,33 +336,34 @@
       </g>
     </g>
   </g>
+  <path class="connector" d="M320 1081v15"/>
   <g>
-    <rect class="card" x="30" y="888" width="580" height="136" rx="12"/>
-    <text class="label" x="50" y="913">After stitching</text>
-    <text class="stage-title" x="50" y="942">Restore the source coordinate frame</text>
-    <text class="detail" x="50" y="970">Optional mesh postprocessing</text>
+    <rect class="card" x="30" y="1100" width="580" height="136" rx="12"/>
+    <text class="label" x="50" y="1125">After stitching</text>
+    <text class="stage-title" x="50" y="1154">Restore the source coordinate frame</text>
+    <text class="detail" x="50" y="1182">Optional mesh postprocessing</text>
     <g>
-      <rect class="step-box" x="50" y="981" width="106" height="28" rx="6"/>
-      <text class="step" x="103" y="1000">Clean</text>
-      <path class="connector" d="M162 995h17"/>
-      <rect class="step-box" x="185" y="981" width="106" height="28" rx="6"/>
-      <text class="step" x="238" y="1000">Fill holes</text>
-      <path class="connector" d="M297 995h17"/>
-      <rect class="step-box" x="320" y="981" width="106" height="28" rx="6"/>
-      <text class="step" x="373" y="1000">Smooth</text>
-      <path class="connector" d="M432 995h17"/>
-      <rect class="step-box" x="455" y="981" width="135" height="28" rx="6"/>
-      <text class="step" x="522.5" y="1000">Simplify</text>
+      <rect class="step-box" x="50" y="1193" width="106" height="28" rx="6"/>
+      <text class="step" x="103" y="1212">Clean</text>
+      <path class="connector" d="M162 1207h17"/>
+      <rect class="step-box" x="185" y="1193" width="106" height="28" rx="6"/>
+      <text class="step" x="238" y="1212">Fill holes</text>
+      <path class="connector" d="M297 1207h17"/>
+      <rect class="step-box" x="320" y="1193" width="106" height="28" rx="6"/>
+      <text class="step" x="373" y="1212">Smooth</text>
+      <path class="connector" d="M432 1207h17"/>
+      <rect class="step-box" x="455" y="1193" width="135" height="28" rx="6"/>
+      <text class="step" x="522.5" y="1212">Simplify mesh</text>
     </g>
   </g>
-  <path class="connector" d="M320 1027v15"/>
+  <path class="connector" d="M320 1239v15"/>
   <g>
-    <rect class="card" x="30" y="1046" width="580" height="112" rx="12"/>
-    <text class="label output-label" x="246" y="1070">Output</text>
-    <text class="stage-title" x="246" y="1097">Mesh export</text>
-    <text class="detail" x="246" y="1123">Write the finished mesh in the chosen format.</text>
-    <text class="detail" x="246" y="1143">USD · GLB · PLY · OBJ · STL</text>
-    <g transform="translate(26 1047) scale(.74)">
+    <rect class="card" x="30" y="1258" width="580" height="112" rx="12"/>
+    <text class="label output-label" x="246" y="1282">Output</text>
+    <text class="stage-title" x="246" y="1309">Mesh export</text>
+    <text class="detail" x="246" y="1335">Write the finished mesh in the chosen format.</text>
+    <text class="detail" x="246" y="1355">USD · GLB · PLY · OBJ · STL</text>
+    <g transform="translate(26 1259) scale(.74)">
       <g transform="translate(-1158 -220)">
         <polygon points="1237.0,245.0 1268.0,252.6 1246.0,280.5" fill="#ecfdf5" stroke="#059669" stroke-width="1.2" />
         <polygon points="1268.0,252.6 1277.0,282.8 1246.0,280.5" fill="#d1fae5" stroke="#059669" stroke-width="1.2" />

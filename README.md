@@ -120,12 +120,13 @@ Omit `--config` to use the bundled sample, which defaults to Y-up.
   smooth the surface, and simplify the result. The sample enables all four
   stages and aims to keep about 10% of the faces present before simplification.
   Set `simplification.target_face_count` to use a triangle count instead.
-- To reduce memory needed while joining, enable
-  `pipelines.reconstruction.tile_simplification` and set its target face ratio.
-  This stage simplifies each clipped tile before the stitch.
+### Simplify tiles before stitching
 
-To simplify each clipped tile to about 25% before stitching, use the
-[25% per-tile sample configuration](pipeline_config.tile_simplification_25.sample.yaml):
+Reducing the number of faces per tile can lower RAM use and processing time
+during stitching and postprocessing. The bundled configuration leaves this
+stage disabled. The [25% sample configuration](pipeline_config.tile_simplification_25.sample.yaml)
+enables it with `target_face_ratio: 0.25` and `preserve_border: true` under
+`pipelines.reconstruction.tile_simplification`.
 
 ```bash
 cp pipeline_config.tile_simplification_25.sample.yaml config-25.yaml
@@ -134,23 +135,22 @@ uv run gs-tiled-depth reconstruct /path/to/scene.ply \
   --output /path/to/scene.usdc
 ```
 
-The face ratio is an approximate target for each tile. Preserving open tile
-borders can retain additional faces so neighboring tiles remain stitchable.
+The target is relative to each clipped tile's face count. Border preservation
+can leave more than 25% of the faces. After stitching, the final simplification
+stage still uses its own target under `pipelines.mesh_postprocess.simplification`.
 
 If an older YAML reports an unknown setting, start from the current sample
 and copy over the settings you use.
 
 ## Reconstruction pipeline
 
-![Reconstruction steps from Gaussian PLY to mesh export, including optional floater removal before tiling](docs/images/gs-tiled-depth-pipeline-vertical.svg)
+![Reconstruction pipeline showing tile clipping, optional tile simplification, seam welding, and mesh postprocessing](docs/images/gs-tiled-depth-pipeline-vertical.svg)
 
 For each tile, the tool fuses depth samples that meet the opacity threshold
 into a truncated signed distance field (TSDF) and extracts a surface mesh.
 The overlap gives neighboring tiles shared input near their edges. After
-extraction, the tool clips each mesh at the shared tile boundaries, optionally
-simplifies each tile while retaining its open borders, and welds matching
-vertices. The report records per-tile simplification counts and time, along
-with the count and total length of remaining boundary edges along tile seams.
+extraction, the tool clips each mesh to its tile core, optionally simplifies
+each clipped mesh, and welds matching vertices along the seams.
 
 Rerunning with the same input, reconstruction settings, and work directory
 reuses matching tile and stitched-mesh checkpoints. If the output mesh already
@@ -171,9 +171,14 @@ source scene. If the destination stage uses a different axis or scale,
 apply the corresponding transform when placing the mesh.
 
 The JSON run report includes the input hash, Gaussian and face counts per
-tile, seam metrics, mesh counts, elapsed time, peak process RSS, and peak GPU
-memory allocated by PyTorch. The GPU peak can include measurements stored in
-reused tile checkpoints.
+tile, the count and total length of remaining seam boundary edges, mesh
+counts, elapsed time, peak process RSS, and peak GPU memory allocated by
+PyTorch. The GPU peak can include measurements stored in reused tile
+checkpoints.
+
+When tile simplification is enabled, the report also records face counts
+before and after simplification and its elapsed time, per tile and in total.
+
 Its `mesh_topology` field records boundary edges, which are used by one face,
 and non-manifold edges, which are used by at least three faces, for the
 stitched mesh, each enabled postprocessing stage, and the final mesh. Counts
