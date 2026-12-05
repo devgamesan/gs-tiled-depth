@@ -19,9 +19,10 @@ _UINT32_MAX = np.iinfo(np.uint32).max
 
 
 def _edge_records(faces: np.ndarray, vertex_count: int) -> np.ndarray:
-    """Sort packed undirected edges with their original face-edge positions."""
+    """Sort packed undirected edges by key, face, and edge position."""
     face_count = len(faces)
-    record_dtype = np.dtype([("key", np.uint64), ("edge_id", np.uint32)])
+    edge_id_dtype = np.uint32 if face_count * 3 <= _UINT32_MAX else np.uint64
+    record_dtype = np.dtype([("key", np.uint64), ("edge_id", edge_id_dtype)])
     records = np.empty(face_count * 3, dtype=record_dtype)
     pairs = ((0, 1), (1, 2), (2, 0))
     for edge_index, (first, second) in enumerate(pairs):
@@ -34,10 +35,66 @@ def _edge_records(faces: np.ndarray, vertex_count: int) -> np.ndarray:
             high = np.maximum(first_vertices, second_vertices)
             records["key"][edge_start + start : edge_start + stop] = (low << 32) | high
             records["edge_id"][edge_start + start : edge_start + stop] = (
-                edge_index * face_count + np.arange(start, stop, dtype=np.uint32)
+                np.arange(start, stop, dtype=edge_id_dtype) * 3 + edge_index
             )
     records.sort(order=("key", "edge_id"), kind="quicksort")
     return records
+
+
+def edge_topology_counts(faces: np.ndarray, vertex_count: int) -> dict[str, int]:
+    """Count boundary and non-manifold edges by their distinct incident faces."""
+    if len(faces) == 0:
+        return {"boundary_edges": 0, "non_manifold_edges": 0}
+
+    degenerate_faces = (
+        (faces[:, 0] == faces[:, 1]) | (faces[:, 1] == faces[:, 2]) | (faces[:, 2] == faces[:, 0])
+    )
+    if not np.any(degenerate_faces) and vertex_count <= _UINT32_MAX:
+        keys = _sorted_edge_keys(faces)
+        singleton = _singleton_edges_from_keys(keys)
+        group_ends = np.empty(len(keys), dtype=bool)
+        group_ends[:-1] = keys[:-1] != keys[1:]
+        group_ends[-1] = True
+        non_manifold = group_ends[2:] & (keys[2:] == keys[1:-1]) & (keys[1:-1] == keys[:-2])
+        return {
+            "boundary_edges": int(np.count_nonzero(singleton)),
+            "non_manifold_edges": int(np.count_nonzero(non_manifold)),
+        }
+
+    if vertex_count > _UINT32_MAX or len(faces) * 3 > _UINT32_MAX:
+        edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
+        edges.sort(axis=1)
+        nondegenerate = edges[:, 0] != edges[:, 1]
+        edges = edges[nondegenerate]
+        unique_edges, inverse = np.unique(edges, axis=0, return_inverse=True)
+        edge_faces = np.concatenate(
+            (np.arange(len(faces)), np.arange(len(faces)), np.arange(len(faces)))
+        )[nondegenerate]
+        face_pairs = np.column_stack((inverse, edge_faces))
+        unique_face_pairs = np.unique(face_pairs, axis=0)
+        incident_faces = np.bincount(unique_face_pairs[:, 0], minlength=len(unique_edges))
+        nondegenerate = np.ones(len(unique_edges), dtype=bool)
+    else:
+        records = _edge_records(faces, vertex_count)
+        keys = records["key"]
+        face_ids = records["edge_id"] // 3
+        edge_starts = np.flatnonzero(np.r_[True, keys[1:] != keys[:-1]])
+        face_starts = np.r_[True, (keys[1:] != keys[:-1]) | (face_ids[1:] != face_ids[:-1])]
+        edge_keys = keys[edge_starts]
+        incident_faces = np.add.reduceat(face_starts, edge_starts)
+        nondegenerate = (edge_keys >> 32) != (edge_keys & _UINT32_MAX)
+
+    return {
+        "boundary_edges": int(np.count_nonzero((incident_faces == 1) & nondegenerate)),
+        "non_manifold_edges": int(np.count_nonzero((incident_faces >= 3) & nondegenerate)),
+    }
+
+
+def _singleton_edges_from_keys(keys: np.ndarray) -> np.ndarray:
+    singleton = np.ones(len(keys), dtype=bool)
+    singleton[1:] &= keys[1:] != keys[:-1]
+    singleton[:-1] &= keys[:-1] != keys[1:]
+    return singleton
 
 
 def _sorted_edge_keys(faces: np.ndarray) -> np.ndarray:
@@ -526,6 +583,7 @@ def apply_pipeline(
     stage_changed: Callable[[str], None] | None = None,
     scratch_dir: str | Path | None = None,
     stage_elapsed_seconds: dict[str, float] | None = None,
+    stage_topology: dict[str, dict[str, int]] | None = None,
     mesh_source: Callable[[], trimesh.Trimesh] | None = None,
 ) -> trimesh.Trimesh:
     settings = config["pipelines"]["mesh_postprocess"]
@@ -543,6 +601,7 @@ def apply_pipeline(
         ("smoothing", smooth_mesh),
         ("simplification", simplify_mesh),
     )
+    topology = stage_topology.get("stitched") if stage_topology is not None else None
     for name, operation in stages:
         stage = settings[name]
         if stage["enabled"]:
@@ -561,6 +620,10 @@ def apply_pipeline(
             finally:
                 if stage_elapsed_seconds is not None:
                     stage_elapsed_seconds[name] = time.perf_counter() - stage_started
+            if stage_topology is not None:
+                if result is not previous or topology is None:
+                    topology = edge_topology_counts(result.faces, len(result.vertices))
+                stage_topology[name] = topology
             if result is not previous:
                 del previous
                 gc.collect()

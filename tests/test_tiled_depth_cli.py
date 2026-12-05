@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,7 +25,9 @@ from gs_tiled_depth.meshops import (
     _sorted_edge_keys_and_indices,
     _unique_edge_mask,
     _unique_face_keep_mask,
+    apply_pipeline,
     clean_mesh,
+    edge_topology_counts,
     fill_holes,
     simplify_mesh,
     smooth_mesh,
@@ -178,6 +181,10 @@ def test_3d_tile_join_welds_vertical_seam_and_corner():
     assert len(faces) == 2
     assert metrics["welded_pairs"] == 2
     assert metrics["seam_boundary_edges"] == 0
+    assert metrics["mesh_topology"]["stitched"] == {
+        "boundary_edges": 4,
+        "non_manifold_edges": 0,
+    }
 
     corner = np.asarray((1.0, 1.0, 1.0))
     parts = {}
@@ -192,6 +199,50 @@ def test_3d_tile_join_welds_vertical_seam_and_corner():
     assert len(vertices) < 24
     assert len(faces) > 0
     assert metrics["welded_pairs"] > 0
+
+
+def test_t_junction_and_off_seam_gaps_keep_distinct_topology_metrics():
+    from gs_tiled_depth.tile_mesh import join_tiles
+
+    lower_unbounded = np.asarray((-np.inf, -np.inf))
+    upper_unbounded = np.asarray((np.inf, np.inf))
+    t_junction_parts = {
+        (0, 0): (
+            np.asarray([[1, 0, 0], [0, 0.5, 0], [1, 1, 0]], dtype=float),
+            np.asarray([[0, 1, 2]], dtype=np.int64),
+            lower_unbounded,
+            np.asarray((1, np.inf)),
+        ),
+        (1, 0): (
+            np.asarray([[1, 0, 0], [1, 0.5, 0], [2, 0, 0], [2, 1, 0], [1, 1, 0]], dtype=float),
+            np.asarray([[0, 1, 2], [1, 4, 3]], dtype=np.int64),
+            np.asarray((1, -np.inf)),
+            upper_unbounded,
+        ),
+    }
+    _, _, t_junction_metrics = join_tiles(t_junction_parts, 1.0)
+    assert t_junction_metrics["seam_boundary_edges"] == 3
+    assert t_junction_metrics["seam_boundary_length"] == 2.0
+    assert t_junction_metrics["mesh_topology"]["stitched"]["boundary_edges"] == 9
+
+    gap_parts = {
+        (0, 0): (
+            np.asarray([[0.5, 0, 0], [0.99, 0, 0], [0.5, 1, 0]], dtype=float),
+            np.asarray([[0, 1, 2]], dtype=np.int64),
+            lower_unbounded,
+            np.asarray((1, np.inf)),
+        ),
+        (1, 0): (
+            np.asarray([[1.01, 0, 0], [1.5, 0, 0], [1.5, 1, 0]], dtype=float),
+            np.asarray([[0, 1, 2]], dtype=np.int64),
+            np.asarray((1, -np.inf)),
+            upper_unbounded,
+        ),
+    }
+    _, _, gap_metrics = join_tiles(gap_parts, 1.0)
+    assert gap_metrics["seam_boundary_edges"] == 0
+    assert gap_metrics["seam_boundary_length"] == 0.0
+    assert gap_metrics["mesh_topology"]["stitched"]["boundary_edges"] == 6
 
 
 def test_streamed_tile_join_loads_sorted_tiles_twice_and_matches_join_tiles():
@@ -538,6 +589,45 @@ def test_packed_edge_groups_match_trimesh_adjacency_and_boundary_edges():
 
     square_faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
     assert _boundary_loops(square_faces) == [[0, 1, 2, 3]]
+
+
+def test_mesh_topology_counts_open_closed_and_non_manifold_edges():
+    open_square = np.asarray([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+    assert edge_topology_counts(open_square, 4) == {
+        "boundary_edges": 4,
+        "non_manifold_edges": 0,
+    }
+    assert edge_topology_counts(trimesh.creation.box().faces, 8) == {
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+    }
+
+    three_faces_on_edge = np.asarray([[0, 1, 2], [1, 0, 3], [0, 1, 4], [5, 6, 7]], dtype=np.int64)
+    assert edge_topology_counts(three_faces_on_edge, 8) == {
+        "boundary_edges": 9,
+        "non_manifold_edges": 1,
+    }
+
+
+def test_pipeline_records_topology_after_stages_and_reuses_noop_counts():
+    mesh = trimesh.creation.box()
+    mesh.update_faces(np.arange(len(mesh.faces) - 1))
+    config = sample_config()
+    stages = config["pipelines"]["mesh_postprocess"]
+    stages["cleaning"].update(
+        {"enabled": True, "min_component_area": 0.0, "min_triangle_area": 0.0}
+    )
+    stages["hole_filling"].update({"enabled": True, "max_boundary_edges": 8, "max_diameter": 2.0})
+    stages["smoothing"]["enabled"] = False
+    stages["simplification"]["enabled"] = False
+    topology = {"stitched": edge_topology_counts(mesh.faces, len(mesh.vertices))}
+
+    result = apply_pipeline(mesh, config, stage_topology=topology)
+
+    assert topology["stitched"]["boundary_edges"] == 3
+    assert topology["cleaning"] == topology["stitched"]
+    assert topology["hole_filling"]["boundary_edges"] == 0
+    assert edge_topology_counts(result.faces, len(result.vertices)) == topology["hole_filling"]
 
 
 def test_packed_face_deduplication_keeps_first_occurrence():
@@ -897,7 +987,24 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     assert report["input_gaussians"] == count
     assert report["low_opacity_gaussians"] is None
     assert report["mesh_postprocess_settings"] == config["pipelines"]["mesh_postprocess"]
+    assert set(report["mesh_topology"]) == {"stitched", "final"}
+    assert report["mesh_topology"]["stitched"] == report["mesh_topology"]["final"]
     assert len(report["tiles"][0]["tile"]) == (3 if tiling_mode == "3d" else 2)
+
+    stitched_checkpoint = next(checkpoint_dir.rglob("stitched.npz"))
+    with np.load(stitched_checkpoint, allow_pickle=False) as archive:
+        cached_vertices = archive["vertices"].copy()
+        cached_faces = archive["faces"].copy()
+        cache_key = archive["cache_key"].copy()
+        metadata = json.loads(str(archive["metadata"].item()))
+    metadata.pop("mesh_topology")
+    np.savez(
+        stitched_checkpoint,
+        vertices=cached_vertices,
+        faces=cached_faces,
+        cache_key=cache_key,
+        metadata=np.asarray(json.dumps(metadata, ensure_ascii=False)),
+    )
 
     cached_report_path = tmp_path / "cached-report.json"
     assert (
@@ -922,6 +1029,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     cached_report = yaml.safe_load(cached_report_path.read_text(encoding="utf-8"))
     assert cached_report["checkpoint_reused_tiles"] == cached_report["tile_count"]
     assert cached_report["stitched_checkpoint_reused"] is True
+    assert cached_report["mesh_topology"] == report["mesh_topology"]
     assert len(render_calls) == first_render_count
 
     floater = config["pipelines"]["reconstruction"]["floater_removal"]

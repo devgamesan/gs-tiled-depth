@@ -334,9 +334,16 @@ unit to place the asset without axis or scale conversion.
 
 The CLI reports stages, tile progress, checkpoints, and elapsed time to stdout.
 The reconstruction report includes the input hash, reconstruction settings,
-per-tile Gaussian and face counts, seam metrics, raw and final mesh counts, and
-peak memory measurements. Pass `--report` to save the JSON to a file.
-Successful runs print the report to stdout when this option is omitted.
+per-tile Gaussian and face counts, seam metrics, raw and final mesh counts,
+whole-mesh topology counts, and peak memory measurements. `mesh_topology`
+records `boundary_edges` (edges used by one face) and `non_manifold_edges`
+(edges used by three or more faces) for `stitched`, each enabled postprocessing
+stage, and `final` immediately before saving. Counts describe shared vertex
+indices and do not identify why a boundary exists. They include intentional
+openings, and a zero seam count can coexist with a gap away from a tile plane.
+These counts do not detect self-intersections. Pass `--report` to save the JSON
+to a file. Successful runs print the same report to stdout when this option is
+omitted.
 
 During simplification, large meshes temporarily use memory-mapped vertex and
 face arrays. Reconstruction stores these temporary arrays in the checkpoint run

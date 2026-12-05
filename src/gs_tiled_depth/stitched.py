@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 from .meshio import MESH_EXTENSIONS, mesh_from_arrays, save_mesh_atomic
-from .meshops import apply_pipeline
+from .meshops import apply_pipeline, edge_topology_counts
 from .plyio import read_gaussian_ply
 from .tile_mesh import clip_tile, join_tiles_from_loader
 
@@ -266,14 +266,10 @@ def _filter_floater_gaussians(data, settings, voxel_size):
                 np.flatnonzero(largest_log_scale >= scale_threshold_log) + start
             )
     low_opacity_indices = (
-        np.concatenate(low_opacity_chunks)
-        if low_opacity_chunks
-        else np.empty(0, dtype=np.int64)
+        np.concatenate(low_opacity_chunks) if low_opacity_chunks else np.empty(0, dtype=np.int64)
     )
     large_scale_indices = (
-        np.concatenate(large_scale_chunks)
-        if large_scale_chunks
-        else np.empty(0, dtype=np.int64)
+        np.concatenate(large_scale_chunks) if large_scale_chunks else np.empty(0, dtype=np.int64)
     )
     if not len(low_opacity_indices) and not len(large_scale_indices):
         if not np.any(input_maximum > input_minimum):
@@ -323,9 +319,7 @@ def _filter_floater_gaussians(data, settings, voxel_size):
                     )
                     - 1
                 )
-                keep[
-                    large_scale_indices[start:stop][neighbor_counts < scale_min_neighbors]
-                ] = False
+                keep[large_scale_indices[start:stop][neighbor_counts < scale_min_neighbors]] = False
     retained_indices = np.flatnonzero(keep)
     if not len(retained_indices):
         raise ValueError("floater removal removed every Gaussian")
@@ -931,6 +925,10 @@ def reconstruct_stitched(
             )
             seam_metrics["seam_boundary_length"] /= normalization_scale
             _save_tile(stitched_path, stitched_key, vertices, faces, seam_metrics)
+        mesh_topology = seam_metrics.get("mesh_topology")
+        if mesh_topology is None or "stitched" not in mesh_topology:
+            mesh_topology = {"stitched": edge_topology_counts(faces, len(vertices))}
+            seam_metrics["mesh_topology"] = mesh_topology
         report["stitching_seconds"] = time.perf_counter() - stitch_started
         # Match the reference import transform, then restore the source PLY frame.
         coordinate_transform = _UP_Y_TO_Z if up_axis == "Y" else np.eye(3)
@@ -954,8 +952,19 @@ def reconstruct_stitched(
             log=lambda message: print(message, flush=True),
             scratch_dir=run_root,
             stage_elapsed_seconds=stage_elapsed,
+            stage_topology=mesh_topology,
             mesh_source=mesh_owner.pop,
         )
+        last_stage = next(
+            (
+                name
+                for name in ("simplification", "smoothing", "hole_filling", "cleaning")
+                if name in mesh_topology
+            ),
+            "stitched",
+        )
+        mesh_topology["final"] = mesh_topology[last_stage].copy()
+        report["mesh_topology"] = mesh_topology
         report["postprocess_elapsed_seconds"] = time.perf_counter() - post_started
         report["postprocess_stage_elapsed_seconds"] = stage_elapsed
         report["output_vertices"] = int(len(mesh.vertices))

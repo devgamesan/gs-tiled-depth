@@ -33,13 +33,19 @@ def clip_tile(vertices, faces, lower, upper):
     )
 
 
-def _boundary_edges(faces):
+def _boundary_edges(faces, *, return_topology: bool = False):
     edges = np.sort(
         np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]])),
         axis=1,
     )
     unique, counts = np.unique(edges, return_counts=True, axis=0)
-    return unique[counts == 1]
+    boundary = unique[counts == 1]
+    if not return_topology:
+        return boundary
+    return boundary, {
+        "boundary_edges": int(np.count_nonzero(counts == 1)),
+        "non_manifold_edges": int(np.count_nonzero(counts >= 3)),
+    }
 
 
 def _unique_faces(faces):
@@ -204,7 +210,8 @@ def _join_tiles_from_loader(
     referenced, compact = np.unique(triangles.reshape(-1), return_inverse=True)
     points = points[referenced]
     triangles = compact.reshape(-1, 3)
-    edges = points[_boundary_edges(triangles)]
+    boundary_edges, topology = _boundary_edges(triangles, return_topology=True)
+    edges = points[boundary_edges]
     on_seam = np.zeros(len(edges), dtype=bool)
     for axis, plane, face_bounds in interfaces:
         within_face = np.ones(len(edges), dtype=bool)
@@ -223,5 +230,6 @@ def _join_tiles_from_loader(
             "seam_boundary_length": float(
                 np.linalg.norm(edges[on_seam, 1] - edges[on_seam, 0], axis=1).sum()
             ),
+            "mesh_topology": {"stitched": topology},
         },
     )
