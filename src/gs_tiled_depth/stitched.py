@@ -558,10 +558,6 @@ def reconstruct_stitched(
     tsdf = reconstruction["tsdf"]
     anchor_center = tiling.get("grid_anchor_center")
     anchor_size = tiling.get("grid_anchor_size")
-    if reconstruction["gaussian_thinning"]["enabled"] or reconstruction["voxel_filter"]["enabled"]:
-        raise ValueError(
-            "stitched direct-depth mode requires thinning and voxel filters to be disabled"
-        )
     if report_path is not None and Path(report_path).resolve() in {source, output}:
         raise ValueError("report path must differ from input and output paths")
     if work_dir is not None and output.is_relative_to(Path(work_dir).resolve()):

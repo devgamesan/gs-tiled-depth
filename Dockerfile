@@ -34,7 +34,7 @@ RUN uv sync --locked --no-dev --no-install-project && uv cache clean
 # Project source. README.md feeds the hatchling readme metadata, and the YAML
 # samples plus license file satisfy the force-include mapping in pyproject.toml.
 COPY src ./src
-COPY README.md THIRD-PARTY-LICENSES.md pipeline_config.sample.en.yaml ./
+COPY README.md THIRD-PARTY-LICENSES.md pipeline_config.sample.yaml ./
 RUN uv sync --locked --no-dev && uv cache clean
 
 # Precompile the gsplat CUDA kernels at build time (nvcc only, no GPU needed)
