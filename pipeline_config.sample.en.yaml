@@ -22,6 +22,7 @@ pipelines:
       opacity_max: 0.1             # 0 to 1. Points at or below this sigmoid opacity are checked for isolation.
       neighbor_radius_voxels: 3    # Finite number > 0, in voxels. Radius uses tsdf.voxel_size and input coordinates.
       min_neighbors: 3             # Integer >= 1. Counts other points within neighbor_radius_voxels.
+      isolated_scale_threshold_voxels: 4  # Check larger unsupported Gaussians regardless of opacity.
 
     gaussian_thinning:
       # Retained for compatibility with older configs. The current route uses every source Gaussian; keep disabled.

@@ -234,18 +234,29 @@ def _filter_floater_gaussians(data, settings, voxel_size):
     input_minimum = data.minimum.copy()
     input_maximum = data.maximum.copy()
     if not floater["enabled"]:
-        return None, input_minimum, input_maximum, 0, 0
+        return None, input_minimum, input_maximum, 0, 0, 0
 
     low_opacity_chunks = []
+    large_scale_chunks = []
+    scale_threshold_log = math.log(
+        floater.get("isolated_scale_threshold_voxels", 4.0) * voxel_size
+    )
     for start in range(0, data.count, 1_000_000):
         stop = min(start + 1_000_000, data.count)
         opacity = _sigmoid(data.columns["opacity"][start:stop])
         low_opacity_chunks.append(np.flatnonzero(opacity <= floater["opacity_max"]) + start)
+        largest_log_scale = np.maximum(
+            np.maximum(data.columns["scale_0"][start:stop], data.columns["scale_1"][start:stop]),
+            data.columns["scale_2"][start:stop],
+        )
+        large_scale_chunks.append(np.flatnonzero(largest_log_scale >= scale_threshold_log) + start)
     low_opacity_indices = np.concatenate(low_opacity_chunks)
-    if not len(low_opacity_indices):
+    large_scale_indices = np.concatenate(large_scale_chunks)
+    candidate_indices = np.union1d(low_opacity_indices, large_scale_indices)
+    if not len(candidate_indices):
         if not np.any(input_maximum > input_minimum):
             raise ValueError("floater removal left Gaussians with no spatial extent")
-        return None, input_minimum, input_maximum, 0, 0
+        return None, input_minimum, input_maximum, 0, 0, 0
 
     positions = np.empty((data.count, 3), dtype=np.float64)
     for axis_index, axis in enumerate(("x", "y", "z")):
@@ -255,19 +266,20 @@ def _filter_floater_gaussians(data, settings, voxel_size):
     tree = cKDTree(positions)
     radius = floater["neighbor_radius_voxels"] * voxel_size
     keep = np.ones(data.count, dtype=bool)
-    neighbor_counts = np.empty(len(low_opacity_indices), dtype=np.int64)
-    for start in range(0, len(low_opacity_indices), 250_000):
-        stop = min(start + 250_000, len(low_opacity_indices))
+    neighbor_counts = np.empty(len(candidate_indices), dtype=np.int64)
+    for start in range(0, len(candidate_indices), 250_000):
+        stop = min(start + 250_000, len(candidate_indices))
         neighbor_counts[start:stop] = (
             tree.query_ball_point(
-                positions[low_opacity_indices[start:stop]],
+                positions[candidate_indices[start:stop]],
                 r=np.nextafter(radius, np.inf),
                 return_length=True,
                 workers=-1,
             )
             - 1
         )
-    keep[low_opacity_indices] = neighbor_counts >= floater["min_neighbors"]
+    isolated = neighbor_counts < floater["min_neighbors"]
+    keep[candidate_indices[isolated]] = False
     retained_indices = np.flatnonzero(keep)
     if not len(retained_indices):
         raise ValueError("floater removal removed every Gaussian")
@@ -283,8 +295,22 @@ def _filter_floater_gaussians(data, settings, voxel_size):
 
     removed_count = data.count - len(retained_indices)
     if not removed_count:
-        return None, input_minimum, input_maximum, 0, len(low_opacity_indices)
-    return retained_indices, minimum, maximum, removed_count, len(low_opacity_indices)
+        return (
+            None,
+            input_minimum,
+            input_maximum,
+            0,
+            len(low_opacity_indices),
+            len(large_scale_indices),
+        )
+    return (
+        retained_indices,
+        minimum,
+        maximum,
+        removed_count,
+        len(low_opacity_indices),
+        len(large_scale_indices),
+    )
 
 
 def _transformed_quaternions(data, indices, up_axis: str) -> np.ndarray:
@@ -531,12 +557,16 @@ def reconstruct_stitched(
         scene_maximum,
         removed_count,
         low_opacity_count,
+        large_scale_count,
     ) = _filter_floater_gaussians(data, reconstruction, voxel_size)
     report.update(
         {
             "input_gaussians": data.count,
             "low_opacity_gaussians": (
                 low_opacity_count if reconstruction["floater_removal"]["enabled"] else None
+            ),
+            "large_scale_gaussians": (
+                large_scale_count if reconstruction["floater_removal"]["enabled"] else None
             ),
             "removed_gaussians": removed_count,
             "retained_gaussians": data.count - removed_count,
@@ -653,7 +683,7 @@ def reconstruct_stitched(
     if reconstruction["floater_removal"]["enabled"]:
         generation["algorithm"] = 6 if use_3d_tiling else 5
         generation["floater_removal"] = {
-            "algorithm": 1,
+            "algorithm": 2,
             **reconstruction["floater_removal"],
         }
     if up_axis == "Z":

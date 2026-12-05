@@ -286,8 +286,8 @@ def test_floater_removal_uses_scene_neighbors_and_recomputes_bounds(tmp_path):
     )
     settings["tsdf"]["voxel_size"] = 0.1
 
-    retained, minimum, maximum, removed, low_opacity_count = stitched._filter_floater_gaussians(
-        data, settings, 0.1
+    retained, minimum, maximum, removed, low_opacity_count, large_scale_count = (
+        stitched._filter_floater_gaussians(data, settings, 0.1)
     )
 
     np.testing.assert_array_equal(retained, [0, 1, 2, 3])
@@ -295,6 +295,7 @@ def test_floater_removal_uses_scene_neighbors_and_recomputes_bounds(tmp_path):
     np.testing.assert_allclose(maximum, [0.1, 0.1, 0])
     assert removed == 1
     assert low_opacity_count == 2
+    assert large_scale_count == 0
 
     retained_positions = data.positions_at(retained)
     _, buckets_2d = stitched._tile_gaussian_buckets_2d(
@@ -315,6 +316,40 @@ def test_floater_removal_uses_scene_neighbors_and_recomputes_bounds(tmp_path):
     assert all(4 not in indices for indices in (*buckets_2d.values(), *buckets_3d.values()))
     assert sum(np.count_nonzero(indices == 1) for indices in buckets_2d.values()) > 1
     assert sum(np.count_nonzero(indices == 1) for indices in buckets_3d.values()) > 1
+
+
+def test_floater_removal_catches_isolated_large_gaussians_even_at_high_opacity(tmp_path):
+    positions = np.asarray(
+        [[0, 0, 0], [0.1, 0, 0], [0, 0.1, 0], [0.1, 0.1, 0], [5, 5, 5]],
+        dtype=np.float32,
+    )
+    scales = np.full((5, 3), -2.2, dtype=np.float32)
+    scales[4] = 1.0  # exp(1) is larger than the 4-voxel threshold for this test.
+    values = np.column_stack(
+        (
+            positions,
+            np.full(5, 4.0, dtype=np.float32),
+            scales,
+            np.tile([1.0, 0.0, 0.0, 0.0], (5, 1)),
+        )
+    )
+    source = tmp_path / "scene.ply"
+    write_gaussian_ply(source, values=values)
+    data = read_gaussian_ply(source)
+    settings = sample_config()["pipelines"]["reconstruction"]
+    settings["floater_removal"]["enabled"] = True
+    settings["tsdf"]["voxel_size"] = 0.1
+
+    retained, minimum, maximum, removed, low_opacity_count, large_scale_count = (
+        stitched._filter_floater_gaussians(data, settings, 0.1)
+    )
+
+    np.testing.assert_array_equal(retained, [0, 1, 2, 3])
+    np.testing.assert_array_equal(minimum, [0, 0, 0])
+    np.testing.assert_allclose(maximum, [0.1, 0.1, 0])
+    assert removed == 1
+    assert low_opacity_count == 0
+    assert large_scale_count == 1
 
 
 @pytest.mark.parametrize(

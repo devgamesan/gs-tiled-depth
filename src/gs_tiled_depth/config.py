@@ -34,6 +34,7 @@ SAMPLE_DEFAULTS: dict[str, Any] = {
                 "opacity_max": 0.1,
                 "neighbor_radius_voxels": 3.0,
                 "min_neighbors": 3,
+                "isolated_scale_threshold_voxels": 4.0,
             },
             "gaussian_thinning": {
                 "enabled": False,
@@ -194,7 +195,13 @@ def _validate(config: dict[str, Any]) -> None:
     floater = _expect_mapping(
         reconstruction.get("floater_removal"),
         "floater_removal",
-        {"enabled", "opacity_max", "neighbor_radius_voxels", "min_neighbors"},
+        {
+            "enabled",
+            "opacity_max",
+            "neighbor_radius_voxels",
+            "min_neighbors",
+            "isolated_scale_threshold_voxels",
+        },
     )
     thinning = _expect_mapping(
         reconstruction.get("gaussian_thinning"),
@@ -250,6 +257,12 @@ def _validate(config: dict[str, Any]) -> None:
         minimum_inclusive=False,
     )
     _integer(floater.get("min_neighbors"), "floater_removal.min_neighbors", 1)
+    _finite_number(
+        floater.get("isolated_scale_threshold_voxels", 4.0),
+        "floater_removal.isolated_scale_threshold_voxels",
+        0,
+        minimum_inclusive=False,
+    )
     _finite_number(
         thinning.get("cell_size_voxels"),
         "gaussian_thinning.cell_size_voxels",
