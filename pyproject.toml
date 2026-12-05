@@ -29,7 +29,8 @@ packages = ["src/gs_tiled_depth"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "pipeline_config.sample.yaml" = "gs_tiled_depth/pipeline_config.sample.yaml"
-"THIRD-PARTY-LICENSES.md" = "gs_tiled_depth-0.1.0.dist-info/licenses/THIRD-PARTY-LICENSES.md"
+"pipeline_config.tile_simplification_25.sample.yaml" = "gs_tiled_depth/pipeline_config.tile_simplification_25.sample.yaml"
+"THIRD-PARTY-LICENSES.md" = "gs_tiled_depth-0.2.0.dist-info/licenses/THIRD-PARTY-LICENSES.md"
 
 [tool.ruff]
 line-length = 100

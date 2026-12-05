@@ -33,6 +33,27 @@ def clip_tile(vertices, faces, lower, upper):
     )
 
 
+def simplify_tile_mesh(vertices, faces, target_face_ratio, *, preserve_border=True):
+    """Simplify a clipped tile while optionally retaining its open boundary."""
+    vertices = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
+    faces = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+    if len(faces) < 4 or target_face_ratio >= 1.0:
+        return vertices, faces
+
+    import fast_simplification
+
+    simplified_vertices, simplified_faces = fast_simplification.simplify(
+        vertices,
+        faces,
+        target_reduction=1.0 - target_face_ratio,
+        preserve_border=preserve_border,
+    )
+    return (
+        np.asarray(simplified_vertices, dtype=np.float64).reshape(-1, 3),
+        np.asarray(simplified_faces, dtype=np.int64).reshape(-1, 3),
+    )
+
+
 def _boundary_edges(faces, *, return_topology: bool = False):
     edges = np.sort(
         np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]])),
