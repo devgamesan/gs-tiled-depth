@@ -38,7 +38,7 @@ PROJECT_ROOT = Path(__file__).parents[1]
 
 
 def sample_config():
-    return load_config(PROJECT_ROOT / "pipeline_config.sample.en.yaml")
+    return load_config(PROJECT_ROOT / "pipeline_config.sample.yaml")
 
 
 def write_gaussian_ply(path: Path, *, binary: bool = True, values=None):
@@ -75,9 +75,9 @@ def test_sample_config_and_range_validation(tmp_path):
     config = sample_config()
     assert config["scene"]["up_axis"] == "Y"
     invalid = tmp_path / "invalid.yaml"
-    text = (PROJECT_ROOT / "pipeline_config.sample.en.yaml").read_text(encoding="utf-8")
-    invalid.write_text(text.replace("priority: opacity", "priority: random"), encoding="utf-8")
-    with pytest.raises(ValueError, match="opacity_scale_volume"):
+    config["pipelines"]["reconstruction"]["virtual_depth"]["min_alpha"] = 1.1
+    invalid.write_text(yaml.safe_dump(config), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"virtual_depth\.min_alpha must be ≥ 0 and ≤ 1"):
         load_config(invalid)
 
 
@@ -292,10 +292,11 @@ def test_nondegenerate_face_mask_is_identical_across_batch_boundary():
     np.testing.assert_array_equal(valid, expected)
 
 
-def test_english_sample_config_is_the_default():
-    config = sample_config()
-    assert config.get("scene")
-    assert sample_config_path().name == "pipeline_config.sample.en.yaml"
+def test_sample_config_is_the_default():
+    path = sample_config_path()
+    assert path.name == "pipeline_config.sample.yaml"
+    config = load_config(path)
+    assert config["scene"]["up_axis"] == "Y"
     tiling = config["pipelines"]["reconstruction"]["tiling"]
     assert tiling["vertical_tile_size"] == 5.0
     assert tiling["vertical_overlap"] == 1.0
@@ -843,7 +844,7 @@ def test_usd_postprocess_preserves_input_stage_axis_and_units(tmp_path):
                 "clean",
                 str(source),
                 "--config",
-                str(PROJECT_ROOT / "pipeline_config.sample.en.yaml"),
+                str(PROJECT_ROOT / "pipeline_config.sample.yaml"),
                 "--output",
                 str(output),
             ]
@@ -854,7 +855,7 @@ def test_usd_postprocess_preserves_input_stage_axis_and_units(tmp_path):
 
 
 def test_cli_postprocess_requires_separate_output_and_refuses_overwrite(tmp_path):
-    config = PROJECT_ROOT / "pipeline_config.sample.en.yaml"
+    config = PROJECT_ROOT / "pipeline_config.sample.yaml"
     source = tmp_path / "input.ply"
     mesh = trimesh.creation.box()
     mesh.export(source)
@@ -1121,7 +1122,7 @@ def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(tm
     with source.open("wb") as stream:
         stream.write(header.encode())
         stream.write(values.astype("<f4").tobytes())
-    config = yaml.safe_load((PROJECT_ROOT / "pipeline_config.sample.en.yaml").read_text())
+    config = yaml.safe_load((PROJECT_ROOT / "pipeline_config.sample.yaml").read_text())
     config["scene"]["up_axis"] = "Z"
     reconstruction_config = config["pipelines"]["reconstruction"]
     reconstruction_config["tiling"].update({"tile_size": 4.0, "overlap": 0.5})
@@ -1129,17 +1130,14 @@ def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(tm
         {
             "views": 4,
             "resolution": [32, 32],
-            "elevation_degrees": [30, 60],
         }
     )
     reconstruction_config["tsdf"].update(
         {
             "voxel_size": 0.15,
             "truncation_voxels": 4.0,
-            "min_observations": 2,
         }
     )
-    reconstruction_config["voxel_filter"]["enabled"] = False
     config_path = tmp_path / "test.yaml"
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
     output = tmp_path / "synthetic-output.ply"

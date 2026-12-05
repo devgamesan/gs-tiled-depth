@@ -25,89 +25,6 @@ def _construct_mapping(loader: UniqueKeyLoader, node: yaml.MappingNode, deep: bo
 UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping)
 
 
-SAMPLE_DEFAULTS: dict[str, Any] = {
-    "scene": {"up_axis": "Y", "meters_per_unit": 1.0},
-    "pipelines": {
-        "reconstruction": {
-            "floater_removal": {
-                "enabled": False,
-                "low_opacity_enabled": True,
-                "isolated_scale_enabled": True,
-                "opacity_max": 0.1,
-                "neighbor_radius_voxels": 3.0,
-                "min_neighbors": 3,
-                "isolated_scale_threshold_voxels": 4.0,
-                "isolated_scale_neighbor_radius_voxels": 12.0,
-                "isolated_scale_min_neighbors": 1,
-            },
-            "gaussian_thinning": {
-                "enabled": False,
-                "cell_size_voxels": 1.0,
-                "max_per_cell": 8,
-                "priority": "opacity",
-            },
-            "tiling": {
-                "mode": "2d",
-                "tile_size": 10.0,
-                "overlap": 1.0,
-                "vertical_tile_size": 5.0,
-                "vertical_overlap": 1.0,
-                "vertical_grid_origin": 0.0,
-                "support_sigma": 3.0,
-                "grid_anchor_center": None,
-                "grid_anchor_size": None,
-                "weld_match_tolerance_voxels": 0.25,
-                "seam_plane_tolerance_voxels": 0.0001,
-            },
-            "virtual_depth": {
-                "views": 16,
-                "resolution": [768, 768],
-                "vertical_fov_degrees": 60.0,
-                "elevation_degrees": [15.0, 35.0, 55.0, 75.0],
-                "camera_margin": 1.35,
-                "clip_radius_factor": 1.15,
-                "min_alpha": 0.5,
-            },
-            "tsdf": {
-                "voxel_size": 0.0390625,
-                "truncation_voxels": 4.0,
-                "min_observations": 1,
-            },
-            "voxel_filter": {
-                "enabled": False,
-                "sigma_voxels": 0.65,
-                "radius_voxels": 2,
-            },
-        },
-        "mesh_postprocess": {
-            "cleaning": {
-                "enabled": False,
-                "min_component_area": 0.0,
-                "min_triangle_area": 0.0,
-            },
-            "hole_filling": {
-                "enabled": False,
-                "max_boundary_edges": 64,
-                "max_diameter": 0.2,
-            },
-            "smoothing": {
-                "enabled": False,
-                "iterations": 5,
-                "lambda": 0.5,
-                "mu": -0.53,
-                "preserve_boundary": True,
-            },
-            "simplification": {
-                "enabled": False,
-                "target_face_ratio": 0.5,
-                "target_face_count": None,
-            },
-            "appearance": {"color_srgb": [0.72, 0.72, 0.72]},
-        },
-    },
-}
-
-
 def _expect_mapping(value: Any, name: str, allowed: set[str]) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"{name} must be a mapping")
@@ -183,11 +100,9 @@ def _validate(config: dict[str, Any]) -> None:
         "pipelines.reconstruction",
         {
             "floater_removal",
-            "gaussian_thinning",
             "tiling",
             "virtual_depth",
             "tsdf",
-            "voxel_filter",
         },
     )
     mesh = _expect_mapping(
@@ -211,11 +126,6 @@ def _validate(config: dict[str, Any]) -> None:
             "isolated_scale_min_neighbors",
         },
     )
-    thinning = _expect_mapping(
-        reconstruction.get("gaussian_thinning"),
-        "gaussian_thinning",
-        {"enabled", "cell_size_voxels", "max_per_cell", "priority"},
-    )
     tiling = _expect_mapping(
         reconstruction.get("tiling"),
         "tiling",
@@ -226,7 +136,6 @@ def _validate(config: dict[str, Any]) -> None:
             "vertical_tile_size",
             "vertical_overlap",
             "vertical_grid_origin",
-            "support_sigma",
             "grid_anchor_center",
             "grid_anchor_size",
             "weld_match_tolerance_voxels",
@@ -240,23 +149,13 @@ def _validate(config: dict[str, Any]) -> None:
             "views",
             "resolution",
             "vertical_fov_degrees",
-            "elevation_degrees",
             "camera_margin",
             "clip_radius_factor",
             "min_alpha",
         },
     )
-    tsdf = _expect_mapping(
-        reconstruction.get("tsdf"), "tsdf", {"voxel_size", "truncation_voxels", "min_observations"}
-    )
-    voxel = _expect_mapping(
-        reconstruction.get("voxel_filter"),
-        "voxel_filter",
-        {"enabled", "sigma_voxels", "radius_voxels"},
-    )
-
-    for section in (floater, thinning, voxel):
-        _boolean(section.get("enabled"), "enabled")
+    tsdf = _expect_mapping(reconstruction.get("tsdf"), "tsdf", {"voxel_size", "truncation_voxels"})
+    _boolean(floater.get("enabled"), "floater_removal.enabled")
     _boolean(floater.get("low_opacity_enabled", True), "floater_removal.low_opacity_enabled")
     _boolean(floater.get("isolated_scale_enabled", True), "floater_removal.isolated_scale_enabled")
     _finite_number(floater.get("opacity_max"), "floater_removal.opacity_max", 0, maximum=1)
@@ -284,15 +183,6 @@ def _validate(config: dict[str, Any]) -> None:
         "floater_removal.isolated_scale_min_neighbors",
         1,
     )
-    _finite_number(
-        thinning.get("cell_size_voxels"),
-        "gaussian_thinning.cell_size_voxels",
-        0,
-        minimum_inclusive=False,
-    )
-    _integer(thinning.get("max_per_cell"), "gaussian_thinning.max_per_cell", 1)
-    if thinning.get("priority") not in {"opacity", "opacity_scale_volume"}:
-        raise ValueError("gaussian_thinning.priority must be opacity or opacity_scale_volume")
     _finite_number(tiling.get("tile_size"), "tiling.tile_size", 0, minimum_inclusive=False)
     _finite_number(tiling.get("overlap"), "tiling.overlap", 0)
     mode = tiling.get("mode", "2d")
@@ -314,7 +204,6 @@ def _validate(config: dict[str, Any]) -> None:
         "tiling.vertical_grid_origin",
         -float("inf"),
     )
-    _finite_number(tiling.get("support_sigma"), "tiling.support_sigma", 0, minimum_inclusive=False)
     anchor_values = {}
     for key in ("grid_anchor_center", "grid_anchor_size"):
         vector = tiling.get(key)
@@ -344,7 +233,7 @@ def _validate(config: dict[str, Any]) -> None:
         0,
         minimum_inclusive=False,
     )
-    views = _integer(depth.get("views"), "virtual_depth.views", 4)
+    _integer(depth.get("views"), "virtual_depth.views", 4)
     resolution = depth.get("resolution")
     if not isinstance(resolution, list) or len(resolution) != 2:
         raise ValueError("virtual_depth.resolution must contain [width, height]")
@@ -358,26 +247,6 @@ def _validate(config: dict[str, Any]) -> None:
         maximum=179,
         maximum_inclusive=False,
     )
-    elevations = depth.get("elevation_degrees")
-    if (
-        not isinstance(elevations, list)
-        or not elevations
-        or len(set(elevations)) != len(elevations)
-    ):
-        raise ValueError(
-            "virtual_depth.elevation_degrees must be a nonempty list without duplicates"
-        )
-    if views < len(elevations):
-        raise ValueError("virtual_depth.views must be at least the number of elevations")
-    for index, elevation in enumerate(elevations):
-        _finite_number(
-            elevation,
-            f"virtual_depth.elevation_degrees[{index}]",
-            -90,
-            minimum_inclusive=False,
-            maximum=90,
-            maximum_inclusive=False,
-        )
     _finite_number(depth.get("camera_margin"), "virtual_depth.camera_margin", 1)
     _finite_number(
         depth.get("clip_radius_factor", 1.15),
@@ -390,11 +259,6 @@ def _validate(config: dict[str, Any]) -> None:
     _finite_number(
         tsdf.get("truncation_voxels"), "tsdf.truncation_voxels", 0, minimum_inclusive=False
     )
-    _integer(tsdf.get("min_observations"), "tsdf.min_observations", 1)
-    _finite_number(
-        voxel.get("sigma_voxels"), "voxel_filter.sigma_voxels", 0, minimum_inclusive=False
-    )
-    _integer(voxel.get("radius_voxels"), "voxel_filter.radius_voxels", 1)
 
     for key, allowed in {
         "cleaning": {"enabled", "min_component_area", "min_triangle_area"},
@@ -445,7 +309,7 @@ def _validate(config: dict[str, Any]) -> None:
 
 
 def sample_config_path() -> Path:
-    packaged_sample = Path(__file__).with_name("pipeline_config.sample.en.yaml")
+    packaged_sample = Path(__file__).with_name("pipeline_config.sample.yaml")
     if packaged_sample.is_file():
         return packaged_sample
-    return Path(__file__).parents[2] / "pipeline_config.sample.en.yaml"
+    return Path(__file__).parents[2] / "pipeline_config.sample.yaml"

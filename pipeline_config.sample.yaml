@@ -1,12 +1,11 @@
 # General scene sample configuration
 # Pipeline order
-# Read PLY -> normalize to internal Z-up -> select overlapping 2D or 3D tiles
+# Read PLY -> optionally remove floaters -> normalize to internal Z-up
+# -> select overlapping 2D or 3D tiles
 # -> render virtual depth from Fibonacci-distributed views
 # -> fuse each tile into its own TSDF -> clip tile meshes to their cores -> weld seams
 # -> restore the input coordinate frame -> clean -> fill holes
 # -> smooth -> simplify -> set appearance and export
-# Floater removal is optional and runs once across the complete source scene before tiling.
-# This sample removes disconnected components below area 0.5, then retains 10% of faces (about 90% reduction).
 # All numbers must be finite. Distances use input-coordinate units; areas use squared units.
 # Values measured in voxels are relative to tsdf.voxel_size.
 # Input path, output path, and output format are command-line arguments, not YAML settings.
@@ -24,18 +23,9 @@ pipelines:
       opacity_max: 0.1             # 0 to 1. Points at or below this sigmoid opacity are checked for isolation.
       neighbor_radius_voxels: 3    # Finite number > 0, in voxels. Radius uses tsdf.voxel_size and input coordinates.
       min_neighbors: 3             # Integer >= 1. Counts other points within neighbor_radius_voxels.
-      isolated_scale_threshold_voxels: 4  # Check larger unsupported Gaussians regardless of opacity.
-      isolated_scale_neighbor_radius_voxels: 12 # Search regular-size Gaussians for support.
-      isolated_scale_min_neighbors: 1  # Large Gaussians do not support each other alone.
-
-    gaussian_thinning:
-      # Retained for compatibility with older configs. The current route uses every source Gaussian; keep disabled.
-      enabled: false               # Must remain false for this reconstruction route.
-      cell_size_voxels: 1          # Finite number > 0, in voxels. A larger cell makes more space share one point limit.
-      max_per_cell: 8              # Integer >= 1. Lower values reduce rendering work but may remove more shape detail.
-      # opacity is opacity alone. opacity_scale_volume is opacity multiplied by the product of the three Gaussian scales.
-      # Keep points with the highest score. The latter tends to favor Gaussians that cover more space.
-      priority: opacity            # opacity or opacity_scale_volume.
+      isolated_scale_threshold_voxels: 4  # Check Gaussians whose largest scale meets this threshold, in voxels.
+      isolated_scale_neighbor_radius_voxels: 12 # Search within this radius for Gaussians below the scale threshold.
+      isolated_scale_min_neighbors: 1  # Remove candidates with fewer supporting Gaussians.
 
     tiling:
       # mode accepts 2d or 3d and defaults to 2d. 2d divides only horizontally; 3d also divides along the up axis.
@@ -46,7 +36,6 @@ pipelines:
       vertical_tile_size: 5.0      # In 3d, finite number > 0. Sets the height of each tile.
       vertical_overlap: 1.0        # In 3d, finite number >= 0. Extends Gaussian selection across vertical tile boundaries.
       vertical_grid_origin: 0.0    # In 3d, any finite input-coordinate height. Vertical planes are origin + k * vertical_tile_size.
-      support_sigma: 3.0           # Retained for compatibility with older configs; tile membership uses tile_size and overlap.
       grid_anchor_center: null     # Optional [x, y, z] input-coordinate center; set with grid_anchor_size for exact grid alignment.
       grid_anchor_size: null       # Optional [x, y, z] input-coordinate size; both anchor values must be set together.
       weld_match_tolerance_voxels: 0.25 # Finite number > 0, in voxels. Larger values merge more seam vertices.
@@ -54,12 +43,11 @@ pipelines:
 
     virtual_depth:
       # Place virtual cameras around each tile and use gsplat to render expected depth and alpha for every view.
-      # Only depths whose alpha meets min_alpha are passed into TSDF integration.
+      # TSDF integration uses valid depths within the clipping range that meet min_alpha.
       views: 16                    # Integer >= 4. More Fibonacci-distributed views improve coverage and take longer.
       resolution: [768, 768]       # [width, height], each integer >= 32 pixels. Higher resolution preserves detail and uses more GPU.
       vertical_fov_degrees: 60     # Finite number > 0 and < 179 degrees. A wider field sees more area but uses fewer pixels per detail.
-      elevation_degrees: [15, 35, 55, 75] # Retained for compatibility with older configs; the reference route uses Fibonacci views.
-      camera_margin: 1.35          # Finite multiplier >= 1. Historical reference value; a larger margin makes the tile appear smaller.
+      camera_margin: 1.35          # Finite multiplier >= 1. A larger margin places the cameras farther from the tile.
       clip_radius_factor: 1.15     # Finite number > 0. Radius factor used to set near/far camera clipping planes.
       min_alpha: 0.5               # 0 to 1. Higher values reject weak observations but can also remove translucent parts.
 
@@ -68,13 +56,6 @@ pipelines:
       # The extracted tile meshes are clipped to their cores and matching seam vertices are welded.
       voxel_size: 0.0390625        # Finite number > 0, in input-coordinate units. Finer voxels preserve detail but use more time and memory.
       truncation_voxels: 4.0       # Finite number > 0, in voxels. A larger band blends observations across a wider surface distance.
-      min_observations: 1          # Retained for compatibility with older configs; reference fusion integrates all accepted views.
-
-    voxel_filter:
-      # Retained for compatibility with older configs. The current route does not support depth filtering.
-      enabled: false               # Must remain false for this reconstruction route.
-      sigma_voxels: 0.65           # Finite number > 0, in voxels. Larger values smooth more noise and more fine detail.
-      radius_voxels: 2              # Integer >= 1, in voxels. A larger radius includes a wider neighborhood in the filter.
 
   mesh_postprocess:
     cleaning:
@@ -104,9 +85,9 @@ pipelines:
       # Collapse edges with low quadric error to reduce triangle count while approximating the original surface.
       # Use this to reduce file size or rendering cost. The standalone command is simplify.
       enabled: true                # true / false. Include simplification in one-shot reconstruction when true.
-      target_face_ratio: 0.1       # Finite number > 0 and <= 1. Retain 10% after enabled cleaning (about 90% reduction); lower values increase contour loss.
+      target_face_ratio: 0.1       # Finite number > 0 and <= 1. Retain about 10% after preceding stages (about 90% reduction); lower values increase contour loss.
       target_face_count: null      # null or integer >= 1. An integer target takes precedence over the face ratio.
 
     appearance:
-      # Set the display color for the whole output mesh. Gaussian color transfer is not included in version 1.
+      # Set one display color for the whole output mesh.
       color_srgb: [0.72, 0.72, 0.72] # Red, green, blue each 0 to 1. Lower values produce a darker gray.
