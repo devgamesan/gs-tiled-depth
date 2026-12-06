@@ -9,6 +9,8 @@ from scipy.spatial import cKDTree
 from trimesh import Trimesh
 from trimesh.intersections import slice_faces_plane
 
+from .meshops import _UINT32_MAX, _singleton_edges_from_keys, _sorted_edge_keys
+
 _FACE_VALIDATION_BATCH_SIZE = 250_000
 
 
@@ -55,6 +57,24 @@ def simplify_tile_mesh(vertices, faces, target_face_ratio, *, preserve_border=Tr
 
 
 def _boundary_edges(faces, *, return_topology: bool = False):
+    if len(faces) and faces.min() >= 0 and faces.max() <= _UINT32_MAX:
+        keys = _sorted_edge_keys(faces)
+        singleton = _singleton_edges_from_keys(keys)
+        boundary = keys[singleton]
+        boundary = np.column_stack((boundary >> 32, boundary & _UINT32_MAX)).astype(
+            np.int64, copy=False
+        )
+        if not return_topology:
+            return boundary
+        group_ends = np.empty(len(keys), dtype=bool)
+        group_ends[:-1] = keys[:-1] != keys[1:]
+        group_ends[-1] = True
+        non_manifold = group_ends[2:] & (keys[2:] == keys[1:-1]) & (keys[1:-1] == keys[:-2])
+        return boundary, {
+            "boundary_edges": int(np.count_nonzero(singleton)),
+            "non_manifold_edges": int(np.count_nonzero(non_manifold)),
+        }
+
     edges = np.sort(
         np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]])),
         axis=1,
@@ -69,9 +89,14 @@ def _boundary_edges(faces, *, return_topology: bool = False):
     }
 
 
-def _unique_faces(faces):
+def _unique_face_indices(faces):
     _, first = np.unique(np.sort(faces, axis=1), return_index=True, axis=0)
-    return faces[np.sort(first)]
+    index_dtype = np.uint32 if len(faces) <= _UINT32_MAX else np.uint64
+    return np.sort(first).astype(index_dtype, copy=False)
+
+
+def _unique_faces(faces):
+    return faces[_unique_face_indices(faces)]
 
 
 def _nondegenerate_face_mask(points, faces):
@@ -148,11 +173,18 @@ def _join_tiles_from_loader(
     boundary = {}
     bounds = {}
     offsets = {}
+    retained_face_masks = {}
     offset = 0
     face_count = 0
     for tile in ordered_tiles:
         points, source_faces, lower, upper = load_part(tile)
-        triangles = _unique_faces(np.asarray(source_faces, dtype=np.int64))
+        source_faces = np.asarray(source_faces, dtype=np.int64)
+        face_indices = _unique_face_indices(source_faces)
+        triangles = source_faces[face_indices]
+        if len(face_indices) < len(source_faces):
+            keep_mask = np.zeros(len(source_faces), dtype=bool)
+            keep_mask[face_indices] = True
+            retained_face_masks[tile] = np.packbits(keep_mask)
         points = np.asarray(points, dtype=np.float64)
         boundary[tile] = _boundary_edges(triangles)
         bounds[tile] = (np.asarray(lower), np.asarray(upper))
@@ -165,7 +197,13 @@ def _join_tiles_from_loader(
     face_offset = 0
     for tile in ordered_tiles:
         source_points, source_faces, _, _ = load_part(tile)
-        tile_faces = _unique_faces(np.asarray(source_faces, dtype=np.int64))
+        source_faces = np.asarray(source_faces, dtype=np.int64)
+        packed_keep_mask = retained_face_masks.get(tile)
+        if packed_keep_mask is None:
+            tile_faces = source_faces
+        else:
+            face_indices = np.flatnonzero(np.unpackbits(packed_keep_mask, count=len(source_faces)))
+            tile_faces = source_faces[face_indices]
         vertex_offset = offsets[tile]
         points[vertex_offset : vertex_offset + len(source_points)] = source_points
         next_face_offset = face_offset + len(tile_faces)
