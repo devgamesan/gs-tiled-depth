@@ -310,14 +310,11 @@ def _filter_floater_gaussians(data, settings, voxel_size):
             scale_tree = cKDTree(support_positions)
             for start in range(0, len(large_scale_indices), 250_000):
                 stop = min(start + 250_000, len(large_scale_indices))
-                neighbor_counts = (
-                    scale_tree.query_ball_point(
-                        positions[large_scale_indices[start:stop]],
-                        r=np.nextafter(scale_radius, np.inf),
-                        return_length=True,
-                        workers=-1,
-                    )
-                    - 1
+                neighbor_counts = scale_tree.query_ball_point(
+                    positions[large_scale_indices[start:stop]],
+                    r=np.nextafter(scale_radius, np.inf),
+                    return_length=True,
+                    workers=-1,
                 )
                 keep[large_scale_indices[start:stop][neighbor_counts < scale_min_neighbors]] = False
     retained_indices = np.flatnonzero(keep)
@@ -734,7 +731,7 @@ def reconstruct_stitched(
     if reconstruction["floater_removal"]["enabled"]:
         generation["algorithm"] = 6 if use_3d_tiling else 5
         generation["floater_removal"] = {
-            "algorithm": 5,
+            "algorithm": 6,
             **reconstruction["floater_removal"],
         }
     if tile_simplification_enabled:
@@ -981,10 +978,8 @@ def reconstruct_stitched(
         report["stitching_seconds"] = time.perf_counter() - stitch_started
         # Match the reference import transform, then restore the source PLY frame.
         coordinate_transform = _UP_Y_TO_Z if up_axis == "Y" else np.eye(3)
-        source_vertices = (
-            vertices / normalization_scale + normalization_center
-        ) @ coordinate_transform
-        source_vertices = source_vertices.astype(np.float32).astype(np.float64)
+        source_origin = normalization_center @ coordinate_transform
+        source_vertices = (vertices / normalization_scale) @ coordinate_transform
         mesh = mesh_from_arrays(source_vertices, faces)
         report["raw_vertices"] = int(len(mesh.vertices))
         report["raw_faces"] = int(len(mesh.faces))
@@ -1019,6 +1014,7 @@ def reconstruct_stitched(
         report["output_vertices"] = int(len(mesh.vertices))
         report["output_faces"] = int(len(mesh.faces))
         output.parent.mkdir(parents=True, exist_ok=True)
+        mesh.vertices += source_origin
         save_mesh_atomic(mesh, output, config, overwrite=overwrite)
         report.update(
             {
