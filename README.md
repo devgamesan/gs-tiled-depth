@@ -23,30 +23,63 @@ Import the mesh into your simulator and configure its collision properties there
   smoothing, and final simplification. Set target face ratios to control both
   simplification stages.
 
-## Example
+## Examples and performance measurements
 
-This mesh was reconstructed from a preprocessed version of the SuperSplat
-scene **Gold King Mine Ghost Town - Lower Truck Loop - Jerome, Arizona** by
-Paolo Tosolini (@tosolini). Before reconstruction, sky and stray Gaussians
-were removed and the scene was cropped to the ground.
-[Source scene](https://superspl.at/scene/bb5062d1) ·
-[Author](https://playcanvas.com/user/tosolini) ·
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
+The following examples use four scenes published on SuperSplat by Paolo
+Tosolini (@tosolini). Each scene is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+Before reconstruction, sky and other unwanted Gaussians were removed from each
+scene, then the scene was cropped to the ground surface and structures of
+interest. The measurements below therefore reflect these preprocessed scenes.
 
-![Overview of the published SuperSplat scene](docs/images/3dgs_scene_1.png)
-![Close-up view of the published scene](docs/images/3dgs_scene_2.png)
+| Scene | Source | Author |
+| --- | --- | --- |
+| Tucson Military Vehicle Museum, Arizona | [SuperSplat](https://superspl.at/scene/e15bf2d0) | [tosolini](https://superspl.at/user/tosolini) |
+| Gold King Mine Ghost Town - Lower Truck Loop - Jerome, Arizona | [SuperSplat](https://superspl.at/scene/bb5062d1) | [tosolini](https://superspl.at/user/tosolini) |
+| Main square in Trogir, Croatia | [SuperSplat](https://superspl.at/scene/89f82474) | [tosolini](https://superspl.at/user/tosolini) |
+| Council Chamber (Sala del Consiglio) of Trieste, Italy | [SuperSplat](https://superspl.at/scene/b1143d5c) | [tosolini](https://superspl.at/user/tosolini) |
 
-The reconstructed mesh, shown in Blender:
+Processing time and peak memory were measured on a machine with an AMD Ryzen 5
+7600 CPU (6 cores / 12 threads), 64 GiB RAM, and an NVIDIA GeForce RTX 3060
+(12 GiB).
 
-![Overview of the reconstructed mesh](docs/images/mesh_scene_1.png)
-![Close-up view of the reconstructed mesh](docs/images/mesh_scene_2.png)
+### Default sample configuration
+
+Results using [`pipeline_config.sample.yaml`](pipeline_config.sample.yaml):
+
+| Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
+| --- | --- | --- | ---: | ---: | ---: |
+| Tucson Military Vehicle Museum, Arizona | <img src="docs/images/1-1_3dgs.png"> | <img src="docs/images/1-1_mesh.png"> | 1.6 | 4.347 | 0.396 |
+| Gold King Mine Ghost Town - Lower Truck Loop - Jerome, Arizona | <img src="docs/images/1-2_3dgs.png"> | <img src="docs/images/1-2_mesh.png"> | 8.4 | 16.81 | 0.341 |
+| Main square in Trogir, Croatia | <img src="docs/images/1-3_3dgs.png"> | <img src="docs/images/1-3_mesh.png"> | 13.1 | 20.813 | 0.105 |
+| Council Chamber (Sala del Consiglio) of Trieste, Italy | <img src="docs/images/1-4_3dgs.png"> | <img src="docs/images/1-4_mesh.png"> | 11 | 17.228 | 0.663 |
+
+### 25% tile simplification
+
+Results using [`pipeline_config.tile_simplification_25.sample.yaml`](pipeline_config.tile_simplification_25.sample.yaml):
+
+| Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
+| --- | --- | --- | ---: | ---: | ---: |
+| Tucson Military Vehicle Museum, Arizona | <img src="docs/images/2-1_3dgs.png"> | <img src="docs/images/2-1_mesh.png"> | 0.8 | 3.518 | 0.396 |
+| Gold King Mine Ghost Town - Lower Truck Loop - Jerome, Arizona | <img src="docs/images/2-2_3dgs.png"> | <img src="docs/images/2-2_mesh.png"> | 4 | 6.44 | 0.341 |
+| Main square in Trogir, Croatia | <img src="docs/images/2-3_3dgs.png"> | <img src="docs/images/2-3_mesh.png"> | 5.9 | 8.414 | 0.105 |
+| Council Chamber (Sala del Consiglio) of Trieste, Italy | <img src="docs/images/2-4_3dgs.png"> | <img src="docs/images/2-4_mesh.png"> | 5.1 | 7.064 | 0.663 |
+
+These measurements are specific to this machine and can vary with GPU
+selection, input scene, and system load. Peak RSS is process resident memory.
+Peak VRAM is the maximum allocation reported by PyTorch.
 
 ## Requirements
 
 - Linux x86_64, an NVIDIA GPU, and a compatible NVIDIA driver.
-- At least **32 GB of system RAM**, with **64 GB or more recommended**. In the
-  scenes tested by the author, peak process memory (RSS) ranged from
-  **9.91 to 22.29 GiB**.
+- **32 GB of system RAM is recommended** for scenes and configurations like
+  those in the examples. Across the four tested scenes and two sample
+  configurations, peak process memory (RSS) ranged from **3.52 to 20.81 GiB**.
+  Actual memory use depends on the input scene and parameter settings. Larger
+  scenes or settings that retain more mesh detail may require more RAM.
+- The examples were run on an NVIDIA GeForce RTX 3060 with **12 GiB VRAM**.
+  PyTorch-reported peak VRAM ranged from **0.105 to 0.663 GiB** in these runs.
+  GPU memory use can vary with the scene, configuration, and other GPU
+  workloads.
 
 ### Local installation
 
@@ -120,6 +153,16 @@ Omit `--config` to use the bundled sample, which defaults to Y-up.
   smooth the surface, and simplify the result. The sample enables all four
   stages and aims to keep about 10% of the faces present before simplification.
   Set `simplification.target_face_count` to use a triangle count instead.
+
+### Configuration guidance
+
+Parameter choices can substantially affect reconstruction quality, processing
+time, and memory use, and finding suitable settings can be challenging. For
+scene-specific tuning, consider using an AI coding agent that can inspect this
+repository's source code and sample configurations. It can help explain the
+available parameters and suggest settings to try for your scene and resource
+constraints.
+
 ### Simplify tiles before stitching
 
 Reducing the number of faces per tile can lower RAM use and processing time
