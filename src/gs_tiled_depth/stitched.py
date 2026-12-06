@@ -933,12 +933,10 @@ def reconstruct_stitched(
                 tile.get("tile_simplification_seconds", 0.0) for tile in tile_reports
             )
             report["tile_simplification_input_faces"] = sum(
-                tile.get("faces_before_tile_simplification", tile["faces"])
-                for tile in tile_reports
+                tile.get("faces_before_tile_simplification", tile["faces"]) for tile in tile_reports
             )
             report["tile_simplification_output_faces"] = sum(
-                tile.get("faces_after_tile_simplification", tile["faces"])
-                for tile in tile_reports
+                tile.get("faces_after_tile_simplification", tile["faces"]) for tile in tile_reports
             )
 
         print(f"[stitch] joining {len(tile_paths)} clipped tiles", flush=True)
