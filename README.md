@@ -1,5 +1,11 @@
 # gs-tiled-depth
 
+![CI](https://github.com/devgamesan/gs-tiled-depth/actions/workflows/ci.yml/badge.svg)
+![License](https://img.shields.io/badge/license-MIT-blue.svg)
+![Python](https://img.shields.io/badge/python-3.12-blue.svg)
+![Release](https://img.shields.io/github/v/release/devgamesan/gs-tiled-depth)
+![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)
+
 gs-tiled-depth reconstructs triangle meshes for physics simulation from
 trained 3D Gaussian Splatting (3DGS) scenes. It generates virtual depth views
 from a standard Graphdeco-layout PLY, reconstructs the scene in overlapping
