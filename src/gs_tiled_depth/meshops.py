@@ -522,7 +522,9 @@ def simplify_mesh(
         if target is not None
         else max(4, int(len(mesh.faces) * float(settings["target_face_ratio"])))
     )
-    target_count = max(4, min(target_count, len(mesh.faces) - 1))
+    target_count = max(4, target_count)
+    if target_count >= len(mesh.faces):
+        return mesh
     import fast_simplification
 
     # Trimesh and fast_simplification keep their input arrays alive for the

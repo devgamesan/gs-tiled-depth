@@ -219,6 +219,10 @@ USD stores the up axis and unit scale from `scene.up_axis` and
 source scene. If the destination stage uses a different axis or scale,
 apply the corresponding transform when placing the mesh.
 
+USD stores the mesh origin as a double-precision transform and vertex offsets
+as single-precision local coordinates. PLY, GLB, and STL store vertex
+coordinates as 32-bit floats. OBJ stores decimal text coordinates.
+
 The JSON run report includes the input hash, Gaussian and face counts per
 tile, the count and total length of remaining seam boundary edges, mesh
 counts, elapsed time, peak process RSS, and peak GPU memory allocated by

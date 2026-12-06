@@ -41,14 +41,16 @@ def sample_config():
     return load_config(PROJECT_ROOT / "pipeline_config.sample.yaml")
 
 
-def write_gaussian_ply(path: Path, *, binary: bool = True, values=None):
+def write_gaussian_ply(path: Path, *, binary: bool = True, values=None, value_dtype=np.float32):
+    value_dtype = np.dtype(value_dtype)
+    ply_type = "double" if value_dtype == np.dtype(np.float64) else "float"
     header = (
         "ply\n"
         + ("format binary_little_endian 1.0\n" if binary else "format ascii 1.0\n")
         + f"element vertex {len(values) if values is not None else 4}\n"
-        + "property float x\nproperty float y\nproperty float z\n"
-        + "property float opacity\nproperty float scale_0\nproperty float scale_1\nproperty float scale_2\n"
-        + "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        + f"property {ply_type} x\nproperty {ply_type} y\nproperty {ply_type} z\n"
+        + f"property {ply_type} opacity\nproperty {ply_type} scale_0\nproperty {ply_type} scale_1\nproperty {ply_type} scale_2\n"
+        + f"property {ply_type} rot_0\nproperty {ply_type} rot_1\nproperty {ply_type} rot_2\nproperty {ply_type} rot_3\n"
         + "end_header\n"
     )
     if values is None:
@@ -61,11 +63,12 @@ def write_gaussian_ply(path: Path, *, binary: bool = True, values=None):
             ],
             dtype=np.float32,
         )
-    values = np.asarray(values, dtype=np.float32)
+    values = np.asarray(values, dtype=value_dtype)
     with path.open("wb") as stream:
         stream.write(header.encode("ascii"))
         if binary:
-            stream.write(values.astype("<f4").tobytes())
+            byte_order_dtype = "<f8" if value_dtype == np.dtype(np.float64) else "<f4"
+            stream.write(values.astype(byte_order_dtype).tobytes())
         else:
             stream.write("\n".join(" ".join(map(str, row)) for row in values).encode("ascii"))
     return values
@@ -415,6 +418,50 @@ def test_floater_removal_catches_isolated_large_gaussians_even_at_high_opacity(t
 
 
 @pytest.mark.parametrize(
+    ("support_positions", "expected_retained"),
+    [
+        ([[1.2000001, 0, 0], [1.21, 0, 0]], [1, 2]),
+        ([[1.2, 0, 0]], None),
+        ([[0.1, 0, 0], [0.2, 0, 0]], None),
+    ],
+)
+def test_large_gaussian_support_count_includes_every_small_neighbor(
+    tmp_path, support_positions, expected_retained
+):
+    positions = np.asarray([[0, 0, 0], *support_positions], dtype=np.float64)
+    scales = np.full((len(positions), 3), -2.2, dtype=np.float64)
+    scales[0] = 1.0
+    values = np.column_stack(
+        (
+            positions,
+            np.full(len(positions), 4.0),
+            scales,
+            np.tile([1.0, 0.0, 0.0, 0.0], (len(positions), 1)),
+        )
+    )
+    source = tmp_path / "large-gaussian.ply"
+    write_gaussian_ply(source, values=values, value_dtype=np.float64)
+    data = read_gaussian_ply(source)
+    settings = sample_config()["pipelines"]["reconstruction"]
+    settings["floater_removal"].update(
+        {
+            "enabled": True,
+            "low_opacity_enabled": False,
+            "isolated_scale_enabled": True,
+            "isolated_scale_min_neighbors": 1,
+            "isolated_scale_neighbor_radius_voxels": 12.0,
+        }
+    )
+
+    retained, _, _, _, _, _ = stitched._filter_floater_gaussians(data, settings, 0.1)
+
+    if expected_retained is None:
+        assert retained is None
+    else:
+        np.testing.assert_array_equal(retained, expected_retained)
+
+
+@pytest.mark.parametrize(
     ("low_enabled", "scale_enabled", "expected_retained"),
     [
         (True, False, [0, 1, 2, 3, 5]),
@@ -720,6 +767,32 @@ def test_smoothing_preserves_open_boundary_and_simplification_reduces_faces():
     assert len(result.faces) < len(mesh.faces)
 
 
+@pytest.mark.parametrize("target", [None, "same", "larger"])
+@pytest.mark.parametrize("file_backed", [False, True])
+def test_simplification_keeps_mesh_when_target_reaches_input_face_count(
+    tmp_path, target, file_backed
+):
+    mesh = trimesh.creation.icosphere(subdivisions=2)
+    original_vertices = mesh.vertices.copy()
+    original_faces = mesh.faces.copy()
+    settings = {"target_face_ratio": 1.0, "target_face_count": None}
+    if target == "same":
+        settings["target_face_ratio"] = 0.5
+        settings["target_face_count"] = len(mesh.faces)
+    elif target == "larger":
+        settings["target_face_ratio"] = 0.5
+        settings["target_face_count"] = len(mesh.faces) + 1
+    scratch_dir = tmp_path / "scratch" if file_backed else None
+
+    result = simplify_mesh(mesh, settings, scratch_dir=scratch_dir, log=lambda _: None)
+
+    assert result is mesh
+    np.testing.assert_array_equal(result.vertices, original_vertices)
+    np.testing.assert_array_equal(result.faces, original_faces)
+    if scratch_dir is not None:
+        assert not scratch_dir.exists()
+
+
 def test_disk_backed_simplification_matches_in_memory_output(tmp_path):
     mesh = trimesh.creation.icosphere(subdivisions=2)
     settings = {"target_face_ratio": 0.5, "target_face_count": None}
@@ -955,8 +1028,9 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     monkeypatch.setattr(stitched, "_render_tile_mesh", fake_render)
 
     source = tmp_path / "scene.ply"
-    z_up_positions = np.asarray(
-        [[10, 20, 30], [12, 20, 30], [10, 24, 30], [10, 20, 35]], dtype=np.float32
+    source_origin = np.asarray([1_000_000.125, -2_000_000.25, 3_000_000.5], dtype=np.float64)
+    z_up_positions = source_origin + np.asarray(
+        [[10, 20, 30], [12, 20, 30], [10, 24, 30], [10, 20, 35]], dtype=np.float64
     )
     if up_axis == "Y":
         positions = z_up_positions @ stitched._UP_Y_TO_Z
@@ -970,13 +1044,13 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
             np.full((count, 3), -2.2),
             np.tile([1.0, 0.0, 0.0, 0.0], (count, 1)),
         )
-    ).astype("<f4")
+    ).astype("<f8")
     header = (
         "ply\nformat binary_little_endian 1.0\n"
         f"element vertex {count}\n"
-        "property float x\nproperty float y\nproperty float z\nproperty float opacity\n"
-        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
-        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        "property double x\nproperty double y\nproperty double z\nproperty double opacity\n"
+        "property double scale_0\nproperty double scale_1\nproperty double scale_2\n"
+        "property double rot_0\nproperty double rot_1\nproperty double rot_2\nproperty double rot_3\n"
         "end_header\n"
     )
     source.write_bytes(header.encode() + values.tobytes())
@@ -1021,7 +1095,8 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     expected_center = (z_up_positions.min(axis=0) + z_up_positions.max(axis=0)) / 2
     if up_axis == "Y":
         expected_center = expected_center @ stitched._UP_Y_TO_Z
-    assert np.allclose(mesh.bounds.mean(axis=0), expected_center, atol=1e-5)
+    np.testing.assert_allclose(mesh.bounds.mean(axis=0), expected_center, rtol=0.0, atol=1e-5)
+    np.testing.assert_allclose(mesh.extents, np.full(3, 2.5), rtol=0.0, atol=1e-6)
     assert usd_scene_settings(output) == {"up_axis": up_axis, "meters_per_unit": 0.01}
     assert render_calls and set(render_calls) == {up_axis}
     first_render_count = len(render_calls)
@@ -1106,6 +1181,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
         assert report["removed_gaussians"] == 0
         assert report["low_opacity_gaussians"] == 0
         assert report["retained_gaussians"] == count
+        assert report["reconstruction_settings"]["floater_removal"]["algorithm"] == 6
     assert len(render_calls) > floater_call_count
     assert len(render_calls) > floater_call_count + 1
 

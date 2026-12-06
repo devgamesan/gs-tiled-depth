@@ -85,8 +85,8 @@ pipelines:
       # Collapse edges with low quadric error to reduce triangle count while approximating the original surface.
       # Use this to reduce file size or rendering cost. The standalone command is simplify.
       enabled: true                # true / false. Include simplification in one-shot reconstruction when true.
-      target_face_ratio: 0.1       # Finite number > 0 and <= 1. Retain about 10% after preceding stages (about 90% reduction); lower values increase contour loss.
-      target_face_count: null      # null or integer >= 1. An integer target takes precedence over the face ratio.
+      target_face_ratio: 0.1       # Finite number > 0 and <= 1. Retain about 10% after preceding stages (about 90% reduction); 1.0 leaves the mesh unchanged.
+      target_face_count: null      # null or integer >= 1. An integer target takes precedence over the face ratio; targets at or above the input face count leave it unchanged.
 
     appearance:
       # Set one display color for the whole output mesh.
