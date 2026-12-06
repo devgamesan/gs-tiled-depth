@@ -257,7 +257,7 @@ def test_streamed_tile_join_loads_sorted_tiles_twice_and_matches_join_tiles():
         ),
         (0, 0): (
             np.asarray([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=float),
-            np.asarray([[0, 1, 2]], dtype=np.int64),
+            np.asarray([[0, 1, 2], [2, 1, 0]], dtype=np.int64),
             np.asarray((-np.inf, -np.inf)),
             np.asarray((1.0, np.inf)),
         ),
@@ -590,6 +590,48 @@ def test_packed_edge_groups_match_trimesh_adjacency_and_boundary_edges():
 
     square_faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
     assert _boundary_loops(square_faces) == [[0, 1, 2, 3]]
+
+
+def test_tile_boundary_edges_match_legacy_for_packed_and_fallback_indices():
+    from gs_tiled_depth.tile_mesh import _boundary_edges as tile_boundary_edges
+
+    uint32_max = np.iinfo(np.uint32).max
+    for faces in (
+        np.asarray([[0, 1, 2], [2, 1, 3], [1, 2, 4], [5, 5, 6]], dtype=np.int64),
+        np.asarray(
+            [
+                [uint32_max + 1, uint32_max + 2, uint32_max + 3],
+                [uint32_max + 3, uint32_max + 2, uint32_max + 4],
+            ],
+            dtype=np.int64,
+        ),
+    ):
+        edges = np.sort(
+            np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]])),
+            axis=1,
+        )
+        unique, counts = np.unique(edges, return_counts=True, axis=0)
+        expected_boundary = unique[counts == 1]
+        expected_topology = {
+            "boundary_edges": int(np.count_nonzero(counts == 1)),
+            "non_manifold_edges": int(np.count_nonzero(counts >= 3)),
+        }
+
+        boundary, topology = tile_boundary_edges(faces, return_topology=True)
+
+        np.testing.assert_array_equal(boundary, expected_boundary)
+        assert topology == expected_topology
+
+
+def test_unique_face_indices_keep_first_occurrence_in_original_order():
+    from gs_tiled_depth.tile_mesh import _unique_face_indices, _unique_faces
+
+    faces = np.asarray([[2, 0, 1], [4, 3, 5], [1, 2, 0], [6, 7, 8]], dtype=np.int64)
+
+    indices = _unique_face_indices(faces)
+
+    np.testing.assert_array_equal(indices, [0, 1, 3])
+    np.testing.assert_array_equal(_unique_faces(faces), faces[indices])
 
 
 def test_mesh_topology_counts_open_closed_and_non_manifold_edges():
