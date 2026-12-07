@@ -88,14 +88,31 @@ def test_sample_config_and_range_validation(tmp_path):
     ("setting", "value", "message"),
     [
         ("backend", "unknown", "tsdf.backend must be legacy or open3d_tensor"),
-        ("block_count", 0, "tsdf.block_count must be an integer ≥ 1"),
-        ("weight_threshold", -1.0, r"tsdf\.weight_threshold must be ≥ 0"),
-        ("vram_budget_mib", 0, "tsdf.vram_budget_mib must be an integer ≥ 1"),
+        (
+            "open3d_tensor.block_count",
+            0,
+            "tsdf.open3d_tensor.block_count must be an integer ≥ 1",
+        ),
+        (
+            "open3d_tensor.weight_threshold",
+            -1.0,
+            r"tsdf\.open3d_tensor\.weight_threshold must be ≥ 0",
+        ),
+        (
+            "open3d_tensor.vram_budget_mib",
+            0,
+            "tsdf.open3d_tensor.vram_budget_mib must be an integer ≥ 1",
+        ),
     ],
 )
 def test_tensor_tsdf_settings_are_validated(tmp_path, setting, value, message):
     config = sample_config()
-    config["pipelines"]["reconstruction"]["tsdf"][setting] = value
+    tsdf = config["pipelines"]["reconstruction"]["tsdf"]
+    target = tsdf
+    parts = setting.split(".")
+    for part in parts[:-1]:
+        target = target.setdefault(part, {})
+    target[parts[-1]] = value
     path = tmp_path / "invalid-tensor-tsdf.yaml"
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
     with pytest.raises(ValueError, match=message):
@@ -107,14 +124,22 @@ def test_tensor_tsdf_backend_settings_are_loaded(tmp_path):
     config["pipelines"]["reconstruction"]["tsdf"].update(
         {
             "backend": "open3d_tensor",
-            "block_count": 512,
-            "weight_threshold": 1.0,
-            "vram_budget_mib": 256,
+            "open3d_tensor": {
+                "block_count": 512,
+                "weight_threshold": 1.0,
+                "vram_budget_mib": 256,
+            },
         }
     )
     path = tmp_path / "tensor-tsdf.yaml"
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    assert load_config(path)["pipelines"]["reconstruction"]["tsdf"]["backend"] == ("open3d_tensor")
+    tsdf = load_config(path)["pipelines"]["reconstruction"]["tsdf"]
+    assert tsdf["backend"] == "open3d_tensor"
+    assert tsdf["open3d_tensor"] == {
+        "block_count": 512,
+        "weight_threshold": 1.0,
+        "vram_budget_mib": 256,
+    }
 
 
 def test_tensor_depth_image_shares_cuda_storage_and_synchronizes_stream():

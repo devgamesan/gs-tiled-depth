@@ -222,10 +222,23 @@ Set `tsdf.backend: open3d_tensor` to test Open3D 0.19.0's CUDA `VoxelBlockGrid`
 for TSDF integration and mesh extraction. This option requires an Open3D build
 with CUDA support on the selected GPU. Rendered `float32` depth is shared with
 Open3D through DLPack, with explicit CUDA synchronization. The depth scale is
-1.0 because rendered depth already uses scene coordinates. The Tensor grid
-uses 16-voxel blocks with `float32` TSDF and weight values. `block_count`
-defaults to 16,384, `weight_threshold` to 0.0, and `vram_budget_mib` to 4,096.
-The budget bounds the estimated TSDF volume allocation. Rendering and mesh
+1.0 because rendered depth already uses scene coordinates. Tensor-only options
+belong under `tsdf.open3d_tensor`; the Legacy backend does not use them:
+
+```yaml
+pipelines:
+  reconstruction:
+    tsdf:
+      backend: open3d_tensor
+      open3d_tensor:
+        block_count: 16384
+        weight_threshold: 0.0
+        vram_budget_mib: 4096
+```
+
+The Tensor grid uses 16-voxel blocks with `float32` TSDF and weight values.
+These options default to a 16,384-block capacity, a 0.0 extraction weight
+threshold, and a 4,096 MiB estimated volume budget. Rendering and mesh
 extraction workspaces are additional and appear in NVML process VRAM profiling.
 The grid stops with an error when a tile would exceed its configured block
 capacity or available memory. Tensor checkpoints include backend settings and

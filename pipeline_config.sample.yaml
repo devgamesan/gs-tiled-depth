@@ -54,12 +54,10 @@ pipelines:
     tsdf:
       # Fuse each tile's depth views into its own sparse signed-distance volume around the observed surfaces.
       # The extracted tile meshes are clipped to their cores and matching seam vertices are welded.
-      backend: legacy               # legacy keeps the CPU TSDF path. open3d_tensor uses CUDA for fusion and mesh extraction.
+      backend: legacy               # legacy uses CPU TSDF. Select open3d_tensor to use CUDA for fusion and extraction.
       voxel_size: 0.0390625        # Finite number > 0, in input-coordinate units. Finer voxels preserve detail but use more time and memory.
       truncation_voxels: 4.0       # Finite number > 0, in voxels. A larger band blends observations across a wider surface distance.
-      block_count: 16384            # Open3D Tensor initial and maximum block capacity; each block contains 16^3 voxels.
-      weight_threshold: 0.0         # Minimum TSDF weight used when extracting a Tensor mesh.
-      vram_budget_mib: 4096          # Maximum estimated Tensor volume allocation. Other GPU allocations are measured separately.
+      # Tensor-only options, when needed, go under tsdf.open3d_tensor.
 
   mesh_postprocess:
     cleaning:

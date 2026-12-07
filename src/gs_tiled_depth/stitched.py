@@ -451,14 +451,16 @@ def _render_tile_mesh(
     intrinsic = o3d.camera.PinholeCameraIntrinsic(
         width, height, focal, focal, width / 2.0, height / 2.0
     )
-    tensor_backend = (tsdf_settings or {}).get("backend", "legacy") == "open3d_tensor"
+    settings = tsdf_settings or {}
+    tensor_backend = settings.get("backend", "legacy") == "open3d_tensor"
     if tensor_backend:
+        tensor_settings = settings.get("open3d_tensor", {})
         backend_device = _open3d_cuda_device(o3d, torch.device(device).index or 0)
-        block_count = int((tsdf_settings or {}).get("block_count", 16384))
+        block_count = int(tensor_settings.get("block_count", 16384))
         block_resolution = 16
         bytes_per_block = block_resolution**3 * 2 * np.dtype(np.float32).itemsize + 64
         estimated_volume_bytes = block_count * bytes_per_block
-        budget_bytes = int((tsdf_settings or {}).get("vram_budget_mib", 4096)) * 1024**2
+        budget_bytes = int(tensor_settings.get("vram_budget_mib", 4096)) * 1024**2
         free_bytes, _ = torch.cuda.mem_get_info(torch.device(device))
         _check_tensor_vram_budget(estimated_volume_bytes, budget_bytes, free_bytes)
         try:
@@ -474,7 +476,7 @@ def _render_tile_mesh(
         except RuntimeError as exc:
             raise RuntimeError(f"Open3D Tensor TSDF allocation failed: {exc}") from exc
         intrinsic_tensor = o3d.core.Tensor(intrinsic_matrix, o3d.core.float64)
-        weight_threshold = float((tsdf_settings or {}).get("weight_threshold", 0.0))
+        weight_threshold = float(tensor_settings.get("weight_threshold", 0.0))
         log_message(
             f"[tsdf] backend=open3d_tensor blocks={block_count} "
             f"estimated_vram_mib={estimated_volume_bytes / 1024**2:.1f}"
@@ -782,12 +784,14 @@ def reconstruct_stitched(
     clip_radius_factor = float(depth["clip_radius_factor"])
     truncation_voxels = float(tsdf["truncation_voxels"])
     tsdf_backend = tsdf.get("backend", "legacy")
-    tsdf_settings = {
-        "backend": tsdf_backend,
-        "block_count": int(tsdf.get("block_count", 16384)),
-        "weight_threshold": float(tsdf.get("weight_threshold", 0.0)),
-        "vram_budget_mib": int(tsdf.get("vram_budget_mib", 4096)),
-    }
+    tsdf_settings = {"backend": tsdf_backend}
+    if tsdf_backend == "open3d_tensor":
+        open3d_tensor = tsdf.get("open3d_tensor", {})
+        tsdf_settings["open3d_tensor"] = {
+            "block_count": int(open3d_tensor.get("block_count", 16384)),
+            "weight_threshold": float(open3d_tensor.get("weight_threshold", 0.0)),
+            "vram_budget_mib": int(open3d_tensor.get("vram_budget_mib", 4096)),
+        }
     weld_match_tolerance_voxels = float(tiling["weld_match_tolerance_voxels"])
     seam_plane_tolerance_voxels = float(tiling["seam_plane_tolerance_voxels"])
 
