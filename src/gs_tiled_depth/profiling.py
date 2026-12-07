@@ -68,7 +68,6 @@ class RunProfiler:
                 result = subprocess.run(
                     [
                         "nvidia-smi",
-                        f"--id={self.device.removeprefix('cuda:')}",
                         "--query-compute-apps=pid,used_gpu_memory",
                         "--format=csv,noheader,nounits",
                     ],
@@ -77,12 +76,14 @@ class RunProfiler:
                     text=True,
                     timeout=2,
                 )
+                process_memory_mib = 0
                 for line in result.stdout.splitlines():
                     pid, memory_mib = (part.strip() for part in line.split(",", 1))
                     if int(pid) == os.getpid():
-                        self._process_vram_peak = max(
-                            self._process_vram_peak, int(memory_mib) * 1024 * 1024
-                        )
+                        process_memory_mib += int(memory_mib)
+                self._process_vram_peak = max(
+                    self._process_vram_peak, process_memory_mib * 1024 * 1024
+                )
             except (OSError, ValueError, subprocess.SubprocessError):
                 pass
             memory = _process_memory()

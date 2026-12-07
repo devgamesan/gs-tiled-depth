@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import importlib.metadata
 import json
 import math
 import os
@@ -58,6 +59,34 @@ def _camera_matrices(position: np.ndarray, target: np.ndarray):
     camera_to_world[:3, :3] = np.column_stack((right, down, forward))
     camera_to_world[:3, 3] = position
     return camera_to_world, np.linalg.inv(camera_to_world)
+
+
+def _open3d_depth_image(depth: torch.Tensor, device: torch.device):
+    import open3d as o3d
+
+    depth_tensor = depth.unsqueeze(-1).to(torch.float32).contiguous()
+    torch.cuda.current_stream(device).synchronize()
+    tensor = o3d.core.Tensor.from_dlpack(torch.utils.dlpack.to_dlpack(depth_tensor))
+    return o3d.t.geometry.Image(tensor)
+
+
+def _open3d_cuda_device(o3d, device_index: int):
+    if o3d.core.cuda.device_count() <= device_index:
+        raise RuntimeError("Open3D Tensor TSDF requires an Open3D build with CUDA support")
+    return o3d.core.Device(f"CUDA:{device_index}")
+
+
+def _check_tensor_vram_budget(estimated_bytes: int, budget_bytes: int, free_bytes: int) -> None:
+    if estimated_bytes > budget_bytes:
+        raise RuntimeError(
+            "Open3D Tensor TSDF block capacity exceeds the configured VRAM budget "
+            f"({estimated_bytes / 1024**2:.0f} MiB > {budget_bytes / 1024**2:.0f} MiB)"
+        )
+    if estimated_bytes > free_bytes:
+        raise RuntimeError(
+            "Open3D Tensor TSDF block capacity exceeds currently available GPU memory "
+            f"({estimated_bytes / 1024**2:.0f} MiB > {free_bytes / 1024**2:.0f} MiB)"
+        )
 
 
 def _normalize_scene_bounds(minimum, maximum, up_axis: str):
@@ -385,6 +414,7 @@ def _render_tile_mesh(
     device,
     up_axis,
     profiler=None,
+    tsdf_settings=None,
 ):
     import open3d as o3d
     from gsplat import rasterization
@@ -421,11 +451,40 @@ def _render_tile_mesh(
     intrinsic = o3d.camera.PinholeCameraIntrinsic(
         width, height, focal, focal, width / 2.0, height / 2.0
     )
-    volume = o3d.pipelines.integration.ScalableTSDFVolume(
-        voxel_length=voxel_size,
-        sdf_trunc=voxel_size * truncation_voxels,
-        color_type=o3d.pipelines.integration.TSDFVolumeColorType.NoColor,
-    )
+    tensor_backend = (tsdf_settings or {}).get("backend", "legacy") == "open3d_tensor"
+    if tensor_backend:
+        backend_device = _open3d_cuda_device(o3d, torch.device(device).index or 0)
+        block_count = int((tsdf_settings or {}).get("block_count", 16384))
+        block_resolution = 16
+        bytes_per_block = block_resolution**3 * 2 * np.dtype(np.float32).itemsize + 64
+        estimated_volume_bytes = block_count * bytes_per_block
+        budget_bytes = int((tsdf_settings or {}).get("vram_budget_mib", 4096)) * 1024**2
+        free_bytes, _ = torch.cuda.mem_get_info(torch.device(device))
+        _check_tensor_vram_budget(estimated_volume_bytes, budget_bytes, free_bytes)
+        try:
+            volume = o3d.t.geometry.VoxelBlockGrid(
+                attr_names=("tsdf", "weight"),
+                attr_dtypes=(o3d.core.float32, o3d.core.float32),
+                attr_channels=((1,), (1,)),
+                voxel_size=voxel_size,
+                block_resolution=block_resolution,
+                block_count=block_count,
+                device=backend_device,
+            )
+        except RuntimeError as exc:
+            raise RuntimeError(f"Open3D Tensor TSDF allocation failed: {exc}") from exc
+        intrinsic_tensor = o3d.core.Tensor(intrinsic_matrix, o3d.core.float64)
+        weight_threshold = float((tsdf_settings or {}).get("weight_threshold", 0.0))
+        log_message(
+            f"[tsdf] backend=open3d_tensor blocks={block_count} "
+            f"estimated_vram_mib={estimated_volume_bytes / 1024**2:.1f}"
+        )
+    else:
+        volume = o3d.pipelines.integration.ScalableTSDFVolume(
+            voxel_length=voxel_size,
+            sdf_trunc=voxel_size * truncation_voxels,
+            color_type=o3d.pipelines.integration.TSDFVolumeColorType.NoColor,
+        )
     color = o3d.geometry.Image(np.zeros((height, width, 3), dtype=np.uint8))
     directions = _fibonacci_directions(views)
     cameras = [
@@ -490,11 +549,53 @@ def _render_tile_mesh(
         if profiler is not None:
             profiler.set_stage("device_to_host_transfer_and_wait")
         transfer_started = time.perf_counter()
-        depth_array = torch.where(valid, depth, 0.0).to(torch.float32).cpu().numpy()
-        transfer_seconds += time.perf_counter() - transfer_started
-        valid_count = int(np.count_nonzero(depth_array))
-        valid_depth_pixels += valid_count
-        if valid_count:
+        masked_depth = torch.where(valid, depth, 0.0).to(torch.float32)
+        if tensor_backend:
+            if profiler is not None:
+                profiler.set_stage("tsdf_integration")
+            integration_started = time.perf_counter()
+            depth_image = _open3d_depth_image(masked_depth, target_device)
+            depth_max = float(far)
+            camera_tensor = o3d.core.Tensor(world_to_camera, o3d.core.float64)
+            try:
+                block_coordinates = volume.compute_unique_block_coordinates(
+                    depth_image,
+                    intrinsic_tensor,
+                    camera_tensor,
+                    1.0,
+                    depth_max,
+                    truncation_voxels,
+                )
+                if block_coordinates.shape[0] > 0:
+                    active_blocks = volume.hashmap().size()
+                    _, existing_mask = volume.hashmap().find(block_coordinates)
+                    new_blocks = int(existing_mask.logical_not().to(o3d.core.int32).sum().item())
+                    if active_blocks + new_blocks > block_count:
+                        raise RuntimeError(
+                            "Open3D Tensor TSDF exceeded configured block capacity "
+                            f"({active_blocks}+{new_blocks} > {block_count})"
+                        )
+                    volume.integrate(
+                        block_coordinates,
+                        depth_image,
+                        intrinsic_tensor,
+                        camera_tensor,
+                        1.0,
+                        depth_max,
+                        truncation_voxels,
+                    )
+                    o3d.core.cuda.synchronize()
+                    integration_seconds += time.perf_counter() - integration_started
+            except RuntimeError as exc:
+                if "No block is touched in TSDF volume" in str(exc):
+                    pass
+                else:
+                    raise
+            valid_count = int(torch.count_nonzero(masked_depth).item())
+            del depth_image, camera_tensor
+        else:
+            depth_array = masked_depth.cpu().numpy()
+            transfer_seconds += time.perf_counter() - transfer_started
             rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
                 color,
                 o3d.geometry.Image(np.ascontiguousarray(depth_array)),
@@ -507,7 +608,10 @@ def _render_tile_mesh(
             integration_started = time.perf_counter()
             volume.integrate(rgbd, intrinsic, world_to_camera)
             integration_seconds += time.perf_counter() - integration_started
-        del rendered, alpha, depth, valid, depth_array
+            valid_count = int(np.count_nonzero(depth_array))
+            del depth_array
+        valid_depth_pixels += valid_count
+        del rendered, alpha, depth, valid, masked_depth
     del points_gpu, scales_gpu, quaternions_gpu, opacity_gpu, colors_gpu, intrinsics_gpu
     if not valid_depth_pixels:
         del volume
@@ -553,7 +657,30 @@ def _render_tile_mesh(
     if profiler is not None:
         profiler.set_stage("mesh_extraction")
     extraction_started = time.perf_counter()
-    mesh = volume.extract_triangle_mesh()
+    try:
+        mesh = (
+            volume.extract_triangle_mesh(weight_threshold=weight_threshold)
+            if tensor_backend
+            else volume.extract_triangle_mesh()
+        )
+    except RuntimeError as exc:
+        if tensor_backend and "Tensor has shape {0}" in str(exc):
+            if profiler is not None:
+                profiler.record("mesh_extraction", time.perf_counter() - extraction_started)
+            return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
+        raise
+    if tensor_backend:
+        o3d.core.cuda.synchronize()
+        vertices_tensor = mesh.vertex.positions.to(o3d.core.Device("CPU:0"))
+        triangles_tensor = mesh.triangle.indices.to(o3d.core.Device("CPU:0"))
+        vertices = np.asarray(vertices_tensor.numpy(), dtype=np.float64)
+        triangles = np.asarray(triangles_tensor.numpy(), dtype=np.int64)
+        del volume, mesh
+        if profiler is not None:
+            profiler.record("mesh_extraction", time.perf_counter() - extraction_started)
+        if not len(triangles):
+            return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
+        return vertices, triangles, valid_depth_pixels
     del volume
     if profiler is not None:
         profiler.record("mesh_extraction", time.perf_counter() - extraction_started)
@@ -654,6 +781,13 @@ def reconstruct_stitched(
     camera_margin = float(depth["camera_margin"])
     clip_radius_factor = float(depth["clip_radius_factor"])
     truncation_voxels = float(tsdf["truncation_voxels"])
+    tsdf_backend = tsdf.get("backend", "legacy")
+    tsdf_settings = {
+        "backend": tsdf_backend,
+        "block_count": int(tsdf.get("block_count", 16384)),
+        "weight_threshold": float(tsdf.get("weight_threshold", 0.0)),
+        "vram_budget_mib": int(tsdf.get("vram_budget_mib", 4096)),
+    }
     weld_match_tolerance_voxels = float(tiling["weld_match_tolerance_voxels"])
     seam_plane_tolerance_voxels = float(tiling["seam_plane_tolerance_voxels"])
 
@@ -662,6 +796,8 @@ def reconstruct_stitched(
         "output": str(output),
         "method": "direct virtual depth per overlapping tile, clipped and seam-welded",
         "status": "running",
+        "tsdf_backend": tsdf_backend,
+        "tsdf_settings": tsdf_settings,
         "scene_settings": config["scene"],
         "tile_simplification_settings": {
             "enabled": tile_simplification_enabled,
@@ -802,6 +938,10 @@ def reconstruct_stitched(
         "normalized_overlap": normalized_overlap,
         "normalized_voxel_size": normalized_voxel_size,
     }
+    if tsdf_backend == "open3d_tensor":
+        generation["tsdf_backend"] = tsdf_backend
+        generation["tsdf_settings"] = tsdf_settings
+        generation["open3d_version"] = importlib.metadata.version("open3d")
     if use_3d_tiling:
         generation.update(
             {
@@ -975,6 +1115,7 @@ def reconstruct_stitched(
                         str(device),
                         up_axis,
                         profiler,
+                        tsdf_settings,
                     )
                     if profiler is not None:
                         profiler.set_stage("tile_clipping")

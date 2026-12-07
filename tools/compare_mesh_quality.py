@@ -28,7 +28,9 @@ BENCHMARK_VOXEL_SIZE = 0.1
 
 
 def _load_scene(
-    path: Path, meters_per_unit_override: float | None = None
+    path: Path,
+    meters_per_unit_override: float | None = None,
+    check_self_intersection: bool = True,
 ) -> tuple[o3d.t.geometry.RaycastingScene, int, int, np.ndarray, np.ndarray, dict[str, Any]]:
     import trimesh
 
@@ -83,7 +85,9 @@ def _load_scene(
             "source": unit_source,
             "boundary_edges": topology["boundary_edges"],
             "non_manifold_edges": topology["non_manifold_edges"],
-            "self_intersecting": bool(legacy_mesh.is_self_intersecting()),
+            "self_intersecting": (
+                bool(legacy_mesh.is_self_intersecting()) if check_self_intersection else None
+            ),
         },
     )
 
@@ -187,6 +191,7 @@ def compare(
     output_dir: Path,
     voxel: float,
     meters_per_unit: float | None = None,
+    check_self_intersection: bool = True,
 ):
     if not math.isfinite(voxel) or voxel <= 0:
         raise ValueError("voxel size must be a finite positive number")
@@ -200,7 +205,7 @@ def compare(
         before_samples,
         before_sample_normals,
         before_topology,
-    ) = _load_scene(before_path, meters_per_unit)
+    ) = _load_scene(before_path, meters_per_unit, check_self_intersection)
     (
         after_scene,
         after_vertices,
@@ -208,7 +213,7 @@ def compare(
         after_samples,
         after_sample_normals,
         after_topology,
-    ) = _load_scene(after_path, meters_per_unit)
+    ) = _load_scene(after_path, meters_per_unit, check_self_intersection)
     before_to_after, before_normal_errors = _surface_measurements(
         after_scene, before_samples, before_sample_normals
     )
@@ -262,6 +267,7 @@ def compare(
         },
         "normal_error": _percentiles(symmetric_normal_errors, "symmetric_angle", "degrees"),
         "topology": {
+            "self_intersection_checked": check_self_intersection,
             "before": {
                 key: before_topology[key]
                 for key in ("boundary_edges", "non_manifold_edges", "self_intersecting")
@@ -663,6 +669,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("output_dir", type=Path)
     parser.add_argument("--voxel-size", type=float, default=DEFAULT_VOXEL_SIZE)
     parser.add_argument("--meters-per-unit", type=float)
+    parser.add_argument(
+        "--skip-self-intersection-check",
+        action="store_true",
+        help="Skip the potentially expensive triangle self-intersection check",
+    )
     args = parser.parse_args(arguments)
     compare(
         args.before,
@@ -671,6 +682,7 @@ def main(argv: list[str] | None = None) -> None:
         args.output_dir,
         args.voxel_size,
         args.meters_per_unit,
+        check_self_intersection=not args.skip_self_intersection_check,
     )
 
 
