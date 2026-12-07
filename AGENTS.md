@@ -1,6 +1,7 @@
 # Development Guide
 
 - Respond in the language used by the user.
+- All user-visible text, including logs, CLI output, and error messages, must be in English.
 - Use the `gh` command for all GitHub operations. Confirm that the target is a Git repository before performing GitHub operations.
 - Choose commands appropriate for the current environment. When changing behavior or the CLI, check whether the README and sample configurations also need updating.
 - When testing with 3DGS input, always use real data. Ask the user for the path to the real data.

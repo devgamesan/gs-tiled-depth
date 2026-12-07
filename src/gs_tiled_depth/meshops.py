@@ -14,6 +14,8 @@ import trimesh
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
+from .console import log as log_message
+
 _FACE_BATCH_SIZE = 250_000
 _UINT32_MAX = np.iinfo(np.uint32).max
 
@@ -386,17 +388,23 @@ def fill_holes(mesh: trimesh.Trimesh, settings: dict, log=lambda message: None) 
     maximum_diameter = float(settings["max_diameter"])
     for loop in _boundary_loops(result.faces):
         if len(loop) > maximum_edges:
-            log(f"穴埋めをスキップ: 境界辺数 {len(loop)} が上限 {maximum_edges} を超過")
+            log(
+                f"Hole filling skipped: boundary edge count {len(loop)} "
+                f"exceeds limit {maximum_edges}"
+            )
             continue
         fill_loop = loop[::-1]
         points = np.asarray(result.vertices)[fill_loop]
         diameter = float(np.linalg.norm(points.max(axis=0) - points.min(axis=0)))
         if diameter > maximum_diameter:
-            log(f"穴埋めをスキップ: 直径 {diameter:.6g} が上限 {maximum_diameter:.6g} を超過")
+            log(
+                f"Hole filling skipped: diameter {diameter:.6g} "
+                f"exceeds limit {maximum_diameter:.6g}"
+            )
             continue
         triangles = _triangulate_simple_loop(_project_loop(points))
         if triangles is None:
-            log("穴埋めをスキップ: 境界が自己交差または退化している")
+            log("Hole filling skipped: boundary is self-intersecting or degenerate")
             continue
         faces_to_add.extend(tuple(fill_loop[index] for index in face) for face in triangles)
     if faces_to_add:
@@ -511,7 +519,7 @@ def simplify_mesh(
     settings: dict,
     *,
     scratch_dir: str | Path | None = None,
-    log=print,
+    log=log_message,
 ) -> trimesh.Trimesh:
     """Simplify a mesh; ``scratch_dir`` enables file-backed, consuming input mode."""
     if len(mesh.faces) < 4:
@@ -546,7 +554,7 @@ def simplify_mesh(
                 shutil.rmtree(stale, ignore_errors=True)
         source_vertices = np.asarray(mesh.vertices, dtype=np.float64)
         source_faces = np.asarray(mesh.faces, dtype=np.int64)
-        log("[simplification] 入力配列を一時ファイルへ複製")
+        log("[simplification] copying input arrays to temporary files")
         with tempfile.TemporaryDirectory(
             prefix=".simplification-input-", dir=scratch_root
         ) as temporary_directory:
@@ -566,7 +574,7 @@ def simplify_mesh(
             mesh.faces = None
             del source_vertices, source_faces
             gc.collect()
-            log("[simplification] 元配列を解放、公開APIで簡略化開始")
+            log("[simplification] released source arrays; starting simplification")
             vertices, faces = fast_simplification.simplify(
                 mapped_vertices,
                 mapped_faces,
@@ -581,7 +589,7 @@ def apply_pipeline(
     mesh: trimesh.Trimesh | None,
     config: dict,
     *,
-    log=print,
+    log=log_message,
     stage_changed: Callable[[str], None] | None = None,
     scratch_dir: str | Path | None = None,
     stage_elapsed_seconds: dict[str, float] | None = None,
@@ -609,7 +617,7 @@ def apply_pipeline(
         if stage["enabled"]:
             if stage_changed is not None:
                 stage_changed(name)
-            log(f"[{name}] 開始")
+            log(f"[{name}] started")
             stage_started = time.perf_counter()
             previous = result
             try:
@@ -629,5 +637,5 @@ def apply_pipeline(
             if result is not previous:
                 del previous
                 gc.collect()
-            log(f"[{name}] 完了 vertices={len(result.vertices)} faces={len(result.faces)}")
+            log(f"[{name}] completed vertices={len(result.vertices)} faces={len(result.faces)}")
     return result

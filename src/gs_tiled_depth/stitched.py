@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from .console import log as log_message
 from .meshio import MESH_EXTENSIONS, mesh_from_arrays, save_mesh_atomic
 from .meshops import apply_pipeline, edge_topology_counts
 from .plyio import read_gaussian_ply
@@ -830,7 +831,7 @@ def reconstruct_stitched(
             cached = _load_tile(tile_path, cache_key) if tile_path.exists() else None
             if cached is not None:
                 vertices, faces, tile_report = cached
-                print(f"[tile {key}] checkpoint reused faces={len(faces):,}", flush=True)
+                log_message(f"[tile {key}] checkpoint reused faces={len(faces):,}")
             else:
                 tile_started_at = time.perf_counter()
                 if use_3d_tiling:
@@ -851,10 +852,7 @@ def reconstruct_stitched(
                     vertices = np.empty((0, 3), dtype=np.float64)
                     faces = np.empty((0, 3), dtype=np.int64)
                 else:
-                    print(
-                        f"[tile {key}] core={core_count:,} rendered={len(indices):,}",
-                        flush=True,
-                    )
+                    log_message(f"[tile {key}] core={core_count:,} rendered={len(indices):,}")
                     vertices, faces, valid_pixels = _render_tile_mesh(
                         data,
                         indices,
@@ -908,13 +906,12 @@ def reconstruct_stitched(
                     )
                 _save_tile(tile_path, cache_key, vertices, faces, tile_report)
                 if tile_simplification_enabled:
-                    print(
+                    log_message(
                         f"[tile {key}] {status} faces={faces_before_tile_simplification:,}"
-                        f"->{len(faces):,} simplified",
-                        flush=True,
+                        f"->{len(faces):,} simplified"
                     )
                 else:
-                    print(f"[tile {key}] {status} faces={len(faces):,}", flush=True)
+                    log_message(f"[tile {key}] {status} faces={len(faces):,}")
             candidate_indices.pop(key, None)
             core_counts.pop(key, None)
             tile_paths[key] = tile_path
@@ -936,7 +933,7 @@ def reconstruct_stitched(
                 tile.get("faces_after_tile_simplification", tile["faces"]) for tile in tile_reports
             )
 
-        print(f"[stitch] joining {len(tile_paths)} clipped tiles", flush=True)
+        log_message(f"[stitch] joining {len(tile_paths)} clipped tiles")
         stitch_started = time.perf_counter()
         stitched_path = run_root / "stitched.npz"
         stitched_key = hashlib.sha256(
@@ -946,7 +943,7 @@ def reconstruct_stitched(
         report["stitched_checkpoint_reused"] = stitched is not None
         if stitched is not None:
             vertices, faces, seam_metrics = stitched
-            print("[stitch] reusing stitched mesh checkpoint", flush=True)
+            log_message("[stitch] reusing stitched mesh checkpoint")
         else:
 
             def load_stitch_part(key):
@@ -993,7 +990,7 @@ def reconstruct_stitched(
         mesh = apply_pipeline(
             None,
             config,
-            log=lambda message: print(message, flush=True),
+            log=log_message,
             scratch_dir=run_root,
             stage_elapsed_seconds=stage_elapsed,
             stage_topology=mesh_topology,
@@ -1053,9 +1050,8 @@ def reconstruct_stitched(
         report_target.write_text(
             json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
-    print(
+    log_message(
         f"[done] {output} vertices={report['output_vertices']:,} "
-        f"faces={report['output_faces']:,} time={report['elapsed_seconds']:.1f}s",
-        flush=True,
+        f"faces={report['output_faces']:,} time={report['elapsed_seconds']:.1f}s"
     )
     return report
