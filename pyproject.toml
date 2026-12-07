@@ -31,6 +31,7 @@ packages = ["src/gs_tiled_depth"]
 [tool.hatch.build.targets.wheel.force-include]
 "pipeline_config.sample.yaml" = "gs_tiled_depth/pipeline_config.sample.yaml"
 "pipeline_config.tile_simplification_25.sample.yaml" = "gs_tiled_depth/pipeline_config.tile_simplification_25.sample.yaml"
+"pipeline_config.tile_simplification_constrained.sample.yaml" = "gs_tiled_depth/pipeline_config.tile_simplification_constrained.sample.yaml"
 
 [tool.ruff]
 line-length = 100

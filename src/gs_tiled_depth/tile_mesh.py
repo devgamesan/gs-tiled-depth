@@ -8,7 +8,10 @@ from collections.abc import Callable, Iterable
 import numpy as np
 from scipy.spatial import cKDTree
 from trimesh import Trimesh
+from trimesh.graph import connected_components
 from trimesh.intersections import slice_faces_plane
+from trimesh.sample import sample_surface
+from trimesh.triangles import closest_point
 
 from .meshops import _UINT32_MAX, _singleton_edges_from_keys, _sorted_edge_keys
 
@@ -55,6 +58,213 @@ def simplify_tile_mesh(vertices, faces, target_face_ratio, *, preserve_border=Tr
         np.asarray(simplified_vertices, dtype=np.float64).reshape(-1, 3),
         np.asarray(simplified_faces, dtype=np.int64).reshape(-1, 3),
     )
+
+
+def _sample_mesh_surface(vertices, faces, sample_count):
+    mesh = Trimesh(vertices=vertices, faces=faces, process=False)
+    points, face_indices = sample_surface(mesh, sample_count, seed=42)
+    normals = np.asarray(mesh.face_normals)[face_indices]
+    return np.vstack((points, vertices)), normals
+
+
+def _nearest_surface(points, vertices, faces):
+    triangles = vertices[faces]
+    areas_twice = np.linalg.norm(
+        np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]), axis=1
+    )
+    triangles = triangles[areas_twice > 0]
+    if not len(triangles):
+        return np.full(len(points), np.inf), np.zeros((len(points), 3))
+    centroids = triangles.mean(axis=1)
+    tree = cKDTree(centroids)
+    candidate_count = min(8, len(triangles))
+    distances = np.empty(len(points), dtype=np.float64)
+    matched_normals = np.empty((len(points), 3), dtype=np.float64)
+    face_normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    face_normals /= np.maximum(np.linalg.norm(face_normals, axis=1, keepdims=True), 1e-30)
+    for start in range(0, len(points), 10_000):
+        stop = min(start + 10_000, len(points))
+        _, indices = tree.query(points[start:stop], k=candidate_count)
+        indices = np.asarray(indices).reshape(stop - start, candidate_count)
+        repeated_points = np.repeat(points[start:stop], candidate_count, axis=0)
+        candidate_triangles = triangles[indices.reshape(-1)]
+        offsets = np.linalg.norm(
+            closest_point(candidate_triangles, repeated_points) - repeated_points,
+            axis=1,
+        ).reshape(stop - start, candidate_count)
+        best = np.argmin(offsets, axis=1)
+        distances[start:stop] = offsets[np.arange(stop - start), best]
+        matched_normals[start:stop] = face_normals[indices[np.arange(stop - start), best]]
+    return distances, matched_normals
+
+
+def _constrained_surface_metrics(
+    source_vertices,
+    source_faces,
+    candidate_vertices,
+    candidate_faces,
+    max_surface_error,
+    max_normal_change_degrees,
+):
+    sample_count = min(100_000, max(10_000, len(source_faces) * 2))
+    source_points, source_sample_normals = _sample_mesh_surface(
+        source_vertices, source_faces, sample_count
+    )
+    candidate_points, candidate_sample_normals = _sample_mesh_surface(
+        candidate_vertices, candidate_faces, sample_count
+    )
+    source_to_candidate, candidate_normals = _nearest_surface(
+        source_points, candidate_vertices, candidate_faces
+    )
+    candidate_to_source, source_normals = _nearest_surface(
+        candidate_points, source_vertices, source_faces
+    )
+    max_distance = float(max(source_to_candidate.max(), candidate_to_source.max()))
+
+    sample_to_candidate_normals = candidate_normals[:sample_count]
+    sample_to_source_normals = source_normals[:sample_count]
+    normal_dots = np.concatenate(
+        (
+            np.sum(source_sample_normals * sample_to_candidate_normals, axis=1),
+            np.sum(candidate_sample_normals * sample_to_source_normals, axis=1),
+        )
+    )
+    max_normal_change = (
+        float(np.degrees(np.arccos(np.clip(normal_dots, -1.0, 1.0))).max())
+        if len(normal_dots)
+        else 0.0
+    )
+
+    source_mesh = Trimesh(vertices=source_vertices, faces=source_faces, process=False)
+    source_adjacency = source_mesh.face_adjacency
+    feature_vertices = np.empty(0, dtype=np.int64)
+    if len(source_adjacency):
+        sharp = source_mesh.face_adjacency_angles >= np.deg2rad(45.0)
+        feature_vertices = np.unique(source_mesh.face_adjacency_edges[sharp])
+    feature_distance = 0.0
+    if len(feature_vertices):
+        feature_distance = float(
+            cKDTree(candidate_vertices).query(source_vertices[feature_vertices])[0].max()
+        )
+
+    candidate_triangles = candidate_vertices[candidate_faces]
+    candidate_areas_twice = np.linalg.norm(
+        np.cross(
+            candidate_triangles[:, 1] - candidate_triangles[:, 0],
+            candidate_triangles[:, 2] - candidate_triangles[:, 0],
+        ),
+        axis=1,
+    )
+    degenerate_faces = int(np.count_nonzero(candidate_areas_twice == 0))
+    shape_constraints_pass = (
+        max_distance <= max_surface_error
+        and max_normal_change <= max_normal_change_degrees
+        and feature_distance <= max_surface_error
+        and degenerate_faces == 0
+    )
+    source_component_count = None
+    candidate_component_count = None
+    if shape_constraints_pass:
+        candidate_mesh = Trimesh(vertices=candidate_vertices, faces=candidate_faces, process=False)
+        source_component_count = len(
+            connected_components(
+                source_adjacency,
+                nodes=np.arange(len(source_faces)),
+                min_len=1,
+            )
+        )
+        candidate_component_count = len(
+            connected_components(
+                candidate_mesh.face_adjacency,
+                nodes=np.arange(len(candidate_faces)),
+                min_len=1,
+            )
+        )
+    return {
+        "sampled_surface_distance_max": max_distance,
+        "sampled_normal_change_degrees_max": max_normal_change,
+        "feature_vertex_displacement_max": feature_distance,
+        "degenerate_faces": degenerate_faces,
+        "topology_check_performed": shape_constraints_pass,
+        "source_component_count": source_component_count,
+        "candidate_component_count": candidate_component_count,
+        "surface_error_within_limit": max_distance <= max_surface_error,
+        "normal_change_within_limit": max_normal_change <= max_normal_change_degrees,
+        "features_within_limit": feature_distance <= max_surface_error,
+        "topology_within_limit": (
+            candidate_component_count == source_component_count
+            if candidate_component_count is not None
+            else None
+        ),
+    }
+
+
+def simplify_tile_mesh_constrained(
+    vertices,
+    faces,
+    target_face_ratio,
+    voxel_width,
+    *,
+    max_surface_error_voxels,
+    max_normal_change_degrees=15.0,
+    preserve_border=True,
+):
+    """Simplify a tile and reject candidates that exceed sampled shape limits."""
+    vertices = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
+    faces = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+    target_count = max(4, int(len(faces) * target_face_ratio))
+    surface_limit = max_surface_error_voxels * voxel_width
+    result = {
+        "target_faces": target_count,
+        "achieved_faces": len(faces),
+        "max_surface_error": surface_limit,
+        "reason": "target-reached",
+        "algorithm_version": 3,
+    }
+    if len(faces) < 4 or target_count >= len(faces):
+        result["reason"] = "input-below-target"
+        return vertices, faces, result
+
+    import fast_simplification
+
+    desired = target_count
+    last_metrics = {}
+    for _ in range(6):
+        candidate_vertices, candidate_faces = fast_simplification.simplify(
+            vertices,
+            faces,
+            target_count=desired,
+            preserve_border=preserve_border,
+        )
+        candidate_vertices = np.asarray(candidate_vertices, dtype=np.float64).reshape(-1, 3)
+        candidate_faces = np.asarray(candidate_faces, dtype=np.int64).reshape(-1, 3)
+        last_metrics = _constrained_surface_metrics(
+            vertices,
+            faces,
+            candidate_vertices,
+            candidate_faces,
+            surface_limit,
+            max_normal_change_degrees,
+        )
+        if all(
+            last_metrics[key]
+            for key in (
+                "surface_error_within_limit",
+                "normal_change_within_limit",
+                "features_within_limit",
+                "topology_within_limit",
+            )
+        ):
+            result.update(last_metrics)
+            result["achieved_faces"] = len(candidate_faces)
+            if len(candidate_faces) > target_count:
+                result["reason"] = "constraints-prevented-target"
+            return candidate_vertices, candidate_faces, result
+        desired = max(target_count + 1, (desired + len(faces)) // 2)
+
+    result.update(last_metrics)
+    result["reason"] = "constraints-prevented-target"
+    return vertices, faces, result
 
 
 def _boundary_edges(faces, *, return_topology: bool = False):

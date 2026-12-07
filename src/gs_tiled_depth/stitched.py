@@ -20,7 +20,12 @@ from .meshio import MESH_EXTENSIONS, mesh_from_arrays, save_mesh_atomic
 from .meshops import apply_pipeline, edge_topology_counts
 from .plyio import read_gaussian_ply
 from .profiling import RunProfiler
-from .tile_mesh import clip_tile, join_tiles_from_loader, simplify_tile_mesh
+from .tile_mesh import (
+    clip_tile,
+    join_tiles_from_loader,
+    simplify_tile_mesh,
+    simplify_tile_mesh_constrained,
+)
 
 _UP_Y_TO_Z = np.asarray(
     (
@@ -763,6 +768,8 @@ def reconstruct_stitched(
     tile_simplification_enabled = tile_simplification.get("enabled", False)
     tile_simplification_ratio = float(tile_simplification.get("target_face_ratio", 1.0))
     tile_simplification_preserve_border = tile_simplification.get("preserve_border", True)
+    tile_max_surface_error_voxels = tile_simplification.get("max_surface_error_voxels")
+    tile_max_normal_change_degrees = tile_simplification.get("max_normal_change_degrees", 15.0)
     use_3d_tiling = tiling.get("mode", "2d") == "3d"
     depth = reconstruction["virtual_depth"]
     tsdf = reconstruction["tsdf"]
@@ -807,6 +814,8 @@ def reconstruct_stitched(
             "enabled": tile_simplification_enabled,
             "target_face_ratio": tile_simplification_ratio,
             "preserve_border": tile_simplification_preserve_border,
+            "max_surface_error_voxels": tile_max_surface_error_voxels,
+            "max_normal_change_degrees": tile_max_normal_change_degrees,
         },
         "mesh_postprocess_settings": config["pipelines"]["mesh_postprocess"],
     }
@@ -966,11 +975,20 @@ def reconstruct_stitched(
             **reconstruction["floater_removal"],
         }
     if tile_simplification_enabled:
-        generation["tile_simplification"] = {
+        tile_simplification_generation = {
             "algorithm": 1,
             "target_face_ratio": tile_simplification_ratio,
             "preserve_border": tile_simplification_preserve_border,
         }
+        if tile_max_surface_error_voxels is not None:
+            tile_simplification_generation.update(
+                {
+                    "algorithm": 3,
+                    "max_surface_error_voxels": tile_max_surface_error_voxels,
+                    "max_normal_change_degrees": tile_max_normal_change_degrees,
+                }
+            )
+        generation["tile_simplification"] = tile_simplification_generation
     if up_axis == "Z":
         generation["up_axis"] = "Z"
     run_hash = hashlib.sha256(json.dumps(generation, sort_keys=True).encode()).hexdigest()
@@ -1133,16 +1151,30 @@ def reconstruct_stitched(
                     torch.cuda.empty_cache()
                 faces_before_tile_simplification = int(len(faces))
                 tile_simplification_seconds = 0.0
+                tile_simplification_metrics = None
                 if tile_simplification_enabled:
                     if profiler is not None:
                         profiler.set_stage("tile_simplification")
                     simplify_started_at = time.perf_counter()
-                    vertices, faces = simplify_tile_mesh(
-                        vertices,
-                        faces,
-                        tile_simplification_ratio,
-                        preserve_border=tile_simplification_preserve_border,
-                    )
+                    if tile_max_surface_error_voxels is None:
+                        vertices, faces = simplify_tile_mesh(
+                            vertices,
+                            faces,
+                            tile_simplification_ratio,
+                            preserve_border=tile_simplification_preserve_border,
+                        )
+                    else:
+                        vertices, faces, tile_simplification_metrics = (
+                            simplify_tile_mesh_constrained(
+                                vertices,
+                                faces,
+                                tile_simplification_ratio,
+                                normalized_voxel_size,
+                                max_surface_error_voxels=float(tile_max_surface_error_voxels),
+                                max_normal_change_degrees=float(tile_max_normal_change_degrees),
+                                preserve_border=tile_simplification_preserve_border,
+                            )
+                        )
                     tile_simplification_seconds = time.perf_counter() - simplify_started_at
                     if profiler is not None:
                         profiler.record("tile_simplification", tile_simplification_seconds)
@@ -1170,6 +1202,11 @@ def reconstruct_stitched(
                             "faces_before_tile_simplification": faces_before_tile_simplification,
                             "faces_after_tile_simplification": int(len(faces)),
                             "tile_simplification_seconds": tile_simplification_seconds,
+                            **(
+                                {"tile_simplification_constraints": tile_simplification_metrics}
+                                if tile_simplification_metrics is not None
+                                else {}
+                            ),
                         }
                     )
                 _save_tile(tile_path, cache_key, vertices, faces, tile_report)
@@ -1178,6 +1215,13 @@ def reconstruct_stitched(
                         f"[tile {key}] {status} faces={faces_before_tile_simplification:,}"
                         f"->{len(faces):,} simplified"
                     )
+                    if tile_simplification_metrics is not None:
+                        log_message(
+                            f"[tile {key}] constrained simplification "
+                            f"{tile_simplification_metrics['reason']} "
+                            f"target={tile_simplification_metrics['target_faces']:,} "
+                            f"achieved={tile_simplification_metrics['achieved_faces']:,}"
+                        )
                 else:
                     log_message(f"[tile {key}] {status} faces={len(faces):,}")
             candidate_indices.pop(key, None)

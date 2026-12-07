@@ -202,6 +202,20 @@ The target is relative to each clipped tile's face count. Border preservation
 can leave more than 25% of the faces. After stitching, the final simplification
 stage still uses its own target under `pipelines.mesh_postprocess.simplification`.
 
+For shape-constrained simplification, start with
+[`pipeline_config.tile_simplification_constrained.sample.yaml`](pipeline_config.tile_simplification_constrained.sample.yaml).
+It limits sampled surface deviation to 0.25 TSDF voxels and sampled normal
+change to 15 degrees. The simplifier preserves open tile borders and vertices
+on sharp edges. If a candidate exceeds either limit, it tries a smaller
+reduction and keeps the original tile when no candidate passes. Set
+`max_surface_error_voxels` to `0.5` to allow more surface movement. Tighter
+limits preserve more faces and can increase tile simplification time.
+
+The tile report records the target and achieved face counts, the maximum
+sampled surface distance and normal change, feature vertex displacement, and
+whether the constraints prevented the target. The QEM cost is not used as a
+surface distance measurement.
+
 If an older YAML reports an unknown setting, start from the current sample
 and copy over the settings you use.
 

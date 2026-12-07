@@ -148,7 +148,13 @@ def _validate(config: dict[str, Any]) -> None:
         tile_simplification = _expect_mapping(
             tile_simplification,
             "tile_simplification",
-            {"enabled", "target_face_ratio", "preserve_border"},
+            {
+                "enabled",
+                "target_face_ratio",
+                "preserve_border",
+                "max_surface_error_voxels",
+                "max_normal_change_degrees",
+            },
         )
         _boolean(tile_simplification.get("enabled"), "tile_simplification.enabled")
         _finite_number(
@@ -162,6 +168,29 @@ def _validate(config: dict[str, Any]) -> None:
             tile_simplification.get("preserve_border", True),
             "tile_simplification.preserve_border",
         )
+        surface_error = tile_simplification.get("max_surface_error_voxels")
+        normal_change = tile_simplification.get("max_normal_change_degrees")
+        if normal_change is not None and surface_error is None:
+            raise ValueError(
+                "tile_simplification.max_normal_change_degrees requires "
+                "tile_simplification.max_surface_error_voxels"
+            )
+        if surface_error is not None:
+            _finite_number(
+                surface_error,
+                "tile_simplification.max_surface_error_voxels",
+                0,
+                minimum_inclusive=False,
+            )
+        if normal_change is not None:
+            _finite_number(
+                normal_change,
+                "tile_simplification.max_normal_change_degrees",
+                0,
+                minimum_inclusive=False,
+                maximum=90,
+                maximum_inclusive=False,
+            )
     depth = _expect_mapping(
         reconstruction.get("virtual_depth"),
         "virtual_depth",
