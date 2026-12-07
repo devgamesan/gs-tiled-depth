@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import __version__
 from .config import load_config, sample_config_path
+from .console import log
 from .meshio import MESH_EXTENSIONS, load_mesh, save_mesh_atomic, usd_scene_settings
 from .meshops import clean_mesh, fill_holes, simplify_mesh, smooth_mesh
 from .stitched import reconstruct_stitched as reconstruct
@@ -88,7 +89,7 @@ def _run_stage(args, config: dict) -> None:
     mesh = load_mesh(source)
     stage_name, operation = STAGE_OPERATIONS[args.command]
     settings = config["pipelines"]["mesh_postprocess"][stage_name]
-    _log(f"[{stage_name}] 開始 vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
+    _log(f"[{stage_name}] started vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
     if args.command == "fill-holes":
         mesh = operation(mesh, settings, log=_log)
     elif args.command == "simplify":
@@ -98,7 +99,7 @@ def _run_stage(args, config: dict) -> None:
             scratch_dir.rmdir()
     else:
         mesh = operation(mesh, settings)
-    _log(f"[{stage_name}] 完了 vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
+    _log(f"[{stage_name}] completed vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
     save_config = config
     if source.suffix.lower() in {".usd", ".usda", ".usdc"} and output.suffix.lower() in {
         ".usd",
@@ -112,7 +113,7 @@ def _run_stage(args, config: dict) -> None:
 
 
 def _log(message: str) -> None:
-    print(message, flush=True)
+    log(message)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -135,6 +136,6 @@ def main(argv: list[str] | None = None) -> int:
         else:
             _run_stage(args, config)
     except (ValueError, FileNotFoundError, FileExistsError, OSError, RuntimeError) as exc:
-        print(f"error: {exc}", file=sys.stderr, flush=True)
+        log(f"error: {exc}", stream=sys.stderr)
         return 2
     return 0
