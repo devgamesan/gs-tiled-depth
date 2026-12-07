@@ -64,6 +64,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--work-dir", type=Path, help="checkpoint directory for resumable tile processing"
     )
     reconstruct_parser.add_argument("--report", type=Path, help="write JSON run report")
+    reconstruct_parser.add_argument(
+        "--profile", action="store_true", help="include detailed process and GPU profiling"
+    )
 
     for name in STAGE_OPERATIONS:
         stage_parser = commands.add_parser(
@@ -130,6 +133,7 @@ def main(argv: list[str] | None = None) -> int:
                 work_dir=args.work_dir,
                 report_path=args.report,
                 overwrite=args.overwrite,
+                profile=args.profile,
             )
             if args.report is None:
                 _log(json.dumps(result, ensure_ascii=False, indent=2))

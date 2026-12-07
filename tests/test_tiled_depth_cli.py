@@ -1018,7 +1018,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     render_calls = []
 
     def fake_render(data, indices, *args):
-        render_calls.append(args[-1])
+        render_calls.append(args[-2])
         vertices = np.asarray(
             [[-0.5, -0.5, -0.5], [0.5, -0.5, 0.5], [-0.5, 0.5, 0.5]],
             dtype=np.float64,
@@ -1086,6 +1086,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
                 str(checkpoint_dir),
                 "--report",
                 str(report_path),
+                "--profile",
             ]
         )
         == 0
@@ -1108,6 +1109,12 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     assert set(report["mesh_topology"]) == {"stitched", "final"}
     assert report["mesh_topology"]["stitched"] == report["mesh_topology"]["final"]
     assert len(report["tiles"][0]["tile"]) == (3 if tiling_mode == "3d" else 2)
+    assert report["gpu_peak_memory_bytes"] == 0
+    assert report["tiles"][0]["gpu_peak_memory_scope"] == "tile"
+    assert report["tiles"][0]["gpu_peak_memory_bytes"] == 0
+    assert report["tiles"][0]["historical_gpu_peak_memory_bytes"] is None
+    assert report["profile"]["enabled"] is True
+    assert "tile_depth_generation" in report["profile"]["stage_metrics"]
 
     stitched_checkpoint = next(checkpoint_dir.rglob("stitched.npz"))
     with np.load(stitched_checkpoint, allow_pickle=False) as archive:
@@ -1148,6 +1155,10 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     assert cached_report["checkpoint_reused_tiles"] == cached_report["tile_count"]
     assert cached_report["stitched_checkpoint_reused"] is True
     assert cached_report["mesh_topology"] == report["mesh_topology"]
+    assert cached_report["gpu_peak_memory_bytes"] == 0
+    assert cached_report["tiles"][0]["gpu_peak_memory_bytes"] is None
+    assert cached_report["tiles"][0]["historical_gpu_peak_memory_bytes"] == 0
+    assert cached_report["tiles"][0]["historical_gpu_peak_memory_scope"] == "tile"
     assert len(render_calls) == first_render_count
 
     floater = config["pipelines"]["reconstruction"]["floater_removal"]
