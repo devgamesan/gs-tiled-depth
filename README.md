@@ -77,13 +77,11 @@ Peak VRAM is the maximum allocation reported by PyTorch.
 ### Profiling
 
 Pass `--profile` to include per-stage timings and sampled resource usage in the
-JSON run report. It records process memory and disk I/O, process VRAM,
-checkpoint size, and CUDA event synchronization time.
+JSON run report.
 
 ```bash
 uv run gs-tiled-depth reconstruct /path/to/input.ply \
   --config pipeline_config.tile_simplification_25.sample.yaml \
-  --device cuda:1 \
   --output /path/to/scene.usdc \
   --work-dir /path/to/scene-work \
   --report /path/to/scene-report.json \
@@ -218,12 +216,10 @@ extraction, the tool clips each mesh to its tile core, optionally simplifies
 each clipped mesh, and welds matching vertices along the seams.
 
 The default `tsdf.backend: legacy` uses Open3D's CPU TSDF implementation.
-Set `tsdf.backend: open3d_tensor` to test Open3D 0.19.0's CUDA `VoxelBlockGrid`
-for TSDF integration and mesh extraction. This option requires an Open3D build
-with CUDA support on the selected GPU. Rendered `float32` depth is shared with
-Open3D through DLPack, with explicit CUDA synchronization. The depth scale is
-1.0 because rendered depth already uses scene coordinates. Tensor-only options
-belong under `tsdf.open3d_tensor`; the Legacy backend does not use them:
+`tsdf.backend: open3d_tensor` selects Open3D 0.19.0's CUDA backend and requires
+a CUDA-enabled Open3D build. The Tensor backend is experimental; Legacy
+remains the default. Tensor-only options belong under `tsdf.open3d_tensor`; the
+Legacy backend does not use them:
 
 ```yaml
 pipelines:
@@ -236,13 +232,15 @@ pipelines:
         vram_budget_mib: 4096
 ```
 
-The Tensor grid uses 16-voxel blocks with `float32` TSDF and weight values.
-These options default to a 16,384-block capacity, a 0.0 extraction weight
-threshold, and a 4,096 MiB estimated volume budget. Rendering and mesh
-extraction workspaces are additional and appear in NVML process VRAM profiling.
-The grid stops with an error when a tile would exceed its configured block
-capacity or available memory. Tensor checkpoints include backend settings and
-the Open3D version, so they can resume only under matching settings.
+| Tensor option | Purpose | Default |
+| --- | --- | ---: |
+| `block_count` | Maximum number of 16³-voxel blocks per tile | 16,384 |
+| `weight_threshold` | Minimum TSDF weight for mesh extraction | 0.0 |
+| `vram_budget_mib` | Estimated TSDF volume allocation limit in MiB | 4,096 |
+
+Other GPU allocations require additional VRAM. Reconstruction stops if a tile
+exceeds the block capacity or available GPU memory. Tensor checkpoints are
+tied to their settings and Open3D version.
 
 Rerunning with the same input, reconstruction settings, and work directory
 reuses matching tile and stitched-mesh checkpoints. If the output mesh already
@@ -294,11 +292,10 @@ error, bidirectional surface distance percentiles, normal angle error, edge
 topology, self-intersections, and final face count. Distances and voxel
 thresholds in the report are in meters.
 
-Self-intersection checks can be expensive for large meshes. Pass
-`--skip-self-intersection-check` to omit them; the report then sets
-`topology.self_intersection_checked` to `false` and both
-`self_intersecting` values to `null`. Boundary and non-manifold edge counts
-are still calculated.
+Pass `--skip-self-intersection-check` to omit the potentially expensive
+self-intersection check. The report sets `self_intersection_checked` to
+`false` and the self-intersection results to `null`; other topology counts are
+still reported.
 
 USD inputs use their `metersPerUnit` stage metadata. Pass
 `--meters-per-unit` to apply an explicit scale to both inputs, or to scale
