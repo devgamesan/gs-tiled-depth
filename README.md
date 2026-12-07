@@ -302,6 +302,42 @@ Use `--report` to write the report to a file, replacing it if it exists.
 Without `--report`, the CLI prints the JSON after the progress messages on
 stdout.
 
+## Compare collider quality
+
+`tools/compare_mesh_quality.py` compares two mesh files using fixed camera
+views and area-weighted surface samples. It reports silhouette overlap, depth
+error, bidirectional surface distance percentiles, normal angle error, edge
+topology, self-intersections, and final face count. Distances and voxel
+thresholds in the report are in meters.
+
+USD inputs use their `metersPerUnit` stage metadata. Pass
+`--meters-per-unit` to apply an explicit scale to both inputs, or to scale
+formats without USD metadata. When no explicit scale is given, non-USD inputs
+are treated as meters. Camera positions and `--voxel-size` use the `before`
+mesh's input units and are converted using that mesh's scale.
+
+```bash
+uv run python tools/compare_mesh_quality.py before.usdc after.usdc \
+  camera-metrics.json quality-results --voxel-size 0.04
+uv run python tools/compare_mesh_quality.py before.ply after.ply \
+  camera-metrics.json quality-results --meters-per-unit 0.01 --voxel-size 4
+```
+
+Run the deterministic synthetic benchmark to check detection of a missing thin
+column, a collapsed stair, a cracked seam, and a snagging protrusion. It writes
+`quality_benchmark.json` and returns a failing exit status if any expected
+regression goes undetected.
+
+```bash
+uv run python tools/compare_mesh_quality.py benchmark benchmark-results
+```
+
+The benchmark uses 0.1 m voxels and 10,000 fixed-seed samples per feature by
+default. Surface retention means the fraction of reference feature samples
+within half a voxel of the candidate mesh. Collision probes include finite
+raycasts and swept spheres and capsules along paths that cross the synthetic
+defects.
+
 ## Run one mesh postprocessing stage
 
 ```bash
