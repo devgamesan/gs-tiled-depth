@@ -594,6 +594,7 @@ def apply_pipeline(
     scratch_dir: str | Path | None = None,
     stage_elapsed_seconds: dict[str, float] | None = None,
     stage_topology: dict[str, dict[str, int]] | None = None,
+    topology_elapsed_seconds: dict[str, float] | None = None,
     mesh_source: Callable[[], trimesh.Trimesh] | None = None,
 ) -> trimesh.Trimesh:
     settings = config["pipelines"]["mesh_postprocess"]
@@ -631,9 +632,18 @@ def apply_pipeline(
                 if stage_elapsed_seconds is not None:
                     stage_elapsed_seconds[name] = time.perf_counter() - stage_started
             if stage_topology is not None:
+                topology_started = (
+                    time.perf_counter() if topology_elapsed_seconds is not None else 0.0
+                )
                 if result is not previous or topology is None:
                     topology = edge_topology_counts(result.faces, len(result.vertices))
                 stage_topology[name] = topology
+                if topology_elapsed_seconds is not None:
+                    topology_elapsed_seconds[name] = (
+                        topology_elapsed_seconds.get(name, 0.0)
+                        + time.perf_counter()
+                        - topology_started
+                    )
             if result is not previous:
                 del previous
                 gc.collect()

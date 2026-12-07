@@ -74,6 +74,65 @@ These measurements are specific to this machine and can vary with GPU
 selection, input scene, and system load. Peak RSS is process resident memory.
 Peak VRAM is the maximum allocation reported by PyTorch.
 
+### Detailed profile for the Tucson crop
+
+The following baseline uses `scene_crop.ply` with
+[`pipeline_config.tile_simplification_25.sample.yaml`](pipeline_config.tile_simplification_25.sample.yaml)
+and the sample's Y-up scene setting. The input contained 13,914,281 Gaussians
+and was 779 MB. Profiling completed in 212.8 seconds across 47 tiles after the
+`gsplat` CUDA extension was already available in the build cache.
+
+| Stage | Time (s) |
+| --- | ---: |
+| Input loading | 0.95 |
+| Tile selection | 3.90 |
+| Tile processing, including the following subtotals | 128.44 |
+| CUDA rasterization execution | 3.37 |
+| Device-to-host transfer and wait | 2.77 |
+| TSDF integration | 9.05 |
+| Mesh extraction | 31.74 |
+| Tile clipping | 30.74 |
+| Tile simplification | 28.63 |
+| Tile stitching | 29.39 |
+| Topology aggregation | 7.09 |
+| Output | 1.74 |
+
+The subtotals overlap the tile-processing total. CUDA rasterization time comes
+from CUDA events. The first rasterization's host-call and event times are
+reported separately because that call can include extension compilation.
+Device-to-host time includes waiting for each rendered depth image to become
+available. The measured CUDA event synchronization calls took 0.0015 seconds
+in total.
+
+| Measurement | Result |
+| --- | ---: |
+| Process peak RSS | 6.70 GiB |
+| Highest sampled stage RSS / PSS | 5.59 / 5.49 GiB |
+| PyTorch peak allocated VRAM | 0.341 GiB |
+| NVML process VRAM peak, sampled every 0.5 s | 0.535 GiB |
+| Tile checkpoints | 0.945 GiB |
+| Final mesh | 535,331 vertices / 927,890 faces |
+| Final boundary / non-manifold edges | 178,006 / 20,753 |
+
+Measured on an AMD Ryzen 5 7600, 64 GiB RAM, and NVIDIA GeForce RTX 3060
+12 GiB with driver 620.73.04, CUDA Toolkit 12.8, PyTorch 2.8.0, and Open3D
+0.19.0. The final vertices and faces matched the unprofiled reconstruction
+exactly. Per-stage RSS and PSS are sampled values, so short peaks can be missed.
+
+Recreate this measurement with `--profile`. The JSON report includes the
+`profile.stage_metrics` timings, sampled memory, process disk I/O, process VRAM,
+checkpoint size, and CUDA event synchronization time.
+
+```bash
+uv run gs-tiled-depth reconstruct /path/to/scene_crop.ply \
+  --config pipeline_config.tile_simplification_25.sample.yaml \
+  --device cuda:1 \
+  --output /path/to/scene.usdc \
+  --work-dir /path/to/scene-work \
+  --report /path/to/scene-report.json \
+  --profile
+```
+
 ## Requirements
 
 - Linux x86_64, an NVIDIA GPU, and a compatible NVIDIA driver.

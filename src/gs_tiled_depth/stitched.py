@@ -18,6 +18,7 @@ from .console import log as log_message
 from .meshio import MESH_EXTENSIONS, mesh_from_arrays, save_mesh_atomic
 from .meshops import apply_pipeline, edge_topology_counts
 from .plyio import read_gaussian_ply
+from .profiling import RunProfiler
 from .tile_mesh import clip_tile, join_tiles_from_loader, simplify_tile_mesh
 
 _UP_Y_TO_Z = np.asarray(
@@ -383,10 +384,14 @@ def _render_tile_mesh(
     clip_radius_factor,
     device,
     up_axis,
+    profiler=None,
 ):
     import open3d as o3d
     from gsplat import rasterization
 
+    if profiler is not None:
+        profiler.set_stage("tile_preprocessing")
+    tile_preprocess_started = time.perf_counter()
     source_points = data.positions_at(indices).astype(np.float64, copy=False)
     coordinate_transform = _UP_Y_TO_Z if up_axis == "Y" else np.eye(3)
     rotated_points = source_points @ coordinate_transform.T
@@ -435,8 +440,23 @@ def _render_tile_mesh(
     intrinsics_gpu = torch.as_tensor(
         intrinsic_matrix, dtype=torch.float32, device=target_device
     ).unsqueeze(0)
+    if profiler is not None:
+        profiler.record("tile_preprocessing", time.perf_counter() - tile_preprocess_started)
+        profiler.set_stage("cuda_render_launch")
     valid_depth_pixels = 0
-    for _, world_to_camera in cameras:
+    raster_cuda_events = []
+    rasterization_host_seconds = 0.0
+    first_rasterization_host_seconds = 0.0
+    transfer_seconds = 0.0
+    integration_seconds = 0.0
+    for view_index, (_, world_to_camera) in enumerate(cameras):
+        if profiler is not None:
+            profiler.set_stage("rasterization_host_call")
+        render_started = time.perf_counter()
+        if profiler is not None:
+            cuda_start = torch.cuda.Event(enable_timing=True)
+            cuda_end = torch.cuda.Event(enable_timing=True)
+            cuda_start.record()
         rendered, alpha, _ = rasterization(
             means=points_gpu,
             quats=quaternions_gpu,
@@ -453,6 +473,13 @@ def _render_tile_mesh(
             far_plane=far,
             render_mode="ED",
         )
+        if profiler is not None:
+            cuda_end.record()
+            raster_cuda_events.append((cuda_start, cuda_end))
+        render_call_seconds = time.perf_counter() - render_started
+        rasterization_host_seconds += render_call_seconds
+        if view_index == 0:
+            first_rasterization_host_seconds = render_call_seconds
         depth = rendered[0, ..., 0]
         valid = (
             torch.isfinite(depth)
@@ -460,7 +487,11 @@ def _render_tile_mesh(
             & (depth <= far)
             & (alpha[0, ..., 0] >= alpha_threshold)
         )
+        if profiler is not None:
+            profiler.set_stage("device_to_host_transfer_and_wait")
+        transfer_started = time.perf_counter()
         depth_array = torch.where(valid, depth, 0.0).to(torch.float32).cpu().numpy()
+        transfer_seconds += time.perf_counter() - transfer_started
         valid_count = int(np.count_nonzero(depth_array))
         valid_depth_pixels += valid_count
         if valid_count:
@@ -471,14 +502,61 @@ def _render_tile_mesh(
                 depth_trunc=far,
                 convert_rgb_to_intensity=False,
             )
+            if profiler is not None:
+                profiler.set_stage("tsdf_integration")
+            integration_started = time.perf_counter()
             volume.integrate(rgbd, intrinsic, world_to_camera)
+            integration_seconds += time.perf_counter() - integration_started
         del rendered, alpha, depth, valid, depth_array
     del points_gpu, scales_gpu, quaternions_gpu, opacity_gpu, colors_gpu, intrinsics_gpu
     if not valid_depth_pixels:
         del volume
+        if profiler is not None:
+            profiler.set_stage("cuda_event_synchronization")
+            sync_started = time.perf_counter()
+            for _, event in raster_cuda_events:
+                event.synchronize()
+            profiler.record("cuda_event_synchronization", time.perf_counter() - sync_started)
+            profiler.record("rasterization_host_calls", rasterization_host_seconds)
+            profiler.record("first_rasterization_host_call", first_rasterization_host_seconds)
+            profiler.record("device_to_host_transfer_and_wait", transfer_seconds)
+            profiler.record("tsdf_integration", integration_seconds)
+            profiler.record(
+                "cuda_event_elapsed",
+                sum(start.elapsed_time(end) for start, end in raster_cuda_events) / 1000.0,
+            )
+            if raster_cuda_events:
+                profiler.record(
+                    "first_rasterization_cuda_event",
+                    raster_cuda_events[0][0].elapsed_time(raster_cuda_events[0][1]) / 1000.0,
+                )
         return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), 0
+    if profiler is not None:
+        profiler.set_stage("cuda_event_synchronization")
+        sync_started = time.perf_counter()
+        for _, event in raster_cuda_events:
+            event.synchronize()
+        profiler.record("cuda_event_synchronization", time.perf_counter() - sync_started)
+        profiler.record("rasterization_host_calls", rasterization_host_seconds)
+        profiler.record("first_rasterization_host_call", first_rasterization_host_seconds)
+        profiler.record("device_to_host_transfer_and_wait", transfer_seconds)
+        profiler.record("tsdf_integration", integration_seconds)
+        profiler.record(
+            "cuda_event_elapsed",
+            sum(start.elapsed_time(end) for start, end in raster_cuda_events) / 1000.0,
+        )
+        if raster_cuda_events:
+            profiler.record(
+                "first_rasterization_cuda_event",
+                raster_cuda_events[0][0].elapsed_time(raster_cuda_events[0][1]) / 1000.0,
+            )
+    if profiler is not None:
+        profiler.set_stage("mesh_extraction")
+    extraction_started = time.perf_counter()
     mesh = volume.extract_triangle_mesh()
     del volume
+    if profiler is not None:
+        profiler.record("mesh_extraction", time.perf_counter() - extraction_started)
     if not mesh.has_triangles():
         return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
     return (
@@ -527,6 +605,7 @@ def reconstruct_stitched(
     work_dir: str | Path | None = None,
     report_path: str | Path | None = None,
     overwrite: bool = False,
+    profile: bool = False,
 ) -> dict:
     """Recreate the historical clipped-and-welded direct-depth mesh from PLY."""
     source = Path(input_path).resolve()
@@ -591,9 +670,13 @@ def reconstruct_stitched(
         },
         "mesh_postprocess_settings": config["pipelines"]["mesh_postprocess"],
     }
+    profiler = RunProfiler(f"cuda:{device.index or 0}", output.parent) if profile else None
     started = time.perf_counter()
+    input_read_started = time.perf_counter()
     data = read_gaussian_ply(source)
+    input_read_seconds = time.perf_counter() - input_read_started
     report["input_sha256"] = data.source_sha256
+    floater_started = time.perf_counter()
     (
         active_indices,
         scene_minimum,
@@ -602,6 +685,7 @@ def reconstruct_stitched(
         low_opacity_count,
         large_scale_count,
     ) = _filter_floater_gaussians(data, reconstruction, voxel_size)
+    floater_filter_seconds = time.perf_counter() - floater_started
     report.update(
         {
             "input_gaussians": data.count,
@@ -629,9 +713,11 @@ def reconstruct_stitched(
             },
         }
     )
+    normalization_started = time.perf_counter()
     normalization_center, normalization_scale, normalized_minimum, normalized_maximum = (
         _normalize_scene_bounds(scene_minimum, scene_maximum, up_axis)
     )
+    normalization_seconds = time.perf_counter() - normalization_started
     normalized_tile_size = tile_size * normalization_scale
     normalized_overlap = overlap * normalization_scale
     normalized_voxel_size = voxel_size * normalization_scale
@@ -751,6 +837,12 @@ def reconstruct_stitched(
     )
     run_root = cache_root / run_hash
     run_root.mkdir(parents=True, exist_ok=True)
+    if profiler is not None:
+        profiler.checkpoint_dir = run_root
+    if profiler is not None:
+        profiler.record("input_loading", input_read_seconds)
+        profiler.record("floater_filtering", floater_filter_seconds)
+        profiler.record("scene_normalization", normalization_seconds)
     lock_path = run_root / ".lock"
     descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -760,7 +852,11 @@ def reconstruct_stitched(
         raise RuntimeError(f"tile checkpoint is already in use: {run_root}") from exc
 
     try:
+        if profiler is not None:
+            profiler.start()
+            profiler.set_stage("tile_selection")
         active_count = data.count if active_indices is None else len(active_indices)
+        tile_selection_started = time.perf_counter()
         if use_3d_tiling:
             normalized_positions = np.empty((active_count, 3), dtype=np.float32)
         else:
@@ -817,10 +913,14 @@ def reconstruct_stitched(
             )
             del x, y
         tile_keys = sorted(tiles.keys() & candidate_indices.keys())
+        if profiler is not None:
+            profiler.record("tile_selection", time.perf_counter() - tile_selection_started)
         tile_reports = []
         tile_paths = {}
-        torch.cuda.reset_peak_memory_stats(device.index)
+        run_gpu_peak_memory_bytes = 0
         tile_started = time.perf_counter()
+        if profiler is not None:
+            profiler.set_stage("tile_depth_generation")
         for key in tile_keys:
             lower, upper, clip_lower, clip_upper = tiles[key]
             tile_name = f"tile-{'-'.join(map(str, key))}.npz"
@@ -832,8 +932,14 @@ def reconstruct_stitched(
             if cached is not None:
                 vertices, faces, tile_report = cached
                 log_message(f"[tile {key}] checkpoint reused faces={len(faces):,}")
+                tile_gpu_peak_memory_bytes = None
+                historical_gpu_peak_memory_bytes = tile_report.get("gpu_peak_memory_bytes")
+                historical_gpu_peak_memory_scope = tile_report.get(
+                    "gpu_peak_memory_scope", "legacy-run-cumulative"
+                )
             else:
                 tile_started_at = time.perf_counter()
+                torch.cuda.reset_peak_memory_stats(device.index)
                 if use_3d_tiling:
                     core_count = core_counts.get(key, 0)
                     indices = candidate_indices.get(key, np.empty(0, dtype=np.int64))
@@ -868,8 +974,14 @@ def reconstruct_stitched(
                         clip_radius_factor,
                         str(device),
                         up_axis,
+                        profiler,
                     )
+                    if profiler is not None:
+                        profiler.set_stage("tile_clipping")
+                    clip_started = time.perf_counter()
                     vertices, faces = clip_tile(vertices, faces, clip_lower, clip_upper)
+                    if profiler is not None:
+                        profiler.record("tile_clipping", time.perf_counter() - clip_started)
                     rendered_count = int(len(indices))
                     status = "completed" if len(faces) else "empty-after-clip"
                     del indices
@@ -877,6 +989,8 @@ def reconstruct_stitched(
                 faces_before_tile_simplification = int(len(faces))
                 tile_simplification_seconds = 0.0
                 if tile_simplification_enabled:
+                    if profiler is not None:
+                        profiler.set_stage("tile_simplification")
                     simplify_started_at = time.perf_counter()
                     vertices, faces = simplify_tile_mesh(
                         vertices,
@@ -885,8 +999,16 @@ def reconstruct_stitched(
                         preserve_border=tile_simplification_preserve_border,
                     )
                     tile_simplification_seconds = time.perf_counter() - simplify_started_at
+                    if profiler is not None:
+                        profiler.record("tile_simplification", tile_simplification_seconds)
                     if faces_before_tile_simplification and not len(faces):
                         status = "empty-after-tile-simplification"
+                tile_gpu_peak_memory_bytes = int(torch.cuda.max_memory_allocated(device))
+                run_gpu_peak_memory_bytes = max(
+                    run_gpu_peak_memory_bytes, tile_gpu_peak_memory_bytes
+                )
+                historical_gpu_peak_memory_bytes = None
+                historical_gpu_peak_memory_scope = None
                 tile_report = {
                     "status": status,
                     "core_gaussians": core_count,
@@ -894,7 +1016,8 @@ def reconstruct_stitched(
                     "valid_depth_pixels": int(valid_pixels),
                     "faces": int(len(faces)),
                     "elapsed_seconds": time.perf_counter() - tile_started_at,
-                    "gpu_peak_memory_bytes": int(torch.cuda.max_memory_allocated(device)),
+                    "gpu_peak_memory_bytes": tile_gpu_peak_memory_bytes,
+                    "gpu_peak_memory_scope": "tile",
                 }
                 if tile_simplification_enabled:
                     tile_report.update(
@@ -916,12 +1039,21 @@ def reconstruct_stitched(
             core_counts.pop(key, None)
             tile_paths[key] = tile_path
             tile_reports.append(
-                {"tile": list(key), "checkpoint_reused": cached is not None, **tile_report}
+                {
+                    "tile": list(key),
+                    "checkpoint_reused": cached is not None,
+                    **tile_report,
+                    "gpu_peak_memory_bytes": tile_gpu_peak_memory_bytes,
+                    "historical_gpu_peak_memory_bytes": historical_gpu_peak_memory_bytes,
+                    "historical_gpu_peak_memory_scope": historical_gpu_peak_memory_scope,
+                }
             )
             del cached, vertices, faces, tile_report
         if use_3d_tiling:
             del candidate_indices, core_counts
         report["tile_depth_generation_seconds"] = time.perf_counter() - tile_started
+        if profiler is not None:
+            profiler.record("tile_depth_generation", report["tile_depth_generation_seconds"])
         if tile_simplification_enabled:
             report["tile_simplification_elapsed_seconds"] = sum(
                 tile.get("tile_simplification_seconds", 0.0) for tile in tile_reports
@@ -934,6 +1066,8 @@ def reconstruct_stitched(
             )
 
         log_message(f"[stitch] joining {len(tile_paths)} clipped tiles")
+        if profiler is not None:
+            profiler.set_stage("tile_stitching")
         stitch_started = time.perf_counter()
         stitched_path = run_root / "stitched.npz"
         stitched_key = hashlib.sha256(
@@ -941,6 +1075,7 @@ def reconstruct_stitched(
         ).hexdigest()
         stitched = _load_tile(stitched_path, stitched_key) if stitched_path.exists() else None
         report["stitched_checkpoint_reused"] = stitched is not None
+        stitch_topology_elapsed: dict[str, float] = {}
         if stitched is not None:
             vertices, faces, seam_metrics = stitched
             log_message("[stitch] reusing stitched mesh checkpoint")
@@ -965,6 +1100,7 @@ def reconstruct_stitched(
                 normalized_voxel_size,
                 match_tolerance_voxels=weld_match_tolerance_voxels,
                 plane_tolerance_voxels=seam_plane_tolerance_voxels,
+                stage_elapsed_seconds=(stitch_topology_elapsed if profiler is not None else None),
             )
             seam_metrics["seam_boundary_length"] /= normalization_scale
             _save_tile(stitched_path, stitched_key, vertices, faces, seam_metrics)
@@ -973,6 +1109,13 @@ def reconstruct_stitched(
             mesh_topology = {"stitched": edge_topology_counts(faces, len(vertices))}
             seam_metrics["mesh_topology"] = mesh_topology
         report["stitching_seconds"] = time.perf_counter() - stitch_started
+        if profiler is not None:
+            topology_seconds = stitch_topology_elapsed.get("topology_aggregation", 0.0)
+            profiler.record(
+                "tile_stitching", max(0.0, report["stitching_seconds"] - topology_seconds)
+            )
+            if topology_seconds:
+                profiler.record("topology_aggregation", topology_seconds)
         # Match the reference import transform, then restore the source PLY frame.
         coordinate_transform = _UP_Y_TO_Z if up_axis == "Y" else np.eye(3)
         source_origin = normalization_center @ coordinate_transform
@@ -984,9 +1127,17 @@ def reconstruct_stitched(
         del vertices, faces, source_vertices, data
 
         stage_elapsed: dict[str, float] = {}
+        stage_topology_elapsed: dict[str, float] = {}
         post_started = time.perf_counter()
         mesh_owner = [mesh]
         mesh = None
+        if profiler is not None:
+            profiler.set_stage("postprocessing")
+        stage_changed = (
+            (lambda stage: profiler.set_stage(f"postprocess_{stage}"))
+            if profiler is not None
+            else None
+        )
         mesh = apply_pipeline(
             None,
             config,
@@ -994,8 +1145,14 @@ def reconstruct_stitched(
             scratch_dir=run_root,
             stage_elapsed_seconds=stage_elapsed,
             stage_topology=mesh_topology,
+            topology_elapsed_seconds=(stage_topology_elapsed if profiler is not None else None),
+            stage_changed=stage_changed,
             mesh_source=mesh_owner.pop,
         )
+        if profiler is not None:
+            for stage_name, elapsed in stage_elapsed.items():
+                profiler.record(f"postprocess_{stage_name}", elapsed)
+            profiler.record("topology_aggregation", sum(stage_topology_elapsed.values()))
         last_stage = next(
             (
                 name
@@ -1011,8 +1168,13 @@ def reconstruct_stitched(
         report["output_vertices"] = int(len(mesh.vertices))
         report["output_faces"] = int(len(mesh.faces))
         output.parent.mkdir(parents=True, exist_ok=True)
+        if profiler is not None:
+            profiler.set_stage("output")
+        output_started = time.perf_counter()
         mesh.vertices += source_origin
         save_mesh_atomic(mesh, output, config, overwrite=overwrite)
+        if profiler is not None:
+            profiler.record("output", time.perf_counter() - output_started)
         report.update(
             {
                 "status": "completed",
@@ -1026,21 +1188,20 @@ def reconstruct_stitched(
                 "cpu_peak_rss_bytes": int(
                     resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
                 ),
-                "gpu_peak_memory_bytes": int(
-                    max(
-                        int(torch.cuda.max_memory_allocated(device)),
-                        max(
-                            (item["gpu_peak_memory_bytes"] for item in tile_reports),
-                            default=0,
-                        ),
-                    )
-                ),
+                "gpu_peak_memory_bytes": int(run_gpu_peak_memory_bytes),
+                "gpu_peak_memory_scope": "current-run-maximum-of-new-tiles",
                 "reconstruction_settings": generation,
                 "stitch_tolerance": voxel_size * weld_match_tolerance_voxels,
                 "seam_match_tolerance": voxel_size * seam_plane_tolerance_voxels,
             }
         )
+        if profiler is not None:
+            profiler.gpu_peak_memory_bytes = run_gpu_peak_memory_bytes
+            profiler.gpu_peak_memory_scope = "current-run-maximum-of-new-tiles"
+            report["profile"] = profiler.finish()
     finally:
+        if profiler is not None:
+            profiler.stop()
         fcntl.flock(descriptor, fcntl.LOCK_UN)
         os.close(descriptor)
 
