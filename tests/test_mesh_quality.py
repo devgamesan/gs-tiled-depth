@@ -75,8 +75,26 @@ def test_compare_scales_coordinates_camera_and_voxel_to_meters(tmp_path, monkeyp
     assert report["topology"]["after"]["boundary_edges"] == 0
     assert report["topology"]["after"]["non_manifold_edges"] == 0
     assert report["topology"]["after"]["self_intersecting"] is False
+    assert report["topology"]["self_intersection_checked"] is True
     assert report["topology"]["final_face_count"] == 12
     assert (output_dir / "quality_before_after.png").is_file()
+
+    skipped_output_dir = tmp_path / "report-without-self-intersection"
+    compare_mesh_quality.compare(
+        before_path,
+        after_path,
+        camera_path,
+        skipped_output_dir,
+        voxel=10.0,
+        meters_per_unit=0.01,
+        check_self_intersection=False,
+    )
+    skipped_report = json.loads(
+        (skipped_output_dir / "quality_before_after.json").read_text(encoding="utf-8")
+    )
+    assert skipped_report["topology"]["self_intersection_checked"] is False
+    assert skipped_report["topology"]["before"]["self_intersecting"] is None
+    assert skipped_report["topology"]["after"]["self_intersecting"] is None
 
 
 def test_explicit_meters_per_unit_overrides_usd_metadata(tmp_path):

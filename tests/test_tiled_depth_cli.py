@@ -84,6 +84,109 @@ def test_sample_config_and_range_validation(tmp_path):
         load_config(invalid)
 
 
+@pytest.mark.parametrize(
+    ("setting", "value", "message"),
+    [
+        ("backend", "unknown", "tsdf.backend must be legacy or open3d_tensor"),
+        (
+            "open3d_tensor.block_count",
+            0,
+            "tsdf.open3d_tensor.block_count must be an integer ≥ 1",
+        ),
+        (
+            "open3d_tensor.weight_threshold",
+            -1.0,
+            r"tsdf\.open3d_tensor\.weight_threshold must be ≥ 0",
+        ),
+        (
+            "open3d_tensor.vram_budget_mib",
+            0,
+            "tsdf.open3d_tensor.vram_budget_mib must be an integer ≥ 1",
+        ),
+    ],
+)
+def test_tensor_tsdf_settings_are_validated(tmp_path, setting, value, message):
+    config = sample_config()
+    tsdf = config["pipelines"]["reconstruction"]["tsdf"]
+    target = tsdf
+    parts = setting.split(".")
+    for part in parts[:-1]:
+        target = target.setdefault(part, {})
+    target[parts[-1]] = value
+    path = tmp_path / "invalid-tensor-tsdf.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        load_config(path)
+
+
+def test_tensor_tsdf_backend_settings_are_loaded(tmp_path):
+    config = sample_config()
+    config["pipelines"]["reconstruction"]["tsdf"].update(
+        {
+            "backend": "open3d_tensor",
+            "open3d_tensor": {
+                "block_count": 512,
+                "weight_threshold": 1.0,
+                "vram_budget_mib": 256,
+            },
+        }
+    )
+    path = tmp_path / "tensor-tsdf.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    tsdf = load_config(path)["pipelines"]["reconstruction"]["tsdf"]
+    assert tsdf["backend"] == "open3d_tensor"
+    assert tsdf["open3d_tensor"] == {
+        "block_count": 512,
+        "weight_threshold": 1.0,
+        "vram_budget_mib": 256,
+    }
+
+
+def test_tensor_depth_image_shares_cuda_storage_and_synchronizes_stream():
+    import open3d as o3d
+
+    if not torch.cuda.is_available() or o3d.core.cuda.device_count() == 0:
+        pytest.skip("CUDA-enabled PyTorch and Open3D are required")
+    device_index = min(torch.cuda.device_count(), o3d.core.cuda.device_count()) - 1
+    device = torch.device(f"cuda:{device_index}")
+    stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(stream):
+        depth = torch.empty((4, 5), dtype=torch.float32, device=device)
+        depth.fill_(3.5)
+        depth_image = stitched._open3d_depth_image(depth, device)
+        depth[0, 0] = 7.0
+
+    tensor = depth_image.as_tensor()
+    assert tuple(tensor.shape) == (4, 5, 1)
+    assert tensor.dtype == o3d.core.float32
+    assert str(tensor.device) == f"CUDA:{device.index}"
+    stream.synchronize()
+    del depth
+    o3d.core.cuda.synchronize()
+    expected = np.full((4, 5, 1), 3.5, dtype=np.float32)
+    expected[0, 0, 0] = 7.0
+    np.testing.assert_array_equal(tensor.to(o3d.core.Device("CPU:0")).numpy(), expected)
+
+
+def test_tensor_tsdf_rejects_unsupported_open3d_cuda_device():
+    open3d_stub = SimpleNamespace(
+        core=SimpleNamespace(
+            cuda=SimpleNamespace(device_count=lambda: 0),
+            Device=lambda name: name,
+        )
+    )
+    with pytest.raises(RuntimeError, match="Open3D build with CUDA support"):
+        stitched._open3d_cuda_device(open3d_stub, 0)
+
+
+def test_tensor_tsdf_rejects_block_capacity_over_vram_budget():
+    with pytest.raises(RuntimeError, match="configured VRAM budget"):
+        stitched._check_tensor_vram_budget(512 * 1024**2, 256 * 1024**2, 1024 * 1024**2)
+    with pytest.raises(RuntimeError, match="available GPU memory"):
+        stitched._check_tensor_vram_budget(512 * 1024**2, 1024 * 1024**2, 256 * 1024**2)
+    stitched._check_tensor_vram_budget(128 * 1024**2, 256 * 1024**2, 1024 * 1024**2)
+
+
 @pytest.mark.parametrize("mode", ["2d", "3d"])
 def test_tiling_mode_configuration_and_vertical_ranges(tmp_path, mode):
     config = sample_config()
@@ -1018,7 +1121,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     render_calls = []
 
     def fake_render(data, indices, *args):
-        render_calls.append(args[-2])
+        render_calls.append(args[-3])
         vertices = np.asarray(
             [[-0.5, -0.5, -0.5], [0.5, -0.5, 0.5], [-0.5, 0.5, 0.5]],
             dtype=np.float64,

@@ -31,18 +31,18 @@ Import the mesh into your simulator and configure its collision properties there
 
 ## Examples and performance measurements
 
-The following examples use four scenes published on SuperSplat by Paolo
+The following examples use four datasets published on SuperSplat by Paolo
 Tosolini (@tosolini). Each scene is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 Before reconstruction, sky and other unwanted Gaussians were removed from each
 scene, then the scene was cropped to the ground surface and structures of
 interest. The measurements below therefore reflect these preprocessed scenes.
 
-| Scene | Source | Author |
+| Dataset | Source | Author |
 | --- | --- | --- |
-| Tucson Military Vehicle Museum, Arizona | [SuperSplat](https://superspl.at/scene/e15bf2d0) | [tosolini](https://superspl.at/user/tosolini) |
-| Gold King Mine Ghost Town - Lower Truck Loop - Jerome, Arizona | [SuperSplat](https://superspl.at/scene/bb5062d1) | [tosolini](https://superspl.at/user/tosolini) |
-| Main square in Trogir, Croatia | [SuperSplat](https://superspl.at/scene/89f82474) | [tosolini](https://superspl.at/user/tosolini) |
-| Council Chamber (Sala del Consiglio) of Trieste, Italy | [SuperSplat](https://superspl.at/scene/b1143d5c) | [tosolini](https://superspl.at/user/tosolini) |
+| Dataset A | [SuperSplat](https://superspl.at/scene/e15bf2d0) | [tosolini](https://superspl.at/user/tosolini) |
+| Dataset B | [SuperSplat](https://superspl.at/scene/bb5062d1) | [tosolini](https://superspl.at/user/tosolini) |
+| Dataset C | [SuperSplat](https://superspl.at/scene/89f82474) | [tosolini](https://superspl.at/user/tosolini) |
+| Dataset D | [SuperSplat](https://superspl.at/scene/b1143d5c) | [tosolini](https://superspl.at/user/tosolini) |
 
 Processing time and peak memory were measured on a machine with an AMD Ryzen 5
 7600 CPU (6 cores / 12 threads), 64 GiB RAM, and an NVIDIA GeForce RTX 3060
@@ -52,81 +52,36 @@ Processing time and peak memory were measured on a machine with an AMD Ryzen 5
 
 Results using [`pipeline_config.sample.yaml`](pipeline_config.sample.yaml):
 
-| Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
+| Dataset | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
-| Tucson Military Vehicle Museum, Arizona | <img src="docs/images/1-1_3dgs.png"> | <img src="docs/images/1-1_mesh.png"> | 1.6 | 4.347 | 0.396 |
-| Gold King Mine Ghost Town - Lower Truck Loop - Jerome, Arizona | <img src="docs/images/1-2_3dgs.png"> | <img src="docs/images/1-2_mesh.png"> | 8.4 | 16.81 | 0.341 |
-| Main square in Trogir, Croatia | <img src="docs/images/1-3_3dgs.png"> | <img src="docs/images/1-3_mesh.png"> | 13.1 | 20.813 | 0.105 |
-| Council Chamber (Sala del Consiglio) of Trieste, Italy | <img src="docs/images/1-4_3dgs.png"> | <img src="docs/images/1-4_mesh.png"> | 11 | 17.228 | 0.663 |
+| Dataset A | <img src="docs/images/1-1_3dgs.png"> | <img src="docs/images/1-1_mesh.png"> | 1.6 | 4.347 | 0.396 |
+| Dataset B | <img src="docs/images/1-2_3dgs.png"> | <img src="docs/images/1-2_mesh.png"> | 8.4 | 16.81 | 0.341 |
+| Dataset C | <img src="docs/images/1-3_3dgs.png"> | <img src="docs/images/1-3_mesh.png"> | 13.1 | 20.813 | 0.105 |
+| Dataset D | <img src="docs/images/1-4_3dgs.png"> | <img src="docs/images/1-4_mesh.png"> | 11 | 17.228 | 0.663 |
 
 ### 25% tile simplification
 
 Results using [`pipeline_config.tile_simplification_25.sample.yaml`](pipeline_config.tile_simplification_25.sample.yaml):
 
-| Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
+| Dataset | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
-| Tucson Military Vehicle Museum, Arizona | <img src="docs/images/2-1_3dgs.png"> | <img src="docs/images/2-1_mesh.png"> | 0.8 | 3.518 | 0.396 |
-| Gold King Mine Ghost Town - Lower Truck Loop - Jerome, Arizona | <img src="docs/images/2-2_3dgs.png"> | <img src="docs/images/2-2_mesh.png"> | 4 | 6.44 | 0.341 |
-| Main square in Trogir, Croatia | <img src="docs/images/2-3_3dgs.png"> | <img src="docs/images/2-3_mesh.png"> | 5.9 | 8.414 | 0.105 |
-| Council Chamber (Sala del Consiglio) of Trieste, Italy | <img src="docs/images/2-4_3dgs.png"> | <img src="docs/images/2-4_mesh.png"> | 5.1 | 7.064 | 0.663 |
+| Dataset A | <img src="docs/images/2-1_3dgs.png"> | <img src="docs/images/2-1_mesh.png"> | 0.8 | 3.518 | 0.396 |
+| Dataset B | <img src="docs/images/2-2_3dgs.png"> | <img src="docs/images/2-2_mesh.png"> | 4 | 6.44 | 0.341 |
+| Dataset C | <img src="docs/images/2-3_3dgs.png"> | <img src="docs/images/2-3_mesh.png"> | 5.9 | 8.414 | 0.105 |
+| Dataset D | <img src="docs/images/2-4_3dgs.png"> | <img src="docs/images/2-4_mesh.png"> | 5.1 | 7.064 | 0.663 |
 
 These measurements are specific to this machine and can vary with GPU
 selection, input scene, and system load. Peak RSS is process resident memory.
 Peak VRAM is the maximum allocation reported by PyTorch.
 
-### Detailed profile for the Tucson crop
+### Profiling
 
-The following baseline uses `scene_crop.ply` with
-[`pipeline_config.tile_simplification_25.sample.yaml`](pipeline_config.tile_simplification_25.sample.yaml)
-and the sample's Y-up scene setting. The input contained 13,914,281 Gaussians
-and was 779 MB. Profiling completed in 212.8 seconds across 47 tiles after the
-`gsplat` CUDA extension was already available in the build cache.
-
-| Stage | Time (s) |
-| --- | ---: |
-| Input loading | 0.95 |
-| Tile selection | 3.90 |
-| Tile processing, including the following subtotals | 128.44 |
-| CUDA rasterization execution | 3.37 |
-| Device-to-host transfer and wait | 2.77 |
-| TSDF integration | 9.05 |
-| Mesh extraction | 31.74 |
-| Tile clipping | 30.74 |
-| Tile simplification | 28.63 |
-| Tile stitching | 29.39 |
-| Topology aggregation | 7.09 |
-| Output | 1.74 |
-
-The subtotals overlap the tile-processing total. CUDA rasterization time comes
-from CUDA events. The first rasterization's host-call and event times are
-reported separately because that call can include extension compilation.
-Device-to-host time includes waiting for each rendered depth image to become
-available. The measured CUDA event synchronization calls took 0.0015 seconds
-in total.
-
-| Measurement | Result |
-| --- | ---: |
-| Process peak RSS | 6.70 GiB |
-| Highest sampled stage RSS / PSS | 5.59 / 5.49 GiB |
-| PyTorch peak allocated VRAM | 0.341 GiB |
-| NVML process VRAM peak, sampled every 0.5 s | 0.535 GiB |
-| Tile checkpoints | 0.945 GiB |
-| Final mesh | 535,331 vertices / 927,890 faces |
-| Final boundary / non-manifold edges | 178,006 / 20,753 |
-
-Measured on an AMD Ryzen 5 7600, 64 GiB RAM, and NVIDIA GeForce RTX 3060
-12 GiB with driver 620.73.04, CUDA Toolkit 12.8, PyTorch 2.8.0, and Open3D
-0.19.0. The final vertices and faces matched the unprofiled reconstruction
-exactly. Per-stage RSS and PSS are sampled values, so short peaks can be missed.
-
-Recreate this measurement with `--profile`. The JSON report includes the
-`profile.stage_metrics` timings, sampled memory, process disk I/O, process VRAM,
-checkpoint size, and CUDA event synchronization time.
+Pass `--profile` to include per-stage timings and sampled resource usage in the
+JSON run report.
 
 ```bash
-uv run gs-tiled-depth reconstruct /path/to/scene_crop.ply \
+uv run gs-tiled-depth reconstruct /path/to/input.ply \
   --config pipeline_config.tile_simplification_25.sample.yaml \
-  --device cuda:1 \
   --output /path/to/scene.usdc \
   --work-dir /path/to/scene-work \
   --report /path/to/scene-report.json \
@@ -260,6 +215,33 @@ The overlap gives neighboring tiles shared input near their edges. After
 extraction, the tool clips each mesh to its tile core, optionally simplifies
 each clipped mesh, and welds matching vertices along the seams.
 
+The default `tsdf.backend: legacy` uses Open3D's CPU TSDF implementation.
+`tsdf.backend: open3d_tensor` selects Open3D 0.19.0's CUDA backend and requires
+a CUDA-enabled Open3D build. The Tensor backend is experimental; Legacy
+remains the default. Tensor-only options belong under `tsdf.open3d_tensor`; the
+Legacy backend does not use them:
+
+```yaml
+pipelines:
+  reconstruction:
+    tsdf:
+      backend: open3d_tensor
+      open3d_tensor:
+        block_count: 16384
+        weight_threshold: 0.0
+        vram_budget_mib: 4096
+```
+
+| Tensor option | Purpose | Default |
+| --- | --- | ---: |
+| `block_count` | Maximum number of 16³-voxel blocks per tile | 16,384 |
+| `weight_threshold` | Minimum TSDF weight for mesh extraction | 0.0 |
+| `vram_budget_mib` | Estimated TSDF volume allocation limit in MiB | 4,096 |
+
+Other GPU allocations require additional VRAM. Reconstruction stops if a tile
+exceeds the block capacity or available GPU memory. Tensor checkpoints are
+tied to their settings and Open3D version.
+
 Rerunning with the same input, reconstruction settings, and work directory
 reuses matching tile and stitched-mesh checkpoints. If the output mesh already
 exists, pass `--overwrite` or choose a different output path. If you omit
@@ -310,6 +292,11 @@ error, bidirectional surface distance percentiles, normal angle error, edge
 topology, self-intersections, and final face count. Distances and voxel
 thresholds in the report are in meters.
 
+Pass `--skip-self-intersection-check` to omit the potentially expensive
+self-intersection check. The report sets `self_intersection_checked` to
+`false` and the self-intersection results to `null`; other topology counts are
+still reported.
+
 USD inputs use their `metersPerUnit` stage metadata. Pass
 `--meters-per-unit` to apply an explicit scale to both inputs, or to scale
 formats without USD metadata. When no explicit scale is given, non-USD inputs
@@ -319,6 +306,9 @@ mesh's input units and are converted using that mesh's scale.
 ```bash
 uv run python tools/compare_mesh_quality.py before.usdc after.usdc \
   camera-metrics.json quality-results --voxel-size 0.04
+uv run python tools/compare_mesh_quality.py before.usdc after.usdc \
+  camera-metrics.json quality-results --voxel-size 0.04 \
+  --skip-self-intersection-check
 uv run python tools/compare_mesh_quality.py before.ply after.ply \
   camera-metrics.json quality-results --meters-per-unit 0.01 --voxel-size 4
 ```

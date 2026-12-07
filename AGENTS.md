@@ -4,6 +4,10 @@
 - All user-visible text, including logs, CLI output, and error messages, must be in English.
 - Use the `gh` command for all GitHub operations. Confirm that the target is a Git repository before performing GitHub operations.
 - Choose commands appropriate for the current environment. When changing behavior or the CLI, check whether the README and sample configurations also need updating.
+- Write only durable information users need in the README. Keep development history,
+  internal implementation details, and task-specific experimental results in the
+  relevant issue or pull request unless users need them to operate the project.
+- Avoid over-engineering. Make the smallest change that satisfies the requirements; do not add abstractions, options, or compatibility code for hypothetical future needs.
 - When testing with 3DGS input, always use real data. Ask the user for the path to the real data.
 - Do not introduce OSS dependencies with GPL-family licenses or commercial licenses.
 - Update `THIRD-PARTY-LICENSES.md` when adding OSS dependencies.

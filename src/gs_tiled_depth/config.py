@@ -174,7 +174,21 @@ def _validate(config: dict[str, Any]) -> None:
             "min_alpha",
         },
     )
-    tsdf = _expect_mapping(reconstruction.get("tsdf"), "tsdf", {"voxel_size", "truncation_voxels"})
+    tsdf = _expect_mapping(
+        reconstruction.get("tsdf"),
+        "tsdf",
+        {
+            "voxel_size",
+            "truncation_voxels",
+            "backend",
+            "open3d_tensor",
+        },
+    )
+    open3d_tensor = _expect_mapping(
+        tsdf.get("open3d_tensor", {}),
+        "tsdf.open3d_tensor",
+        {"block_count", "weight_threshold", "vram_budget_mib"},
+    )
     _boolean(floater.get("enabled"), "floater_removal.enabled")
     _boolean(floater.get("low_opacity_enabled", True), "floater_removal.low_opacity_enabled")
     _boolean(floater.get("isolated_scale_enabled", True), "floater_removal.isolated_scale_enabled")
@@ -279,6 +293,15 @@ def _validate(config: dict[str, Any]) -> None:
     _finite_number(
         tsdf.get("truncation_voxels"), "tsdf.truncation_voxels", 0, minimum_inclusive=False
     )
+    backend = tsdf.get("backend", "legacy")
+    if not isinstance(backend, str) or backend not in {"legacy", "open3d_tensor"}:
+        raise ValueError("tsdf.backend must be legacy or open3d_tensor")
+    if "block_count" in open3d_tensor:
+        _integer(open3d_tensor["block_count"], "tsdf.open3d_tensor.block_count", 1)
+    if "weight_threshold" in open3d_tensor:
+        _finite_number(open3d_tensor["weight_threshold"], "tsdf.open3d_tensor.weight_threshold", 0)
+    if "vram_budget_mib" in open3d_tensor:
+        _integer(open3d_tensor["vram_budget_mib"], "tsdf.open3d_tensor.vram_budget_mib", 1)
 
     for key, allowed in {
         "cleaning": {"enabled", "min_component_area", "min_triangle_area"},
