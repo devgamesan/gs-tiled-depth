@@ -1,0 +1,102 @@
+# Indoor scene sample configuration
+# Pipeline order
+# Read PLY -> optionally remove floaters -> normalize to internal Z-up
+# -> select overlapping 2D or 3D tiles
+# -> render virtual depth from Fibonacci-distributed views
+# -> fuse each tile into its own TSDF -> clip tile meshes to their cores -> weld seams
+# -> restore the input coordinate frame -> clean -> fill holes
+# -> smooth -> simplify -> set appearance and export
+# All numbers must be finite. Distances use input-coordinate units; areas use squared units.
+# Values measured in voxels are relative to tsdf.voxel_size.
+# Input path, output path, and output format are command-line arguments, not YAML settings.
+
+scene:
+  up_axis: Y                       # Required: Y or Z. Set the input scene's up direction; output remains in the input coordinate frame.
+  meters_per_unit: 1.0             # Must be > 0. Records how many meters one input-coordinate unit represents in USD; does not change vertices.
+
+pipelines:
+  reconstruction:
+    floater_removal:
+      enabled: false               # Master switch for the two independent removal checks.
+      low_opacity_enabled: true    # Remove low-opacity isolated points.
+      isolated_scale_enabled: true # Remove unsupported large-scale points regardless of opacity.
+      opacity_max: 0.1             # 0 to 1. Points at or below this sigmoid opacity are checked for isolation.
+      neighbor_radius_voxels: 3    # Finite number > 0, in voxels. Radius uses tsdf.voxel_size and input coordinates.
+      min_neighbors: 3             # Integer >= 1. Counts other points within neighbor_radius_voxels.
+      isolated_scale_threshold_voxels: 4  # Check Gaussians whose largest scale meets this threshold, in voxels.
+      isolated_scale_neighbor_radius_voxels: 12 # Search within this radius for Gaussians below the scale threshold.
+      isolated_scale_min_neighbors: 1  # Remove candidates with fewer supporting Gaussians.
+
+    tiling:
+      # mode accepts 2d or 3d. 2d divides only horizontally; 3d also divides along the up axis.
+      mode: 3d
+      tile_size: 10.0              # Finite number > 0, in input-coordinate units. Larger tiles increase work per tile.
+      overlap: 1.0                 # Finite number >= 0, in input-coordinate units. More overlap increases coverage and compute.
+      # Used only when mode is 3d. The vertical axis is scene.up_axis, with the same input-coordinate units as tile_size.
+      vertical_tile_size: 5.0      # In 3d, finite number > 0. Sets the height of each tile.
+      vertical_overlap: 1.0        # In 3d, finite number >= 0. Extends Gaussian selection across vertical tile boundaries.
+      vertical_grid_origin: 0.0    # In 3d, any finite input-coordinate height. Vertical planes are origin + k * vertical_tile_size.
+      grid_anchor_center: null     # Optional [x, y, z] input-coordinate center; set with grid_anchor_size for exact grid alignment.
+      grid_anchor_size: null       # Optional [x, y, z] input-coordinate size; both anchor values must be set together.
+      weld_match_tolerance_voxels: 0.25 # Finite number > 0, in voxels. Larger values merge more seam vertices.
+      seam_plane_tolerance_voxels: 0.0001 # Finite number > 0, in voxels. Identifies vertices on tile planes.
+
+    virtual_depth:
+      # Place virtual cameras around each tile and use gsplat to render expected depth and alpha for every view.
+      # TSDF integration uses valid depths within the clipping range that meet min_alpha.
+      views: 24                    # Integer >= 4. More Fibonacci-distributed views improve coverage and take longer.
+      resolution: [768, 768]       # [width, height], each integer >= 32 pixels. Higher resolution preserves detail and uses more GPU.
+      vertical_fov_degrees: 60     # Finite number > 0 and < 179 degrees. A wider field sees more area but uses fewer pixels per detail.
+      camera_margin: 1.35          # Finite multiplier >= 1. A larger margin places the cameras farther from the tile.
+      clip_radius_factor: 1.15     # Finite number > 0. Radius factor used to set near/far camera clipping planes.
+      min_alpha: 0.5               # 0 to 1. Higher values reject weak observations but can also remove translucent parts.
+
+    tsdf:
+      # Fuse each tile's depth views into its own sparse signed-distance volume around the observed surfaces.
+      # The extracted tile meshes are clipped to their cores and matching seam vertices are welded.
+      # open3d_scalable and open3d_tensor fuse per tile before seam welding.
+      # shared_grid fuses core-owned depth samples from every tile in one CPU volume before extraction.
+      backend: open3d_scalable
+      voxel_size: 0.05            # Finite number > 0, in input-coordinate units. Finer voxels preserve detail but use more time and memory.
+      truncation_voxels: 4.0       # Finite number > 0, in voxels. A larger band blends observations across a wider surface distance.
+      # Tensor-only options, when needed, go under tsdf.open3d_tensor.
+      open3d_tensor:
+        block_count: 16384
+        weight_threshold: 0.0
+        vram_budget_mib: 4096
+      # shared_grid requires tile simplification and hole filling disabled.
+
+  mesh_postprocess:
+    cleaning:
+      # Remove duplicate faces, zero-area triangles, and unreferenced vertices after extraction.
+      # Set area thresholds to remove small components or triangles. The standalone command is clean.
+      enabled: true                # true / false. Include this stage in one-shot reconstruction when true.
+      min_component_area: 0.5      # Finite number >= 0, in squared input-coordinate units. Removes smaller disconnected components; high values can remove real small objects.
+      min_triangle_area: 0.0       # Finite number >= 0, in squared input-coordinate units. Larger values remove more small triangles.
+
+    hole_filling:
+      # Find closed loops along open mesh boundaries and triangulate the region inside each accepted loop.
+      # Both edge-count and diameter caps help avoid closing intentional openings. The standalone command is fill-holes.
+      enabled: true                # true / false. Set true to fill eligible holes during reconstruction.
+      max_boundary_edges: 32       # Integer >= 3. Higher values allow loops with more edges to be considered.
+      max_diameter: 0.1            # Finite number > 0, in input-coordinate units. Higher values allow larger loops.
+
+    smoothing:
+      # Move neighboring mesh vertices in small steps to reduce fine surface variation.
+      # Taubin smoothing counteracts shrinkage. The standalone command is smooth.
+      enabled: true                # true / false. Include smoothing in one-shot reconstruction when true.
+      iterations: 15               # Integer >= 1. More iterations smooth more, including small shape details.
+      lambda: 0.5                  # Finite number > 0 and < 1. Larger values make each forward step stronger.
+      mu: -0.53                    # Finite number >= -1 and < -lambda. A more negative value increases shrinkage correction.
+      preserve_boundary: true      # true / false. When true, keep vertices along open mesh boundaries fixed.
+
+    simplification:
+      # Collapse edges with low quadric error to reduce triangle count while approximating the original surface.
+      # Use this to reduce file size or rendering cost. The standalone command is simplify.
+      enabled: true                # true / false. Include simplification in one-shot reconstruction when true.
+      target_face_ratio: 0.1       # Finite number > 0 and <= 1. Retain about 10% after preceding stages (about 90% reduction); 1.0 leaves the mesh unchanged.
+      target_face_count: null      # null or integer >= 1. An integer target takes precedence over the face ratio; targets at or above the input face count leave it unchanged.
+
+    appearance:
+      # Set one display color for the whole output mesh.
+      color_srgb: [0.72, 0.72, 0.72] # Red, green, blue each 0 to 1. Lower values produce a darker gray.

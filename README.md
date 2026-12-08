@@ -31,48 +31,59 @@ Import the mesh into your simulator and configure its collision properties there
 
 ## Examples and performance measurements
 
-The following examples use four datasets published on SuperSplat by Paolo
-Tosolini (@tosolini). Each scene is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
-Before reconstruction, sky and other unwanted Gaussians were removed from each
-scene, then the scene was cropped to the ground surface and structures of
-interest. The measurements below therefore reflect these preprocessed scenes.
+The examples use five preprocessed 3D Gaussian Splatting scenes published on
+SuperSplat by Paolo Tosolini (@tosolini). Each scene is licensed under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Sky and unwanted
+Gaussians were removed before cropping each scene to the ground surface and
+structures of interest.
 
-| Dataset | Source | Author |
-| --- | --- | --- |
-| Dataset A | [SuperSplat](https://superspl.at/scene/e15bf2d0) | [tosolini](https://superspl.at/user/tosolini) |
-| Dataset B | [SuperSplat](https://superspl.at/scene/bb5062d1) | [tosolini](https://superspl.at/user/tosolini) |
-| Dataset C | [SuperSplat](https://superspl.at/scene/89f82474) | [tosolini](https://superspl.at/user/tosolini) |
-| Dataset D | [SuperSplat](https://superspl.at/scene/b1143d5c) | [tosolini](https://superspl.at/user/tosolini) |
+| Scene | Environment | Source | Author |
+| --- | --- | --- | --- |
+| Tucson Military Vehicle Museum, Arizona | Indoor | [SuperSplat](https://superspl.at/scene/e15bf2d0) | [tosolini](https://superspl.at/user/tosolini) |
+| Council Chamber, Trieste, Italy | Indoor | [SuperSplat](https://superspl.at/scene/b1143d5c) | [tosolini](https://superspl.at/user/tosolini) |
+| Gold King Mine, Arizona | Outdoor | [SuperSplat](https://superspl.at/scene/bb5062d1) | [tosolini](https://superspl.at/user/tosolini) |
+| Main Square, Trogir, Croatia | Outdoor | [SuperSplat](https://superspl.at/scene/89f82474) | [tosolini](https://superspl.at/user/tosolini) |
+| Historical Muggia, Italy | Outdoor | [SuperSplat](https://superspl.at/scene/44a2f8cc) | [tosolini](https://superspl.at/user/tosolini) |
 
-Processing time and peak memory were measured on a machine with an AMD Ryzen 5
-7600 CPU (6 cores / 12 threads), 64 GiB RAM, and an NVIDIA GeForce RTX 3060
-(12 GiB).
+Processing time and peak memory were measured on Ubuntu 24.04.5 with an AMD
+Ryzen 5 7600 CPU (6 cores / 12 threads), 64 GiB RAM, and an NVIDIA GeForce RTX
+3060 (12 GiB). All sample configurations use 24 virtual views, voxel size
+0.05, and 15 smoothing iterations. Indoor configurations use 3D tiling and
+outdoor configurations use 2D tiling.
 
-### Default sample configuration
+### Standard sample configurations
 
-Results using [`pipeline_config.sample.yaml`](pipeline_config.sample.yaml):
+Use `pipeline_config.indoor.sample.yaml` for indoor scenes and
+`pipeline_config.outdoor.sample.yaml` for outdoor scenes.
 
-| Dataset | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
+| Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
-| Dataset A | <img src="docs/images/1-1_3dgs.png"> | <img src="docs/images/1-1_mesh.png"> | 1.6 | 4.347 | 0.396 |
-| Dataset B | <img src="docs/images/1-2_3dgs.png"> | <img src="docs/images/1-2_mesh.png"> | 8.4 | 16.81 | 0.341 |
-| Dataset C | <img src="docs/images/1-3_3dgs.png"> | <img src="docs/images/1-3_mesh.png"> | 13.1 | 20.813 | 0.105 |
-| Dataset D | <img src="docs/images/1-4_3dgs.png"> | <img src="docs/images/1-4_mesh.png"> | 11 | 17.228 | 0.663 |
+| Tucson | <img src="docs/images/1-1_3dgs.png"> | <img src="docs/images/1-1_mesh.png"> | 5.9 | 10.02 | 0.295 |
+| Council Chamber | <img src="docs/images/1-4_3dgs.png"> | <img src="docs/images/1-4_mesh.png"> | 1.2 | 3.47 | 0.342 |
+| Gold King Mine | <img src="docs/images/1-2_3dgs.png"> | <img src="docs/images/1-2_mesh.png"> | 4.9 | 10.16 | 0.664 |
+| Main Square, Trogir | <img src="docs/images/1-3_3dgs.png"> | <img src="docs/images/1-3_mesh.png"> | 5.4 | 12.26 | 0.103 |
+| Historical Muggia | <!-- Add capture and mesh images manually --> | <!-- Add capture and mesh images manually --> | 16.4 | 30.93 | 0.291 |
 
-### 25% tile simplification
+### 25% tile simplification sample configurations
 
-Results using [`pipeline_config.tile_simplification_25.sample.yaml`](pipeline_config.tile_simplification_25.sample.yaml):
+Use `pipeline_config.indoor.tile_simplification_25.sample.yaml` for indoor
+scenes and `pipeline_config.outdoor.tile_simplification_25.sample.yaml` for
+outdoor scenes.
 
-| Dataset | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
+| Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
-| Dataset A | <img src="docs/images/2-1_3dgs.png"> | <img src="docs/images/2-1_mesh.png"> | 0.8 | 3.518 | 0.396 |
-| Dataset B | <img src="docs/images/2-2_3dgs.png"> | <img src="docs/images/2-2_mesh.png"> | 4 | 6.44 | 0.341 |
-| Dataset C | <img src="docs/images/2-3_3dgs.png"> | <img src="docs/images/2-3_mesh.png"> | 5.9 | 8.414 | 0.105 |
-| Dataset D | <img src="docs/images/2-4_3dgs.png"> | <img src="docs/images/2-4_mesh.png"> | 5.1 | 7.064 | 0.663 |
+| Tucson | <img src="docs/images/2-1_3dgs.png"> | <img src="docs/images/2-1_mesh.png"> | 4.2 | 3.99 | 0.295 |
+| Council Chamber | <img src="docs/images/2-4_3dgs.png"> | <img src="docs/images/2-4_mesh.png"> | 0.9 | 2.37 | 0.342 |
+| Gold King Mine | <img src="docs/images/2-2_3dgs.png"> | <img src="docs/images/2-2_mesh.png"> | 3.1 | 4.55 | 0.664 |
+| Main Square, Trogir | <img src="docs/images/2-3_3dgs.png"> | <img src="docs/images/2-3_mesh.png"> | 3.3 | 5.02 | 0.103 |
+| Historical Muggia | <!-- Add capture and mesh images manually --> | <!-- Add capture and mesh images manually --> | 10.6 | 9.99 | 0.291 |
 
-These measurements are specific to this machine and can vary with GPU
-selection, input scene, and system load. Peak RSS is process resident memory.
+Across these five scenes, tile simplification reduced output faces by 76–79%,
+peak RSS by 32–68%, and processing time by 26–39%. These measurements are
+specific to the tested inputs and machine. Peak RSS is process resident memory.
 Peak VRAM is the maximum allocation reported by PyTorch.
+Outdoor 16-view controls took 1.7–2.5% longer than the 24-view runs and produced
+1.2–3.6% more faces.
 
 ### Profiling
 
@@ -81,7 +92,7 @@ JSON run report.
 
 ```bash
 uv run gs-tiled-depth reconstruct /path/to/input.ply \
-  --config pipeline_config.tile_simplification_25.sample.yaml \
+  --config pipeline_config.outdoor.tile_simplification_25.sample.yaml \
   --output /path/to/scene.usdc \
   --work-dir /path/to/scene-work \
   --report /path/to/scene-report.json \
@@ -91,15 +102,13 @@ uv run gs-tiled-depth reconstruct /path/to/input.ply \
 ## Requirements
 
 - Linux x86_64, an NVIDIA GPU, and a compatible NVIDIA driver.
-- **32 GB of system RAM is recommended** for scenes and configurations like
-  those in the examples. Across the four tested scenes and two sample
-  configurations, peak process memory (RSS) ranged from **3.52 to 20.81 GiB**.
-  Actual memory use depends on the input scene and parameter settings. Larger
-  scenes or settings that retain more mesh detail may require more RAM.
+- **32 GiB of system RAM is recommended** for the 25% sample configurations.
+  Peak RSS ranged from **2.37 to 9.99 GiB** in those runs. The standard
+  configurations ranged from **3.47 to 30.93 GiB**, so 64 GiB provides more
+  headroom for large scenes like Muggia.
 - The examples were run on an NVIDIA GeForce RTX 3060 with **12 GiB VRAM**.
-  PyTorch-reported peak VRAM ranged from **0.105 to 0.663 GiB** in these runs.
-  GPU memory use can vary with the scene, configuration, and other GPU
-  workloads.
+  PyTorch-reported peak VRAM ranged from **0.103 to 0.664 GiB**. GPU memory
+  use can vary with the scene, configuration, and other GPU workloads.
 
 ### Local installation
 
@@ -132,37 +141,33 @@ directory.
 docker build -t gs-tiled-depth .
 docker run --rm --gpus all -v "$PWD:/work" gs-tiled-depth \
   reconstruct /work/scene.ply \
+  --config /work/pipeline_config.outdoor.sample.yaml \
   --output /work/scene.usdc \
   --work-dir /work/scene-work \
   --report /work/scene-report.json
 ```
 
-The container uses the bundled configuration by default, which assumes Y-up.
-To use a different up axis or other settings, edit a copy of the sample in the
-mounted directory and pass `--config /work/config.yaml` to `reconstruct`.
+Choose the indoor or outdoor sample configuration and pass its path with
+`--config`. Set `scene.up_axis` in a copy when the input uses Z-up.
 
 ## Reconstruct a mesh
 
-Copy the [sample configuration](pipeline_config.sample.yaml) with
-`cp pipeline_config.sample.yaml config.yaml`. In `config.yaml`, set
-`scene.up_axis` to `Y` or `Z` to match the input PLY, then run the command below.
-The exported mesh uses the source coordinate frame.
+Choose the indoor or outdoor sample configuration. Copy it to a working YAML
+file, then set `scene.up_axis` to `Y` or `Z` to match the input PLY. The exported
+mesh uses the source coordinate frame.
 
 ```bash
 uv run gs-tiled-depth reconstruct /path/to/scene.ply \
-  --config config.yaml \
+  --config pipeline_config.outdoor.sample.yaml \
   --output /path/to/scene.usdc \
   --device cuda:0 \
   --work-dir /path/to/scene-work \
   --report /path/to/scene-report.json
 ```
 
-Omit `--config` to use the bundled sample, which defaults to Y-up.
-
-- Under `pipelines.reconstruction.tiling`, use `mode: 2d` for horizontal tiles
-  (the default) or `mode: 3d` to divide along the up axis as well. Set
-  `vertical_tile_size` in 3D mode. Tile sizes and overlaps use source coordinate
-  units.
+`--config` is required for reconstruction and postprocessing. The indoor
+sample uses 3D tiling. The outdoor sample uses 2D tiling. Set `vertical_tile_size`
+when configuring 3D tiling. Tile sizes and overlaps use source coordinate units.
 - Set `floater_removal.enabled: true` to filter isolated Gaussians before
   tiling. The filter can remove isolated low-opacity Gaussians and large
   Gaussians with too few nearby smaller Gaussians. The two checks can be
@@ -186,15 +191,14 @@ constraints.
 ### Simplify tiles before stitching
 
 Reducing the number of faces per tile can lower RAM use and processing time
-during stitching and postprocessing. The bundled configuration leaves this
-stage disabled. The [25% sample configuration](pipeline_config.tile_simplification_25.sample.yaml)
-enables it with `target_face_ratio: 0.25` and `preserve_border: true` under
+during stitching and postprocessing. The standard samples leave this stage
+disabled. The indoor and outdoor 25% samples enable it with
+`target_face_ratio: 0.25` and `preserve_border: true` under
 `pipelines.reconstruction.tile_simplification`.
 
 ```bash
-cp pipeline_config.tile_simplification_25.sample.yaml config-25.yaml
 uv run gs-tiled-depth reconstruct /path/to/scene.ply \
-  --config config-25.yaml \
+  --config pipeline_config.outdoor.tile_simplification_25.sample.yaml \
   --output /path/to/scene.usdc
 ```
 
@@ -341,10 +345,10 @@ defects.
 ## Run one mesh postprocessing stage
 
 ```bash
-uv run gs-tiled-depth clean mesh.usdc --output clean.ply
-uv run gs-tiled-depth fill-holes mesh.usdc --output filled.usdc
-uv run gs-tiled-depth smooth mesh.usdc --output smooth.usdc
-uv run gs-tiled-depth simplify mesh.usdc --output light.glb
+uv run gs-tiled-depth clean mesh.usdc --config pipeline_config.outdoor.sample.yaml --output clean.ply
+uv run gs-tiled-depth fill-holes mesh.usdc --config pipeline_config.outdoor.sample.yaml --output filled.usdc
+uv run gs-tiled-depth smooth mesh.usdc --config pipeline_config.outdoor.sample.yaml --output smooth.usdc
+uv run gs-tiled-depth simplify mesh.usdc --config pipeline_config.outdoor.sample.yaml --output light.glb
 ```
 
 Each command runs its stage once on an existing mesh. Pass `--config` to
