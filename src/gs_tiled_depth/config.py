@@ -187,7 +187,7 @@ def _validate(config: dict[str, Any]) -> None:
     open3d_tensor = _expect_mapping(
         tsdf.get("open3d_tensor", {}),
         "tsdf.open3d_tensor",
-        {"block_count", "weight_threshold", "vram_budget_mib"},
+        {"block_count", "weight_threshold", "vram_budget_mib", "weighting"},
     )
     _boolean(floater.get("enabled"), "floater_removal.enabled")
     _boolean(floater.get("low_opacity_enabled", True), "floater_removal.low_opacity_enabled")
@@ -302,6 +302,11 @@ def _validate(config: dict[str, Any]) -> None:
         _finite_number(open3d_tensor["weight_threshold"], "tsdf.open3d_tensor.weight_threshold", 0)
     if "vram_budget_mib" in open3d_tensor:
         _integer(open3d_tensor["vram_budget_mib"], "tsdf.open3d_tensor.vram_budget_mib", 1)
+    weighting = open3d_tensor.get("weighting", "uniform")
+    if not isinstance(weighting, str) or weighting not in {"uniform", "alpha_depth_variance"}:
+        raise ValueError("tsdf.open3d_tensor.weighting must be uniform or alpha_depth_variance")
+    if weighting != "uniform" and backend != "open3d_tensor":
+        raise ValueError("depth-variance weighting requires tsdf.backend=open3d_tensor")
 
     for key, allowed in {
         "cleaning": {"enabled", "min_component_area", "min_triangle_area"},

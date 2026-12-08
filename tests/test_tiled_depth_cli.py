@@ -103,6 +103,11 @@ def test_sample_config_and_range_validation(tmp_path):
             0,
             "tsdf.open3d_tensor.vram_budget_mib must be an integer ≥ 1",
         ),
+        (
+            "open3d_tensor.weighting",
+            "unknown",
+            "tsdf.open3d_tensor.weighting must be uniform or alpha_depth_variance",
+        ),
     ],
 )
 def test_tensor_tsdf_settings_are_validated(tmp_path, setting, value, message):
@@ -128,6 +133,7 @@ def test_tensor_tsdf_backend_settings_are_loaded(tmp_path):
                 "block_count": 512,
                 "weight_threshold": 1.0,
                 "vram_budget_mib": 256,
+                "weighting": "alpha_depth_variance",
             },
         }
     )
@@ -139,7 +145,82 @@ def test_tensor_tsdf_backend_settings_are_loaded(tmp_path):
         "block_count": 512,
         "weight_threshold": 1.0,
         "vram_budget_mib": 256,
+        "weighting": "alpha_depth_variance",
     }
+
+
+def test_depth_variance_weighting_requires_tensor_backend(tmp_path):
+    config = sample_config()
+    config["pipelines"]["reconstruction"]["tsdf"]["open3d_tensor"] = {
+        "weighting": "alpha_depth_variance"
+    }
+    path = tmp_path / "legacy-depth-variance.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="depth-variance weighting requires"):
+        load_config(path)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA is required for weighted TSDF integration"
+)
+def test_weighted_tensor_tsdf_uses_confidence_in_running_average():
+    import open3d as o3d
+
+    if o3d.core.cuda.device_count() == 0:
+        pytest.skip("CUDA-enabled Open3D is required")
+    device = torch.device("cuda:0")
+    open3d_device = o3d.core.Device("CUDA:0")
+    block_coordinates = o3d.core.Tensor([[0, 0, 1]], dtype=o3d.core.int32, device=open3d_device)
+    volume = o3d.t.geometry.VoxelBlockGrid(
+        ("tsdf", "weight"),
+        (o3d.core.float32, o3d.core.float32),
+        ((1,), (1,)),
+        0.1,
+        16,
+        32,
+        open3d_device,
+    )
+    intrinsic = np.asarray(((20, 0, 32), (0, 20, 32), (0, 0, 1)), dtype=np.float32)
+    camera = np.eye(4, dtype=np.float32)
+    confidence = torch.full((64, 64), 0.5, device=device)
+    first_depth = torch.full((64, 64), 1.9, device=device)
+    stitched._integrate_weighted_depth(
+        volume,
+        block_coordinates,
+        stitched._open3d_depth_image(first_depth, device),
+        confidence,
+        intrinsic,
+        camera,
+        0.1,
+        3.0,
+        4.0,
+    )
+    second_depth = torch.full((64, 64), 2.1, device=device)
+    stitched._integrate_weighted_depth(
+        volume,
+        block_coordinates,
+        stitched._open3d_depth_image(second_depth, device),
+        confidence * 0.5,
+        intrinsic,
+        camera,
+        0.1,
+        3.0,
+        4.0,
+    )
+    buffer_indices, _ = volume.hashmap().find(block_coordinates)
+    voxel_coordinates, voxel_indices = volume.voxel_coordinates_and_flattened_indices(
+        buffer_indices
+    )
+    coordinates = torch.utils.dlpack.from_dlpack(voxel_coordinates.to_dlpack())
+    indices = torch.utils.dlpack.from_dlpack(voxel_indices.to_dlpack()).reshape(-1)
+    target = torch.nonzero(
+        torch.all(torch.isclose(coordinates, torch.tensor((0, 0, 1.6), device=device)), dim=-1)
+    )[0, 0]
+    target_index = indices[target]
+    tsdf = torch.utils.dlpack.from_dlpack(volume.attribute("tsdf").reshape((-1,)).to_dlpack())
+    weight = torch.utils.dlpack.from_dlpack(volume.attribute("weight").reshape((-1,)).to_dlpack())
+    assert weight[target_index].item() == pytest.approx(0.75)
+    assert tsdf[target_index].item() == pytest.approx(5.0 / 6.0, abs=1e-5)
 
 
 def test_tensor_depth_image_shares_cuda_storage_and_synchronizes_stream():
@@ -166,6 +247,29 @@ def test_tensor_depth_image_shares_cuda_storage_and_synchronizes_stream():
     expected = np.full((4, 5, 1), 3.5, dtype=np.float32)
     expected[0, 0, 0] = 7.0
     np.testing.assert_array_equal(tensor.to(o3d.core.Device("CPU:0")).numpy(), expected)
+
+
+def test_depth_moments_produce_variance_weighted_confidence():
+    moments = torch.tensor([[[0.0, 0.2], [0.0, 0.0]]])
+    alpha = torch.tensor([[0.8, 0.0]])
+    depth, confidence = stitched._depth_moments_and_confidence(moments, alpha, 3.5, 1.0)
+    torch.testing.assert_close(depth, torch.tensor([[3.5, 3.5]]))
+    torch.testing.assert_close(confidence, torch.tensor([[0.8 / 1.25, 0.0]]))
+
+
+def test_synthetic_foreground_background_mixture_separates_expected_and_median_depth():
+    depths = torch.tensor((2.0, 4.0))
+    contributions = torch.tensor((0.65, (1.0 - 0.65) * 0.85))
+    alpha = contributions.sum()
+    mean = torch.sum(depths * contributions) / alpha
+    second_moment = torch.sum(depths.square() * contributions) / alpha
+    variance = second_moment - mean.square()
+    expected_depth = mean
+    weighted_median_depth = depths[torch.cumsum(contributions, dim=0) >= alpha * 0.5][0]
+
+    assert 2.0 < expected_depth < 4.0
+    assert weighted_median_depth.item() == 2.0
+    assert variance.item() > 0.0
 
 
 def test_tensor_tsdf_rejects_unsupported_open3d_cuda_device():
@@ -1327,7 +1431,8 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA is required for virtual-depth rendering"
 )
-def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(tmp_path):
+@pytest.mark.parametrize("weighting", ["legacy", "uniform", "alpha_depth_variance"])
+def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(tmp_path, weighting):
     count = 256
     index = np.arange(count)
     z = 1 - 2 * (index + 0.5) / count
@@ -1370,6 +1475,17 @@ def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(tm
             "truncation_voxels": 4.0,
         }
     )
+    if weighting != "legacy":
+        reconstruction_config["tsdf"].update(
+            {
+                "backend": "open3d_tensor",
+                "open3d_tensor": {
+                    "block_count": 256,
+                    "vram_budget_mib": 256,
+                    "weighting": weighting,
+                },
+            }
+        )
     config_path = tmp_path / "test.yaml"
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
     output = tmp_path / "synthetic-output.ply"
@@ -1391,6 +1507,9 @@ def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(tm
     )
     assert result["output_faces"] > 0
     assert (tmp_path / "report.json").exists()
+    report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    if weighting != "legacy":
+        assert report["tsdf_settings"]["open3d_tensor"]["weighting"] == weighting
     produced = load_mesh(output)
     assert produced.bounds.min() >= -1.5
     assert produced.bounds.max() <= 1.5

@@ -230,6 +230,7 @@ pipelines:
         block_count: 16384
         weight_threshold: 0.0
         vram_budget_mib: 4096
+        weighting: uniform
 ```
 
 | Tensor option | Purpose | Default |
@@ -237,6 +238,15 @@ pipelines:
 | `block_count` | Maximum number of 16³-voxel blocks per tile | 16,384 |
 | `weight_threshold` | Minimum TSDF weight for mesh extraction | 0.0 |
 | `vram_budget_mib` | Estimated TSDF volume allocation limit in MiB | 4,096 |
+| `weighting` | Observation weighting, either `uniform` or `alpha_depth_variance` | `uniform` |
+
+`alpha_depth_variance` weights each rendered depth by its accumulated alpha and
+the inverse spread of contributing Gaussian depths. It is an experimental
+option for checking whether mixed foreground and background observations create
+false surfaces. Set `weight_threshold` to control the minimum accumulated
+confidence required for mesh extraction. Voxels with zero accumulated support
+are always excluded. Compare thin structures and missing surfaces as well as
+false surfaces.
 
 Other GPU allocations require additional VRAM. Reconstruction stops if a tile
 exceeds the block capacity or available GPU memory. Tensor checkpoints are

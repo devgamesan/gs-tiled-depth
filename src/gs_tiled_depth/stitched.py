@@ -70,6 +70,86 @@ def _open3d_depth_image(depth: torch.Tensor, device: torch.device):
     return o3d.t.geometry.Image(tensor)
 
 
+def _depth_moments_and_confidence(
+    accumulated_moments: torch.Tensor,
+    alpha: torch.Tensor,
+    reference_depth: float,
+    truncation_distance: float,
+):
+    safe_alpha = alpha.clamp_min(1e-10)
+    mean_relative_depth = accumulated_moments[..., 0] / safe_alpha
+    variance = (accumulated_moments[..., 1] / safe_alpha - mean_relative_depth.square()).clamp_min(
+        0.0
+    )
+    depth = mean_relative_depth + reference_depth
+    confidence = alpha / (1.0 + variance / truncation_distance**2)
+    return depth, confidence
+
+
+def _integrate_weighted_depth(
+    volume,
+    block_coordinates,
+    depth_image,
+    confidence,
+    intrinsic,
+    camera,
+    voxel_size,
+    depth_max,
+    truncation,
+):
+    import open3d as o3d
+
+    device = confidence.device
+    block_indices, _ = volume.hashmap().activate(block_coordinates)
+    depth = torch.utils.dlpack.from_dlpack(depth_image.as_tensor().to_dlpack())
+    tsdf = torch.utils.dlpack.from_dlpack(volume.attribute("tsdf").reshape((-1,)).to_dlpack())
+    weight = torch.utils.dlpack.from_dlpack(volume.attribute("weight").reshape((-1,)).to_dlpack())
+    camera_to_world_rows = torch.as_tensor(camera, dtype=torch.float32, device=device)
+    intrinsic_rows = torch.as_tensor(intrinsic, dtype=torch.float32, device=device)
+    truncation_distance = voxel_size * truncation
+    for start in range(0, block_indices.shape[0], 32):
+        voxel_coordinates, voxel_indices = volume.voxel_coordinates_and_flattened_indices(
+            block_indices[start : start + 32]
+        )
+        points = torch.utils.dlpack.from_dlpack(voxel_coordinates.to_dlpack())
+        indices = torch.utils.dlpack.from_dlpack(voxel_indices.to_dlpack()).reshape(-1)
+        camera_points = points @ camera_to_world_rows[:3, :3].T + camera_to_world_rows[:3, 3]
+        projected = camera_points @ intrinsic_rows.T
+        camera_depth = camera_points[:, 2]
+        u = torch.floor(projected[:, 0] / camera_depth.clamp_min(1e-8)).long()
+        v = torch.floor(projected[:, 1] / camera_depth.clamp_min(1e-8)).long()
+        in_image = (
+            (camera_depth > 0) & (u >= 0) & (u < depth.shape[1]) & (v >= 0) & (v < depth.shape[0])
+        )
+        candidates = torch.nonzero(in_image, as_tuple=True)[0]
+        if not candidates.numel():
+            continue
+        candidates_u = u[candidates]
+        candidates_v = v[candidates]
+        observed_depth = depth[candidates_v, candidates_u, 0]
+        observed_confidence = confidence[candidates_v, candidates_u]
+        signed_distance = observed_depth - camera_depth[candidates]
+        valid = (
+            (observed_depth > 0)
+            & (observed_depth <= depth_max)
+            & (signed_distance >= -truncation_distance)
+            & (observed_confidence > 0)
+        )
+        selected = candidates[valid]
+        if not selected.numel():
+            continue
+        selected_indices = indices[selected]
+        sample_weight = observed_confidence[valid]
+        sample_tsdf = signed_distance[valid].clamp(max=truncation_distance) / truncation_distance
+        previous_weight = weight[selected_indices]
+        combined_weight = previous_weight + sample_weight
+        tsdf[selected_indices] = (
+            tsdf[selected_indices] * previous_weight + sample_tsdf * sample_weight
+        ) / combined_weight
+        weight[selected_indices] = combined_weight
+    o3d.core.cuda.synchronize()
+
+
 def _open3d_cuda_device(o3d, device_index: int):
     if o3d.core.cuda.device_count() <= device_index:
         raise RuntimeError("Open3D Tensor TSDF requires an Open3D build with CUDA support")
@@ -453,6 +533,10 @@ def _render_tile_mesh(
     )
     settings = tsdf_settings or {}
     tensor_backend = settings.get("backend", "legacy") == "open3d_tensor"
+    variance_weighting = (
+        tensor_backend
+        and settings.get("open3d_tensor", {}).get("weighting", "uniform") == "alpha_depth_variance"
+    )
     if tensor_backend:
         tensor_settings = settings.get("open3d_tensor", {})
         backend_device = _open3d_cuda_device(o3d, torch.device(device).index or 0)
@@ -518,21 +602,27 @@ def _render_tile_mesh(
             cuda_start = torch.cuda.Event(enable_timing=True)
             cuda_end = torch.cuda.Event(enable_timing=True)
             cuda_start.record()
+        viewmat = torch.as_tensor(
+            world_to_camera, dtype=torch.float32, device=target_device
+        ).unsqueeze(0)
+        raster_colors = colors_gpu
+        if variance_weighting:
+            camera_depths = points_gpu @ viewmat[0, :3, :3].T + viewmat[0, :3, 3]
+            relative_depths = camera_depths[:, 2] - camera_distance
+            raster_colors = torch.stack((relative_depths, relative_depths.square()), dim=-1)
         rendered, alpha, _ = rasterization(
             means=points_gpu,
             quats=quaternions_gpu,
             scales=scales_gpu,
             opacities=opacity_gpu,
-            colors=colors_gpu,
-            viewmats=torch.as_tensor(
-                world_to_camera, dtype=torch.float32, device=target_device
-            ).unsqueeze(0),
+            colors=raster_colors,
+            viewmats=viewmat,
             Ks=intrinsics_gpu,
             width=width,
             height=height,
             near_plane=near,
             far_plane=far,
-            render_mode="ED",
+            render_mode="RGB" if variance_weighting else "ED",
         )
         if profiler is not None:
             cuda_end.record()
@@ -541,22 +631,35 @@ def _render_tile_mesh(
         rasterization_host_seconds += render_call_seconds
         if view_index == 0:
             first_rasterization_host_seconds = render_call_seconds
-        depth = rendered[0, ..., 0]
+        if variance_weighting:
+            depth, confidence = _depth_moments_and_confidence(
+                rendered[0],
+                alpha[0, ..., 0],
+                camera_distance,
+                voxel_size * truncation_voxels,
+            )
+            del raster_colors
+        else:
+            depth = rendered[0, ..., 0]
+            confidence = alpha[0, ..., 0]
         valid = (
             torch.isfinite(depth)
             & (depth >= near)
             & (depth <= far)
             & (alpha[0, ..., 0] >= alpha_threshold)
+            & (confidence > 0)
         )
         if profiler is not None:
             profiler.set_stage("device_to_host_transfer_and_wait")
         transfer_started = time.perf_counter()
         masked_depth = torch.where(valid, depth, 0.0).to(torch.float32)
+        masked_confidence = torch.where(valid, confidence, 0.0).to(torch.float32)
         if tensor_backend:
             if profiler is not None:
                 profiler.set_stage("tsdf_integration")
             integration_started = time.perf_counter()
             depth_image = _open3d_depth_image(masked_depth, target_device)
+            confidence_image = masked_confidence.contiguous()
             depth_max = float(far)
             camera_tensor = o3d.core.Tensor(world_to_camera, o3d.core.float64)
             try:
@@ -577,16 +680,29 @@ def _render_tile_mesh(
                             "Open3D Tensor TSDF exceeded configured block capacity "
                             f"({active_blocks}+{new_blocks} > {block_count})"
                         )
-                    volume.integrate(
-                        block_coordinates,
-                        depth_image,
-                        intrinsic_tensor,
-                        camera_tensor,
-                        1.0,
-                        depth_max,
-                        truncation_voxels,
-                    )
-                    o3d.core.cuda.synchronize()
+                    if variance_weighting:
+                        _integrate_weighted_depth(
+                            volume,
+                            block_coordinates,
+                            depth_image,
+                            confidence_image,
+                            intrinsic_matrix,
+                            world_to_camera,
+                            voxel_size,
+                            depth_max,
+                            truncation_voxels,
+                        )
+                    else:
+                        volume.integrate(
+                            block_coordinates,
+                            depth_image,
+                            intrinsic_tensor,
+                            camera_tensor,
+                            1.0,
+                            depth_max,
+                            truncation_voxels,
+                        )
+                        o3d.core.cuda.synchronize()
                     integration_seconds += time.perf_counter() - integration_started
             except RuntimeError as exc:
                 if "No block is touched in TSDF volume" in str(exc):
@@ -594,7 +710,7 @@ def _render_tile_mesh(
                 else:
                     raise
             valid_count = int(torch.count_nonzero(masked_depth).item())
-            del depth_image, camera_tensor
+            del depth_image, confidence_image, camera_tensor
         else:
             depth_array = masked_depth.cpu().numpy()
             transfer_seconds += time.perf_counter() - transfer_started
@@ -613,7 +729,7 @@ def _render_tile_mesh(
             valid_count = int(np.count_nonzero(depth_array))
             del depth_array
         valid_depth_pixels += valid_count
-        del rendered, alpha, depth, valid, masked_depth
+        del rendered, alpha, depth, confidence, valid, masked_depth, masked_confidence
     del points_gpu, scales_gpu, quaternions_gpu, opacity_gpu, colors_gpu, intrinsics_gpu
     if not valid_depth_pixels:
         del volume
@@ -791,6 +907,7 @@ def reconstruct_stitched(
             "block_count": int(open3d_tensor.get("block_count", 16384)),
             "weight_threshold": float(open3d_tensor.get("weight_threshold", 0.0)),
             "vram_budget_mib": int(open3d_tensor.get("vram_budget_mib", 4096)),
+            "weighting": open3d_tensor.get("weighting", "uniform"),
         }
     weld_match_tolerance_voxels = float(tiling["weld_match_tolerance_voxels"])
     seam_plane_tolerance_voxels = float(tiling["seam_plane_tolerance_voxels"])

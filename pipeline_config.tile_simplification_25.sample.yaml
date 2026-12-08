@@ -65,6 +65,10 @@ pipelines:
       voxel_size: 0.0390625        # Finite number > 0, in input-coordinate units. Finer voxels preserve detail but use more time and memory.
       truncation_voxels: 4.0       # Finite number > 0, in voxels. A larger band blends observations across a wider surface distance.
       # Tensor-only options, when needed, go under tsdf.open3d_tensor.
+      # To test variance weighting, select the Tensor backend and set weighting to alpha_depth_variance.
+      # open3d_tensor:
+      #   weighting: uniform      # uniform or alpha_depth_variance
+      #   weight_threshold: 0.0   # Raise this to discard voxels with weak accumulated support.
 
   mesh_postprocess:
     cleaning:
