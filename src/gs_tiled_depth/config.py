@@ -293,9 +293,13 @@ def _validate(config: dict[str, Any]) -> None:
     _finite_number(
         tsdf.get("truncation_voxels"), "tsdf.truncation_voxels", 0, minimum_inclusive=False
     )
-    backend = tsdf.get("backend", "legacy")
-    if not isinstance(backend, str) or backend not in {"legacy", "open3d_tensor"}:
-        raise ValueError("tsdf.backend must be legacy or open3d_tensor")
+    backend = tsdf.get("backend", "open3d_scalable")
+    if not isinstance(backend, str) or backend not in {
+        "open3d_scalable",
+        "open3d_tensor",
+        "shared_grid",
+    }:
+        raise ValueError("tsdf.backend must be open3d_scalable, open3d_tensor, or shared_grid")
     if "block_count" in open3d_tensor:
         _integer(open3d_tensor["block_count"], "tsdf.open3d_tensor.block_count", 1)
     if "weight_threshold" in open3d_tensor:
@@ -307,12 +311,27 @@ def _validate(config: dict[str, Any]) -> None:
         "cleaning": {"enabled", "min_component_area", "min_triangle_area"},
         "hole_filling": {"enabled", "max_boundary_edges", "max_diameter"},
         "smoothing": {"enabled", "iterations", "lambda", "mu", "preserve_boundary"},
-        "simplification": {"enabled", "target_face_ratio", "target_face_count"},
+        "simplification": {
+            "enabled",
+            "target_face_ratio",
+            "target_face_count",
+            "preserve_border",
+        },
         "appearance": {"color_srgb"},
     }.items():
         _expect_mapping(mesh.get(key), f"mesh_postprocess.{key}", allowed)
     for key in ("cleaning", "hole_filling", "smoothing", "simplification"):
         _boolean(mesh[key].get("enabled"), f"mesh_postprocess.{key}.enabled")
+    if backend == "shared_grid":
+        tile_simplification = reconstruction.get("tile_simplification", {})
+        if tile_simplification.get("enabled", False):
+            raise ValueError("tsdf.backend shared_grid does not support tile simplification")
+        if mesh["hole_filling"].get("enabled"):
+            raise ValueError("tsdf.backend shared_grid does not support hole_filling")
+        if mesh["smoothing"].get("enabled") and not mesh["smoothing"].get("preserve_boundary"):
+            raise ValueError(
+                "tsdf.backend shared_grid requires smoothing.preserve_boundary when smoothing"
+            )
     cleaning = mesh["cleaning"]
     _finite_number(cleaning.get("min_component_area"), "cleaning.min_component_area", 0)
     _finite_number(cleaning.get("min_triangle_area"), "cleaning.min_triangle_area", 0)
@@ -334,6 +353,12 @@ def _validate(config: dict[str, Any]) -> None:
     _finite_number(smoothing.get("mu"), "smoothing.mu", -1, maximum=-lam, maximum_inclusive=False)
     _boolean(smoothing.get("preserve_boundary"), "smoothing.preserve_boundary")
     simplification = mesh["simplification"]
+    if "preserve_border" in simplification:
+        _boolean(simplification["preserve_border"], "simplification.preserve_border")
+    if backend == "shared_grid" and simplification["enabled"]:
+        preserve_border = simplification.setdefault("preserve_border", True)
+        if not preserve_border:
+            raise ValueError("tsdf.backend shared_grid requires simplification.preserve_border")
     _finite_number(
         simplification.get("target_face_ratio"),
         "simplification.target_face_ratio",

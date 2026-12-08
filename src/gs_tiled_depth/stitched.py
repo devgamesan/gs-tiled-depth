@@ -20,7 +20,7 @@ from .meshio import MESH_EXTENSIONS, mesh_from_arrays, save_mesh_atomic
 from .meshops import apply_pipeline, edge_topology_counts
 from .plyio import read_gaussian_ply
 from .profiling import RunProfiler
-from .tile_mesh import clip_tile, join_tiles_from_loader, simplify_tile_mesh
+from .tile_mesh import _boundary_edges, clip_tile, join_tiles_from_loader, simplify_tile_mesh
 
 _UP_Y_TO_Z = np.asarray(
     (
@@ -155,6 +155,54 @@ def _tile_grid_3d(
                 clip_upper = np.where(key_array == high, np.inf, upper)
                 tiles[key] = (lower, upper, clip_lower, clip_upper)
     return tiles
+
+
+def _shared_grid_seam_metrics(vertices, faces, tiles, dimensions, epsilon):
+    if not len(faces):
+        return 0, 0.0
+    boundary_edges = _boundary_edges(faces)
+    endpoints = np.asarray(vertices)[boundary_edges]
+    on_seam = np.zeros(len(endpoints), dtype=bool)
+    for tile, (_, high, _, _) in tiles.items():
+        for axis in range(dimensions):
+            neighbor = tuple(value + (index == axis) for index, value in enumerate(tile))
+            if neighbor not in tiles:
+                continue
+            plane = high[axis]
+            other_axes = [index for index in range(dimensions) if index != axis]
+            within_face = np.ones(len(endpoints), dtype=bool)
+            for other_axis in other_axes:
+                low = tiles[tile][0][other_axis]
+                upper = high[other_axis]
+                within_face &= (
+                    (endpoints[..., other_axis] >= low - epsilon)
+                    & (endpoints[..., other_axis] <= upper + epsilon)
+                ).all(axis=1)
+            on_seam |= (np.abs(endpoints[..., axis] - plane) <= epsilon).all(axis=1) & within_face
+    lengths = np.linalg.norm(endpoints[:, 1] - endpoints[:, 0], axis=1)
+    return int(on_seam.sum()), float(lengths[on_seam].sum())
+
+
+def _mask_depth_to_tile_core(depth, intrinsic, world_to_camera, lower, upper, dimensions):
+    rows, columns = np.nonzero(depth)
+    if not len(rows):
+        return depth
+    values = depth[rows, columns]
+    camera_points = np.column_stack(
+        (
+            (columns - intrinsic[0, 2]) * values / intrinsic[0, 0],
+            (rows - intrinsic[1, 2]) * values / intrinsic[1, 1],
+            values,
+            np.ones(len(values)),
+        )
+    )
+    world_points = camera_points @ np.linalg.inv(world_to_camera).T
+    keep = np.ones(len(rows), dtype=bool)
+    for axis in range(dimensions):
+        keep &= (world_points[:, axis] >= lower[axis]) & (world_points[:, axis] < upper[axis])
+    masked = np.zeros_like(depth)
+    masked[rows[keep], columns[keep]] = values[keep]
+    return masked
 
 
 def _tile_core_count(x, y, lower, upper) -> int:
@@ -415,6 +463,10 @@ def _render_tile_mesh(
     up_axis,
     profiler=None,
     tsdf_settings=None,
+    shared_volume=None,
+    shared_core_lower=None,
+    shared_core_upper=None,
+    shared_dimensions=2,
 ):
     import open3d as o3d
     from gsplat import rasterization
@@ -452,7 +504,8 @@ def _render_tile_mesh(
         width, height, focal, focal, width / 2.0, height / 2.0
     )
     settings = tsdf_settings or {}
-    tensor_backend = settings.get("backend", "legacy") == "open3d_tensor"
+    tensor_backend = settings.get("backend", "open3d_scalable") == "open3d_tensor"
+    shared_grid_backend = settings.get("backend") == "shared_grid"
     if tensor_backend:
         tensor_settings = settings.get("open3d_tensor", {})
         backend_device = _open3d_cuda_device(o3d, torch.device(device).index or 0)
@@ -481,6 +534,8 @@ def _render_tile_mesh(
             f"[tsdf] backend=open3d_tensor blocks={block_count} "
             f"estimated_vram_mib={estimated_volume_bytes / 1024**2:.1f}"
         )
+    elif shared_grid_backend:
+        volume = shared_volume
     else:
         volume = o3d.pipelines.integration.ScalableTSDFVolume(
             voxel_length=voxel_size,
@@ -556,11 +611,13 @@ def _render_tile_mesh(
             if profiler is not None:
                 profiler.set_stage("tsdf_integration")
             integration_started = time.perf_counter()
+            integration_volume = volume
+            backend_device = _open3d_cuda_device(o3d, target_device.index or 0)
             depth_image = _open3d_depth_image(masked_depth, target_device)
             depth_max = float(far)
             camera_tensor = o3d.core.Tensor(world_to_camera, o3d.core.float64)
             try:
-                block_coordinates = volume.compute_unique_block_coordinates(
+                block_coordinates = integration_volume.compute_unique_block_coordinates(
                     depth_image,
                     intrinsic_tensor,
                     camera_tensor,
@@ -569,15 +626,15 @@ def _render_tile_mesh(
                     truncation_voxels,
                 )
                 if block_coordinates.shape[0] > 0:
-                    active_blocks = volume.hashmap().size()
-                    _, existing_mask = volume.hashmap().find(block_coordinates)
+                    active_blocks = integration_volume.hashmap().size()
+                    _, existing_mask = integration_volume.hashmap().find(block_coordinates)
                     new_blocks = int(existing_mask.logical_not().to(o3d.core.int32).sum().item())
                     if active_blocks + new_blocks > block_count:
                         raise RuntimeError(
                             "Open3D Tensor TSDF exceeded configured block capacity "
                             f"({active_blocks}+{new_blocks} > {block_count})"
                         )
-                    volume.integrate(
+                    integration_volume.integrate(
                         block_coordinates,
                         depth_image,
                         intrinsic_tensor,
@@ -586,7 +643,8 @@ def _render_tile_mesh(
                         depth_max,
                         truncation_voxels,
                     )
-                    o3d.core.cuda.synchronize()
+                    if tensor_backend:
+                        o3d.core.cuda.synchronize()
                     integration_seconds += time.perf_counter() - integration_started
             except RuntimeError as exc:
                 if "No block is touched in TSDF volume" in str(exc):
@@ -597,6 +655,15 @@ def _render_tile_mesh(
             del depth_image, camera_tensor
         else:
             depth_array = masked_depth.cpu().numpy()
+            if shared_grid_backend:
+                depth_array = _mask_depth_to_tile_core(
+                    depth_array,
+                    intrinsic_matrix,
+                    world_to_camera,
+                    shared_core_lower,
+                    shared_core_upper,
+                    shared_dimensions,
+                )
             transfer_seconds += time.perf_counter() - transfer_started
             rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
                 color,
@@ -616,7 +683,8 @@ def _render_tile_mesh(
         del rendered, alpha, depth, valid, masked_depth
     del points_gpu, scales_gpu, quaternions_gpu, opacity_gpu, colors_gpu, intrinsics_gpu
     if not valid_depth_pixels:
-        del volume
+        if not shared_grid_backend:
+            del volume
         if profiler is not None:
             profiler.set_stage("cuda_event_synchronization")
             sync_started = time.perf_counter()
@@ -637,6 +705,8 @@ def _render_tile_mesh(
                     raster_cuda_events[0][0].elapsed_time(raster_cuda_events[0][1]) / 1000.0,
                 )
         return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), 0
+    if shared_grid_backend:
+        return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
     if profiler is not None:
         profiler.set_stage("cuda_event_synchronization")
         sync_started = time.perf_counter()
@@ -783,7 +853,7 @@ def reconstruct_stitched(
     camera_margin = float(depth["camera_margin"])
     clip_radius_factor = float(depth["clip_radius_factor"])
     truncation_voxels = float(tsdf["truncation_voxels"])
-    tsdf_backend = tsdf.get("backend", "legacy")
+    tsdf_backend = tsdf.get("backend", "open3d_scalable")
     tsdf_settings = {"backend": tsdf_backend}
     if tsdf_backend == "open3d_tensor":
         open3d_tensor = tsdf.get("open3d_tensor", {})
@@ -798,7 +868,11 @@ def reconstruct_stitched(
     report: dict = {
         "input": str(source),
         "output": str(output),
-        "method": "direct virtual depth per overlapping tile, clipped and seam-welded",
+        "method": (
+            "core-owned virtual depth integrated into one CPU TSDF volume and extracted once"
+            if tsdf_backend == "shared_grid"
+            else "direct virtual depth per overlapping tile, clipped and seam-welded"
+        ),
         "status": "running",
         "tsdf_backend": tsdf_backend,
         "tsdf_settings": tsdf_settings,
@@ -946,6 +1020,11 @@ def reconstruct_stitched(
         generation["tsdf_backend"] = tsdf_backend
         generation["tsdf_settings"] = tsdf_settings
         generation["open3d_version"] = importlib.metadata.version("open3d")
+    elif tsdf_backend == "shared_grid":
+        generation["algorithm"] = 7
+        generation["tsdf_backend"] = tsdf_backend
+        generation["tsdf_settings"] = tsdf_settings
+        generation["open3d_version"] = importlib.metadata.version("open3d")
     if use_3d_tiling:
         generation.update(
             {
@@ -1062,6 +1141,16 @@ def reconstruct_stitched(
         tile_reports = []
         tile_paths = {}
         run_gpu_peak_memory_bytes = 0
+        shared_volume = None
+        if tsdf_backend == "shared_grid":
+            import open3d as o3d
+
+            shared_volume = o3d.pipelines.integration.ScalableTSDFVolume(
+                voxel_length=normalized_voxel_size,
+                sdf_trunc=normalized_voxel_size * truncation_voxels,
+                color_type=o3d.pipelines.integration.TSDFVolumeColorType.NoColor,
+            )
+            log_message("[tsdf] backend=shared_grid device=CPU")
         tile_started = time.perf_counter()
         if profiler is not None:
             profiler.set_stage("tile_depth_generation")
@@ -1072,14 +1161,18 @@ def reconstruct_stitched(
             cache_key = hashlib.sha256(
                 json.dumps({"run": run_hash, "tile": key}, sort_keys=True).encode()
             ).hexdigest()
-            cached = _load_tile(tile_path, cache_key) if tile_path.exists() else None
+            cached = (
+                _load_tile(tile_path, cache_key)
+                if tsdf_backend != "shared_grid" and tile_path.exists()
+                else None
+            )
             if cached is not None:
                 vertices, faces, tile_report = cached
                 log_message(f"[tile {key}] checkpoint reused faces={len(faces):,}")
                 tile_gpu_peak_memory_bytes = None
                 historical_gpu_peak_memory_bytes = tile_report.get("gpu_peak_memory_bytes")
                 historical_gpu_peak_memory_scope = tile_report.get(
-                    "gpu_peak_memory_scope", "legacy-run-cumulative"
+                    "gpu_peak_memory_scope", "run-cumulative"
                 )
             else:
                 tile_started_at = time.perf_counter()
@@ -1120,15 +1213,32 @@ def reconstruct_stitched(
                         up_axis,
                         profiler,
                         tsdf_settings,
+                        **(
+                            {
+                                "shared_volume": shared_volume,
+                                "shared_core_lower": lower,
+                                "shared_core_upper": upper,
+                                "shared_dimensions": len(key),
+                            }
+                            if tsdf_backend == "shared_grid"
+                            else {}
+                        ),
                     )
-                    if profiler is not None:
-                        profiler.set_stage("tile_clipping")
-                    clip_started = time.perf_counter()
-                    vertices, faces = clip_tile(vertices, faces, clip_lower, clip_upper)
-                    if profiler is not None:
-                        profiler.record("tile_clipping", time.perf_counter() - clip_started)
+                    if tsdf_backend != "shared_grid":
+                        if profiler is not None:
+                            profiler.set_stage("tile_clipping")
+                        clip_started = time.perf_counter()
+                        vertices, faces = clip_tile(vertices, faces, clip_lower, clip_upper)
+                        if profiler is not None:
+                            profiler.record("tile_clipping", time.perf_counter() - clip_started)
                     rendered_count = int(len(indices))
-                    status = "completed" if len(faces) else "empty-after-clip"
+                    status = (
+                        "integrated-into-shared-grid"
+                        if tsdf_backend == "shared_grid"
+                        else "completed"
+                        if len(faces)
+                        else "empty-after-clip"
+                    )
                     del indices
                     torch.cuda.empty_cache()
                 faces_before_tile_simplification = int(len(faces))
@@ -1172,7 +1282,8 @@ def reconstruct_stitched(
                             "tile_simplification_seconds": tile_simplification_seconds,
                         }
                     )
-                _save_tile(tile_path, cache_key, vertices, faces, tile_report)
+                if tsdf_backend != "shared_grid":
+                    _save_tile(tile_path, cache_key, vertices, faces, tile_report)
                 if tile_simplification_enabled:
                     log_message(
                         f"[tile {key}] {status} faces={faces_before_tile_simplification:,}"
@@ -1210,9 +1321,14 @@ def reconstruct_stitched(
                 tile.get("faces_after_tile_simplification", tile["faces"]) for tile in tile_reports
             )
 
-        log_message(f"[stitch] joining {len(tile_paths)} clipped tiles")
+        if tsdf_backend == "shared_grid":
+            log_message("[tsdf] finalizing shared grid")
+        else:
+            log_message(f"[stitch] joining {len(tile_paths)} clipped tiles")
         if profiler is not None:
-            profiler.set_stage("tile_stitching")
+            profiler.set_stage(
+                "mesh_extraction" if tsdf_backend == "shared_grid" else "tile_stitching"
+            )
         stitch_started = time.perf_counter()
         stitched_path = run_root / "stitched.npz"
         stitched_key = hashlib.sha256(
@@ -1224,6 +1340,41 @@ def reconstruct_stitched(
         if stitched is not None:
             vertices, faces, seam_metrics = stitched
             log_message("[stitch] reusing stitched mesh checkpoint")
+        elif tsdf_backend == "shared_grid":
+            if profiler is not None:
+                profiler.set_stage("mesh_extraction")
+            extraction_started = time.perf_counter()
+            log_message("[tsdf] extracting shared grid")
+            shared_mesh = None
+            try:
+                shared_mesh = shared_volume.extract_triangle_mesh()
+                vertices = np.asarray(shared_mesh.vertices, dtype=np.float64)
+                faces = np.asarray(shared_mesh.triangles, dtype=np.int64)
+            except RuntimeError as exc:
+                if "Tensor has shape {0}" not in str(exc):
+                    raise
+                vertices = np.empty((0, 3), dtype=np.float64)
+                faces = np.empty((0, 3), dtype=np.int64)
+            report["mesh_extraction_seconds"] = time.perf_counter() - extraction_started
+            if profiler is not None:
+                profiler.record("mesh_extraction", report["mesh_extraction_seconds"])
+            shared_grid_topology = edge_topology_counts(faces, len(vertices))
+            shared_seam_edges, shared_seam_length = _shared_grid_seam_metrics(
+                vertices,
+                faces,
+                tiles,
+                len(next(iter(tiles))) if tiles else 2,
+                normalized_voxel_size * seam_plane_tolerance_voxels,
+            )
+            seam_metrics = {
+                "welded_pairs": 0,
+                "seam_boundary_edges": shared_seam_edges,
+                "seam_boundary_length": shared_seam_length,
+                "shared_grid": True,
+                "mesh_topology": {"stitched": shared_grid_topology},
+            }
+            del shared_mesh, shared_volume
+            _save_tile(stitched_path, stitched_key, vertices, faces, seam_metrics)
         else:
 
             def load_stitch_part(key):
@@ -1253,12 +1404,16 @@ def reconstruct_stitched(
         if mesh_topology is None or "stitched" not in mesh_topology:
             mesh_topology = {"stitched": edge_topology_counts(faces, len(vertices))}
             seam_metrics["mesh_topology"] = mesh_topology
-        report["stitching_seconds"] = time.perf_counter() - stitch_started
+        if tsdf_backend == "shared_grid":
+            report["mesh_extraction_and_topology_seconds"] = time.perf_counter() - stitch_started
+        else:
+            report["stitching_seconds"] = time.perf_counter() - stitch_started
         if profiler is not None:
             topology_seconds = stitch_topology_elapsed.get("topology_aggregation", 0.0)
-            profiler.record(
-                "tile_stitching", max(0.0, report["stitching_seconds"] - topology_seconds)
-            )
+            if tsdf_backend != "shared_grid":
+                profiler.record(
+                    "tile_stitching", max(0.0, report["stitching_seconds"] - topology_seconds)
+                )
             if topology_seconds:
                 profiler.record("topology_aggregation", topology_seconds)
         # Match the reference import transform, then restore the source PLY frame.

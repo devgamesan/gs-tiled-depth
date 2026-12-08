@@ -87,7 +87,11 @@ def test_sample_config_and_range_validation(tmp_path):
 @pytest.mark.parametrize(
     ("setting", "value", "message"),
     [
-        ("backend", "unknown", "tsdf.backend must be legacy or open3d_tensor"),
+        (
+            "backend",
+            "unknown",
+            "tsdf.backend must be open3d_scalable, open3d_tensor, or shared_grid",
+        ),
         (
             "open3d_tensor.block_count",
             0,
@@ -140,6 +144,23 @@ def test_tensor_tsdf_backend_settings_are_loaded(tmp_path):
         "weight_threshold": 1.0,
         "vram_budget_mib": 256,
     }
+
+
+def test_shared_grid_backend_requires_open_boundaries(tmp_path):
+    config = sample_config()
+    reconstruction = config["pipelines"]["reconstruction"]
+    reconstruction["tsdf"]["backend"] = "shared_grid"
+    config["pipelines"]["mesh_postprocess"]["hole_filling"]["enabled"] = False
+    path = tmp_path / "shared-grid.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    loaded = load_config(path)
+    assert loaded["pipelines"]["reconstruction"]["tsdf"]["backend"] == "shared_grid"
+    assert loaded["pipelines"]["mesh_postprocess"]["simplification"]["preserve_border"]
+
+    loaded["pipelines"]["mesh_postprocess"]["hole_filling"]["enabled"] = True
+    path.write_text(yaml.safe_dump(loaded), encoding="utf-8")
+    with pytest.raises(ValueError, match="shared_grid does not support hole_filling"):
+        load_config(path)
 
 
 def test_tensor_depth_image_shares_cuda_storage_and_synchronizes_stream():
@@ -305,6 +326,65 @@ def test_3d_tile_join_welds_vertical_seam_and_corner():
     assert len(vertices) < 24
     assert len(faces) > 0
     assert metrics["welded_pairs"] > 0
+
+
+def test_shared_grid_reports_open_edges_on_tile_planes():
+    from gs_tiled_depth.stitched import _mask_depth_to_tile_core, _shared_grid_seam_metrics
+
+    vertices = np.asarray([[1, 0, 0], [1, 1, 0], [1, 0, 1]], dtype=np.float64)
+    faces = np.asarray([[0, 1, 2]], dtype=np.int64)
+    tiles = {
+        (0, 0): (np.asarray([0, 0, 0]), np.asarray([1, 1, 1]), None, None),
+        (1, 0): (np.asarray([1, 0, 0]), np.asarray([2, 1, 1]), None, None),
+    }
+    edge_count, edge_length = _shared_grid_seam_metrics(vertices, faces, tiles, 2, 1e-6)
+    assert edge_count == 3
+    assert edge_length == pytest.approx(2 + np.sqrt(2))
+
+    depth = np.ones((3, 3), dtype=np.float32)
+    intrinsic = np.asarray([[1, 0, 1], [0, 1, 1], [0, 0, 1]], dtype=np.float64)
+    masked = _mask_depth_to_tile_core(
+        depth,
+        intrinsic,
+        np.eye(4),
+        np.asarray([0, -np.inf, -np.inf]),
+        np.asarray([2, np.inf, np.inf]),
+        2,
+    )
+    np.testing.assert_array_equal(masked, [[0, 1, 1], [0, 1, 1], [0, 1, 1]])
+
+
+def test_shared_grid_final_simplification_preserves_intentional_openings():
+    import trimesh
+
+    from gs_tiled_depth.meshops import edge_topology_counts, simplify_mesh
+
+    side = 8
+    vertices = np.asarray(
+        [(x, y, 0) for y in range(side + 1) for x in range(side + 1)],
+        dtype=np.float64,
+    )
+    faces = []
+    for y in range(side):
+        for x in range(side):
+            if 3 <= x < 5 and 3 <= y < 5:
+                continue
+            lower_left = y * (side + 1) + x
+            lower_right = lower_left + 1
+            upper_left = lower_left + side + 1
+            upper_right = upper_left + 1
+            faces.extend(
+                ((lower_left, lower_right, upper_right), (lower_left, upper_right, upper_left))
+            )
+    mesh = trimesh.Trimesh(vertices=vertices, faces=np.asarray(faces), process=False)
+    before = edge_topology_counts(mesh.faces, len(mesh.vertices))
+    simplified = simplify_mesh(
+        mesh,
+        {"target_face_ratio": 0.5, "preserve_border": True},
+    )
+    after = edge_topology_counts(simplified.faces, len(simplified.vertices))
+    assert len(simplified.faces) < len(mesh.faces)
+    assert after["boundary_edges"] == before["boundary_edges"]
 
 
 def test_t_junction_and_off_seam_gaps_keep_distinct_topology_metrics():
@@ -742,7 +822,7 @@ def test_packed_edge_groups_match_trimesh_adjacency_and_boundary_edges():
     assert _boundary_loops(square_faces) == [[0, 1, 2, 3]]
 
 
-def test_tile_boundary_edges_match_legacy_for_packed_and_fallback_indices():
+def test_tile_boundary_edges_match_reference_for_packed_and_fallback_indices():
     from gs_tiled_depth.tile_mesh import _boundary_edges as tile_boundary_edges
 
     uint32_max = np.iinfo(np.uint32).max
