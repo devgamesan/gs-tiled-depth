@@ -61,10 +61,17 @@ pipelines:
     tsdf:
       # Fuse each tile's depth views into its own sparse signed-distance volume around the observed surfaces.
       # The extracted tile meshes are clipped to their cores and matching seam vertices are welded.
-      backend: legacy               # legacy uses CPU TSDF. Select open3d_tensor to use CUDA for fusion and extraction.
+      # open3d_scalable and open3d_tensor fuse per tile before seam welding.
+      # shared_grid fuses core-owned depth samples from every tile in one CPU volume before extraction.
+      backend: open3d_scalable
       voxel_size: 0.0390625        # Finite number > 0, in input-coordinate units. Finer voxels preserve detail but use more time and memory.
       truncation_voxels: 4.0       # Finite number > 0, in voxels. A larger band blends observations across a wider surface distance.
       # Tensor-only options, when needed, go under tsdf.open3d_tensor.
+      open3d_tensor:
+        block_count: 16384
+        weight_threshold: 0.0
+        vram_budget_mib: 4096
+      # shared_grid requires tile simplification and hole filling disabled.
 
   mesh_postprocess:
     cleaning:

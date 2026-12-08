@@ -69,7 +69,7 @@ def _load_scene(
     )
     scene = o3d.t.geometry.RaycastingScene()
     scene.add_triangles(vertices, triangles)
-    legacy_mesh = o3d.geometry.TriangleMesh(
+    intersection_mesh = o3d.geometry.TriangleMesh(
         o3d.utility.Vector3dVector(np.asarray(mesh.vertices, dtype=np.float64)),
         o3d.utility.Vector3iVector(np.asarray(mesh.faces, dtype=np.int32)),
     )
@@ -86,7 +86,7 @@ def _load_scene(
             "boundary_edges": topology["boundary_edges"],
             "non_manifold_edges": topology["non_manifold_edges"],
             "self_intersecting": (
-                bool(legacy_mesh.is_self_intersecting()) if check_self_intersection else None
+                bool(intersection_mesh.is_self_intersecting()) if check_self_intersection else None
             ),
         },
     )

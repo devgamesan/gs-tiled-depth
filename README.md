@@ -215,11 +215,21 @@ The overlap gives neighboring tiles shared input near their edges. After
 extraction, the tool clips each mesh to its tile core, optionally simplifies
 each clipped mesh, and welds matching vertices along the seams.
 
-The default `tsdf.backend: legacy` uses Open3D's CPU TSDF implementation.
-`tsdf.backend: open3d_tensor` selects Open3D 0.19.0's CUDA backend and requires
-a CUDA-enabled Open3D build. The Tensor backend is experimental; Legacy
-remains the default. Tensor-only options belong under `tsdf.open3d_tensor`; the
-Legacy backend does not use them:
+`tsdf.backend` selects the TSDF integration and extraction path. The default
+`open3d_scalable` uses Open3D's CPU `ScalableTSDFVolume` separately for each
+tile. `open3d_tensor` uses Open3D's CUDA `VoxelBlockGrid` separately for each
+tile and requires a CUDA-enabled Open3D build. Both per-tile paths clip and
+weld extracted meshes.
+`shared_grid` integrates every tile's depth views into one CPU
+`ScalableTSDFVolume` and extracts the combined surface once. It is experimental
+and may use substantial CPU memory. For this backend, disable tile
+simplification and hole filling. Each depth pixel is integrated only by the
+tile whose core contains its 3D position. This avoids weighting overlap samples
+from different tile camera rigs as repeated observations. Smoothing must
+preserve mesh boundaries. Final mesh simplification keeps border vertices
+fixed. All backends still use CUDA for virtual-depth rendering.
+
+Tensor-only options belong under `tsdf.open3d_tensor`:
 
 ```yaml
 pipelines:

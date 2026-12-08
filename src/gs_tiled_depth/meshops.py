@@ -545,6 +545,7 @@ def simplify_mesh(
             # second face array that remains alive for the native call.
             np.asarray(mesh.faces, dtype=np.int64),
             target_count=target_count,
+            preserve_border=settings.get("preserve_border", False),
         )
     else:
         scratch_root = Path(scratch_dir)
@@ -579,6 +580,7 @@ def simplify_mesh(
                 mapped_vertices,
                 mapped_faces,
                 target_count=target_count,
+                preserve_border=settings.get("preserve_border", False),
             )
             del mapped_vertices, mapped_faces
     result = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
