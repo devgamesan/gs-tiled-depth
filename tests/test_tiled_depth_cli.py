@@ -1508,7 +1508,9 @@ def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(tm
     assert result["output_faces"] > 0
     assert (tmp_path / "report.json").exists()
     report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
-    if weighting != "legacy":
+    if weighting == "uniform":
+        assert "weighting" not in report["tsdf_settings"]["open3d_tensor"]
+    elif weighting == "alpha_depth_variance":
         assert report["tsdf_settings"]["open3d_tensor"]["weighting"] == weighting
     produced = load_mesh(output)
     assert produced.bounds.min() >= -1.5

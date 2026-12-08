@@ -653,13 +653,14 @@ def _render_tile_mesh(
             profiler.set_stage("device_to_host_transfer_and_wait")
         transfer_started = time.perf_counter()
         masked_depth = torch.where(valid, depth, 0.0).to(torch.float32)
-        masked_confidence = torch.where(valid, confidence, 0.0).to(torch.float32)
+        masked_confidence = (
+            torch.where(valid, confidence, 0.0).to(torch.float32) if variance_weighting else None
+        )
         if tensor_backend:
             if profiler is not None:
                 profiler.set_stage("tsdf_integration")
             integration_started = time.perf_counter()
             depth_image = _open3d_depth_image(masked_depth, target_device)
-            confidence_image = masked_confidence.contiguous()
             depth_max = float(far)
             camera_tensor = o3d.core.Tensor(world_to_camera, o3d.core.float64)
             try:
@@ -685,7 +686,7 @@ def _render_tile_mesh(
                             volume,
                             block_coordinates,
                             depth_image,
-                            confidence_image,
+                            masked_confidence.contiguous(),
                             intrinsic_matrix,
                             world_to_camera,
                             voxel_size,
@@ -710,7 +711,7 @@ def _render_tile_mesh(
                 else:
                     raise
             valid_count = int(torch.count_nonzero(masked_depth).item())
-            del depth_image, confidence_image, camera_tensor
+            del depth_image, camera_tensor
         else:
             depth_array = masked_depth.cpu().numpy()
             transfer_seconds += time.perf_counter() - transfer_started
@@ -907,8 +908,10 @@ def reconstruct_stitched(
             "block_count": int(open3d_tensor.get("block_count", 16384)),
             "weight_threshold": float(open3d_tensor.get("weight_threshold", 0.0)),
             "vram_budget_mib": int(open3d_tensor.get("vram_budget_mib", 4096)),
-            "weighting": open3d_tensor.get("weighting", "uniform"),
         }
+        weighting = open3d_tensor.get("weighting", "uniform")
+        if weighting != "uniform":
+            tsdf_settings["open3d_tensor"]["weighting"] = weighting
     weld_match_tolerance_voxels = float(tiling["weld_match_tolerance_voxels"])
     seam_plane_tolerance_voxels = float(tiling["seam_plane_tolerance_voxels"])
 
