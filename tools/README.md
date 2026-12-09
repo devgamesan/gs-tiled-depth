@@ -41,3 +41,25 @@ default. Surface retention means the fraction of reference feature samples
 within half a voxel of the candidate mesh. Collision probes include finite
 raycasts and swept spheres and capsules along paths that cross the synthetic
 defects.
+
+# Direct Gaussian field trial
+
+`gaussian_field_trial.py` is an experimental CPU prototype that extracts
+meshes from an opacity-weighted Gaussian sum and a six-direction effective
+opacity approximation. It selects the most populated 5-unit cell and evaluates
+a 10 x 10 x 5-unit crop on a 0.1-unit sparse voxel grid. Each grid point uses
+up to 24 nearest Gaussian centers. The six-direction field approximates the
+GOF ray-opacity definition and does not use training camera poses.
+
+Pass a real Gaussian PLY, an output directory, and a stable scene name. The
+script writes PLY meshes for the tested levels plus JSON metrics and a
+content-settings hash. `--bounds` can specify an explicit crop as six values
+`min_x min_y min_z max_x max_y max_z`.
+
+```bash
+uv run python tools/gaussian_field_trial.py \
+  "/path/to/scene_crop.ply" /path/to/results scene-name
+```
+
+This prototype supports method exploration. Its local-neighbourhood and
+axis-view approximations should be recorded when interpreting comparisons.
