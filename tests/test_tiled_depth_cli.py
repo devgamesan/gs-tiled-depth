@@ -29,6 +29,7 @@ from gs_tiled_depth.meshops import (
     clean_mesh,
     edge_topology_counts,
     fill_holes,
+    flatten_mesh_planes,
     simplify_mesh,
     smooth_mesh,
 )
@@ -82,6 +83,122 @@ def test_sample_config_and_range_validation(tmp_path):
     invalid.write_text(yaml.safe_dump(config), encoding="utf-8")
     with pytest.raises(ValueError, match=r"virtual_depth\.min_alpha must be ≥ 0 and ≤ 1"):
         load_config(invalid)
+
+
+def test_plane_flattening_defaults_validate_and_preserves_old_config(tmp_path):
+    config = sample_config()
+    config["pipelines"]["mesh_postprocess"].pop("plane_flattening")
+    path = tmp_path / "old-config.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    loaded = load_config(path)
+    assert loaded["pipelines"]["mesh_postprocess"]["plane_flattening"] == {
+        "floor": False,
+        "walls": False,
+        "ceiling": False,
+        "distance_threshold": 0.1,
+    }
+
+    loaded["pipelines"]["mesh_postprocess"]["plane_flattening"]["distance_threshold"] = 0
+    path.write_text(yaml.safe_dump(loaded), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"plane_flattening\.distance_threshold must be > 0"):
+        load_config(path)
+
+
+@pytest.mark.parametrize("up_axis", ["Y", "Z"])
+def test_plane_flattening_reduces_bumpy_floor_deviation(up_axis):
+    axis = np.linspace(-1.0, 1.0, 31)
+    x, z = np.meshgrid(axis, axis)
+    y = 0.04 * np.sin(x * np.pi) * np.sin(z * np.pi)
+    vertices = (
+        np.column_stack((x.ravel(), y.ravel(), z.ravel()))
+        if up_axis == "Y"
+        else np.column_stack((x.ravel(), z.ravel(), y.ravel()))
+    )
+    faces = []
+    width = len(axis)
+    for row in range(width - 1):
+        for column in range(width - 1):
+            first = row * width + column
+            faces.extend(
+                ([first, first + width, first + 1], [first + 1, first + width, first + width + 1])
+            )
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    up_index = "XYZ".index(up_axis)
+    before = np.abs(np.asarray(mesh.vertices)[:, up_index])
+    metrics = {}
+    flattened = flatten_mesh_planes(
+        mesh,
+        {"floor": True, "walls": False, "ceiling": False, "distance_threshold": 0.1},
+        up_axis,
+        metrics=metrics,
+        log=lambda _: None,
+    )
+    after = np.abs(np.asarray(flattened.vertices)[:, up_index])
+    assert metrics["planes"]["floor"] == 1
+    assert after.max() < before.max()
+    assert np.percentile(after, 95) < np.percentile(before, 95)
+    plane_quality = metrics["plane_quality"]["floor"][0]
+    assert (
+        plane_quality["normal_angle_p95_after_degrees"]
+        < plane_quality["normal_angle_p95_before_degrees"]
+    )
+
+
+def test_plane_flattening_can_select_ceiling_and_multiple_walls():
+    axis = np.linspace(-1.0, 1.0, 16)
+    first, second = np.meshgrid(axis, axis)
+    surfaces = []
+    for _kind, base in (("floor", 0.0), ("ceiling", 2.0)):
+        height = base + 0.03 * np.sin(first * np.pi) * np.sin(second * np.pi)
+        surface_vertices = np.column_stack((first.ravel(), height.ravel(), second.ravel()))
+        surfaces.append((surface_vertices, _grid_faces(len(axis))))
+    for position, along_y, along_z in ((2.0, first, second), (-2.0, second, first)):
+        offset = 0.03 * np.sin(along_y * np.pi) * np.sin(along_z * np.pi)
+        surface_vertices = np.column_stack(
+            (np.full(first.size, position) + offset.ravel(), along_y.ravel(), along_z.ravel())
+        )
+        surfaces.append((surface_vertices, _grid_faces(len(axis))))
+
+    combined_vertices = []
+    combined_faces = []
+    vertex_offset = 0
+    for vertices, faces in surfaces:
+        combined_vertices.append(vertices)
+        combined_faces.append(faces + vertex_offset)
+        vertex_offset += len(vertices)
+    mesh = trimesh.Trimesh(
+        vertices=np.concatenate(combined_vertices),
+        faces=np.concatenate(combined_faces),
+        process=False,
+    )
+
+    floor_only = {"floor": True, "walls": False, "ceiling": False, "distance_threshold": 0.1}
+    floor_result = flatten_mesh_planes(mesh.copy(), floor_only, "Y", log=lambda _: None)
+    wall_start = 2 * first.size
+    np.testing.assert_array_equal(
+        np.asarray(floor_result.vertices)[wall_start:], np.asarray(mesh.vertices)[wall_start:]
+    )
+
+    settings = {"floor": False, "walls": False, "ceiling": True, "distance_threshold": 0.1}
+    metrics = {}
+    flatten_mesh_planes(mesh.copy(), settings, "Y", metrics=metrics, log=lambda _: None)
+    assert metrics["planes"] == {"floor": 0, "walls": 0, "ceiling": 1}
+
+    settings = {"floor": False, "walls": True, "ceiling": False, "distance_threshold": 0.1}
+    metrics = {}
+    flatten_mesh_planes(mesh.copy(), settings, "Y", metrics=metrics, log=lambda _: None)
+    assert metrics["planes"]["walls"] == 2
+
+
+def _grid_faces(width):
+    faces = []
+    for row in range(width - 1):
+        for column in range(width - 1):
+            first = row * width + column
+            faces.extend(
+                ([first, first + width, first + 1], [first + 1, first + width, first + width + 1])
+            )
+    return np.asarray(faces, dtype=np.int64)
 
 
 @pytest.mark.parametrize(

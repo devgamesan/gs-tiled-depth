@@ -18,6 +18,15 @@ coordinate units.
   smooth the surface, and simplify the result. The sample enables all four
   stages and aims to keep about 10% of the faces present before simplification.
   Set `simplification.target_face_count` to use a triangle count instead.
+- `plane_flattening.floor`, `plane_flattening.walls`, and
+  `plane_flattening.ceiling` independently enable detection and flattening for
+  major horizontal and vertical surfaces after smoothing. They default to
+  `false`. The floor and ceiling settings use the lowest and highest horizontal
+  planes respectively. Walls use up to eight detected planes.
+  `plane_flattening.distance_threshold` is the maximum
+  distance, in input-coordinate units, at which a vertex can be moved toward a
+  plane. Vertices near plane intersections move less. The threshold defaults
+  to `0.1`.
 
 ## Simplify tiles before stitching
 

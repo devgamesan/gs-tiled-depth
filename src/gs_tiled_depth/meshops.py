@@ -489,6 +489,212 @@ def smooth_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
     return result
 
 
+def _plane_candidates(
+    points: np.ndarray,
+    up_axis: int,
+    *,
+    horizontal: bool,
+    threshold: float,
+    minimum_fraction: float = 0.05,
+):
+    import open3d as o3d
+
+    o3d.utility.random.seed(0)
+    remaining = np.arange(len(points))
+    planes = []
+    minimum_support = max(3, int(np.ceil(len(points) * minimum_fraction)))
+    up = np.eye(3)[up_axis]
+    attempts = 32
+    for _ in range(attempts):
+        if len(planes) == 8:
+            break
+        if len(remaining) < minimum_support:
+            break
+        cloud = o3d.geometry.PointCloud()
+        cloud.points = o3d.utility.Vector3dVector(points[remaining])
+        equation, inliers = cloud.segment_plane(
+            distance_threshold=threshold,
+            ransac_n=3,
+            num_iterations=200,
+            probability=1.0,
+        )
+        if len(inliers) < minimum_support:
+            break
+        normal = np.asarray(equation[:3], dtype=np.float64)
+        normal_length = np.linalg.norm(normal)
+        if normal_length == 0:
+            break
+        normal /= normal_length
+        alignment = abs(np.dot(normal, up))
+        if (horizontal and alignment >= np.cos(np.deg2rad(10))) or (
+            not horizontal and alignment <= np.sin(np.deg2rad(10))
+        ):
+            offset = float(equation[3] / normal_length)
+            if horizontal and np.dot(normal, up) < 0:
+                normal = -normal
+                offset = -offset
+            planes.append((normal, offset, len(inliers)))
+        remaining = np.delete(remaining, np.asarray(inliers, dtype=np.int64))
+    return planes
+
+
+def flatten_mesh_planes(
+    mesh: trimesh.Trimesh,
+    settings: dict,
+    up_axis: str,
+    *,
+    log=log_message,
+    metrics: dict | None = None,
+) -> trimesh.Trimesh:
+    """Flatten nearby vertices toward detected floor, wall, and ceiling planes."""
+    enabled = [name for name in ("floor", "walls", "ceiling") if settings[name]]
+    if not enabled or len(mesh.faces) == 0:
+        if metrics is not None:
+            metrics.update(
+                {"planes": {name: 0 for name in ("floor", "walls", "ceiling")}, "moved_vertices": 0}
+            )
+        return mesh
+
+    vertices = np.asarray(mesh.vertices)
+    faces = np.asarray(mesh.faces)
+    generator = np.random.default_rng(0)
+    face_indices = generator.choice(len(faces), min(50_000, len(faces)), replace=False)
+    sampled_faces = faces[face_indices]
+    triangles = vertices[sampled_faces]
+    face_normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    lengths = np.linalg.norm(face_normals, axis=1)
+    valid = lengths > 0
+    face_normals[valid] /= lengths[valid, None]
+    points = triangles.mean(axis=1)
+    axis = "XYZ".index(up_axis)
+    up = np.eye(3)[axis]
+    threshold = float(settings["distance_threshold"])
+    horizontal = valid & (np.abs(face_normals @ up) >= np.cos(np.deg2rad(30)))
+    vertical = valid & (np.abs(face_normals @ up) <= np.sin(np.deg2rad(30)))
+    fitted = {}
+    if settings["floor"] or settings["ceiling"]:
+        candidates = _plane_candidates(
+            points[horizontal], axis, horizontal=True, threshold=threshold
+        )
+        candidates.sort(key=lambda plane: -plane[1])
+        if candidates and settings["floor"]:
+            fitted["floor"] = candidates[0]
+        if candidates and settings["ceiling"]:
+            fitted["ceiling"] = candidates[-1]
+    if settings["walls"]:
+        fitted["walls"] = _plane_candidates(
+            points[vertical],
+            axis,
+            horizontal=False,
+            threshold=threshold,
+            minimum_fraction=0.01,
+        )
+
+    named_planes = [
+        (name, plane)
+        for name, value in fitted.items()
+        for plane in (value if isinstance(value, list) else [value])
+    ]
+    planes = [plane for _, plane in named_planes]
+    if not planes:
+        if metrics is not None:
+            metrics.update(
+                {"planes": {name: 0 for name in ("floor", "walls", "ceiling")}, "moved_vertices": 0}
+            )
+        log("[plane_flattening] no eligible planes detected")
+        return mesh
+
+    counts = {
+        "floor": int("floor" in fitted),
+        "walls": len(fitted.get("walls", [])),
+        "ceiling": int("ceiling" in fitted),
+    }
+    updated = vertices.copy()
+    maximum_shift = np.zeros(len(vertices), dtype=np.float64)
+    vertex_normals = np.asarray(mesh.vertex_normals).copy()
+    normal_lengths = np.linalg.norm(vertex_normals, axis=1)
+    valid_normals = normal_lengths > 0
+    vertex_normals[valid_normals] /= normal_lengths[valid_normals, None]
+    sample_indices = generator.choice(len(vertices), min(200_000, len(vertices)), replace=False)
+    quality_vertices = vertices[sample_indices]
+    chunk_size = 500_000
+    for start in range(0, len(vertices), chunk_size):
+        stop = min(start + chunk_size, len(vertices))
+        source = vertices[start:stop]
+        best_weight = np.zeros(len(source), dtype=np.float64)
+        best_projection = np.zeros_like(source)
+        source_normals = vertex_normals[start:stop]
+        for plane_index, (normal, offset, _) in enumerate(planes):
+            signed_distance = source @ normal + offset
+            distance = np.abs(signed_distance)
+            progress = np.clip((threshold - distance) / threshold, 0.0, 1.0)
+            weight = progress * progress * (3.0 - 2.0 * progress)
+            normal_alignment = np.abs(source_normals @ normal)
+            normal_progress = np.clip(
+                (normal_alignment - np.cos(np.deg2rad(20)))
+                / (np.cos(np.deg2rad(10)) - np.cos(np.deg2rad(20))),
+                0.0,
+                1.0,
+            )
+            weight *= normal_progress * normal_progress * (3.0 - 2.0 * normal_progress)
+            for other_index, (other_normal, other_offset, _) in enumerate(planes):
+                if other_index == plane_index or abs(np.dot(normal, other_normal)) >= 0.95:
+                    continue
+                intersection_distance = np.abs(source @ other_normal + other_offset)
+                weight *= np.clip(intersection_distance / threshold, 0.0, 1.0)
+            selected = weight > best_weight
+            best_weight[selected] = weight[selected]
+            best_projection[selected] = source[selected] - signed_distance[selected, None] * normal
+        updated[start:stop] = source + (best_projection - source) * best_weight[:, None]
+        maximum_shift[start:stop] = np.linalg.norm(updated[start:stop] - source, axis=1)
+    mesh.vertices = updated
+    moved = int(np.count_nonzero(maximum_shift > 0))
+    if metrics is not None:
+        quality = {}
+        updated_sample = updated[sample_indices]
+        updated_triangles = updated[sampled_faces]
+        updated_face_normals = np.cross(
+            updated_triangles[:, 1] - updated_triangles[:, 0],
+            updated_triangles[:, 2] - updated_triangles[:, 0],
+        )
+        updated_normal_lengths = np.linalg.norm(updated_face_normals, axis=1)
+        valid_updated_normals = updated_normal_lengths > 0
+        updated_face_normals[valid_updated_normals] /= updated_normal_lengths[
+            valid_updated_normals, None
+        ]
+        for name, (normal, offset, support) in named_planes:
+            before_distance = np.abs(quality_vertices @ normal + offset)
+            inliers = before_distance <= threshold
+            if not np.any(inliers):
+                continue
+            after_distance = np.abs(updated_sample[inliers] @ normal + offset)
+            face_inliers = (np.abs(points @ normal + offset) <= threshold) & (
+                np.abs(face_normals @ normal) >= np.cos(np.deg2rad(20))
+            )
+            if not np.any(face_inliers):
+                continue
+            before_angles = np.degrees(
+                np.arccos(np.clip(np.abs(face_normals[face_inliers] @ normal), 0.0, 1.0))
+            )
+            after_angles = np.degrees(
+                np.arccos(np.clip(np.abs(updated_face_normals[face_inliers] @ normal), 0.0, 1.0))
+            )
+            quality.setdefault(name, []).append(
+                {
+                    "supporting_sample_faces": int(support),
+                    "measured_vertices": int(np.count_nonzero(inliers)),
+                    "measured_faces": int(np.count_nonzero(face_inliers)),
+                    "distance_p95_before": float(np.percentile(before_distance[inliers], 95)),
+                    "distance_p95_after": float(np.percentile(after_distance, 95)),
+                    "normal_angle_p95_before_degrees": float(np.percentile(before_angles, 95)),
+                    "normal_angle_p95_after_degrees": float(np.percentile(after_angles, 95)),
+                }
+            )
+        metrics.update({"planes": counts, "moved_vertices": moved, "plane_quality": quality})
+    log(f"[plane_flattening] planes={counts} moved_vertices={moved:,}")
+    return mesh
+
+
 def _boundary_edges(faces: np.ndarray) -> list[np.ndarray]:
     if len(faces) * 3 > _UINT32_MAX or int(faces.max(initial=0)) > _UINT32_MAX:
         edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
@@ -597,6 +803,7 @@ def apply_pipeline(
     stage_elapsed_seconds: dict[str, float] | None = None,
     stage_topology: dict[str, dict[str, int]] | None = None,
     topology_elapsed_seconds: dict[str, float] | None = None,
+    stage_metrics: dict[str, dict] | None = None,
     mesh_source: Callable[[], trimesh.Trimesh] | None = None,
 ) -> trimesh.Trimesh:
     settings = config["pipelines"]["mesh_postprocess"]
@@ -612,12 +819,18 @@ def apply_pipeline(
         ("cleaning", clean_mesh),
         ("hole_filling", fill_holes),
         ("smoothing", smooth_mesh),
+        ("plane_flattening", flatten_mesh_planes),
         ("simplification", simplify_mesh),
     )
     topology = stage_topology.get("stitched") if stage_topology is not None else None
     for name, operation in stages:
         stage = settings[name]
-        if stage["enabled"]:
+        enabled = (
+            any(stage[key] for key in ("floor", "walls", "ceiling"))
+            if name == "plane_flattening"
+            else stage["enabled"]
+        )
+        if enabled:
             if stage_changed is not None:
                 stage_changed(name)
             log(f"[{name}] started")
@@ -626,6 +839,18 @@ def apply_pipeline(
             try:
                 if name == "hole_filling":
                     result = operation(result, stage, log=log)
+                elif name == "plane_flattening":
+                    result = operation(
+                        result,
+                        stage,
+                        config["scene"]["up_axis"],
+                        log=log,
+                        metrics=(
+                            stage_metrics.setdefault(name, {})
+                            if stage_metrics is not None
+                            else None
+                        ),
+                    )
                 elif name == "simplification" and scratch_dir is not None:
                     result = operation(result, stage, scratch_dir=scratch_dir, log=log)
                 else:

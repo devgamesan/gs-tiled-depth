@@ -203,6 +203,15 @@ uv run gs-tiled-depth simplify mesh.usdc --config pipeline_config.outdoor.sample
 
 The stage's `enabled` setting controls whether it runs as part of `reconstruct`.
 
+Enable `plane_flattening.floor`, `plane_flattening.walls`, or
+`plane_flattening.ceiling` under `pipelines.mesh_postprocess` to flatten detected
+major surfaces after smoothing. All three options default to `false`. The floor
+setting selects the lowest horizontal plane, and the ceiling setting selects
+the highest. The wall setting selects
+up to eight vertical planes. `distance_threshold` sets how close a vertex must
+be to a detected plane, in input-coordinate units. The threshold defaults to
+`0.1`.
+
 ## Development
 
 ```bash

@@ -6,7 +6,7 @@
 # -> fuse each tile into its own TSDF -> clip tile meshes to their cores
 # -> simplify each tile to about 25% -> weld seams
 # -> restore the input coordinate frame -> clean -> fill holes
-# -> smooth -> simplify -> set appearance and export
+# -> smooth -> optionally flatten selected planes -> simplify -> set appearance and export
 # All numbers must be finite. Distances use input-coordinate units; areas use squared units.
 # Values measured in voxels are relative to tsdf.voxel_size.
 # Input path, output path, and output format are command-line arguments, not YAML settings.
@@ -96,6 +96,13 @@ pipelines:
       lambda: 0.5                  # Finite number > 0 and < 1. Larger values make each forward step stronger.
       mu: -0.53                    # Finite number >= -1 and < -lambda. A more negative value increases shrinkage correction.
       preserve_boundary: true      # true / false. When true, keep vertices along open mesh boundaries fixed.
+
+    plane_flattening:
+      # Detect major planes after smoothing. Enable surfaces individually to avoid changing other scene parts.
+      floor: false                 # true / false. Flatten the lowest detected horizontal plane.
+      walls: false                 # true / false. Flatten up to eight detected vertical planes.
+      ceiling: false               # true / false. Flatten the highest detected horizontal plane.
+      distance_threshold: 0.1      # Finite number > 0, in input-coordinate units. Vertices farther away are not moved.
 
     simplification:
       # Collapse edges with low quadric error to reduce triangle count while approximating the original surface.

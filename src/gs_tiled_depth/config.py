@@ -109,7 +109,18 @@ def _validate(config: dict[str, Any]) -> None:
     mesh = _expect_mapping(
         pipelines.get("mesh_postprocess"),
         "pipelines.mesh_postprocess",
-        {"cleaning", "hole_filling", "smoothing", "simplification", "appearance"},
+        {
+            "cleaning",
+            "hole_filling",
+            "smoothing",
+            "plane_flattening",
+            "simplification",
+            "appearance",
+        },
+    )
+    mesh.setdefault(
+        "plane_flattening",
+        {"floor": False, "walls": False, "ceiling": False, "distance_threshold": 0.1},
     )
 
     floater = _expect_mapping(
@@ -311,6 +322,7 @@ def _validate(config: dict[str, Any]) -> None:
         "cleaning": {"enabled", "min_component_area", "min_triangle_area"},
         "hole_filling": {"enabled", "max_boundary_edges", "max_diameter"},
         "smoothing": {"enabled", "iterations", "lambda", "mu", "preserve_boundary"},
+        "plane_flattening": {"floor", "walls", "ceiling", "distance_threshold"},
         "simplification": {
             "enabled",
             "target_face_ratio",
@@ -322,6 +334,15 @@ def _validate(config: dict[str, Any]) -> None:
         _expect_mapping(mesh.get(key), f"mesh_postprocess.{key}", allowed)
     for key in ("cleaning", "hole_filling", "smoothing", "simplification"):
         _boolean(mesh[key].get("enabled"), f"mesh_postprocess.{key}.enabled")
+    flattening = mesh["plane_flattening"]
+    for key in ("floor", "walls", "ceiling"):
+        _boolean(flattening.get(key), f"mesh_postprocess.plane_flattening.{key}")
+    _finite_number(
+        flattening.get("distance_threshold"),
+        "mesh_postprocess.plane_flattening.distance_threshold",
+        0,
+        minimum_inclusive=False,
+    )
     if backend == "shared_grid":
         tile_simplification = reconstruction.get("tile_simplification", {})
         if tile_simplification.get("enabled", False):
