@@ -551,7 +551,14 @@ def flatten_mesh_planes(
     if not enabled or len(mesh.faces) == 0:
         if metrics is not None:
             metrics.update(
-                {"planes": {name: 0 for name in ("floor", "walls", "ceiling")}, "moved_vertices": 0}
+                {
+                    "planes": {name: 0 for name in ("floor", "walls", "ceiling")},
+                    "moved_vertices": 0,
+                    "vertex_displacement": {
+                        f"{percentile}_input_units": 0.0
+                        for percentile in ("p50", "p95", "p99", "max")
+                    },
+                }
             )
         return mesh
 
@@ -599,7 +606,14 @@ def flatten_mesh_planes(
     if not planes:
         if metrics is not None:
             metrics.update(
-                {"planes": {name: 0 for name in ("floor", "walls", "ceiling")}, "moved_vertices": 0}
+                {
+                    "planes": {name: 0 for name in ("floor", "walls", "ceiling")},
+                    "moved_vertices": 0,
+                    "vertex_displacement": {
+                        f"{percentile}_input_units": 0.0
+                        for percentile in ("p50", "p95", "p99", "max")
+                    },
+                }
             )
         log("[plane_flattening] no eligible planes detected")
         return mesh
@@ -684,13 +698,32 @@ def flatten_mesh_planes(
                     "supporting_sample_faces": int(support),
                     "measured_vertices": int(np.count_nonzero(inliers)),
                     "measured_faces": int(np.count_nonzero(face_inliers)),
+                    "distance_p50_before": float(np.percentile(before_distance[inliers], 50)),
+                    "distance_p50_after": float(np.percentile(after_distance, 50)),
                     "distance_p95_before": float(np.percentile(before_distance[inliers], 95)),
                     "distance_p95_after": float(np.percentile(after_distance, 95)),
+                    "normal_angle_p50_before_degrees": float(np.percentile(before_angles, 50)),
+                    "normal_angle_p50_after_degrees": float(np.percentile(after_angles, 50)),
                     "normal_angle_p95_before_degrees": float(np.percentile(before_angles, 95)),
                     "normal_angle_p95_after_degrees": float(np.percentile(after_angles, 95)),
                 }
             )
-        metrics.update({"planes": counts, "moved_vertices": moved, "plane_quality": quality})
+        metrics.update(
+            {
+                "planes": counts,
+                "moved_vertices": moved,
+                "vertex_displacement": {
+                    f"{percentile}_input_units": float(np.percentile(maximum_shift, quantile))
+                    for percentile, quantile in (
+                        ("p50", 50),
+                        ("p95", 95),
+                        ("p99", 99),
+                        ("max", 100),
+                    )
+                },
+                "plane_quality": quality,
+            }
+        )
     log(f"[plane_flattening] planes={counts} moved_vertices={moved:,}")
     return mesh
 

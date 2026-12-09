@@ -135,9 +135,11 @@ def test_plane_flattening_reduces_bumpy_floor_deviation(up_axis):
     )
     after = np.abs(np.asarray(flattened.vertices)[:, up_index])
     assert metrics["planes"]["floor"] == 1
+    assert metrics["vertex_displacement"]["max_input_units"] > 0
     assert after.max() < before.max()
     assert np.percentile(after, 95) < np.percentile(before, 95)
     plane_quality = metrics["plane_quality"]["floor"][0]
+    assert plane_quality["distance_p50_after"] < plane_quality["distance_p50_before"]
     assert (
         plane_quality["normal_angle_p95_after_degrees"]
         < plane_quality["normal_angle_p95_before_degrees"]

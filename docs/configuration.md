@@ -26,7 +26,9 @@ coordinate units.
   `plane_flattening.distance_threshold` is the maximum
   distance, in input-coordinate units, at which a vertex can be moved toward a
   plane. Vertices near plane intersections move less. The threshold defaults
-  to `0.1`.
+  to `0.1`. The reconstruction report records p50, p95, p99, and maximum
+  vertex displacement in input-coordinate units, along with per-plane distance
+  and normal-angle measurements before and after flattening.
 
 ## Simplify tiles before stitching
 
