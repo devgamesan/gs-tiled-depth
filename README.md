@@ -18,15 +18,15 @@ meshes into one. It also supports optional floater removal and mesh postprocessi
   The tool generates virtual camera views, so the original images, camera
   poses, and calibration files are not required.
 - **Process and resume by tile.** Reconstruct the scene with horizontal 2D
-  tiles or 3D tiles that also divide along the up axis. Matching tile and mesh
-  checkpoints can be reused after an interrupted run.
-- **Inspect the joined mesh.** The tool clips and joins tile meshes into one
-  output. Its report includes seam measurements and mesh topology counts for
-  the stitched mesh, enabled postprocessing stages, and final output.
+  tiles or 3D tiles that also divide along the up axis. Rerun with the same
+  input, reconstruction settings, and work directory to reuse completed tiles.
+- **Check mesh statistics in the report.** The report records the number and
+  total length of open edges along tile seams after joining. It also counts
+  boundary and non-manifold edges for the joined mesh, each enabled
+  postprocessing stage, and the final mesh.
 - **Adjust reconstruction and postprocessing.** Configure voxel size and
-  optional floater removal, per-tile simplification, cleaning, hole filling,
-  smoothing, and final simplification. Set target face ratios to control both
-  simplification stages.
+  optional postprocessing such as hole filling and smoothing. Set separate
+  target face ratios for tiles before joining and for the final mesh.
 
 ## Examples and performance measurements
 
