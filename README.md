@@ -31,9 +31,9 @@ meshes into one. It also supports optional floater removal and mesh postprocessi
 ## Requirements
 
 - Linux x86_64, an NVIDIA GPU, and a compatible NVIDIA driver.
-- 32 GiB of system RAM is recommended for the 25% samples. See the
+- If system RAM is limited, start with a 25% sample configuration. See the
   [sample measurements](#examples-and-performance-measurements) for observed
-  peak memory use.
+  peak RAM use with both configurations.
 
 ### Local installation
 
