@@ -113,3 +113,17 @@ The per-scene directory contains `ED.usdc`, `DA3.usdc`,
 `mesh-comparison.png` and `mesh-comparison.json`. The JSON records the camera
 archive hashes, parameters, face counts and extents before and after crop
 clipping.
+
+## Vary camera spacing and TSDF truncation
+
+To study camera overlap, repeat the render with `--camera-arc-degrees 60` or
+`--camera-arc-degrees 120` and a fresh tile directory, then rerun inference and
+comparison there. The eight views follow an azimuth arc centered on hemisphere
+view 2 at its elevation and distance. Keep the crop, background and image
+resolution fixed. A narrower arc changes both the stereo baseline and the
+surfaces visible to the cameras.
+
+For a TSDF-only comparison, reuse saved depth archives and pass
+`--truncation-voxels 8` to the mesh tool. The mesh stage uses the intersection
+of valid samples from both depth estimates and validates the saved calibration.
+Use `--output-dir` to keep each setting's mesh outputs.

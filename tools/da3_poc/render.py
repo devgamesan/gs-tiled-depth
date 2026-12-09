@@ -23,7 +23,12 @@ from gs_tiled_depth.stitched import (
 
 @torch.inference_mode()
 def render(
-    path: Path, output: Path, bounds: np.ndarray, background: float, device: torch.device
+    path: Path,
+    output: Path,
+    bounds: np.ndarray,
+    background: float,
+    device: torch.device,
+    camera_arc_degrees: float | None = None,
 ) -> None:
     lower, upper = bounds.reshape(2, 3)
     if not np.isfinite(bounds).all() or (lower >= upper).any():
@@ -56,6 +61,16 @@ def render(
     # gsplat samples pixels at (column + 0.5, row + 0.5).
     raster_intrinsic[:2, 2] += 0.5
     directions = _fibonacci_directions(2 * VIEWS)[:VIEWS]
+    if camera_arc_degrees is not None:
+        # Center the arc on hemisphere view 2, keeping its elevation and distance.
+        x, y, z = directions[2]
+        azimuth = np.arctan2(y, x) + np.deg2rad(
+            np.linspace(-camera_arc_degrees / 2, camera_arc_degrees / 2, VIEWS)
+        )
+        horizontal = np.hypot(x, y)
+        directions = np.column_stack(
+            (horizontal * np.cos(azimuth), horizontal * np.sin(azimuth), np.full(VIEWS, z))
+        )
     extrinsics = np.stack([_camera_matrices(d * distance, np.zeros(3))[1] for d in directions])
 
     options = {
@@ -108,6 +123,7 @@ def render(
             "gaussians": len(indices),
             "resolution": [RESOLUTION, RESOLUTION],
             "views": VIEWS,
+            "camera_arc_degrees": camera_arc_degrees,
             "alpha_min": ALPHA_MIN,
             "fov_degrees": 50,
             "sh_degree": 0,
@@ -126,9 +142,17 @@ def main() -> None:
     parser.add_argument("--bounds", required=True, nargs=6, type=float, metavar="XYZ")
     parser.add_argument("--background", type=float, choices=(0.0, 0.5), default=0.5)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--camera-arc-degrees", type=float)
     args = parser.parse_args()
+    if args.camera_arc_degrees is not None and not 0 < args.camera_arc_degrees <= 180:
+        parser.error("--camera-arc-degrees must be in (0, 180].")
     render(
-        args.ply, args.output, np.asarray(args.bounds), args.background, torch.device(args.device)
+        args.ply,
+        args.output,
+        np.asarray(args.bounds),
+        args.background,
+        torch.device(args.device),
+        args.camera_arc_degrees,
     )
 
 
