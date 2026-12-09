@@ -51,15 +51,28 @@ Ryzen 5 7600 CPU (6 cores / 12 threads), 64 GiB RAM, and an NVIDIA GeForce RTX
 0.05, and 15 smoothing iterations. Indoor configurations use 3D tiling and
 outdoor configurations use 2D tiling.
 
+The indoor scenes contain geometry across the room height, including walls,
+ceilings, and exhibits. The indoor sample uses 3D tiles to divide that volume
+along the up axis, so each tile covers a smaller vertical range. We recommend
+this configuration for these indoor scenes. The outdoor sample uses 2D tiles
+to partition the scene across the ground plane.
+
 ### Standard sample configurations
 
 Use `pipeline_config.indoor.sample.yaml` for indoor scenes and
 `pipeline_config.outdoor.sample.yaml` for outdoor scenes.
 
+**Indoor scenes**
+
 | Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
 | Tucson | <img src="docs/images/1-1_3dgs.png"> | <img src="docs/images/1-1_mesh.png"> | 5.9 | 10.02 | 0.295 |
 | Council Chamber | <img src="docs/images/1-4_3dgs.png"> | <img src="docs/images/1-4_mesh.png"> | 1.2 | 3.47 | 0.342 |
+
+**Outdoor scenes**
+
+| Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
+| --- | --- | --- | ---: | ---: | ---: |
 | Gold King Mine | <img src="docs/images/1-2_3dgs.png"> | <img src="docs/images/1-2_mesh.png"> | 4.9 | 10.16 | 0.664 |
 | Main Square, Trogir | <img src="docs/images/1-3_3dgs.png"> | <img src="docs/images/1-3_mesh.png"> | 5.4 | 12.26 | 0.103 |
 | Historical Muggia | <!-- Add capture and mesh images manually --> | <!-- Add capture and mesh images manually --> | 16.4 | 30.93 | 0.291 |
@@ -70,20 +83,20 @@ Use `pipeline_config.indoor.tile_simplification_25.sample.yaml` for indoor
 scenes and `pipeline_config.outdoor.tile_simplification_25.sample.yaml` for
 outdoor scenes.
 
+**Indoor scenes**
+
 | Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
 | Tucson | <img src="docs/images/2-1_3dgs.png"> | <img src="docs/images/2-1_mesh.png"> | 4.2 | 3.99 | 0.295 |
 | Council Chamber | <img src="docs/images/2-4_3dgs.png"> | <img src="docs/images/2-4_mesh.png"> | 0.9 | 2.37 | 0.342 |
+
+**Outdoor scenes**
+
+| Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
+| --- | --- | --- | ---: | ---: | ---: |
 | Gold King Mine | <img src="docs/images/2-2_3dgs.png"> | <img src="docs/images/2-2_mesh.png"> | 3.1 | 4.55 | 0.664 |
 | Main Square, Trogir | <img src="docs/images/2-3_3dgs.png"> | <img src="docs/images/2-3_mesh.png"> | 3.3 | 5.02 | 0.103 |
 | Historical Muggia | <!-- Add capture and mesh images manually --> | <!-- Add capture and mesh images manually --> | 10.6 | 9.99 | 0.291 |
-
-Across these five scenes, tile simplification reduced output faces by 76–79%,
-peak RSS by 32–68%, and processing time by 26–39%. These measurements are
-specific to the tested inputs and machine. Peak RSS is process resident memory.
-Peak VRAM is the maximum allocation reported by PyTorch.
-Outdoor 16-view controls took 1.7–2.5% longer than the 24-view runs and produced
-1.2–3.6% more faces.
 
 ### Profiling
 
