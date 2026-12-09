@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Iterable
 
 import numpy as np
@@ -150,6 +151,7 @@ def join_tiles_from_loader(
     *,
     match_tolerance_voxels: float = 0.25,
     plane_tolerance_voxels: float = 0.0001,
+    stage_elapsed_seconds: dict[str, float] | None = None,
 ):
     """Join tiles from a loader while keeping at most one tile's arrays in memory."""
     return _join_tiles_from_loader(
@@ -158,6 +160,7 @@ def join_tiles_from_loader(
         voxel_width,
         match_tolerance_voxels=match_tolerance_voxels,
         plane_tolerance_voxels=plane_tolerance_voxels,
+        stage_elapsed_seconds=stage_elapsed_seconds,
     )
 
 
@@ -168,6 +171,7 @@ def _join_tiles_from_loader(
     *,
     match_tolerance_voxels: float,
     plane_tolerance_voxels: float,
+    stage_elapsed_seconds: dict[str, float] | None = None,
 ):
     ordered_tiles = sorted(tile_keys)
     boundary = {}
@@ -269,7 +273,14 @@ def _join_tiles_from_loader(
     referenced, compact = np.unique(triangles.reshape(-1), return_inverse=True)
     points = points[referenced]
     triangles = compact.reshape(-1, 3)
+    topology_started = time.perf_counter() if stage_elapsed_seconds is not None else 0.0
     boundary_edges, topology = _boundary_edges(triangles, return_topology=True)
+    if stage_elapsed_seconds is not None:
+        stage_elapsed_seconds["topology_aggregation"] = (
+            stage_elapsed_seconds.get("topology_aggregation", 0.0)
+            + time.perf_counter()
+            - topology_started
+        )
     edges = points[boundary_edges]
     on_seam = np.zeros(len(edges), dtype=bool)
     for axis, plane, face_bounds in interfaces:

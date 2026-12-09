@@ -9,7 +9,8 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .config import load_config, sample_config_path
+from .config import load_config
+from .console import log
 from .meshio import MESH_EXTENSIONS, load_mesh, save_mesh_atomic, usd_scene_settings
 from .meshops import clean_mesh, fill_holes, simplify_mesh, smooth_mesh
 from .stitched import reconstruct_stitched as reconstruct
@@ -30,9 +31,9 @@ def _output_path(value: str) -> Path:
 def _common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--config",
+        required=True,
         type=Path,
-        default=sample_config_path(),
-        help="pipeline YAML configuration (default: bundled sample configuration)",
+        help="pipeline YAML configuration",
     )
     parser.add_argument(
         "--output",
@@ -63,6 +64,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--work-dir", type=Path, help="checkpoint directory for resumable tile processing"
     )
     reconstruct_parser.add_argument("--report", type=Path, help="write JSON run report")
+    reconstruct_parser.add_argument(
+        "--profile", action="store_true", help="include detailed process and GPU profiling"
+    )
 
     for name in STAGE_OPERATIONS:
         stage_parser = commands.add_parser(
@@ -88,7 +92,7 @@ def _run_stage(args, config: dict) -> None:
     mesh = load_mesh(source)
     stage_name, operation = STAGE_OPERATIONS[args.command]
     settings = config["pipelines"]["mesh_postprocess"][stage_name]
-    _log(f"[{stage_name}] 開始 vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
+    _log(f"[{stage_name}] started vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
     if args.command == "fill-holes":
         mesh = operation(mesh, settings, log=_log)
     elif args.command == "simplify":
@@ -98,7 +102,7 @@ def _run_stage(args, config: dict) -> None:
             scratch_dir.rmdir()
     else:
         mesh = operation(mesh, settings)
-    _log(f"[{stage_name}] 完了 vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
+    _log(f"[{stage_name}] completed vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
     save_config = config
     if source.suffix.lower() in {".usd", ".usda", ".usdc"} and output.suffix.lower() in {
         ".usd",
@@ -112,7 +116,7 @@ def _run_stage(args, config: dict) -> None:
 
 
 def _log(message: str) -> None:
-    print(message, flush=True)
+    log(message)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -129,12 +133,13 @@ def main(argv: list[str] | None = None) -> int:
                 work_dir=args.work_dir,
                 report_path=args.report,
                 overwrite=args.overwrite,
+                profile=args.profile,
             )
             if args.report is None:
                 _log(json.dumps(result, ensure_ascii=False, indent=2))
         else:
             _run_stage(args, config)
     except (ValueError, FileNotFoundError, FileExistsError, OSError, RuntimeError) as exc:
-        print(f"error: {exc}", file=sys.stderr, flush=True)
+        log(f"error: {exc}", stream=sys.stderr)
         return 2
     return 0

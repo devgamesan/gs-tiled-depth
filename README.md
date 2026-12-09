@@ -6,12 +6,11 @@
 ![Release](https://img.shields.io/github/v/release/devgamesan/gs-tiled-depth)
 ![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)
 
-gs-tiled-depth reconstructs triangle meshes for physics simulation from
-trained 3D Gaussian Splatting (3DGS) scenes. It generates virtual depth views
-from a standard Graphdeco-layout PLY, reconstructs the scene in overlapping
-tiles, and joins the tile meshes into one output. Optional floater removal and
-mesh postprocessing help prepare the geometry for use as a static collider.
-Import the mesh into your simulator and configure its collision properties there.
+gs-tiled-depth reconstructs triangle meshes from trained 3D Gaussian Splatting
+(3DGS) scenes. To handle large scenes, it divides the scene into smaller,
+overlapping regions called tiles. It generates virtual depth views from a
+standard Graphdeco PLY file, reconstructs a mesh for each tile, and joins those
+meshes into one. It also supports optional floater removal and mesh postprocessing.
 
 ## Key features
 
@@ -19,73 +18,22 @@ Import the mesh into your simulator and configure its collision properties there
   The tool generates virtual camera views, so the original images, camera
   poses, and calibration files are not required.
 - **Process and resume by tile.** Reconstruct the scene with horizontal 2D
-  tiles or 3D tiles that also divide along the up axis. Matching tile and mesh
-  checkpoints can be reused after an interrupted run.
-- **Inspect the joined mesh.** The tool clips and joins tile meshes into one
-  output. Its report includes seam measurements and mesh topology counts for
-  the stitched mesh, enabled postprocessing stages, and final output.
+  tiles or 3D tiles that also divide along the up axis. Rerun with the same
+  input, reconstruction settings, and work directory to reuse completed tiles.
+- **Check mesh statistics in the report.** The report records the number and
+  total length of open edges along tile seams after joining. It also counts
+  boundary and non-manifold edges for the joined mesh, each enabled
+  postprocessing stage, and the final mesh.
 - **Adjust reconstruction and postprocessing.** Configure voxel size and
-  optional floater removal, per-tile simplification, cleaning, hole filling,
-  smoothing, and final simplification. Set target face ratios to control both
-  simplification stages.
-
-## Examples and performance measurements
-
-The following examples use four scenes published on SuperSplat by Paolo
-Tosolini (@tosolini). Each scene is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
-Before reconstruction, sky and other unwanted Gaussians were removed from each
-scene, then the scene was cropped to the ground surface and structures of
-interest. The measurements below therefore reflect these preprocessed scenes.
-
-| Scene | Source | Author |
-| --- | --- | --- |
-| Tucson Military Vehicle Museum, Arizona | [SuperSplat](https://superspl.at/scene/e15bf2d0) | [tosolini](https://superspl.at/user/tosolini) |
-| Gold King Mine Ghost Town - Lower Truck Loop - Jerome, Arizona | [SuperSplat](https://superspl.at/scene/bb5062d1) | [tosolini](https://superspl.at/user/tosolini) |
-| Main square in Trogir, Croatia | [SuperSplat](https://superspl.at/scene/89f82474) | [tosolini](https://superspl.at/user/tosolini) |
-| Council Chamber (Sala del Consiglio) of Trieste, Italy | [SuperSplat](https://superspl.at/scene/b1143d5c) | [tosolini](https://superspl.at/user/tosolini) |
-
-Processing time and peak memory were measured on a machine with an AMD Ryzen 5
-7600 CPU (6 cores / 12 threads), 64 GiB RAM, and an NVIDIA GeForce RTX 3060
-(12 GiB).
-
-### Default sample configuration
-
-Results using [`pipeline_config.sample.yaml`](pipeline_config.sample.yaml):
-
-| Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
-| --- | --- | --- | ---: | ---: | ---: |
-| Tucson Military Vehicle Museum, Arizona | <img src="docs/images/1-1_3dgs.png"> | <img src="docs/images/1-1_mesh.png"> | 1.6 | 4.347 | 0.396 |
-| Gold King Mine Ghost Town - Lower Truck Loop - Jerome, Arizona | <img src="docs/images/1-2_3dgs.png"> | <img src="docs/images/1-2_mesh.png"> | 8.4 | 16.81 | 0.341 |
-| Main square in Trogir, Croatia | <img src="docs/images/1-3_3dgs.png"> | <img src="docs/images/1-3_mesh.png"> | 13.1 | 20.813 | 0.105 |
-| Council Chamber (Sala del Consiglio) of Trieste, Italy | <img src="docs/images/1-4_3dgs.png"> | <img src="docs/images/1-4_mesh.png"> | 11 | 17.228 | 0.663 |
-
-### 25% tile simplification
-
-Results using [`pipeline_config.tile_simplification_25.sample.yaml`](pipeline_config.tile_simplification_25.sample.yaml):
-
-| Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
-| --- | --- | --- | ---: | ---: | ---: |
-| Tucson Military Vehicle Museum, Arizona | <img src="docs/images/2-1_3dgs.png"> | <img src="docs/images/2-1_mesh.png"> | 0.8 | 3.518 | 0.396 |
-| Gold King Mine Ghost Town - Lower Truck Loop - Jerome, Arizona | <img src="docs/images/2-2_3dgs.png"> | <img src="docs/images/2-2_mesh.png"> | 4 | 6.44 | 0.341 |
-| Main square in Trogir, Croatia | <img src="docs/images/2-3_3dgs.png"> | <img src="docs/images/2-3_mesh.png"> | 5.9 | 8.414 | 0.105 |
-| Council Chamber (Sala del Consiglio) of Trieste, Italy | <img src="docs/images/2-4_3dgs.png"> | <img src="docs/images/2-4_mesh.png"> | 5.1 | 7.064 | 0.663 |
-
-These measurements are specific to this machine and can vary with GPU
-selection, input scene, and system load. Peak RSS is process resident memory.
-Peak VRAM is the maximum allocation reported by PyTorch.
+  optional postprocessing such as hole filling and smoothing. Set separate
+  target face ratios for tiles before joining and for the final mesh.
 
 ## Requirements
 
 - Linux x86_64, an NVIDIA GPU, and a compatible NVIDIA driver.
-- **32 GB of system RAM is recommended** for scenes and configurations like
-  those in the examples. Across the four tested scenes and two sample
-  configurations, peak process memory (RSS) ranged from **3.52 to 20.81 GiB**.
-  Actual memory use depends on the input scene and parameter settings. Larger
-  scenes or settings that retain more mesh detail may require more RAM.
-- The examples were run on an NVIDIA GeForce RTX 3060 with **12 GiB VRAM**.
-  PyTorch-reported peak VRAM ranged from **0.105 to 0.663 GiB** in these runs.
-  GPU memory use can vary with the scene, configuration, and other GPU
-  workloads.
+- If system RAM is limited, start with a 25% sample configuration. See the
+  [sample measurements](#examples-and-performance-measurements) for observed
+  peak RAM use with both configurations.
 
 ### Local installation
 
@@ -118,93 +66,107 @@ directory.
 docker build -t gs-tiled-depth .
 docker run --rm --gpus all -v "$PWD:/work" gs-tiled-depth \
   reconstruct /work/scene.ply \
+  --config /work/pipeline_config.outdoor.sample.yaml \
   --output /work/scene.usdc \
   --work-dir /work/scene-work \
   --report /work/scene-report.json
 ```
 
-The container uses the bundled configuration by default, which assumes Y-up.
-To use a different up axis or other settings, edit a copy of the sample in the
-mounted directory and pass `--config /work/config.yaml` to `reconstruct`.
-
 ## Reconstruct a mesh
 
-Copy the [sample configuration](pipeline_config.sample.yaml) with
-`cp pipeline_config.sample.yaml config.yaml`. In `config.yaml`, set
-`scene.up_axis` to `Y` or `Z` to match the input PLY, then run the command below.
-The exported mesh uses the source coordinate frame.
+Copy the [indoor](pipeline_config.indoor.sample.yaml) or
+[outdoor](pipeline_config.outdoor.sample.yaml) sample to `scene-config.yaml`.
+Set `scene.up_axis` to `Y` or `Z` to match the input PLY. The exported mesh
+uses the source coordinate frame.
 
 ```bash
 uv run gs-tiled-depth reconstruct /path/to/scene.ply \
-  --config config.yaml \
-  --output /path/to/scene.usdc \
-  --device cuda:0 \
-  --work-dir /path/to/scene-work \
-  --report /path/to/scene-report.json
-```
-
-Omit `--config` to use the bundled sample, which defaults to Y-up.
-
-- Under `pipelines.reconstruction.tiling`, use `mode: 2d` for horizontal tiles
-  (the default) or `mode: 3d` to divide along the up axis as well. Set
-  `vertical_tile_size` in 3D mode. Tile sizes and overlaps use source coordinate
-  units.
-- Set `floater_removal.enabled: true` to filter isolated Gaussians before
-  tiling. The filter can remove isolated low-opacity Gaussians and large
-  Gaussians with too few nearby smaller Gaussians. The two checks can be
-  enabled independently. Floater removal is off in the sample.
-- Use `tsdf.voxel_size` to control the reconstruction detail. Smaller voxels
-  preserve finer details and can increase time and memory use. Under
-  `pipelines.mesh_postprocess`, you can clean the mesh, fill small holes,
-  smooth the surface, and simplify the result. The sample enables all four
-  stages and aims to keep about 10% of the faces present before simplification.
-  Set `simplification.target_face_count` to use a triangle count instead.
-
-### Configuration guidance
-
-Parameter choices can substantially affect reconstruction quality, processing
-time, and memory use, and finding suitable settings can be challenging. For
-scene-specific tuning, consider using an AI coding agent that can inspect this
-repository's source code and sample configurations. It can help explain the
-available parameters and suggest settings to try for your scene and resource
-constraints.
-
-### Simplify tiles before stitching
-
-Reducing the number of faces per tile can lower RAM use and processing time
-during stitching and postprocessing. The bundled configuration leaves this
-stage disabled. The [25% sample configuration](pipeline_config.tile_simplification_25.sample.yaml)
-enables it with `target_face_ratio: 0.25` and `preserve_border: true` under
-`pipelines.reconstruction.tile_simplification`.
-
-```bash
-cp pipeline_config.tile_simplification_25.sample.yaml config-25.yaml
-uv run gs-tiled-depth reconstruct /path/to/scene.ply \
-  --config config-25.yaml \
+  --config scene-config.yaml \
   --output /path/to/scene.usdc
 ```
 
-The target is relative to each clipped tile's face count. Border preservation
-can leave more than 25% of the faces. After stitching, the final simplification
-stage still uses its own target under `pipelines.mesh_postprocess.simplification`.
+Use the same input, reconstruction settings, and checkpoint directory to
+resume a run. Checkpoints are saved beside the output mesh by default. Use
+`--work-dir` to choose a different directory.
 
-If an older YAML reports an unknown setting, start from the current sample
-and copy over the settings you use.
+## Examples and performance measurements
+
+The examples use four preprocessed 3D Gaussian Splatting scenes published on
+SuperSplat by Paolo Tosolini (@tosolini). Each scene is licensed under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Sky and unwanted
+Gaussians were removed before cropping each scene to the ground surface and
+structures of interest.
+
+| Scene | Environment | Source | Author |
+| --- | --- | --- | --- |
+| Tucson Military Vehicle Museum, Arizona | Indoor | [SuperSplat](https://superspl.at/scene/e15bf2d0) | [tosolini](https://superspl.at/user/tosolini) |
+| Council Chamber, Trieste, Italy | Indoor | [SuperSplat](https://superspl.at/scene/b1143d5c) | [tosolini](https://superspl.at/user/tosolini) |
+| Gold King Mine, Arizona | Outdoor | [SuperSplat](https://superspl.at/scene/bb5062d1) | [tosolini](https://superspl.at/user/tosolini) |
+| Main Square, Trogir, Croatia | Outdoor | [SuperSplat](https://superspl.at/scene/89f82474) | [tosolini](https://superspl.at/user/tosolini) |
+
+Processing time and peak memory were measured on Ubuntu 24.04.5 with an AMD
+Ryzen 5 7600 CPU (6 cores / 12 threads), 64 GiB RAM, and an NVIDIA GeForce RTX
+3060 (12 GiB). All sample configurations use 24 virtual views, voxel size
+0.05, and 15 smoothing iterations.
+
+The indoor scenes contain geometry across the room height, including walls,
+ceilings, and exhibits. The indoor sample uses 3D tiles to divide that volume
+along the up axis, so each tile covers a smaller vertical range. We recommend
+this configuration for these indoor scenes. The outdoor sample uses 2D tiles
+to partition the scene across the ground plane.
+
+### Standard sample configurations
+
+Use `pipeline_config.indoor.sample.yaml` for indoor scenes and
+`pipeline_config.outdoor.sample.yaml` for outdoor scenes.
+
+**Indoor scenes**
+
+| Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
+| --- | --- | --- | ---: | ---: | ---: |
+| Tucson | <img src="docs/images/tucson-capture.png"> | <img src="docs/images/tucson-mesh-standard.png"> | 5.9 | 10.02 | 0.295 |
+| Council Chamber | <img src="docs/images/council-chamber-capture.png"> | <img src="docs/images/council-chamber-mesh-standard.png"> | 1.2 | 3.47 | 0.342 |
+
+**Outdoor scenes**
+
+| Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
+| --- | --- | --- | ---: | ---: | ---: |
+| Gold King Mine | <img src="docs/images/gold-king-mine-capture.png"> | <img src="docs/images/gold-king-mine-mesh-standard.png"> | 4.9 | 10.16 | 0.664 |
+| Main Square, Trogir | <img src="docs/images/main-square-trogir-capture.png"> | <img src="docs/images/main-square-trogir-mesh-standard.png"> | 5.4 | 12.26 | 0.103 |
+
+### Sample configurations targeting 25% of each tile's faces
+
+These configurations simplify each clipped tile before stitching, aiming to
+keep about 25% of its faces (roughly 75% fewer). This reduces the mesh size
+handled during stitching and postprocessing, which can lower RAM use and
+processing time. Border preservation can leave more than 25%, and simplification
+can remove geometric details, so inspect the mesh before adopting this setting.
+
+Use `pipeline_config.indoor.tile_simplification_25.sample.yaml` for indoor
+scenes and `pipeline_config.outdoor.tile_simplification_25.sample.yaml` for
+outdoor scenes.
+
+**Indoor scenes**
+
+| Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
+| --- | --- | --- | ---: | ---: | ---: |
+| Tucson | <img src="docs/images/tucson-capture.png"> | <img src="docs/images/tucson-mesh-tile-25.png"> | 4.2 | 3.99 | 0.295 |
+| Council Chamber | <img src="docs/images/council-chamber-capture.png"> | <img src="docs/images/council-chamber-mesh-tile-25.png"> | 0.9 | 2.37 | 0.342 |
+
+**Outdoor scenes**
+
+| Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
+| --- | --- | --- | ---: | ---: | ---: |
+| Gold King Mine | <img src="docs/images/gold-king-mine-capture.png"> | <img src="docs/images/gold-king-mine-mesh-tile-25.png"> | 3.1 | 4.55 | 0.664 |
+| Main Square, Trogir | <img src="docs/images/main-square-trogir-capture.png"> | <img src="docs/images/main-square-trogir-mesh-tile-25.png"> | 3.3 | 5.02 | 0.103 |
 
 ## Reconstruction pipeline
 
 ![Reconstruction pipeline showing tile clipping, optional tile simplification, seam welding, and mesh postprocessing](docs/images/gs-tiled-depth-pipeline-vertical.svg)
 
-For each tile, the tool fuses depth samples that meet the opacity threshold
-into a truncated signed distance field (TSDF) and extracts a surface mesh.
-The overlap gives neighboring tiles shared input near their edges. After
-extraction, the tool clips each mesh to its tile core, optionally simplifies
-each clipped mesh, and welds matching vertices along the seams.
-
-Rerunning with the same input, reconstruction settings, and work directory
-reuses matching tile and stitched-mesh checkpoints. If the output mesh already
-exists, pass `--overwrite` or choose a different output path. If you omit
-`--work-dir`, the tool saves checkpoints beside the output mesh.
+The tool reconstructs a mesh for each tile, clips it to the tile's core,
+and joins neighboring meshes along their seams.
+See the [configuration guide](docs/configuration.md) for tuning and TSDF backends.
 
 ## Output formats and reporting
 
@@ -219,38 +181,27 @@ USD stores the up axis and unit scale from `scene.up_axis` and
 source scene. If the destination stage uses a different axis or scale,
 apply the corresponding transform when placing the mesh.
 
-The JSON run report includes the input hash, Gaussian and face counts per
-tile, the count and total length of remaining seam boundary edges, mesh
-counts, elapsed time, peak process RSS, and peak GPU memory allocated by
-PyTorch. The GPU peak can include measurements stored in reused tile
-checkpoints.
+Use `--report` to save the JSON run report to a file. By default the CLI prints
+it after the progress messages. Add `--profile` for per-stage timings and
+sampled resource use. See the [report fields](docs/configuration.md#json-run-report)
+for details.
 
-When tile simplification is enabled, the report also records face counts
-before and after simplification and its elapsed time, per tile and in total.
+## Compare collider quality
 
-Its `mesh_topology` field records boundary edges, which are used by one face,
-and non-manifold edges, which are used by at least three faces, for the
-stitched mesh, each enabled postprocessing stage, and the final mesh. Counts
-use shared vertex indices. Boundary edges can be intentional, a zero seam
-count does not rule out gaps away from tile boundaries, and these counts do
-not detect self-intersections.
-
-Use `--report` to write the report to a file, replacing it if it exists.
-Without `--report`, the CLI prints the JSON after the progress messages on
-stdout.
+Use [`tools/compare_mesh_quality.py`](tools/compare_mesh_quality.py) to compare
+mesh quality and collision-related defects. For metrics, input units, options,
+and benchmark usage, see the [tool documentation](tools/README.md).
 
 ## Run one mesh postprocessing stage
 
+Use `clean`, `fill-holes`, `smooth`, or `simplify` to process an existing mesh.
+For example:
+
 ```bash
-uv run gs-tiled-depth clean mesh.usdc --output clean.ply
-uv run gs-tiled-depth fill-holes mesh.usdc --output filled.usdc
-uv run gs-tiled-depth smooth mesh.usdc --output smooth.usdc
-uv run gs-tiled-depth simplify mesh.usdc --output light.glb
+uv run gs-tiled-depth simplify mesh.usdc --config pipeline_config.outdoor.sample.yaml --output light.glb
 ```
 
-Each command runs its stage once on an existing mesh. Pass `--config` to
-override the sample settings. The stage's `enabled` flag controls only whether
-the stage runs as part of `reconstruct`.
+The stage's `enabled` setting controls whether it runs as part of `reconstruct`.
 
 ## Development
 

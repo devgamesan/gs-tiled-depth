@@ -13,7 +13,7 @@ import yaml
 
 from gs_tiled_depth import stitched
 from gs_tiled_depth.cli import main
-from gs_tiled_depth.config import load_config, sample_config_path
+from gs_tiled_depth.config import load_config
 from gs_tiled_depth.meshio import load_mesh, save_mesh, save_mesh_atomic, usd_scene_settings
 from gs_tiled_depth.meshops import (
     _boundary_edges,
@@ -38,17 +38,19 @@ PROJECT_ROOT = Path(__file__).parents[1]
 
 
 def sample_config():
-    return load_config(PROJECT_ROOT / "pipeline_config.sample.yaml")
+    return load_config(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml")
 
 
-def write_gaussian_ply(path: Path, *, binary: bool = True, values=None):
+def write_gaussian_ply(path: Path, *, binary: bool = True, values=None, value_dtype=np.float32):
+    value_dtype = np.dtype(value_dtype)
+    ply_type = "double" if value_dtype == np.dtype(np.float64) else "float"
     header = (
         "ply\n"
         + ("format binary_little_endian 1.0\n" if binary else "format ascii 1.0\n")
         + f"element vertex {len(values) if values is not None else 4}\n"
-        + "property float x\nproperty float y\nproperty float z\n"
-        + "property float opacity\nproperty float scale_0\nproperty float scale_1\nproperty float scale_2\n"
-        + "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        + f"property {ply_type} x\nproperty {ply_type} y\nproperty {ply_type} z\n"
+        + f"property {ply_type} opacity\nproperty {ply_type} scale_0\nproperty {ply_type} scale_1\nproperty {ply_type} scale_2\n"
+        + f"property {ply_type} rot_0\nproperty {ply_type} rot_1\nproperty {ply_type} rot_2\nproperty {ply_type} rot_3\n"
         + "end_header\n"
     )
     if values is None:
@@ -61,11 +63,12 @@ def write_gaussian_ply(path: Path, *, binary: bool = True, values=None):
             ],
             dtype=np.float32,
         )
-    values = np.asarray(values, dtype=np.float32)
+    values = np.asarray(values, dtype=value_dtype)
     with path.open("wb") as stream:
         stream.write(header.encode("ascii"))
         if binary:
-            stream.write(values.astype("<f4").tobytes())
+            byte_order_dtype = "<f8" if value_dtype == np.dtype(np.float64) else "<f4"
+            stream.write(values.astype(byte_order_dtype).tobytes())
         else:
             stream.write("\n".join(" ".join(map(str, row)) for row in values).encode("ascii"))
     return values
@@ -79,6 +82,130 @@ def test_sample_config_and_range_validation(tmp_path):
     invalid.write_text(yaml.safe_dump(config), encoding="utf-8")
     with pytest.raises(ValueError, match=r"virtual_depth\.min_alpha must be ≥ 0 and ≤ 1"):
         load_config(invalid)
+
+
+@pytest.mark.parametrize(
+    ("setting", "value", "message"),
+    [
+        (
+            "backend",
+            "unknown",
+            "tsdf.backend must be open3d_scalable, open3d_tensor, or shared_grid",
+        ),
+        (
+            "open3d_tensor.block_count",
+            0,
+            "tsdf.open3d_tensor.block_count must be an integer ≥ 1",
+        ),
+        (
+            "open3d_tensor.weight_threshold",
+            -1.0,
+            r"tsdf\.open3d_tensor\.weight_threshold must be ≥ 0",
+        ),
+        (
+            "open3d_tensor.vram_budget_mib",
+            0,
+            "tsdf.open3d_tensor.vram_budget_mib must be an integer ≥ 1",
+        ),
+    ],
+)
+def test_tensor_tsdf_settings_are_validated(tmp_path, setting, value, message):
+    config = sample_config()
+    tsdf = config["pipelines"]["reconstruction"]["tsdf"]
+    target = tsdf
+    parts = setting.split(".")
+    for part in parts[:-1]:
+        target = target.setdefault(part, {})
+    target[parts[-1]] = value
+    path = tmp_path / "invalid-tensor-tsdf.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        load_config(path)
+
+
+def test_tensor_tsdf_backend_settings_are_loaded(tmp_path):
+    config = sample_config()
+    config["pipelines"]["reconstruction"]["tsdf"].update(
+        {
+            "backend": "open3d_tensor",
+            "open3d_tensor": {
+                "block_count": 512,
+                "weight_threshold": 1.0,
+                "vram_budget_mib": 256,
+            },
+        }
+    )
+    path = tmp_path / "tensor-tsdf.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    tsdf = load_config(path)["pipelines"]["reconstruction"]["tsdf"]
+    assert tsdf["backend"] == "open3d_tensor"
+    assert tsdf["open3d_tensor"] == {
+        "block_count": 512,
+        "weight_threshold": 1.0,
+        "vram_budget_mib": 256,
+    }
+
+
+def test_shared_grid_backend_requires_open_boundaries(tmp_path):
+    config = sample_config()
+    reconstruction = config["pipelines"]["reconstruction"]
+    reconstruction["tsdf"]["backend"] = "shared_grid"
+    config["pipelines"]["mesh_postprocess"]["hole_filling"]["enabled"] = False
+    path = tmp_path / "shared-grid.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    loaded = load_config(path)
+    assert loaded["pipelines"]["reconstruction"]["tsdf"]["backend"] == "shared_grid"
+    assert loaded["pipelines"]["mesh_postprocess"]["simplification"]["preserve_border"]
+
+    loaded["pipelines"]["mesh_postprocess"]["hole_filling"]["enabled"] = True
+    path.write_text(yaml.safe_dump(loaded), encoding="utf-8")
+    with pytest.raises(ValueError, match="shared_grid does not support hole_filling"):
+        load_config(path)
+
+
+def test_tensor_depth_image_shares_cuda_storage_and_synchronizes_stream():
+    import open3d as o3d
+
+    if not torch.cuda.is_available() or o3d.core.cuda.device_count() == 0:
+        pytest.skip("CUDA-enabled PyTorch and Open3D are required")
+    device_index = min(torch.cuda.device_count(), o3d.core.cuda.device_count()) - 1
+    device = torch.device(f"cuda:{device_index}")
+    stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(stream):
+        depth = torch.empty((4, 5), dtype=torch.float32, device=device)
+        depth.fill_(3.5)
+        depth_image = stitched._open3d_depth_image(depth, device)
+        depth[0, 0] = 7.0
+
+    tensor = depth_image.as_tensor()
+    assert tuple(tensor.shape) == (4, 5, 1)
+    assert tensor.dtype == o3d.core.float32
+    assert str(tensor.device) == f"CUDA:{device.index}"
+    stream.synchronize()
+    del depth
+    o3d.core.cuda.synchronize()
+    expected = np.full((4, 5, 1), 3.5, dtype=np.float32)
+    expected[0, 0, 0] = 7.0
+    np.testing.assert_array_equal(tensor.to(o3d.core.Device("CPU:0")).numpy(), expected)
+
+
+def test_tensor_tsdf_rejects_unsupported_open3d_cuda_device():
+    open3d_stub = SimpleNamespace(
+        core=SimpleNamespace(
+            cuda=SimpleNamespace(device_count=lambda: 0),
+            Device=lambda name: name,
+        )
+    )
+    with pytest.raises(RuntimeError, match="Open3D build with CUDA support"):
+        stitched._open3d_cuda_device(open3d_stub, 0)
+
+
+def test_tensor_tsdf_rejects_block_capacity_over_vram_budget():
+    with pytest.raises(RuntimeError, match="configured VRAM budget"):
+        stitched._check_tensor_vram_budget(512 * 1024**2, 256 * 1024**2, 1024 * 1024**2)
+    with pytest.raises(RuntimeError, match="available GPU memory"):
+        stitched._check_tensor_vram_budget(512 * 1024**2, 1024 * 1024**2, 256 * 1024**2)
+    stitched._check_tensor_vram_budget(128 * 1024**2, 256 * 1024**2, 1024 * 1024**2)
 
 
 @pytest.mark.parametrize("mode", ["2d", "3d"])
@@ -201,6 +328,65 @@ def test_3d_tile_join_welds_vertical_seam_and_corner():
     assert metrics["welded_pairs"] > 0
 
 
+def test_shared_grid_reports_open_edges_on_tile_planes():
+    from gs_tiled_depth.stitched import _mask_depth_to_tile_core, _shared_grid_seam_metrics
+
+    vertices = np.asarray([[1, 0, 0], [1, 1, 0], [1, 0, 1]], dtype=np.float64)
+    faces = np.asarray([[0, 1, 2]], dtype=np.int64)
+    tiles = {
+        (0, 0): (np.asarray([0, 0, 0]), np.asarray([1, 1, 1]), None, None),
+        (1, 0): (np.asarray([1, 0, 0]), np.asarray([2, 1, 1]), None, None),
+    }
+    edge_count, edge_length = _shared_grid_seam_metrics(vertices, faces, tiles, 2, 1e-6)
+    assert edge_count == 3
+    assert edge_length == pytest.approx(2 + np.sqrt(2))
+
+    depth = np.ones((3, 3), dtype=np.float32)
+    intrinsic = np.asarray([[1, 0, 1], [0, 1, 1], [0, 0, 1]], dtype=np.float64)
+    masked = _mask_depth_to_tile_core(
+        depth,
+        intrinsic,
+        np.eye(4),
+        np.asarray([0, -np.inf, -np.inf]),
+        np.asarray([2, np.inf, np.inf]),
+        2,
+    )
+    np.testing.assert_array_equal(masked, [[0, 1, 1], [0, 1, 1], [0, 1, 1]])
+
+
+def test_shared_grid_final_simplification_preserves_intentional_openings():
+    import trimesh
+
+    from gs_tiled_depth.meshops import edge_topology_counts, simplify_mesh
+
+    side = 8
+    vertices = np.asarray(
+        [(x, y, 0) for y in range(side + 1) for x in range(side + 1)],
+        dtype=np.float64,
+    )
+    faces = []
+    for y in range(side):
+        for x in range(side):
+            if 3 <= x < 5 and 3 <= y < 5:
+                continue
+            lower_left = y * (side + 1) + x
+            lower_right = lower_left + 1
+            upper_left = lower_left + side + 1
+            upper_right = upper_left + 1
+            faces.extend(
+                ((lower_left, lower_right, upper_right), (lower_left, upper_right, upper_left))
+            )
+    mesh = trimesh.Trimesh(vertices=vertices, faces=np.asarray(faces), process=False)
+    before = edge_topology_counts(mesh.faces, len(mesh.vertices))
+    simplified = simplify_mesh(
+        mesh,
+        {"target_face_ratio": 0.5, "preserve_border": True},
+    )
+    after = edge_topology_counts(simplified.faces, len(simplified.vertices))
+    assert len(simplified.faces) < len(mesh.faces)
+    assert after["boundary_edges"] == before["boundary_edges"]
+
+
 def test_t_junction_and_off_seam_gaps_keep_distinct_topology_metrics():
     from gs_tiled_depth.tile_mesh import join_tiles
 
@@ -292,15 +478,29 @@ def test_nondegenerate_face_mask_is_identical_across_batch_boundary():
     np.testing.assert_array_equal(valid, expected)
 
 
-def test_sample_config_is_the_default():
-    path = sample_config_path()
-    assert path.name == "pipeline_config.sample.yaml"
-    config = load_config(path)
+@pytest.mark.parametrize(
+    ("filename", "mode", "tile_simplification"),
+    [
+        ("pipeline_config.indoor.sample.yaml", "3d", False),
+        ("pipeline_config.outdoor.sample.yaml", "2d", False),
+        ("pipeline_config.indoor.tile_simplification_25.sample.yaml", "3d", True),
+        ("pipeline_config.outdoor.tile_simplification_25.sample.yaml", "2d", True),
+    ],
+)
+def test_environment_sample_configs(filename, mode, tile_simplification):
+    config = load_config(PROJECT_ROOT / filename)
+    reconstruction = config["pipelines"]["reconstruction"]
     assert config["scene"]["up_axis"] == "Y"
-    tiling = config["pipelines"]["reconstruction"]["tiling"]
-    assert tiling["vertical_tile_size"] == 5.0
-    assert tiling["vertical_overlap"] == 1.0
-    assert tiling["vertical_grid_origin"] == 0.0
+    assert reconstruction["tiling"]["mode"] == mode
+    assert reconstruction["virtual_depth"]["views"] == 24
+    assert reconstruction["tsdf"]["voxel_size"] == 0.05
+    assert config["pipelines"]["mesh_postprocess"]["smoothing"]["iterations"] == 15
+    assert (
+        reconstruction.get("tile_simplification", {}).get("enabled", False) is tile_simplification
+    )
+    assert reconstruction.get("tile_simplification", {}).get("target_face_ratio") == (
+        0.25 if tile_simplification else None
+    )
 
 
 @pytest.mark.parametrize("binary", [True, False])
@@ -412,6 +612,50 @@ def test_floater_removal_catches_isolated_large_gaussians_even_at_high_opacity(t
     assert removed == 2
     assert low_opacity_count == 0
     assert large_scale_count == 3
+
+
+@pytest.mark.parametrize(
+    ("support_positions", "expected_retained"),
+    [
+        ([[1.2000001, 0, 0], [1.21, 0, 0]], [1, 2]),
+        ([[1.2, 0, 0]], None),
+        ([[0.1, 0, 0], [0.2, 0, 0]], None),
+    ],
+)
+def test_large_gaussian_support_count_includes_every_small_neighbor(
+    tmp_path, support_positions, expected_retained
+):
+    positions = np.asarray([[0, 0, 0], *support_positions], dtype=np.float64)
+    scales = np.full((len(positions), 3), -2.2, dtype=np.float64)
+    scales[0] = 1.0
+    values = np.column_stack(
+        (
+            positions,
+            np.full(len(positions), 4.0),
+            scales,
+            np.tile([1.0, 0.0, 0.0, 0.0], (len(positions), 1)),
+        )
+    )
+    source = tmp_path / "large-gaussian.ply"
+    write_gaussian_ply(source, values=values, value_dtype=np.float64)
+    data = read_gaussian_ply(source)
+    settings = sample_config()["pipelines"]["reconstruction"]
+    settings["floater_removal"].update(
+        {
+            "enabled": True,
+            "low_opacity_enabled": False,
+            "isolated_scale_enabled": True,
+            "isolated_scale_min_neighbors": 1,
+            "isolated_scale_neighbor_radius_voxels": 12.0,
+        }
+    )
+
+    retained, _, _, _, _, _ = stitched._filter_floater_gaussians(data, settings, 0.1)
+
+    if expected_retained is None:
+        assert retained is None
+    else:
+        np.testing.assert_array_equal(retained, expected_retained)
 
 
 @pytest.mark.parametrize(
@@ -592,7 +836,7 @@ def test_packed_edge_groups_match_trimesh_adjacency_and_boundary_edges():
     assert _boundary_loops(square_faces) == [[0, 1, 2, 3]]
 
 
-def test_tile_boundary_edges_match_legacy_for_packed_and_fallback_indices():
+def test_tile_boundary_edges_match_reference_for_packed_and_fallback_indices():
     from gs_tiled_depth.tile_mesh import _boundary_edges as tile_boundary_edges
 
     uint32_max = np.iinfo(np.uint32).max
@@ -718,6 +962,32 @@ def test_smoothing_preserves_open_boundary_and_simplification_reduces_faces():
     np.testing.assert_allclose(smoothed.vertices, open_mesh.vertices)
     result = simplify_mesh(mesh, {"target_face_ratio": 0.5, "target_face_count": None})
     assert len(result.faces) < len(mesh.faces)
+
+
+@pytest.mark.parametrize("target", [None, "same", "larger"])
+@pytest.mark.parametrize("file_backed", [False, True])
+def test_simplification_keeps_mesh_when_target_reaches_input_face_count(
+    tmp_path, target, file_backed
+):
+    mesh = trimesh.creation.icosphere(subdivisions=2)
+    original_vertices = mesh.vertices.copy()
+    original_faces = mesh.faces.copy()
+    settings = {"target_face_ratio": 1.0, "target_face_count": None}
+    if target == "same":
+        settings["target_face_ratio"] = 0.5
+        settings["target_face_count"] = len(mesh.faces)
+    elif target == "larger":
+        settings["target_face_ratio"] = 0.5
+        settings["target_face_count"] = len(mesh.faces) + 1
+    scratch_dir = tmp_path / "scratch" if file_backed else None
+
+    result = simplify_mesh(mesh, settings, scratch_dir=scratch_dir, log=lambda _: None)
+
+    assert result is mesh
+    np.testing.assert_array_equal(result.vertices, original_vertices)
+    np.testing.assert_array_equal(result.faces, original_faces)
+    if scratch_dir is not None:
+        assert not scratch_dir.exists()
 
 
 def test_disk_backed_simplification_matches_in_memory_output(tmp_path):
@@ -873,6 +1143,12 @@ def test_usdc_roundtrip_preserves_position_scale_and_stage_units(tmp_path):
     np.testing.assert_allclose(restored.vertices.max(axis=0), vertices.max(axis=0), atol=1e-5)
 
 
+@pytest.mark.parametrize("command", ["reconstruct", "clean"])
+def test_cli_requires_explicit_config(command):
+    with pytest.raises(SystemExit, match="2"):
+        main([command, "input.ply", "--output", "output.usdc"])
+
+
 def test_usd_postprocess_preserves_input_stage_axis_and_units(tmp_path):
     pytest.importorskip("pxr")
     config = sample_config()
@@ -886,7 +1162,7 @@ def test_usd_postprocess_preserves_input_stage_axis_and_units(tmp_path):
                 "clean",
                 str(source),
                 "--config",
-                str(PROJECT_ROOT / "pipeline_config.sample.yaml"),
+                str(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml"),
                 "--output",
                 str(output),
             ]
@@ -897,7 +1173,7 @@ def test_usd_postprocess_preserves_input_stage_axis_and_units(tmp_path):
 
 
 def test_cli_postprocess_requires_separate_output_and_refuses_overwrite(tmp_path):
-    config = PROJECT_ROOT / "pipeline_config.sample.yaml"
+    config = PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml"
     source = tmp_path / "input.ply"
     mesh = trimesh.creation.box()
     mesh.export(source)
@@ -945,7 +1221,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     render_calls = []
 
     def fake_render(data, indices, *args):
-        render_calls.append(args[-1])
+        render_calls.append(args[-3])
         vertices = np.asarray(
             [[-0.5, -0.5, -0.5], [0.5, -0.5, 0.5], [-0.5, 0.5, 0.5]],
             dtype=np.float64,
@@ -955,8 +1231,9 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     monkeypatch.setattr(stitched, "_render_tile_mesh", fake_render)
 
     source = tmp_path / "scene.ply"
-    z_up_positions = np.asarray(
-        [[10, 20, 30], [12, 20, 30], [10, 24, 30], [10, 20, 35]], dtype=np.float32
+    source_origin = np.asarray([1_000_000.125, -2_000_000.25, 3_000_000.5], dtype=np.float64)
+    z_up_positions = source_origin + np.asarray(
+        [[10, 20, 30], [12, 20, 30], [10, 24, 30], [10, 20, 35]], dtype=np.float64
     )
     if up_axis == "Y":
         positions = z_up_positions @ stitched._UP_Y_TO_Z
@@ -970,13 +1247,13 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
             np.full((count, 3), -2.2),
             np.tile([1.0, 0.0, 0.0, 0.0], (count, 1)),
         )
-    ).astype("<f4")
+    ).astype("<f8")
     header = (
         "ply\nformat binary_little_endian 1.0\n"
         f"element vertex {count}\n"
-        "property float x\nproperty float y\nproperty float z\nproperty float opacity\n"
-        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
-        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        "property double x\nproperty double y\nproperty double z\nproperty double opacity\n"
+        "property double scale_0\nproperty double scale_1\nproperty double scale_2\n"
+        "property double rot_0\nproperty double rot_1\nproperty double rot_2\nproperty double rot_3\n"
         "end_header\n"
     )
     source.write_bytes(header.encode() + values.tobytes())
@@ -1012,6 +1289,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
                 str(checkpoint_dir),
                 "--report",
                 str(report_path),
+                "--profile",
             ]
         )
         == 0
@@ -1021,7 +1299,8 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     expected_center = (z_up_positions.min(axis=0) + z_up_positions.max(axis=0)) / 2
     if up_axis == "Y":
         expected_center = expected_center @ stitched._UP_Y_TO_Z
-    assert np.allclose(mesh.bounds.mean(axis=0), expected_center, atol=1e-5)
+    np.testing.assert_allclose(mesh.bounds.mean(axis=0), expected_center, rtol=0.0, atol=1e-5)
+    np.testing.assert_allclose(mesh.extents, np.full(3, 2.5), rtol=0.0, atol=1e-6)
     assert usd_scene_settings(output) == {"up_axis": up_axis, "meters_per_unit": 0.01}
     assert render_calls and set(render_calls) == {up_axis}
     first_render_count = len(render_calls)
@@ -1033,6 +1312,12 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     assert set(report["mesh_topology"]) == {"stitched", "final"}
     assert report["mesh_topology"]["stitched"] == report["mesh_topology"]["final"]
     assert len(report["tiles"][0]["tile"]) == (3 if tiling_mode == "3d" else 2)
+    assert report["gpu_peak_memory_bytes"] == 0
+    assert report["tiles"][0]["gpu_peak_memory_scope"] == "tile"
+    assert report["tiles"][0]["gpu_peak_memory_bytes"] == 0
+    assert report["tiles"][0]["historical_gpu_peak_memory_bytes"] is None
+    assert report["profile"]["enabled"] is True
+    assert "tile_depth_generation" in report["profile"]["stage_metrics"]
 
     stitched_checkpoint = next(checkpoint_dir.rglob("stitched.npz"))
     with np.load(stitched_checkpoint, allow_pickle=False) as archive:
@@ -1073,6 +1358,10 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     assert cached_report["checkpoint_reused_tiles"] == cached_report["tile_count"]
     assert cached_report["stitched_checkpoint_reused"] is True
     assert cached_report["mesh_topology"] == report["mesh_topology"]
+    assert cached_report["gpu_peak_memory_bytes"] == 0
+    assert cached_report["tiles"][0]["gpu_peak_memory_bytes"] is None
+    assert cached_report["tiles"][0]["historical_gpu_peak_memory_bytes"] == 0
+    assert cached_report["tiles"][0]["historical_gpu_peak_memory_scope"] == "tile"
     assert len(render_calls) == first_render_count
 
     floater = config["pipelines"]["reconstruction"]["floater_removal"]
@@ -1106,6 +1395,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
         assert report["removed_gaussians"] == 0
         assert report["low_opacity_gaussians"] == 0
         assert report["retained_gaussians"] == count
+        assert report["reconstruction_settings"]["floater_removal"]["algorithm"] == 6
     assert len(render_calls) > floater_call_count
     assert len(render_calls) > floater_call_count + 1
 
@@ -1164,7 +1454,7 @@ def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(tm
     with source.open("wb") as stream:
         stream.write(header.encode())
         stream.write(values.astype("<f4").tobytes())
-    config = yaml.safe_load((PROJECT_ROOT / "pipeline_config.sample.yaml").read_text())
+    config = yaml.safe_load((PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml").read_text())
     config["scene"]["up_axis"] = "Z"
     reconstruction_config = config["pipelines"]["reconstruction"]
     reconstruction_config["tiling"].update({"tile_size": 4.0, "overlap": 0.5})

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gs-tiled-depth"
-version = "0.4.0"
+version = "0.5.0"
 description = "Standalone tiled virtual-depth reconstruction for 3D Gaussian Splatting PLY files"
 requires-python = ">=3.12,<3.13"
 license = "MIT"
@@ -29,8 +29,10 @@ gs-tiled-depth = "gs_tiled_depth.cli:main"
 packages = ["src/gs_tiled_depth"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"pipeline_config.sample.yaml" = "gs_tiled_depth/pipeline_config.sample.yaml"
-"pipeline_config.tile_simplification_25.sample.yaml" = "gs_tiled_depth/pipeline_config.tile_simplification_25.sample.yaml"
+"pipeline_config.indoor.sample.yaml" = "gs_tiled_depth/pipeline_config.indoor.sample.yaml"
+"pipeline_config.outdoor.sample.yaml" = "gs_tiled_depth/pipeline_config.outdoor.sample.yaml"
+"pipeline_config.indoor.tile_simplification_25.sample.yaml" = "gs_tiled_depth/pipeline_config.indoor.tile_simplification_25.sample.yaml"
+"pipeline_config.outdoor.tile_simplification_25.sample.yaml" = "gs_tiled_depth/pipeline_config.outdoor.tile_simplification_25.sample.yaml"
 
 [tool.ruff]
 line-length = 100

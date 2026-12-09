@@ -174,7 +174,21 @@ def _validate(config: dict[str, Any]) -> None:
             "min_alpha",
         },
     )
-    tsdf = _expect_mapping(reconstruction.get("tsdf"), "tsdf", {"voxel_size", "truncation_voxels"})
+    tsdf = _expect_mapping(
+        reconstruction.get("tsdf"),
+        "tsdf",
+        {
+            "voxel_size",
+            "truncation_voxels",
+            "backend",
+            "open3d_tensor",
+        },
+    )
+    open3d_tensor = _expect_mapping(
+        tsdf.get("open3d_tensor", {}),
+        "tsdf.open3d_tensor",
+        {"block_count", "weight_threshold", "vram_budget_mib"},
+    )
     _boolean(floater.get("enabled"), "floater_removal.enabled")
     _boolean(floater.get("low_opacity_enabled", True), "floater_removal.low_opacity_enabled")
     _boolean(floater.get("isolated_scale_enabled", True), "floater_removal.isolated_scale_enabled")
@@ -279,17 +293,45 @@ def _validate(config: dict[str, Any]) -> None:
     _finite_number(
         tsdf.get("truncation_voxels"), "tsdf.truncation_voxels", 0, minimum_inclusive=False
     )
+    backend = tsdf.get("backend", "open3d_scalable")
+    if not isinstance(backend, str) or backend not in {
+        "open3d_scalable",
+        "open3d_tensor",
+        "shared_grid",
+    }:
+        raise ValueError("tsdf.backend must be open3d_scalable, open3d_tensor, or shared_grid")
+    if "block_count" in open3d_tensor:
+        _integer(open3d_tensor["block_count"], "tsdf.open3d_tensor.block_count", 1)
+    if "weight_threshold" in open3d_tensor:
+        _finite_number(open3d_tensor["weight_threshold"], "tsdf.open3d_tensor.weight_threshold", 0)
+    if "vram_budget_mib" in open3d_tensor:
+        _integer(open3d_tensor["vram_budget_mib"], "tsdf.open3d_tensor.vram_budget_mib", 1)
 
     for key, allowed in {
         "cleaning": {"enabled", "min_component_area", "min_triangle_area"},
         "hole_filling": {"enabled", "max_boundary_edges", "max_diameter"},
         "smoothing": {"enabled", "iterations", "lambda", "mu", "preserve_boundary"},
-        "simplification": {"enabled", "target_face_ratio", "target_face_count"},
+        "simplification": {
+            "enabled",
+            "target_face_ratio",
+            "target_face_count",
+            "preserve_border",
+        },
         "appearance": {"color_srgb"},
     }.items():
         _expect_mapping(mesh.get(key), f"mesh_postprocess.{key}", allowed)
     for key in ("cleaning", "hole_filling", "smoothing", "simplification"):
         _boolean(mesh[key].get("enabled"), f"mesh_postprocess.{key}.enabled")
+    if backend == "shared_grid":
+        tile_simplification = reconstruction.get("tile_simplification", {})
+        if tile_simplification.get("enabled", False):
+            raise ValueError("tsdf.backend shared_grid does not support tile simplification")
+        if mesh["hole_filling"].get("enabled"):
+            raise ValueError("tsdf.backend shared_grid does not support hole_filling")
+        if mesh["smoothing"].get("enabled") and not mesh["smoothing"].get("preserve_boundary"):
+            raise ValueError(
+                "tsdf.backend shared_grid requires smoothing.preserve_boundary when smoothing"
+            )
     cleaning = mesh["cleaning"]
     _finite_number(cleaning.get("min_component_area"), "cleaning.min_component_area", 0)
     _finite_number(cleaning.get("min_triangle_area"), "cleaning.min_triangle_area", 0)
@@ -311,6 +353,12 @@ def _validate(config: dict[str, Any]) -> None:
     _finite_number(smoothing.get("mu"), "smoothing.mu", -1, maximum=-lam, maximum_inclusive=False)
     _boolean(smoothing.get("preserve_boundary"), "smoothing.preserve_boundary")
     simplification = mesh["simplification"]
+    if "preserve_border" in simplification:
+        _boolean(simplification["preserve_border"], "simplification.preserve_border")
+    if backend == "shared_grid" and simplification["enabled"]:
+        preserve_border = simplification.setdefault("preserve_border", True)
+        if not preserve_border:
+            raise ValueError("tsdf.backend shared_grid requires simplification.preserve_border")
     _finite_number(
         simplification.get("target_face_ratio"),
         "simplification.target_face_ratio",
@@ -326,10 +374,3 @@ def _validate(config: dict[str, Any]) -> None:
         raise ValueError("appearance.color_srgb must contain [red, green, blue]")
     for index, component in enumerate(color):
         _finite_number(component, f"appearance.color_srgb[{index}]", 0, maximum=1)
-
-
-def sample_config_path() -> Path:
-    packaged_sample = Path(__file__).with_name("pipeline_config.sample.yaml")
-    if packaged_sample.is_file():
-        return packaged_sample
-    return Path(__file__).parents[2] / "pipeline_config.sample.yaml"
