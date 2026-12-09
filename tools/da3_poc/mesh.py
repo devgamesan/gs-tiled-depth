@@ -1,0 +1,282 @@
+"""Fuse matched ED and DA3 depth views into raw TSDF mesh assets."""
+
+import argparse
+import gc
+import json
+import time
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import open3d as o3d
+from matplotlib.colors import LightSource
+from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+from gs_tiled_depth.meshio import mesh_from_arrays, save_mesh_atomic
+from gs_tiled_depth.plyio import _file_sha256
+from gs_tiled_depth.stitched import _UP_Y_TO_Z
+from gs_tiled_depth.tile_mesh import clip_tile
+
+
+def write_report(path: Path, report: dict) -> None:
+    path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+
+
+def fuse_depth(
+    depth: np.ndarray,
+    alpha: np.ndarray,
+    extrinsics: np.ndarray,
+    intrinsic_matrix: np.ndarray,
+    near: float,
+    far: float,
+    voxel_size: float,
+    truncation_voxels: float,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    height, width = depth.shape[1:]
+    intrinsic = o3d.camera.PinholeCameraIntrinsic(
+        width,
+        height,
+        float(intrinsic_matrix[0, 0]),
+        float(intrinsic_matrix[1, 1]),
+        float(intrinsic_matrix[0, 2]),
+        float(intrinsic_matrix[1, 2]),
+    )
+    color = o3d.geometry.Image(np.zeros((height, width, 3), dtype=np.uint8))
+    volume = o3d.pipelines.integration.ScalableTSDFVolume(
+        voxel_length=voxel_size,
+        sdf_trunc=voxel_size * truncation_voxels,
+        color_type=o3d.pipelines.integration.TSDFVolumeColorType.NoColor,
+    )
+    valid_pixels = 0
+    integrate_started = time.perf_counter()
+    for view_depth, view_alpha, world_to_camera in zip(depth, alpha, extrinsics, strict=True):
+        valid = np.isfinite(view_depth) & (view_depth >= near) & (view_depth <= far)
+        valid &= view_alpha >= 0.5
+        masked_depth = np.where(valid, view_depth, 0.0).astype(np.float32)
+        rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
+            color,
+            o3d.geometry.Image(masked_depth),
+            depth_scale=1.0,
+            depth_trunc=far,
+            convert_rgb_to_intensity=False,
+        )
+        volume.integrate(rgbd, intrinsic, world_to_camera)
+        valid_pixels += int(np.count_nonzero(valid))
+    integrate_seconds = time.perf_counter() - integrate_started
+    extraction_started = time.perf_counter()
+    mesh = volume.extract_triangle_mesh()
+    extraction_seconds = time.perf_counter() - extraction_started
+    if not mesh.has_triangles():
+        raise ValueError("TSDF integration produced an empty mesh.")
+    vertices = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.triangles, dtype=np.int64)
+    coverage = float(np.mean((alpha >= 0.5).any(axis=0)))
+    result = {
+        "views": int(len(depth)),
+        "valid_depth_pixels": valid_pixels,
+        "valid_depth_fraction": float(valid_pixels / depth.size),
+        "distinct_camera_coverage_fraction": coverage,
+        "integration_seconds": integrate_seconds,
+        "extraction_seconds": extraction_seconds,
+        "vertices": int(len(vertices)),
+        "triangles": int(len(faces)),
+        "bounds_in_render_coordinates": np.stack(
+            (vertices.min(axis=0), vertices.max(axis=0))
+        ).tolist(),
+        "surface_area": float(mesh.get_surface_area()),
+    }
+    del volume, mesh, color
+    gc.collect()
+    return vertices, faces, result
+
+
+def render_preview(
+    path: Path,
+    ed_vertices: np.ndarray,
+    ed_faces: np.ndarray,
+    da3_vertices: np.ndarray,
+    da3_faces: np.ndarray,
+    bounds_source: np.ndarray,
+) -> None:
+    # The rendered camera frame is Z-up. Plot source Y-up as the vertical axis.
+    ed_points = ed_vertices[:, [0, 2, 1]]
+    da3_points = da3_vertices[:, [0, 2, 1]]
+    bounds = bounds_source[:, [0, 2, 1]]
+    minimum = bounds[0]
+    maximum = bounds[1]
+    center = (minimum + maximum) / 2
+    span = np.maximum(maximum - minimum, 1e-5)
+    minimum = center - span * 0.53
+    maximum = center + span * 0.53
+    color = (0.70, 0.73, 0.77, 1.0)
+    light = LightSource(azdeg=315, altdeg=45)
+    figure = plt.figure(figsize=(15, 9), layout="constrained")
+    for row, (name, points, faces) in enumerate(
+        (("ED", ed_points, ed_faces), ("DA3", da3_points, da3_faces))
+    ):
+        if len(faces) > 350_000:
+            face_ids = np.linspace(0, len(faces) - 1, 350_000, dtype=np.int64)
+            display_faces = faces[face_ids]
+        else:
+            display_faces = faces
+        polygons = points[display_faces]
+        for column, (elevation, azimuth, title) in enumerate(
+            (
+                (28, -55, "Oblique"),
+                (8, -90, "Side"),
+                (87, -90, "Top"),
+            )
+        ):
+            axis = figure.add_subplot(2, 3, row * 3 + column + 1, projection="3d")
+            axis.add_collection3d(
+                Poly3DCollection(
+                    polygons,
+                    facecolors=color,
+                    edgecolors=color,
+                    linewidths=0,
+                    shade=True,
+                    lightsource=light,
+                )
+            )
+            axis.set_xlim(float(minimum[0]), float(maximum[0]))
+            axis.set_ylim(float(minimum[1]), float(maximum[1]))
+            axis.set_zlim(float(minimum[2]), float(maximum[2]))
+            axis.set_box_aspect(span)
+            axis.view_init(elev=elevation, azim=azimuth)
+            axis.set_axis_off()
+            axis.set_title(f"{name} · {title} · {len(faces):,} faces")
+    figure.suptitle("Raw TSDF meshes · same eight cameras · no postprocessing")
+    figure.savefig(path, dpi=145)
+    plt.close(figure)
+
+
+def process_scene(
+    source: Path,
+    destination: Path,
+    voxel_size: float,
+    truncation_voxels: float,
+) -> dict:
+    render_path = source / "render.npz"
+    inference_path = source / "da3.npz"
+    with np.load(render_path) as render, np.load(inference_path) as inference:
+        if inference["render_sha256"].item() != _file_sha256(render_path):
+            raise ValueError(f"The rendered input changed since DA3 inference: {source}")
+        ed = render["ed"]
+        alpha = render["alpha"]
+        da3 = inference["depth"]
+        extrinsics = render["extrinsics"]
+        intrinsics = render["intrinsics"][0]
+        da3_extrinsics = inference["extrinsics"]
+        near, far = float(render["near"]), float(render["far"])
+        center = render["center"]
+        bounds_source = np.asarray(
+            json.loads((source / "render.json").read_text())["bounds_in_source_xyz"]
+        )
+        render_hash = _file_sha256(render_path)
+        da3_hash = _file_sha256(inference_path)
+    np.testing.assert_allclose(da3_extrinsics, extrinsics[:, :3], atol=1e-5, rtol=0)
+    common_camera_valid = (alpha >= 0.5) & np.isfinite(ed) & np.isfinite(da3)
+    common_camera_valid &= (ed >= near) & (ed <= far) & (da3 >= near) & (da3 <= far)
+    if not np.any(common_camera_valid):
+        raise ValueError(f"No common valid depth samples: {source}")
+    destination.mkdir(parents=True, exist_ok=True)
+    results = {}
+    meshes = {}
+    for name, depths in (("ED", ed), ("DA3", da3)):
+        vertices, faces, measurements = fuse_depth(
+            depths,
+            alpha,
+            extrinsics,
+            intrinsics,
+            near,
+            far,
+            voxel_size,
+            truncation_voxels,
+        )
+        # Undo the Y-up to Z-up render transform and move back to source coordinates.
+        source_vertices = vertices @ _UP_Y_TO_Z + center
+        uncut_bounds = np.stack((source_vertices.min(axis=0), source_vertices.max(axis=0)))
+        source_vertices, faces = clip_tile(
+            source_vertices, faces, bounds_source[0], bounds_source[1]
+        )
+        if not len(faces):
+            raise ValueError(f"Clipping removed every {name} mesh face.")
+        measurements["triangles_before_crop_clipping"] = measurements["triangles"]
+        measurements["triangles"] = int(len(faces))
+        measurements["bounds_before_crop_clipping_source_xyz"] = uncut_bounds.tolist()
+        measurements["bounds_after_crop_clipping_source_xyz"] = np.stack(
+            (source_vertices.min(axis=0), source_vertices.max(axis=0))
+        ).tolist()
+        mesh = mesh_from_arrays(source_vertices, faces)
+        mesh_path = destination / f"{name}.usdc"
+        save_started = time.perf_counter()
+        save_mesh_atomic(
+            mesh,
+            mesh_path,
+            {
+                "scene": {"up_axis": "Y", "meters_per_unit": 1.0},
+                "pipelines": {
+                    "mesh_postprocess": {"appearance": {"color_srgb": [0.70, 0.73, 0.77]}}
+                },
+            },
+            overwrite=True,
+        )
+        measurements["save_seconds"] = time.perf_counter() - save_started
+        measurements["output"] = str(mesh_path)
+        results[name.lower()] = measurements
+        meshes[name.lower()] = source_vertices, faces
+        del mesh, vertices, source_vertices, faces
+        gc.collect()
+    render_preview(
+        destination / "mesh-comparison.png",
+        *meshes["ed"],
+        *meshes["da3"],
+        bounds_source,
+    )
+    report = {
+        "render_archive_sha256": render_hash,
+        "da3_archive_sha256": da3_hash,
+        "cameras": len(extrinsics),
+        "resolution": list(ed.shape[1:]),
+        "crop_bounds_source_xyz": bounds_source.tolist(),
+        "near_far": [near, far],
+        "alpha_threshold": 0.5,
+        "common_valid_depth_pixels": int(common_camera_valid.sum()),
+        "depth_grid_pixels": int(common_camera_valid.size),
+        "same_cameras_and_tsdf": True,
+        "voxel_size_source_units": voxel_size,
+        "truncation_voxels": truncation_voxels,
+        "postprocessing": "disabled; open tile-core clipping only",
+        "methods": results,
+    }
+    write_report(destination / "mesh-comparison.json", report)
+    print(
+        f"{source.name}: ED {results['ed']['triangles']:,} faces, "
+        f"DA3 {results['da3']['triangles']:,} faces."
+    )
+    return report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("results", type=Path)
+    parser.add_argument("scenes", nargs="*", default=["council", "tucson", "muggia", "gold-king"])
+    parser.add_argument("--voxel-size", type=float, default=0.05)
+    parser.add_argument("--truncation-voxels", type=float, default=4.0)
+    args = parser.parse_args()
+    if args.voxel_size <= 0 or args.truncation_voxels <= 0:
+        parser.error("TSDF dimensions must be positive.")
+    for scene in args.scenes:
+        process_scene(
+            args.results / scene,
+            args.results / "mesh" / scene,
+            args.voxel_size,
+            args.truncation_voxels,
+        )
+
+
+if __name__ == "__main__":
+    main()

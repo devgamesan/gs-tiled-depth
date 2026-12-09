@@ -47,3 +47,7 @@ defects.
 The [Depth Anything 3 PoC](da3_poc/README.md) runs on small regions of real
 Gaussian PLY scenes and measures depth and inter-view consistency using the same
 virtual cameras for ED and DA3-Small.
+
+The DA3 PoC also saves matched raw TSDF mesh pairs as USDC and comparison
+previews after the depth-image evaluation. See
+[mesh comparison steps](da3_poc/README.md#inspect-raw-ed-and-da3-meshes).

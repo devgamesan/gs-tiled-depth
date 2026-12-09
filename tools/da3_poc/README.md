@@ -90,3 +90,26 @@ profile. Coordinates are zero-based and STOP is exclusive. Repeat the flag to
 save multiple plots. The tool measures the strongest depth gradient within
 12 pixels of the marked RGB edge. This is a visual reference, which can include
 color or shading boundaries.
+
+## Inspect raw ED and DA3 meshes
+
+Run the PoC mesh extraction after comparing depth. It integrates the saved 504×504
+images from the same eight cameras into two separate Open3D scalable TSDF volumes
+with the same 0.05-unit voxels and four-voxel truncation band. It writes both
+USDC files, records counts and bounds, and renders matched oblique, side and top
+views to PNG.
+
+```bash
+uv run python tools/da3_poc/mesh.py "$RESULTS"
+```
+
+The tool clips both extracted surfaces to their common source-coordinate crop
+bounds, without sealing crop boundaries. It skips mesh cleanup, smoothing, hole
+filling and simplification. These are raw, low-resolution PoC outputs with eight
+cameras. Their topology and silhouettes are for visual comparison and do not
+establish absolute geometric accuracy.
+
+The per-scene directory contains `ED.usdc`, `DA3.usdc`,
+`mesh-comparison.png` and `mesh-comparison.json`. The JSON records the camera
+archive hashes, parameters, face counts and extents before and after crop
+clipping.
