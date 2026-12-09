@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .config import load_config, sample_config_path
+from .config import load_config
 from .console import log
 from .meshio import MESH_EXTENSIONS, load_mesh, save_mesh_atomic, usd_scene_settings
 from .meshops import clean_mesh, fill_holes, simplify_mesh, smooth_mesh
@@ -31,9 +31,9 @@ def _output_path(value: str) -> Path:
 def _common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--config",
+        required=True,
         type=Path,
-        default=sample_config_path(),
-        help="pipeline YAML configuration (default: bundled sample configuration)",
+        help="pipeline YAML configuration",
     )
     parser.add_argument(
         "--output",

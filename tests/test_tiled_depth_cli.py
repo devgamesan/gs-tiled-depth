@@ -13,7 +13,7 @@ import yaml
 
 from gs_tiled_depth import stitched
 from gs_tiled_depth.cli import main
-from gs_tiled_depth.config import load_config, sample_config_path
+from gs_tiled_depth.config import load_config
 from gs_tiled_depth.meshio import load_mesh, save_mesh, save_mesh_atomic, usd_scene_settings
 from gs_tiled_depth.meshops import (
     _boundary_edges,
@@ -38,7 +38,7 @@ PROJECT_ROOT = Path(__file__).parents[1]
 
 
 def sample_config():
-    return load_config(PROJECT_ROOT / "pipeline_config.sample.yaml")
+    return load_config(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml")
 
 
 def write_gaussian_ply(path: Path, *, binary: bool = True, values=None, value_dtype=np.float32):
@@ -478,15 +478,29 @@ def test_nondegenerate_face_mask_is_identical_across_batch_boundary():
     np.testing.assert_array_equal(valid, expected)
 
 
-def test_sample_config_is_the_default():
-    path = sample_config_path()
-    assert path.name == "pipeline_config.sample.yaml"
-    config = load_config(path)
+@pytest.mark.parametrize(
+    ("filename", "mode", "tile_simplification"),
+    [
+        ("pipeline_config.indoor.sample.yaml", "3d", False),
+        ("pipeline_config.outdoor.sample.yaml", "2d", False),
+        ("pipeline_config.indoor.tile_simplification_25.sample.yaml", "3d", True),
+        ("pipeline_config.outdoor.tile_simplification_25.sample.yaml", "2d", True),
+    ],
+)
+def test_environment_sample_configs(filename, mode, tile_simplification):
+    config = load_config(PROJECT_ROOT / filename)
+    reconstruction = config["pipelines"]["reconstruction"]
     assert config["scene"]["up_axis"] == "Y"
-    tiling = config["pipelines"]["reconstruction"]["tiling"]
-    assert tiling["vertical_tile_size"] == 5.0
-    assert tiling["vertical_overlap"] == 1.0
-    assert tiling["vertical_grid_origin"] == 0.0
+    assert reconstruction["tiling"]["mode"] == mode
+    assert reconstruction["virtual_depth"]["views"] == 24
+    assert reconstruction["tsdf"]["voxel_size"] == 0.05
+    assert config["pipelines"]["mesh_postprocess"]["smoothing"]["iterations"] == 15
+    assert (
+        reconstruction.get("tile_simplification", {}).get("enabled", False) is tile_simplification
+    )
+    assert reconstruction.get("tile_simplification", {}).get("target_face_ratio") == (
+        0.25 if tile_simplification else None
+    )
 
 
 @pytest.mark.parametrize("binary", [True, False])
@@ -1129,6 +1143,12 @@ def test_usdc_roundtrip_preserves_position_scale_and_stage_units(tmp_path):
     np.testing.assert_allclose(restored.vertices.max(axis=0), vertices.max(axis=0), atol=1e-5)
 
 
+@pytest.mark.parametrize("command", ["reconstruct", "clean"])
+def test_cli_requires_explicit_config(command):
+    with pytest.raises(SystemExit, match="2"):
+        main([command, "input.ply", "--output", "output.usdc"])
+
+
 def test_usd_postprocess_preserves_input_stage_axis_and_units(tmp_path):
     pytest.importorskip("pxr")
     config = sample_config()
@@ -1142,7 +1162,7 @@ def test_usd_postprocess_preserves_input_stage_axis_and_units(tmp_path):
                 "clean",
                 str(source),
                 "--config",
-                str(PROJECT_ROOT / "pipeline_config.sample.yaml"),
+                str(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml"),
                 "--output",
                 str(output),
             ]
@@ -1153,7 +1173,7 @@ def test_usd_postprocess_preserves_input_stage_axis_and_units(tmp_path):
 
 
 def test_cli_postprocess_requires_separate_output_and_refuses_overwrite(tmp_path):
-    config = PROJECT_ROOT / "pipeline_config.sample.yaml"
+    config = PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml"
     source = tmp_path / "input.ply"
     mesh = trimesh.creation.box()
     mesh.export(source)
@@ -1434,7 +1454,7 @@ def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(tm
     with source.open("wb") as stream:
         stream.write(header.encode())
         stream.write(values.astype("<f4").tobytes())
-    config = yaml.safe_load((PROJECT_ROOT / "pipeline_config.sample.yaml").read_text())
+    config = yaml.safe_load((PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml").read_text())
     config["scene"]["up_axis"] = "Z"
     reconstruction_config = config["pipelines"]["reconstruction"]
     reconstruction_config["tiling"].update({"tile_size": 4.0, "overlap": 0.5})

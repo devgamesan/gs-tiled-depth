@@ -374,10 +374,3 @@ def _validate(config: dict[str, Any]) -> None:
         raise ValueError("appearance.color_srgb must contain [red, green, blue]")
     for index, component in enumerate(color):
         _finite_number(component, f"appearance.color_srgb[{index}]", 0, maximum=1)
-
-
-def sample_config_path() -> Path:
-    packaged_sample = Path(__file__).with_name("pipeline_config.sample.yaml")
-    if packaged_sample.is_file():
-        return packaged_sample
-    return Path(__file__).parents[2] / "pipeline_config.sample.yaml"
