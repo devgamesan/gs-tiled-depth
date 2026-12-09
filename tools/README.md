@@ -41,3 +41,9 @@ default. Surface retention means the fraction of reference feature samples
 within half a voxel of the candidate mesh. Collision probes include finite
 raycasts and swept spheres and capsules along paths that cross the synthetic
 defects.
+
+## Compare ED and DA3 depth
+
+The [Depth Anything 3 PoC](da3_poc/README.md) runs on small regions of real
+Gaussian PLY scenes and measures depth and inter-view consistency using the same
+virtual cameras for ED and DA3-Small.

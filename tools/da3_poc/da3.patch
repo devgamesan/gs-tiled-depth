@@ -1,0 +1,50 @@
+--- a/src/depth_anything_3/api.py
++++ b/src/depth_anything_3/api.py
+@@ -32,10 +32,9 @@
+ from depth_anything_3.registry import MODEL_REGISTRY
+ from depth_anything_3.specs import Prediction
+-from depth_anything_3.utils.export import export
+ from depth_anything_3.utils.geometry import affine_inverse
+ from depth_anything_3.utils.io.input_processor import InputProcessor
+ from depth_anything_3.utils.io.output_processor import OutputProcessor
+ from depth_anything_3.utils.logger import logger
+-from depth_anything_3.utils.pose_align import align_poses_umeyama
++from pose_scale import align_poses_umeyama
+
+ torch.backends.cudnn.benchmark = False
+@@ -417,4 +416,6 @@
+         """Export results to specified format and directory."""
+         start_time = time.time()
++        from depth_anything_3.utils.export import export
++
+         export(prediction, export_format, export_dir, **kwargs)
+         end_time = time.time()
+--- a/src/depth_anything_3/utils/io/input_processor.py
++++ b/src/depth_anything_3/utils/io/input_processor.py
+@@ -23,5 +23,4 @@
+
+ from typing import Sequence
+-import cv2
+ import numpy as np
+ import torch
+@@ -330,4 +329,6 @@
+         new_w = max(1, int(round(w * scale)))
+         new_h = max(1, int(round(h * scale)))
++        import cv2
++
+         interpolation = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+         arr = cv2.resize(np.asarray(img), (new_w, new_h), interpolation=interpolation)
+@@ -342,4 +343,6 @@
+         new_w = max(1, int(round(w * scale)))
+         new_h = max(1, int(round(h * scale)))
++        import cv2
++
+         interpolation = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+         arr = cv2.resize(np.asarray(img), (new_w, new_h), interpolation=interpolation)
+@@ -379,4 +382,6 @@
+             return img
+         upscale = (new_w > w) or (new_h > h)
++        import cv2
++
+         interpolation = cv2.INTER_CUBIC if upscale else cv2.INTER_AREA
+         arr = cv2.resize(np.asarray(img), (new_w, new_h), interpolation=interpolation)
