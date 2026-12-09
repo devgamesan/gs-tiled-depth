@@ -77,7 +77,13 @@ Use `pipeline_config.indoor.sample.yaml` for indoor scenes and
 | Main Square, Trogir | <img src="docs/images/1-3_3dgs.png"> | <img src="docs/images/1-3_mesh.png"> | 5.4 | 12.26 | 0.103 |
 | Historical Muggia | <!-- Add capture and mesh images manually --> | <!-- Add capture and mesh images manually --> | 16.4 | 30.93 | 0.291 |
 
-### 25% tile simplification sample configurations
+### Sample configurations targeting 25% of each tile's faces
+
+These configurations simplify each clipped tile before stitching, aiming to
+keep about 25% of its faces (roughly 75% fewer). This reduces the mesh size
+handled during stitching and postprocessing, which can lower RAM use and
+processing time. Border preservation can leave more than 25%, and simplification
+can remove geometric details, so inspect the mesh before adopting this setting.
 
 Use `pipeline_config.indoor.tile_simplification_25.sample.yaml` for indoor
 scenes and `pipeline_config.outdoor.tile_simplification_25.sample.yaml` for
