@@ -31,7 +31,7 @@ Import the mesh into your simulator and configure its collision properties there
 
 ## Examples and performance measurements
 
-The examples use five preprocessed 3D Gaussian Splatting scenes published on
+The examples use four preprocessed 3D Gaussian Splatting scenes published on
 SuperSplat by Paolo Tosolini (@tosolini). Each scene is licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Sky and unwanted
 Gaussians were removed before cropping each scene to the ground surface and
@@ -43,7 +43,6 @@ structures of interest.
 | Council Chamber, Trieste, Italy | Indoor | [SuperSplat](https://superspl.at/scene/b1143d5c) | [tosolini](https://superspl.at/user/tosolini) |
 | Gold King Mine, Arizona | Outdoor | [SuperSplat](https://superspl.at/scene/bb5062d1) | [tosolini](https://superspl.at/user/tosolini) |
 | Main Square, Trogir, Croatia | Outdoor | [SuperSplat](https://superspl.at/scene/89f82474) | [tosolini](https://superspl.at/user/tosolini) |
-| Historical Muggia, Italy | Outdoor | [SuperSplat](https://superspl.at/scene/44a2f8cc) | [tosolini](https://superspl.at/user/tosolini) |
 
 Processing time and peak memory were measured on Ubuntu 24.04.5 with an AMD
 Ryzen 5 7600 CPU (6 cores / 12 threads), 64 GiB RAM, and an NVIDIA GeForce RTX
@@ -66,16 +65,15 @@ Use `pipeline_config.indoor.sample.yaml` for indoor scenes and
 
 | Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
-| Tucson | <img src="docs/images/1-1_3dgs.png"> | <img src="docs/images/1-1_mesh.png"> | 5.9 | 10.02 | 0.295 |
-| Council Chamber | <img src="docs/images/1-4_3dgs.png"> | <img src="docs/images/1-4_mesh.png"> | 1.2 | 3.47 | 0.342 |
+| Tucson | <img src="docs/images/tucson-capture.png"> | <img src="docs/images/tucson-mesh-standard.png"> | 5.9 | 10.02 | 0.295 |
+| Council Chamber | <img src="docs/images/council-chamber-capture.png"> | <img src="docs/images/council-chamber-mesh-standard.png"> | 1.2 | 3.47 | 0.342 |
 
 **Outdoor scenes**
 
 | Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
-| Gold King Mine | <img src="docs/images/1-2_3dgs.png"> | <img src="docs/images/1-2_mesh.png"> | 4.9 | 10.16 | 0.664 |
-| Main Square, Trogir | <img src="docs/images/1-3_3dgs.png"> | <img src="docs/images/1-3_mesh.png"> | 5.4 | 12.26 | 0.103 |
-| Historical Muggia | <!-- Add capture and mesh images manually --> | <!-- Add capture and mesh images manually --> | 16.4 | 30.93 | 0.291 |
+| Gold King Mine | <img src="docs/images/gold-king-mine-capture.png"> | <img src="docs/images/gold-king-mine-mesh-standard.png"> | 4.9 | 10.16 | 0.664 |
+| Main Square, Trogir | <img src="docs/images/main-square-trogir-capture.png"> | <img src="docs/images/main-square-trogir-mesh-standard.png"> | 5.4 | 12.26 | 0.103 |
 
 ### Sample configurations targeting 25% of each tile's faces
 
@@ -93,16 +91,15 @@ outdoor scenes.
 
 | Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
-| Tucson | <img src="docs/images/2-1_3dgs.png"> | <img src="docs/images/2-1_mesh.png"> | 4.2 | 3.99 | 0.295 |
-| Council Chamber | <img src="docs/images/2-4_3dgs.png"> | <img src="docs/images/2-4_mesh.png"> | 0.9 | 2.37 | 0.342 |
+| Tucson | <img src="docs/images/tucson-capture.png"> | <img src="docs/images/tucson-mesh-tile-25.png"> | 4.2 | 3.99 | 0.295 |
+| Council Chamber | <img src="docs/images/council-chamber-capture.png"> | <img src="docs/images/council-chamber-mesh-tile-25.png"> | 0.9 | 2.37 | 0.342 |
 
 **Outdoor scenes**
 
 | Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
-| Gold King Mine | <img src="docs/images/2-2_3dgs.png"> | <img src="docs/images/2-2_mesh.png"> | 3.1 | 4.55 | 0.664 |
-| Main Square, Trogir | <img src="docs/images/2-3_3dgs.png"> | <img src="docs/images/2-3_mesh.png"> | 3.3 | 5.02 | 0.103 |
-| Historical Muggia | <!-- Add capture and mesh images manually --> | <!-- Add capture and mesh images manually --> | 10.6 | 9.99 | 0.291 |
+| Gold King Mine | <img src="docs/images/gold-king-mine-capture.png"> | <img src="docs/images/gold-king-mine-mesh-tile-25.png"> | 3.1 | 4.55 | 0.664 |
+| Main Square, Trogir | <img src="docs/images/main-square-trogir-capture.png"> | <img src="docs/images/main-square-trogir-mesh-tile-25.png"> | 3.3 | 5.02 | 0.103 |
 
 ### Profiling
 
@@ -122,9 +119,8 @@ uv run gs-tiled-depth reconstruct /path/to/input.ply \
 
 - Linux x86_64, an NVIDIA GPU, and a compatible NVIDIA driver.
 - **32 GiB of system RAM is recommended** for the 25% sample configurations.
-  Peak RSS ranged from **2.37 to 9.99 GiB** in those runs. The standard
-  configurations ranged from **3.47 to 30.93 GiB**, so 64 GiB provides more
-  headroom for large scenes like Muggia.
+  Peak RSS ranged from **2.37 to 5.02 GiB** in those runs. The standard
+  configurations ranged from **3.47 to 12.26 GiB**.
 - The examples were run on an NVIDIA GeForce RTX 3060 with **12 GiB VRAM**.
   PyTorch-reported peak VRAM ranged from **0.103 to 0.664 GiB**. GPU memory
   use can vary with the scene, configuration, and other GPU workloads.
@@ -319,47 +315,9 @@ stdout.
 
 ## Compare collider quality
 
-`tools/compare_mesh_quality.py` compares two mesh files using fixed camera
-views and area-weighted surface samples. It reports silhouette overlap, depth
-error, bidirectional surface distance percentiles, normal angle error, edge
-topology, self-intersections, and final face count. Distances and voxel
-thresholds in the report are in meters.
-
-Pass `--skip-self-intersection-check` to omit the potentially expensive
-self-intersection check. The report sets `self_intersection_checked` to
-`false` and the self-intersection results to `null`; other topology counts are
-still reported.
-
-USD inputs use their `metersPerUnit` stage metadata. Pass
-`--meters-per-unit` to apply an explicit scale to both inputs, or to scale
-formats without USD metadata. When no explicit scale is given, non-USD inputs
-are treated as meters. Camera positions and `--voxel-size` use the `before`
-mesh's input units and are converted using that mesh's scale.
-
-```bash
-uv run python tools/compare_mesh_quality.py before.usdc after.usdc \
-  camera-metrics.json quality-results --voxel-size 0.04
-uv run python tools/compare_mesh_quality.py before.usdc after.usdc \
-  camera-metrics.json quality-results --voxel-size 0.04 \
-  --skip-self-intersection-check
-uv run python tools/compare_mesh_quality.py before.ply after.ply \
-  camera-metrics.json quality-results --meters-per-unit 0.01 --voxel-size 4
-```
-
-Run the deterministic synthetic benchmark to check detection of a missing thin
-column, a collapsed stair, a cracked seam, and a snagging protrusion. It writes
-`quality_benchmark.json` and returns a failing exit status if any expected
-regression goes undetected.
-
-```bash
-uv run python tools/compare_mesh_quality.py benchmark benchmark-results
-```
-
-The benchmark uses 0.1 m voxels and 10,000 fixed-seed samples per feature by
-default. Surface retention means the fraction of reference feature samples
-within half a voxel of the candidate mesh. Collision probes include finite
-raycasts and swept spheres and capsules along paths that cross the synthetic
-defects.
+Use [`tools/compare_mesh_quality.py`](tools/compare_mesh_quality.py) to compare
+mesh quality and collision-related defects. For metrics, input units, options,
+and benchmark usage, see the [tool documentation](tools/README.md).
 
 ## Run one mesh postprocessing stage
 
