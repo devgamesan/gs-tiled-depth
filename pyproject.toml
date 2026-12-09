@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gs-tiled-depth"
-version = "0.4.0"
+version = "0.5.0"
 description = "Standalone tiled virtual-depth reconstruction for 3D Gaussian Splatting PLY files"
 requires-python = ">=3.12,<3.13"
 license = "MIT"
