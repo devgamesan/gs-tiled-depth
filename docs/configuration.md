@@ -155,9 +155,11 @@ occurred. An externally killed process may leave a partial timeline.
   each stage interval. The top-level legacy GPU peak still summarizes
   newly computed tiles. Sampled process VRAM includes CUDA memory outside
   the PyTorch allocator and is matched by GPU UUID and process ID.
-- Periodic sampling targets a 0.5-second interval. Short-lived allocations
-  may be missed, and PSS or VRAM queries that span stage transitions count
-  only toward the run-wide summary. The `attributed_peaks` field reports
+- Periodic sampling targets a 0.5-second interval. Native calls that hold
+  Python's interpreter lock can delay sampling. Use the observation counts
+  to check coverage and the RSS high-water mark to detect missed host-memory
+  peaks. PSS or VRAM queries that span stage transitions count only toward
+  the run-wide summary. The `attributed_peaks` field reports
   the highest observations with a stage assignment. CUDA work may outlive
   the host stage that launched it. Missing readings are represented by
   null values or zero observations in the coverage counts.
