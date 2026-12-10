@@ -812,8 +812,8 @@ def _load_tile(path: Path, key: str):
             if str(archive["cache_key"].item()) != key:
                 return None
             return (
-                archive["vertices"].copy(),
-                archive["faces"].copy(),
+                archive["vertices"],
+                archive["faces"],
                 json.loads(str(archive["metadata"].item())),
             )
     except (OSError, ValueError, KeyError, json.JSONDecodeError):
@@ -1431,6 +1431,7 @@ def _reconstruct_stitched(
         stitch_topology_elapsed: dict[str, float] = {}
         if stitched is not None:
             vertices, faces, seam_metrics = stitched
+            del stitched
             log_message("[stitch] reusing stitched mesh checkpoint")
         elif tsdf_backend == "shared_grid":
             if profiler is not None:
