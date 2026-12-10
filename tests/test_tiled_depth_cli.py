@@ -566,6 +566,142 @@ def test_plane_flattening_processes_floor_and_ceiling_separately():
     assert metrics["planes"]["ceiling"] == 1
 
 
+def test_plane_flattening_processes_multiple_floor_levels():
+    from gs_tiled_depth.meshops import flatten_mesh_planes
+
+    axis = np.linspace(-1.0, 1.0, 21)
+    x, z = np.meshgrid(axis, axis)
+    vertices = []
+    faces = []
+    for height in (0.0, 2.0, 4.0):
+        y = height + 0.02 * np.sin(x * np.pi) * np.sin(z * np.pi)
+        offset = len(vertices)
+        vertices.extend(np.column_stack((x.ravel(), y.ravel(), z.ravel())))
+        for row in range(len(axis) - 1):
+            for column in range(len(axis) - 1):
+                first = offset + row * len(axis) + column
+                faces.extend(
+                    (
+                        [first, first + len(axis), first + 1],
+                        [first + 1, first + len(axis), first + len(axis) + 1],
+                    )
+                )
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    metrics = {}
+    flatten_mesh_planes(
+        mesh,
+        {"floor": True, "walls": False, "ceiling": False, "merge": False},
+        "Y",
+        0.05,
+        metrics=metrics,
+        log=lambda _: None,
+    )
+    assert metrics["planes"]["floor"] == 3
+
+
+def test_plane_flattening_processes_multiple_ceiling_levels():
+    from gs_tiled_depth.meshops import flatten_mesh_planes
+
+    axis = np.linspace(-1.0, 1.0, 21)
+    x, z = np.meshgrid(axis, axis)
+    vertices = []
+    faces = []
+    for height in (0.0, 2.0, 4.0, 6.0):
+        y = height + 0.02 * np.sin(x * np.pi) * np.sin(z * np.pi)
+        offset = len(vertices)
+        vertices.extend(np.column_stack((x.ravel(), y.ravel(), z.ravel())))
+        for row in range(len(axis) - 1):
+            for column in range(len(axis) - 1):
+                first = offset + row * len(axis) + column
+                faces.extend(
+                    (
+                        [first, first + len(axis), first + 1],
+                        [first + 1, first + len(axis), first + len(axis) + 1],
+                    )
+                )
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    metrics = {}
+    flatten_mesh_planes(
+        mesh,
+        {"floor": True, "walls": False, "ceiling": True, "merge": False},
+        "Y",
+        0.05,
+        metrics=metrics,
+        log=lambda _: None,
+    )
+    assert metrics["planes"]["floor"] == 2
+    assert metrics["planes"]["ceiling"] == 2
+
+
+def test_plane_flattening_processes_multiple_wall_planes():
+    from gs_tiled_depth.meshops import flatten_mesh_planes
+
+    axis = np.linspace(-1.0, 1.0, 21)
+    y, z = np.meshgrid(axis, axis)
+    vertices = []
+    faces = []
+    for x_value in (-1.0, 1.0):
+        offset = len(vertices)
+        vertices.extend(np.column_stack((np.full(y.size, x_value), y.ravel(), z.ravel())))
+        for row in range(len(axis) - 1):
+            for column in range(len(axis) - 1):
+                first = offset + row * len(axis) + column
+                faces.extend(
+                    (
+                        [first, first + 1, first + len(axis)],
+                        [first + 1, first + len(axis) + 1, first + len(axis)],
+                    )
+                )
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    metrics = {}
+    flatten_mesh_planes(
+        mesh,
+        {"floor": False, "walls": True, "ceiling": False, "merge": False},
+        "Y",
+        0.05,
+        metrics=metrics,
+        log=lambda _: None,
+    )
+    assert metrics["planes"]["walls"] == 2
+
+
+def test_plane_flattening_merge_reduces_faces_and_preserves_openings():
+    from gs_tiled_depth.meshops import edge_topology_counts, flatten_mesh_planes
+
+    axis = np.linspace(-1.0, 1.0, 31)
+    x, z = np.meshgrid(axis, axis)
+    vertices = np.column_stack((x.ravel(), np.zeros(x.size), z.ravel()))
+    faces = []
+    for row in range(len(axis) - 1):
+        for column in range(len(axis) - 1):
+            if 13 <= row <= 16 and 13 <= column <= 16:
+                continue
+            first = row * len(axis) + column
+            faces.extend(
+                (
+                    [first, first + len(axis), first + 1],
+                    [first + 1, first + len(axis), first + len(axis) + 1],
+                )
+            )
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    original_faces = len(mesh.faces)
+    original_topology = edge_topology_counts(mesh.faces, len(mesh.vertices))
+    metrics = {}
+    result = flatten_mesh_planes(
+        mesh,
+        {"floor": True, "walls": False, "ceiling": False, "merge": True},
+        "Y",
+        0.05,
+        metrics=metrics,
+        log=lambda _: None,
+    )
+    assert metrics["merged_faces"] > 0
+    assert len(result.faces) < original_faces * 0.2
+    assert edge_topology_counts(result.faces, len(result.vertices)) == original_topology
+    centers = np.asarray(result.triangles_center)
+    assert not np.any((np.abs(centers[:, 0]) < 0.12) & (np.abs(centers[:, 2]) < 0.12))
+
+
 def test_old_config_defaults_plane_flattening_to_disabled(tmp_path):
     config = sample_config()
     config["pipelines"]["mesh_postprocess"].pop("plane_flattening", None)
@@ -576,6 +712,7 @@ def test_old_config_defaults_plane_flattening_to_disabled(tmp_path):
         "floor": False,
         "walls": False,
         "ceiling": False,
+        "merge": False,
     }
 
 
@@ -600,6 +737,7 @@ def test_environment_sample_configs(filename, mode, tile_simplification):
         "floor": False,
         "walls": False,
         "ceiling": False,
+        "merge": False,
     }
     assert (
         reconstruction.get("tile_simplification", {}).get("enabled", False) is tile_simplification

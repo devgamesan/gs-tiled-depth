@@ -1,395 +1,204 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="640" height="1390" viewBox="0 0 640 1390" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="1545" viewBox="0 0 960 1545" role="img" aria-labelledby="title desc">
   <title id="title">gs-tiled-depth reconstruction pipeline</title>
-  <desc id="desc">Read a trained Gaussian PLY, optionally remove floaters across the scene, normalize to Z-up, and select overlapping tiles. Render virtual depth and fuse it into a TSDF per tile. Clip each mesh to its tile core, optionally simplify each tile, and stitch the meshes by welding seams. Restore the source frame, apply optional postprocessing, and export the mesh.</desc>
+  <desc id="desc">A trained Gaussian PLY is filtered and divided into overlapping tiles. Each tile is rendered to virtual depth, fused into a TSDF, clipped, and optionally simplified. The tiles are stitched, restored to the source coordinate frame, then cleaned, filled, smoothed, optionally flattened and merged on floors, walls, and ceilings, simplified, and exported.</desc>
   <defs>
-    <marker id="arrow" viewBox="0 0 8 8" markerWidth="7" markerHeight="7" refX="7" refY="4" orient="auto">
-      <path d="M0 0l8 4-8 4z" fill="#526681"/>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 10 5 0 10Z" fill="#64748b"/>
     </marker>
-    <linearGradient id="d" x2="0" y2="1">
-      <stop stop-color="#dbeafe"/>
-      <stop offset="1" stop-color="#1e40af"/>
+    <linearGradient id="meshFill" x1="0" x2="1" y1="0" y2="1">
+      <stop stop-color="#bfdbfe"/>
+      <stop offset="1" stop-color="#60a5fa"/>
     </linearGradient>
+    <linearGradient id="outputFill" x1="0" x2="1" y1="0" y2="1">
+      <stop stop-color="#a7f3d0"/>
+      <stop offset="1" stop-color="#34d399"/>
+    </linearGradient>
+    <style>
+      text { font-family: Arial, Helvetica, sans-serif; fill: #172b4d; }
+      .title { font-size: 34px; font-weight: 700; letter-spacing: -.5px; }
+      .subtitle { font-size: 17px; fill: #52647d; }
+      .card { fill: #fff; stroke: #cbd5e1; stroke-width: 1.5; }
+      .optional { fill: #fffaf3; stroke: #d08a45; stroke-width: 1.7; stroke-dasharray: 7 5; }
+      .output { fill: #f0fdf8; stroke: #6dbd9a; stroke-width: 1.5; }
+      .tag { font-size: 13px; font-weight: 700; letter-spacing: .6px; fill: #2563a8; }
+      .optional-tag { fill: #9a5416; }
+      .output-tag { fill: #08745d; }
+      .stage { font-size: 24px; font-weight: 700; }
+      .body { font-size: 16px; fill: #435570; }
+      .small { font-size: 14px; fill: #52647d; }
+      .connector { stroke: #64748b; stroke-width: 2; fill: none; marker-end: url(#arrow); }
+      .icon-line { stroke: #2563a8; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+      .icon-fill { fill: url(#meshFill); stroke: #2563a8; stroke-width: 1.5; stroke-linejoin: round; }
+      .pill { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.2; }
+      .pill-text { font-size: 14px; font-weight: 700; text-anchor: middle; }
+      .pill-optional { fill: #fff2df; stroke: #d08a45; }
+      .pill-green { fill: #dcfce7; stroke: #6dbd9a; }
+    </style>
   </defs>
-  <style>
-    text { font-family: Arial, Helvetica, sans-serif; fill: #10233f; }
-    .heading { font-size: 28px; font-weight: 700; }
-    .subtitle, .detail { font-size: 15px; fill: #334a64; }
-    .card { fill: #fff; stroke: #bfccdb; }
-    .optional { fill: #fffaf4; stroke: #b57539; stroke-dasharray: 5 4; }
-    .label { font-size: 13px; font-weight: 700; fill: #205bae; }
-    .optional-label { fill: #92400e; }
-    .output-label { fill: #08745d; }
-    .stage-title { font-size: 22px; font-weight: 700; }
-    .connector { stroke: #526681; stroke-width: 1.7; fill: none; marker-end: url(#arrow); }
-    .art-label { font-size: 11px; text-anchor: middle; fill: #334a64; }
-    .step-box { fill: #fff; stroke: #c5d2e0; }
-    .step { font-size: 13px; font-weight: 700; text-anchor: middle; }
-  </style>
-  <rect width="640" height="1390" rx="18" fill="#f0f5fa"/>
-  <text class="heading" x="30" y="39">Reconstruction pipeline</text>
-  <text class="subtitle" x="31" y="63">From trained 3D Gaussian Splats to a triangle mesh</text>
-  <g>
-    <rect class="card" x="30" y="84" width="580" height="112" rx="12"/>
-    <text class="label" x="246" y="108">Input</text>
-    <text class="stage-title" x="246" y="135">Gaussian PLY</text>
-    <text class="detail" x="246" y="161">Read positions, shapes and opacity.</text>
-    <text class="detail" x="246" y="181">Generate camera views during reconstruction.</text>
-    <g transform="translate(26 85) scale(.74)">
-      <g transform="translate(12 -220)">
-        <ellipse cx="131.4" cy="292.7" rx="7.7" ry="2.6" fill="#60a5fa" opacity=".65" transform="rotate(2 131.4 292.7)" />
-        <ellipse cx="132.6" cy="291.5" rx="6.2" ry="5.5" fill="#0d9488" opacity=".65" transform="rotate(26 132.6 291.5)" />
-        <ellipse cx="65.2" cy="309.8" rx="9.8" ry="3.5" fill="#94a3b8" opacity=".65" transform="rotate(-19 65.2 309.8)" />
-        <ellipse cx="73.2" cy="321.8" rx="3.5" ry="4.7" fill="#94a3b8" opacity=".65" transform="rotate(42 73.2 321.8)" />
-        <ellipse cx="121.6" cy="308.3" rx="3.1" ry="2.2" fill="#0d9488" opacity=".65" transform="rotate(-34 121.6 308.3)" />
-        <ellipse cx="203.5" cy="293.2" rx="6.1" ry="4.6" fill="#0d9488" opacity=".65" transform="rotate(24 203.5 293.2)" />
-        <ellipse cx="108.8" cy="293.1" rx="4.1" ry="4.8" fill="#60a5fa" opacity=".65" transform="rotate(26 108.8 293.1)" />
-        <ellipse cx="89.0" cy="315.0" rx="5.8" ry="3.7" fill="#a7f3d0" opacity=".65" transform="rotate(16 89.0 315.0)" />
-        <ellipse cx="150.3" cy="284.5" rx="7.5" ry="2.3" fill="#0d9488" opacity=".65" transform="rotate(39 150.3 284.5)" />
-        <ellipse cx="101.6" cy="320.6" rx="9.1" ry="3.5" fill="#94a3b8" opacity=".65" transform="rotate(-31 101.6 320.6)" />
-        <ellipse cx="100.3" cy="272.6" rx="5.6" ry="4.3" fill="#0d9488" opacity=".65" transform="rotate(-42 100.3 272.6)" />
-        <ellipse cx="118.3" cy="310.1" rx="3.2" ry="2.1" fill="#a7f3d0" opacity=".65" transform="rotate(-40 118.3 310.1)" />
-        <ellipse cx="119.4" cy="303.0" rx="3.7" ry="4.2" fill="#0d9488" opacity=".65" transform="rotate(-36 119.4 303.0)" />
-        <ellipse cx="162.4" cy="246.6" rx="4.9" ry="3.4" fill="#60a5fa" opacity=".65" transform="rotate(20 162.4 246.6)" />
-        <ellipse cx="129.3" cy="256.9" rx="5.0" ry="3.9" fill="#a7f3d0" opacity=".65" transform="rotate(-15 129.3 256.9)" />
-        <ellipse cx="198.8" cy="270.6" rx="9.5" ry="3.5" fill="#0d9488" opacity=".65" transform="rotate(-17 198.8 270.6)" />
-        <ellipse cx="192.7" cy="255.1" rx="4.9" ry="5.1" fill="#94a3b8" opacity=".65" transform="rotate(-23 192.7 255.1)" />
-        <ellipse cx="98.8" cy="246.9" rx="3.3" ry="4.5" fill="#94a3b8" opacity=".65" transform="rotate(24 98.8 246.9)" />
-        <ellipse cx="135.5" cy="241.9" rx="5.3" ry="5.1" fill="#94a3b8" opacity=".65" transform="rotate(36 135.5 241.9)" />
-        <ellipse cx="81.5" cy="315.5" rx="6.5" ry="4.0" fill="#94a3b8" opacity=".65" transform="rotate(-12 81.5 315.5)" />
-        <ellipse cx="160.8" cy="278.9" rx="8.2" ry="3.8" fill="#60a5fa" opacity=".65" transform="rotate(-10 160.8 278.9)" />
-        <ellipse cx="111.2" cy="311.8" rx="7.5" ry="3.8" fill="#0d9488" opacity=".65" transform="rotate(-9 111.2 311.8)" />
-        <ellipse cx="137.9" cy="242.3" rx="3.0" ry="2.1" fill="#94a3b8" opacity=".65" transform="rotate(8 137.9 242.3)" />
-        <ellipse cx="84.4" cy="267.6" rx="6.3" ry="2.2" fill="#94a3b8" opacity=".65" transform="rotate(-40 84.4 267.6)" />
-        <ellipse cx="123.5" cy="287.7" rx="9.3" ry="5.2" fill="#94a3b8" opacity=".65" transform="rotate(2 123.5 287.7)" />
-        <ellipse cx="154.3" cy="272.7" rx="4.1" ry="4.8" fill="#0d9488" opacity=".65" transform="rotate(-42 154.3 272.7)" />
-        <ellipse cx="176.7" cy="319.9" rx="9.4" ry="4.1" fill="#a7f3d0" opacity=".65" transform="rotate(-33 176.7 319.9)" />
-        <ellipse cx="164.4" cy="259.3" rx="4.9" ry="5.2" fill="#a7f3d0" opacity=".65" transform="rotate(34 164.4 259.3)" />
-        <ellipse cx="150.6" cy="258.2" rx="7.2" ry="4.7" fill="#0d9488" opacity=".65" transform="rotate(-36 150.6 258.2)" />
-        <ellipse cx="122.0" cy="266.7" rx="7.8" ry="2.6" fill="#60a5fa" opacity=".65" transform="rotate(-6 122.0 266.7)" />
-        <ellipse cx="108.5" cy="257.8" rx="7.7" ry="4.5" fill="#a7f3d0" opacity=".65" transform="rotate(1 108.5 257.8)" />
-        <ellipse cx="89.6" cy="266.2" rx="7.4" ry="3.9" fill="#60a5fa" opacity=".65" transform="rotate(40 89.6 266.2)" />
-        <ellipse cx="148.2" cy="277.4" rx="9.2" ry="2.4" fill="#0d9488" opacity=".65" transform="rotate(-45 148.2 277.4)" />
-        <ellipse cx="199.9" cy="287.1" rx="8.9" ry="4.8" fill="#94a3b8" opacity=".65" transform="rotate(-17 199.9 287.1)" />
-        <ellipse cx="137.3" cy="251.8" rx="9.3" ry="3.3" fill="#a7f3d0" opacity=".65" transform="rotate(4 137.3 251.8)" />
-        <ellipse cx="149.9" cy="308.5" rx="4.7" ry="3.8" fill="#60a5fa" opacity=".65" transform="rotate(-16 149.9 308.5)" />
-        <ellipse cx="122.1" cy="296.7" rx="8.5" ry="4.1" fill="#a7f3d0" opacity=".65" transform="rotate(39 122.1 296.7)" />
-        <ellipse cx="72.3" cy="265.2" rx="7.0" ry="3.2" fill="#60a5fa" opacity=".65" transform="rotate(-4 72.3 265.2)" />
-        <ellipse cx="173.5" cy="318.7" rx="7.4" ry="2.7" fill="#a7f3d0" opacity=".65" transform="rotate(-17 173.5 318.7)" />
-        <ellipse cx="177.1" cy="259.0" rx="6.5" ry="3.7" fill="#94a3b8" opacity=".65" transform="rotate(-9 177.1 259.0)" />
-        <ellipse cx="122.2" cy="291.0" rx="5.0" ry="5.3" fill="#94a3b8" opacity=".65" transform="rotate(-27 122.2 291.0)" />
-        <ellipse cx="82.6" cy="303.6" rx="8.9" ry="4.4" fill="#a7f3d0" opacity=".65" transform="rotate(7 82.6 303.6)" />
-        <ellipse cx="124.3" cy="293.2" rx="5.4" ry="5.1" fill="#a7f3d0" opacity=".65" transform="rotate(4 124.3 293.2)" />
-        <ellipse cx="196.6" cy="321.4" rx="4.3" ry="5.2" fill="#94a3b8" opacity=".65" transform="rotate(-31 196.6 321.4)" />
-        <ellipse cx="200.9" cy="300.0" rx="3.4" ry="5.3" fill="#94a3b8" opacity=".65" transform="rotate(-6 200.9 300.0)" />
-        <ellipse cx="172.9" cy="315.5" rx="5.2" ry="5.5" fill="#60a5fa" opacity=".65" transform="rotate(26 172.9 315.5)" />
-        <ellipse cx="108.2" cy="244.6" rx="4.2" ry="2.7" fill="#94a3b8" opacity=".65" transform="rotate(-21 108.2 244.6)" />
-        <ellipse cx="202.4" cy="320.7" rx="6.8" ry="2.1" fill="#60a5fa" opacity=".65" transform="rotate(1 202.4 320.7)" />
-        <ellipse cx="160.9" cy="286.2" rx="6.1" ry="4.1" fill="#0d9488" opacity=".65" transform="rotate(5 160.9 286.2)" />
-        <ellipse cx="135.7" cy="290.8" rx="6.3" ry="4.5" fill="#a7f3d0" opacity=".65" transform="rotate(8 135.7 290.8)" />
-        <ellipse cx="190.0" cy="255.6" rx="8.9" ry="2.1" fill="#0d9488" opacity=".65" transform="rotate(17 190.0 255.6)" />
-        <ellipse cx="171.0" cy="275.5" rx="3.7" ry="5.4" fill="#a7f3d0" opacity=".65" transform="rotate(25 171.0 275.5)" />
-        <ellipse cx="121.8" cy="289.5" rx="8.3" ry="5.4" fill="#0d9488" opacity=".65" transform="rotate(-1 121.8 289.5)" />
-        <ellipse cx="73.7" cy="264.8" rx="3.6" ry="2.2" fill="#60a5fa" opacity=".65" transform="rotate(-14 73.7 264.8)" />
-        <ellipse cx="69.3" cy="313.0" rx="7.0" ry="5.7" fill="#60a5fa" opacity=".65" transform="rotate(30 69.3 313.0)" />
-        <ellipse cx="96.9" cy="321.0" rx="6.3" ry="2.8" fill="#94a3b8" opacity=".65" transform="rotate(9 96.9 321.0)" />
-        <ellipse cx="156.0" cy="308.6" rx="8.6" ry="3.6" fill="#94a3b8" opacity=".65" transform="rotate(-38 156.0 308.6)" />
-        <ellipse cx="203.1" cy="320.4" rx="9.5" ry="3.4" fill="#94a3b8" opacity=".65" transform="rotate(-30 203.1 320.4)" />
-        <ellipse cx="194.3" cy="303.2" rx="7.7" ry="2.1" fill="#0d9488" opacity=".65" transform="rotate(-30 194.3 303.2)" />
-        <ellipse cx="132.5" cy="298.5" rx="8.8" ry="5.0" fill="#94a3b8" opacity=".65" transform="rotate(31 132.5 298.5)" />
-        <ellipse cx="118.4" cy="310.4" rx="9.9" ry="3.9" fill="#0d9488" opacity=".65" transform="rotate(34 118.4 310.4)" />
-        <ellipse cx="154.0" cy="291.3" rx="3.5" ry="3.4" fill="#94a3b8" opacity=".65" transform="rotate(33 154.0 291.3)" />
-        <ellipse cx="144.0" cy="307.5" rx="7.7" ry="3.8" fill="#94a3b8" opacity=".65" transform="rotate(-13 144.0 307.5)" />
-        <ellipse cx="113.1" cy="321.6" rx="3.8" ry="4.3" fill="#a7f3d0" opacity=".65" transform="rotate(-23 113.1 321.6)" />
-        <ellipse cx="115.8" cy="254.3" rx="7.3" ry="3.1" fill="#94a3b8" opacity=".65" transform="rotate(-6 115.8 254.3)" />
-        <ellipse cx="117.4" cy="314.1" rx="9.4" ry="5.8" fill="#a7f3d0" opacity=".65" transform="rotate(-36 117.4 314.1)" />
-        <ellipse cx="89.2" cy="281.6" rx="4.4" ry="3.3" fill="#94a3b8" opacity=".65" transform="rotate(33 89.2 281.6)" />
-        <ellipse cx="114.0" cy="317.2" rx="5.1" ry="3.3" fill="#a7f3d0" opacity=".65" transform="rotate(-40 114.0 317.2)" />
-        <ellipse cx="137.2" cy="291.8" rx="3.5" ry="4.7" fill="#60a5fa" opacity=".65" transform="rotate(-13 137.2 291.8)" />
-        <ellipse cx="87.9" cy="289.0" rx="3.6" ry="3.2" fill="#a7f3d0" opacity=".65" transform="rotate(-16 87.9 289.0)" />
-        <ellipse cx="104.6" cy="311.8" rx="4.6" ry="2.8" fill="#60a5fa" opacity=".65" transform="rotate(36 104.6 311.8)" />
-        <ellipse cx="94.7" cy="262.3" rx="8.2" ry="3.2" fill="#0d9488" opacity=".65" transform="rotate(16 94.7 262.3)" />
-        <ellipse cx="119.8" cy="278.4" rx="5.5" ry="4.9" fill="#0d9488" opacity=".65" transform="rotate(-15 119.8 278.4)" />
-        <ellipse cx="147.6" cy="303.5" rx="6.4" ry="4.6" fill="#94a3b8" opacity=".65" transform="rotate(0 147.6 303.5)" />
-        <ellipse cx="120.9" cy="251.9" rx="3.5" ry="4.7" fill="#94a3b8" opacity=".65" transform="rotate(4 120.9 251.9)" />
-        <ellipse cx="159.1" cy="266.0" rx="6.4" ry="4.8" fill="#a7f3d0" opacity=".65" transform="rotate(28 159.1 266.0)" />
-        <ellipse cx="109.0" cy="264.0" rx="5.9" ry="2.2" fill="#60a5fa" opacity=".65" transform="rotate(12 109.0 264.0)" />
-        <ellipse cx="81.4" cy="277.4" rx="4.1" ry="2.5" fill="#a7f3d0" opacity=".65" transform="rotate(20 81.4 277.4)" />
-        <ellipse cx="133.6" cy="288.1" rx="9.5" ry="2.6" fill="#0d9488" opacity=".65" transform="rotate(3 133.6 288.1)" />
-        <ellipse cx="185.5" cy="324.3" rx="9.5" ry="4.1" fill="#94a3b8" opacity=".65" transform="rotate(-21 185.5 324.3)" />
-        <ellipse cx="82.6" cy="268.9" rx="8.9" ry="2.4" fill="#0d9488" opacity=".65" transform="rotate(-12 82.6 268.9)" />
-        <ellipse cx="69.8" cy="301.6" rx="6.1" ry="4.0" fill="#0d9488" opacity=".65" transform="rotate(27 69.8 301.6)" />
-        <ellipse cx="182.5" cy="301.9" rx="6.1" ry="2.1" fill="#a7f3d0" opacity=".65" transform="rotate(4 182.5 301.9)" />
-        <ellipse cx="115.3" cy="273.9" rx="3.5" ry="5.7" fill="#a7f3d0" opacity=".65" transform="rotate(26 115.3 273.9)" />
-        <ellipse cx="175.4" cy="325.4" rx="8.3" ry="3.6" fill="#60a5fa" opacity=".65" transform="rotate(19 175.4 325.4)" />
-        <ellipse cx="117.2" cy="313.6" rx="3.2" ry="5.2" fill="#94a3b8" opacity=".65" transform="rotate(-6 117.2 313.6)" />
-        <ellipse cx="95.8" cy="279.8" rx="8.6" ry="5.0" fill="#60a5fa" opacity=".65" transform="rotate(41 95.8 279.8)" />
-        <ellipse cx="159.8" cy="312.6" rx="7.6" ry="3.5" fill="#94a3b8" opacity=".65" transform="rotate(-1 159.8 312.6)" />
-        <ellipse cx="76.5" cy="264.8" rx="3.3" ry="5.9" fill="#0d9488" opacity=".65" transform="rotate(-37 76.5 264.8)" />
-        <ellipse cx="149.4" cy="251.8" rx="9.8" ry="4.1" fill="#0d9488" opacity=".65" transform="rotate(25 149.4 251.8)" />
-        <ellipse cx="180.7" cy="318.4" rx="9.8" ry="2.9" fill="#a7f3d0" opacity=".65" transform="rotate(-43 180.7 318.4)" />
-        <ellipse cx="157.5" cy="265.1" rx="7.0" ry="4.8" fill="#0d9488" opacity=".65" transform="rotate(-13 157.5 265.1)" />
-        <ellipse cx="170.1" cy="268.7" rx="8.3" ry="3.7" fill="#0d9488" opacity=".65" transform="rotate(-43 170.1 268.7)" />
-        <ellipse cx="195.4" cy="284.1" rx="5.0" ry="4.5" fill="#94a3b8" opacity=".65" transform="rotate(8 195.4 284.1)" />
-        <ellipse cx="114.8" cy="245.2" rx="5.1" ry="5.5" fill="#60a5fa" opacity=".65" transform="rotate(-7 114.8 245.2)" />
-        <ellipse cx="152.3" cy="286.2" rx="4.0" ry="5.4" fill="#94a3b8" opacity=".65" transform="rotate(-15 152.3 286.2)" />
-        <ellipse cx="195.5" cy="308.7" rx="7.9" ry="2.8" fill="#60a5fa" opacity=".65" transform="rotate(-34 195.5 308.7)" />
-        <ellipse cx="199.4" cy="262.7" rx="4.2" ry="3.7" fill="#94a3b8" opacity=".65" transform="rotate(-11 199.4 262.7)" />
-        <ellipse cx="174.1" cy="282.2" rx="9.4" ry="3.3" fill="#60a5fa" opacity=".65" transform="rotate(35 174.1 282.2)" />
-        <ellipse cx="199.3" cy="328.0" rx="7.6" ry="3.9" fill="#0d9488" opacity=".65" transform="rotate(-17 199.3 328.0)" />
-        <ellipse cx="151.9" cy="307.5" rx="7.7" ry="4.0" fill="#0d9488" opacity=".65" transform="rotate(20 151.9 307.5)" />
-        <ellipse cx="93.3" cy="320.5" rx="6.7" ry="3.6" fill="#94a3b8" opacity=".65" transform="rotate(-21 93.3 320.5)" />
-        <ellipse cx="183.4" cy="304.9" rx="7.1" ry="2.7" fill="#a7f3d0" opacity=".65" transform="rotate(12 183.4 304.9)" />
-        <ellipse cx="203.0" cy="268.3" rx="7.6" ry="2.9" fill="#94a3b8" opacity=".65" transform="rotate(34 203.0 268.3)" />
-        <ellipse cx="74.9" cy="293.2" rx="9.5" ry="3.8" fill="#60a5fa" opacity=".65" transform="rotate(10 74.9 293.2)" />
-        <ellipse cx="156.7" cy="315.0" rx="4.2" ry="5.4" fill="#0d9488" opacity=".65" transform="rotate(38 156.7 315.0)" />
-        <ellipse cx="145.8" cy="247.3" rx="7.9" ry="4.9" fill="#0d9488" opacity=".65" transform="rotate(-40 145.8 247.3)" />
-        <ellipse cx="97.6" cy="305.1" rx="6.4" ry="5.6" fill="#0d9488" opacity=".65" transform="rotate(-34 97.6 305.1)" />
-        <ellipse cx="185.1" cy="288.2" rx="10.0" ry="4.2" fill="#0d9488" opacity=".65" transform="rotate(-26 185.1 288.2)" />
-        <ellipse cx="195.0" cy="333.1" rx="8.6" ry="5.9" fill="#94a3b8" opacity=".65" transform="rotate(21 195.0 333.1)" />
-        <ellipse cx="141.9" cy="260.0" rx="9.0" ry="3.0" fill="#60a5fa" opacity=".65" transform="rotate(5 141.9 260.0)" />
-        <ellipse cx="87.8" cy="271.9" rx="9.6" ry="5.5" fill="#60a5fa" opacity=".65" transform="rotate(9 87.8 271.9)" />
-        <ellipse cx="149.0" cy="277.0" rx="6.6" ry="5.9" fill="#a7f3d0" opacity=".65" transform="rotate(26 149.0 277.0)" />
-        <ellipse cx="90.6" cy="254.1" rx="9.4" ry="2.0" fill="#0d9488" opacity=".65" transform="rotate(6 90.6 254.1)" />
-        <ellipse cx="106.9" cy="260.5" rx="6.1" ry="5.7" fill="#60a5fa" opacity=".65" transform="rotate(20 106.9 260.5)" />
-      </g>
-    </g>
+
+  <rect width="960" height="1545" rx="24" fill="#f3f6fb"/>
+  <text class="title" x="54" y="59">Reconstruction pipeline</text>
+  <text class="subtitle" x="56" y="88">From trained 3D Gaussian Splats to a triangle mesh</text>
+
+  <!-- Input -->
+  <rect class="card" x="54" y="116" width="852" height="96" rx="16"/>
+  <g transform="translate(91 145)">
+    <ellipse cx="20" cy="13" rx="11" ry="5" fill="#60a5fa" opacity=".75" transform="rotate(-20 20 13)"/>
+    <ellipse cx="43" cy="10" rx="9" ry="6" fill="#14b8a6" opacity=".75" transform="rotate(24 43 10)"/>
+    <ellipse cx="30" cy="34" rx="13" ry="5" fill="#94a3b8" opacity=".8" transform="rotate(18 30 34)"/>
+    <ellipse cx="57" cy="34" rx="8" ry="5" fill="#34d399" opacity=".75" transform="rotate(-28 57 34)"/>
+    <ellipse cx="8" cy="39" rx="7" ry="4" fill="#38bdf8" opacity=".75" transform="rotate(38 8 39)"/>
   </g>
-  <path class="connector" d="M320 199v15"/>
-  <g>
-    <rect class="card optional" x="30" y="218" width="580" height="112" rx="12"/>
-    <text class="label optional-label" x="246" y="242">Optional · whole scene</text>
-    <text class="stage-title" x="246" y="269">Floater removal</text>
-    <text class="detail" x="246" y="295">Filter isolated low-opacity splats and</text>
-    <text class="detail" x="246" y="315">large splats with too few nearby neighbors.</text>
-    <g transform="translate(48 240)">
-      <rect width="70" height="62" rx="7" fill="#eff6ff" stroke="#bfdbfe"/>
-      <rect x="104" width="70" height="62" rx="7" fill="#eff6ff" stroke="#bfdbfe"/>
-      <g fill="#60a5fa" stroke="#2563eb" stroke-width="0.7">
-        <ellipse cx="18" cy="43" rx="8" ry="3" transform="rotate(-19 18 43)"/>
-        <ellipse cx="28" cy="36" rx="8" ry="3" transform="rotate(-21 28 36)"/>
-        <ellipse cx="41" cy="41" rx="9" ry="3" transform="rotate(19 41 41)"/>
-        <ellipse cx="52" cy="36" rx="7" ry="3" transform="rotate(-13 52 36)"/>
-        <ellipse cx="57" cy="43" rx="7" ry="3" transform="rotate(11 57 43)"/>
-        <ellipse cx="122" cy="43" rx="8" ry="3" transform="rotate(-19 122 43)"/>
-        <ellipse cx="132" cy="36" rx="8" ry="3" transform="rotate(-21 132 36)"/>
-        <ellipse cx="145" cy="41" rx="9" ry="3" transform="rotate(19 145 41)"/>
-        <ellipse cx="156" cy="36" rx="7" ry="3" transform="rotate(-13 156 36)"/>
-        <ellipse cx="161" cy="43" rx="7" ry="3" transform="rotate(11 161 43)"/>
-      </g>
-      <g fill="#ffedd5" stroke="#c2410c" stroke-dasharray="2 2">
-        <ellipse cx="14" cy="16" rx="5" ry="3"/>
-        <ellipse cx="50" cy="13" rx="13" ry="6" transform="rotate(15 50 13)"/>
-      </g>
-      <path class="connector" d="M78 31H96"/>
-      <text class="art-label" x="35" y="78">Before</text>
-      <text class="art-label" x="139" y="78">After</text>
-    </g>
+  <text class="tag" x="188" y="145">INPUT</text>
+  <text class="stage" x="188" y="174">Gaussian PLY</text>
+  <text class="body" x="440" y="157">Read splat positions, shapes, and opacity.</text>
+  <text class="small" x="440" y="182">Camera views are generated during reconstruction.</text>
+
+  <path class="connector" d="M480 213v18"/>
+
+  <!-- Whole-scene preparation -->
+  <rect class="optional" x="54" y="239" width="852" height="110" rx="16"/>
+  <g transform="translate(830 264)">
+    <circle cx="10" cy="11" r="7" fill="#f59e0b" opacity=".8"/>
+    <circle cx="34" cy="17" r="6" fill="#60a5fa" opacity=".75"/>
+    <circle cx="21" cy="39" r="7" fill="#94a3b8" opacity=".8"/>
+    <path d="M51 8h26M51 20h18M51 32h23M51 44h15" class="icon-line"/>
   </g>
-  <path class="connector" d="M320 333v15"/>
-  <g>
-    <rect class="card" x="30" y="352" width="580" height="112" rx="12"/>
-    <text class="label" x="246" y="376">Tile selection</text>
-    <text class="stage-title" x="246" y="403">Overlapping tiles</text>
-    <text class="detail" x="246" y="429">Normalize the retained scene to Z-up.</text>
-    <text class="detail" x="246" y="449">Use horizontal (2D) or XYZ (3D) tiles.</text>
-    <g transform="translate(26 353) scale(.74)">
-      <g transform="translate(-222 -220)">
-        <rect x="296" y="230" width="45" height="45" rx="0" fill="#eff6ff" stroke="#93c5fd" />
-        <rect x="341" y="230" width="45" height="45" rx="0" fill="#eff6ff" stroke="#93c5fd" />
-        <rect x="386" y="230" width="45" height="45" rx="0" fill="#eff6ff" stroke="#93c5fd" />
-        <rect x="296" y="275" width="45" height="45" rx="0" fill="#eff6ff" stroke="#93c5fd" />
-        <rect x="341" y="275" width="45" height="45" rx="0" fill="#eff6ff" stroke="#93c5fd" />
-        <rect x="386" y="275" width="45" height="45" rx="0" fill="#eff6ff" stroke="#93c5fd" />
-        <rect x="296" y="320" width="45" height="45" rx="0" fill="#eff6ff" stroke="#93c5fd" />
-        <rect x="341" y="320" width="45" height="45" rx="0" fill="#eff6ff" stroke="#93c5fd" />
-        <rect x="386" y="320" width="45" height="45" rx="0" fill="#eff6ff" stroke="#93c5fd" />
-        <rect x="334" y="268" width="59" height="59" rx="2" fill="#bfdbfe" stroke="#2563eb" />
-        <rect x="341" y="275" width="45" height="45" fill="none" stroke="#1d4ed8" stroke-width="2" stroke-dasharray="4 3" />
-      </g>
-    </g>
+  <text class="tag optional-tag" x="86" y="270">OPTIONAL · WHOLE SCENE</text>
+  <text class="stage" x="86" y="302">Floater removal</text>
+  <text class="body" x="86" y="324">Remove isolated, low-opacity, and oversized splats.</text>
+  <text class="small" x="86" y="338">Then normalize the retained scene to Z-up.</text>
+
+  <path class="connector" d="M480 350v18"/>
+
+  <!-- Tiling -->
+  <rect class="card" x="54" y="376" width="852" height="114" rx="16"/>
+  <g transform="translate(87 397)">
+    <rect x="0" y="0" width="76" height="72" rx="5" fill="#eff6ff" stroke="#93c5fd"/>
+    <path d="M25 0v72M51 0v72M0 24h76M0 48h76" stroke="#93c5fd" stroke-width="1.4"/>
+    <rect x="22" y="20" width="34" height="32" rx="3" fill="#dbeafe" stroke="#2563eb" stroke-width="2" stroke-dasharray="4 3"/>
   </g>
-  <path class="connector" d="M320 467v15"/>
-  <g>
-    <rect class="card" x="30" y="486" width="580" height="112" rx="12"/>
-    <text class="label" x="246" y="510">Per tile · GPU</text>
-    <text class="stage-title" x="246" y="537">Virtual depth</text>
-    <text class="detail" x="246" y="563">Place virtual cameras around each tile.</text>
-    <text class="detail" x="246" y="583">Render expected depth and opacity.</text>
-    <g transform="translate(26 487) scale(.74)">
-      <g transform="translate(-456 -220)">
-        <path d="M668.0 294.0L603 294" fill="none" stroke="#cbd5e1" stroke-width="2" />
-        <circle cx="668.0" cy="294.0" r="6" fill="#2563eb" />
-        <path d="M648.9619407771256 339.96194077712556L603 294" fill="none" stroke="#cbd5e1" stroke-width="2" />
-        <circle cx="648.9619407771256" cy="339.96194077712556" r="6" fill="#2563eb" />
-        <path d="M603.0 359.0L603 294" fill="none" stroke="#cbd5e1" stroke-width="2" />
-        <circle cx="603.0" cy="359.0" r="6" fill="#2563eb" />
-        <path d="M557.0380592228744 339.9619407771256L603 294" fill="none" stroke="#cbd5e1" stroke-width="2" />
-        <circle cx="557.0380592228744" cy="339.9619407771256" r="6" fill="#2563eb" />
-        <path d="M538.0 294.0L603 294" fill="none" stroke="#cbd5e1" stroke-width="2" />
-        <circle cx="538.0" cy="294.0" r="6" fill="#2563eb" />
-        <path d="M557.0380592228744 248.0380592228744L603 294" fill="none" stroke="#cbd5e1" stroke-width="2" />
-        <circle cx="557.0380592228744" cy="248.0380592228744" r="6" fill="#2563eb" />
-        <path d="M603.0 229.0L603 294" fill="none" stroke="#cbd5e1" stroke-width="2" />
-        <circle cx="603.0" cy="229.0" r="6" fill="#2563eb" />
-        <path d="M648.9619407771256 248.0380592228744L603 294" fill="none" stroke="#cbd5e1" stroke-width="2" />
-        <circle cx="648.9619407771256" cy="248.0380592228744" r="6" fill="#2563eb" />
-        <rect x="578" y="269" width="50" height="50" rx="4" fill="url(#d)" stroke="#1e40af" />
-        <polygon points="580,310 594,282 608,300 626,277 626,317 580,317" fill="#93c5fd" stroke="#60a5fa" stroke-width="1.2" />
-      </g>
-    </g>
+  <text class="tag" x="188" y="405">TILE SELECTION</text>
+  <text class="stage" x="188" y="435">Overlapping tiles</text>
+  <text class="body" x="188" y="463">Use horizontal (2D) or XYZ (3D) tiles with overlap for seam handling.</text>
+  <text class="small" x="188" y="482">Each tile is processed independently.</text>
+
+  <path class="connector" d="M480 491v18"/>
+
+  <!-- Virtual depth -->
+  <rect class="card" x="54" y="517" width="852" height="126" rx="16"/>
+  <g transform="translate(105 544)">
+    <rect class="icon-fill" x="20" y="17" width="48" height="42" rx="8"/>
+    <path d="M28 50 43 28l18 22Z" fill="#1d4ed8" opacity=".65"/>
+    <circle cx="44" cy="1" r="5" fill="#2563eb"/>
+    <circle cx="81" cy="19" r="5" fill="#2563eb"/>
+    <circle cx="81" cy="57" r="5" fill="#2563eb"/>
+    <circle cx="44" cy="75" r="5" fill="#2563eb"/>
+    <circle cx="7" cy="57" r="5" fill="#2563eb"/>
+    <circle cx="7" cy="19" r="5" fill="#2563eb"/>
+    <path d="m44 7 0 10m31 5-8 5m8 25-8-5m-23 23 0-11M12 53l8-5m-8-25 8 5" class="icon-line"/>
   </g>
-  <path class="connector" d="M320 601v15"/>
-  <g>
-    <rect class="card" x="30" y="620" width="580" height="112" rx="12"/>
-    <text class="label" x="246" y="644">Per tile · CPU</text>
-    <text class="stage-title" x="246" y="671">TSDF fusion</text>
-    <text class="detail" x="246" y="697">Fuse depths that pass the opacity cutoff.</text>
-    <text class="detail" x="246" y="717">Extract the surface as a triangle mesh.</text>
-    <g transform="translate(26 621) scale(.74)">
-      <g transform="translate(-690 -220)">
-        <rect x="774" y="230" width="19" height="19" rx="1" fill="#eff6ff" stroke="#cbd5e1" />
-        <rect x="794" y="230" width="19" height="19" rx="1" fill="#eff6ff" stroke="#cbd5e1" />
-        <rect x="814" y="230" width="19" height="19" rx="1" fill="#eff6ff" stroke="#cbd5e1" />
-        <rect x="834" y="230" width="19" height="19" rx="1" fill="#eff6ff" stroke="#cbd5e1" />
-        <rect x="854" y="230" width="19" height="19" rx="1" fill="#eff6ff" stroke="#cbd5e1" />
-        <rect x="874" y="230" width="19" height="19" rx="1" fill="#eff6ff" stroke="#cbd5e1" />
-        <rect x="774" y="250" width="19" height="19" rx="1" fill="#eff6ff" stroke="#cbd5e1" />
-        <rect x="794" y="250" width="19" height="19" rx="1" fill="#eff6ff" stroke="#cbd5e1" />
-        <rect x="814" y="250" width="19" height="19" rx="1" fill="#eff6ff" stroke="#cbd5e1" />
-        <rect x="834" y="250" width="19" height="19" rx="1" fill="#eff6ff" stroke="#cbd5e1" />
-        <rect x="854" y="250" width="19" height="19" rx="1" fill="#eff6ff" stroke="#cbd5e1" />
-        <rect x="874" y="250" width="19" height="19" rx="1" fill="#2563eb" stroke="#cbd5e1" />
-        <rect x="774" y="270" width="19" height="19" rx="1" fill="#2563eb" stroke="#cbd5e1" />
-        <rect x="794" y="270" width="19" height="19" rx="1" fill="#eff6ff" stroke="#cbd5e1" />
-        <rect x="814" y="270" width="19" height="19" rx="1" fill="#eff6ff" stroke="#cbd5e1" />
-        <rect x="834" y="270" width="19" height="19" rx="1" fill="#2563eb" stroke="#cbd5e1" />
-        <rect x="854" y="270" width="19" height="19" rx="1" fill="#2563eb" stroke="#cbd5e1" />
-        <rect x="874" y="270" width="19" height="19" rx="1" fill="#ccfbf1" stroke="#cbd5e1" />
-        <rect x="774" y="290" width="19" height="19" rx="1" fill="#ccfbf1" stroke="#cbd5e1" />
-        <rect x="794" y="290" width="19" height="19" rx="1" fill="#2563eb" stroke="#cbd5e1" />
-        <rect x="814" y="290" width="19" height="19" rx="1" fill="#2563eb" stroke="#cbd5e1" />
-        <rect x="834" y="290" width="19" height="19" rx="1" fill="#2563eb" stroke="#cbd5e1" />
-        <rect x="854" y="290" width="19" height="19" rx="1" fill="#ccfbf1" stroke="#cbd5e1" />
-        <rect x="874" y="290" width="19" height="19" rx="1" fill="#ccfbf1" stroke="#cbd5e1" />
-        <rect x="774" y="310" width="19" height="19" rx="1" fill="#ccfbf1" stroke="#cbd5e1" />
-        <rect x="794" y="310" width="19" height="19" rx="1" fill="#ccfbf1" stroke="#cbd5e1" />
-        <rect x="814" y="310" width="19" height="19" rx="1" fill="#ccfbf1" stroke="#cbd5e1" />
-        <rect x="834" y="310" width="19" height="19" rx="1" fill="#ccfbf1" stroke="#cbd5e1" />
-        <rect x="854" y="310" width="19" height="19" rx="1" fill="#ccfbf1" stroke="#cbd5e1" />
-        <rect x="874" y="310" width="19" height="19" rx="1" fill="#ccfbf1" stroke="#cbd5e1" />
-        <rect x="774" y="330" width="19" height="19" rx="1" fill="#ccfbf1" stroke="#cbd5e1" />
-        <rect x="794" y="330" width="19" height="19" rx="1" fill="#ccfbf1" stroke="#cbd5e1" />
-        <rect x="814" y="330" width="19" height="19" rx="1" fill="#ccfbf1" stroke="#cbd5e1" />
-        <rect x="834" y="330" width="19" height="19" rx="1" fill="#ccfbf1" stroke="#cbd5e1" />
-        <rect x="854" y="330" width="19" height="19" rx="1" fill="#ccfbf1" stroke="#cbd5e1" />
-        <rect x="874" y="330" width="19" height="19" rx="1" fill="#ccfbf1" stroke="#cbd5e1" />
-      </g>
-    </g>
+  <text class="tag" x="220" y="546">PER TILE · GPU</text>
+  <text class="stage" x="220" y="577">Virtual depth</text>
+  <text class="body" x="220" y="606">Place virtual cameras around each tile and render expected depth and opacity.</text>
+  <text class="small" x="220" y="628">These views provide the observations for surface reconstruction.</text>
+
+  <path class="connector" d="M480 644v18"/>
+
+  <!-- TSDF -->
+  <rect class="card" x="54" y="670" width="852" height="126" rx="16"/>
+  <g transform="translate(106 692)">
+    <rect x="0" y="0" width="82" height="78" rx="5" fill="#f8fafc" stroke="#cbd5e1"/>
+    <path d="M20 0v78M41 0v78M62 0v78M0 19h82M0 39h82M0 59h82" stroke="#cbd5e1"/>
+    <path d="M0 40h20v19h21V40h21V20h20" stroke="#2563eb" stroke-width="5" fill="none" stroke-linecap="square"/>
+    <rect x="21" y="20" width="19" height="18" fill="#bfdbfe"/>
+    <rect x="42" y="41" width="19" height="17" fill="#99f6e4"/>
   </g>
-  <path class="connector" d="M320 735v15"/>
-  <g>
-    <rect class="card" x="30" y="754" width="580" height="76" rx="12"/>
-    <text class="stage-title" x="50" y="785">Clip each tile mesh</text>
-    <text class="detail" x="50" y="809">Trim each mesh to its tile core at the shared planes.</text>
+  <text class="tag" x="220" y="699">PER TILE · CPU</text>
+  <text class="stage" x="220" y="730">TSDF fusion</text>
+  <text class="body" x="220" y="759">Fuse depths that pass the opacity cutoff and extract a triangle mesh.</text>
+  <text class="small" x="220" y="781">TSDF means truncated signed distance field.</text>
+
+  <path class="connector" d="M480 797v18"/>
+
+  <!-- Clip -->
+  <rect class="card" x="54" y="823" width="852" height="90" rx="16"/>
+  <text class="tag" x="86" y="852">TILE MESHES</text>
+  <text class="stage" x="86" y="883">Clip to each tile core</text>
+  <text class="body" x="510" y="870">Trim overlap at shared tile planes.</text>
+  <path d="M824 850h42v34h-42zM845 850v34" fill="url(#meshFill)" stroke="#2563eb" stroke-width="1.5"/>
+  <path d="M845 846v42" stroke="#1d4ed8" stroke-width="2" stroke-dasharray="4 3"/>
+
+  <path class="connector" d="M480 914v18"/>
+
+  <!-- Per-tile simplification -->
+  <rect class="optional" x="54" y="940" width="852" height="100" rx="16"/>
+  <text class="tag optional-tag" x="86" y="970">OPTIONAL · PER TILE</text>
+  <text class="stage" x="86" y="1001">Simplify each clipped tile</text>
+  <text class="body" x="450" y="980">Reduce face count before stitching.</text>
+  <text class="small" x="450" y="1007">Open tile borders stay fixed by default.</text>
+  <g transform="translate(816 966)" fill="none" stroke="#b45309" stroke-width="1.5">
+    <path d="M0 0h58v48H0zM19 0v48M39 0v48M0 16h58M0 32h58"/>
+    <path d="M2 2 18 15 40 2 56 16 40 31 56 46 20 31 2 46Z" stroke-dasharray="4 3"/>
   </g>
-  <path class="connector" d="M320 833v15"/>
-  <g>
-    <rect class="card optional" x="30" y="852" width="580" height="92" rx="12"/>
-    <text class="label optional-label" x="50" y="876">Optional · per tile</text>
-    <text class="stage-title" x="50" y="904">Simplify each clipped tile</text>
-    <text class="detail" x="50" y="928">Reduce the face count. Keep open borders by default.</text>
+
+  <path class="connector" d="M480 1041v18"/>
+
+  <!-- Stitch -->
+  <rect class="card" x="54" y="1067" width="852" height="112" rx="16"/>
+  <g transform="translate(94 1088)" fill="url(#meshFill)" stroke="#2563eb" stroke-width="1.2">
+    <path d="m0 4 31-8 30 12-29 16Z"/>
+    <path d="m32 24 29-16 30 14-29 18Z"/>
+    <path d="m2 45 30-21 30 18-29 18Z"/>
+    <path d="m32 42 30-18 30 20-30 17Z"/>
+    <path d="M31-4v28m30-16v18M32 24l-1 36m31-36v40" fill="none" stroke="#64748b" stroke-dasharray="3 3"/>
   </g>
-  <path class="connector" d="M320 947v15"/>
+  <text class="tag" x="220" y="1097">JOIN TILE MESHES</text>
+  <text class="stage" x="220" y="1128">Stitching</text>
+  <text class="body" x="220" y="1156">Join tiles and weld matching vertices along their seams.</text>
+  <text class="small" x="750" y="1156" text-anchor="end">One mesh</text>
+
+  <path class="connector" d="M480 1180v18"/>
+
+  <!-- Postprocess -->
+  <rect class="card" x="54" y="1206" width="852" height="194" rx="16"/>
+  <text class="tag" x="86" y="1237">AFTER STITCHING</text>
+  <text class="stage" x="86" y="1267">Restore the source frame and postprocess</text>
+  <text class="small" x="86" y="1291">Optional plane flattening can target multiple floors, walls, and ceilings.</text>
+
   <g>
-    <rect class="card" x="30" y="966" width="580" height="112" rx="12"/>
-    <text class="label" x="246" y="990">Tile meshes</text>
-    <text class="stage-title" x="246" y="1017">Stitching</text>
-    <text class="detail" x="246" y="1043">Join the tiles into one mesh.</text>
-    <text class="detail" x="246" y="1063">Weld matching vertices along the seams.</text>
-    <g transform="translate(26 967) scale(.74)">
-      <g transform="translate(-924 -220)">
-        <polygon points="1003.0,245.0 1034.0,252.6 1012.0,280.5" fill="#dbeafe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1034.0,252.6 1043.0,282.8 1012.0,280.5" fill="#bfdbfe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1034.0,252.6 1065.0,253.2 1043.0,282.8" fill="#dbeafe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1065.0,253.2 1074.0,277.0 1043.0,282.8" fill="#dbeafe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1065.0,253.2 1096.0,246.3 1074.0,277.0" fill="#bfdbfe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1096.0,246.3 1105.0,268.5 1074.0,277.0" fill="#dbeafe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1096.0,246.3 1127.0,238.2 1105.0,268.5" fill="#bfdbfe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1127.0,238.2 1136.0,265.0 1105.0,268.5" fill="#dbeafe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1012.0,280.5 1043.0,282.8 1003.0,312.0" fill="#dbeafe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1043.0,282.8 1034.0,307.6 1003.0,312.0" fill="#dbeafe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1043.0,282.8 1074.0,277.0 1034.0,307.6" fill="#dbeafe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1074.0,277.0 1065.0,299.0 1034.0,307.6" fill="#dbeafe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1074.0,277.0 1105.0,268.5 1065.0,299.0" fill="#bfdbfe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1105.0,268.5 1096.0,294.1 1065.0,299.0" fill="#bfdbfe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1105.0,268.5 1136.0,265.0 1096.0,294.1" fill="#bfdbfe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1136.0,265.0 1127.0,297.3 1096.0,294.1" fill="#bfdbfe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1003.0,312.0 1034.0,307.6 1012.0,338.1" fill="#eff6ff" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1034.0,307.6 1043.0,329.7 1012.0,338.1" fill="#bfdbfe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1034.0,307.6 1065.0,299.0 1043.0,329.7" fill="#dbeafe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1065.0,299.0 1074.0,323.4 1043.0,329.7" fill="#eff6ff" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1065.0,299.0 1096.0,294.1 1074.0,323.4" fill="#eff6ff" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1096.0,294.1 1105.0,325.0 1074.0,323.4" fill="#dbeafe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1096.0,294.1 1127.0,297.3 1105.0,325.0" fill="#bfdbfe" stroke="#64748b" stroke-width="1.2" />
-        <polygon points="1127.0,297.3 1136.0,333.0 1105.0,325.0" fill="#eff6ff" stroke="#64748b" stroke-width="1.2" />
-        <path d="M1069 230L1069 350" fill="none" stroke="#2563eb" stroke-width="2" stroke-dasharray="5 4" />
-      </g>
-    </g>
+    <rect class="pill" x="82" y="1310" width="94" height="38" rx="9"/>
+    <text class="pill-text" x="129" y="1334">Clean</text>
+    <path class="connector" d="M180 1329h16"/>
+    <rect class="pill" x="200" y="1310" width="110" height="38" rx="9"/>
+    <text class="pill-text" x="255" y="1334">Fill holes</text>
+    <path class="connector" d="M314 1329h16"/>
+    <rect class="pill" x="334" y="1310" width="94" height="38" rx="9"/>
+    <text class="pill-text" x="381" y="1334">Smooth</text>
+    <path class="connector" d="M432 1329h16"/>
+    <rect class="pill pill-optional" x="452" y="1310" width="142" height="38" rx="9"/>
+    <text class="pill-text" x="523" y="1334">Flatten planes</text>
+    <path class="connector" d="M598 1329h16"/>
+    <rect class="pill pill-optional" x="618" y="1310" width="150" height="38" rx="9"/>
+    <text class="pill-text" x="693" y="1334">Merge flat areas</text>
+    <path class="connector" d="M772 1329h16"/>
+    <rect class="pill pill-green" x="792" y="1310" width="88" height="38" rx="9"/>
+    <text class="pill-text" x="836" y="1334">Simplify</text>
   </g>
-  <path class="connector" d="M320 1081v15"/>
-  <g>
-    <rect class="card" x="30" y="1100" width="580" height="136" rx="12"/>
-    <text class="label" x="50" y="1125">After stitching</text>
-    <text class="stage-title" x="50" y="1154">Restore the source coordinate frame</text>
-    <text class="detail" x="50" y="1182">Optional mesh postprocessing</text>
-    <g>
-      <rect class="step-box" x="50" y="1193" width="106" height="28" rx="6"/>
-      <text class="step" x="103" y="1212">Clean</text>
-      <path class="connector" d="M162 1207h17"/>
-      <rect class="step-box" x="185" y="1193" width="106" height="28" rx="6"/>
-      <text class="step" x="238" y="1212">Fill holes</text>
-      <path class="connector" d="M297 1207h17"/>
-      <rect class="step-box" x="320" y="1193" width="106" height="28" rx="6"/>
-      <text class="step" x="373" y="1212">Smooth</text>
-      <path class="connector" d="M432 1207h17"/>
-      <rect class="step-box" x="455" y="1193" width="135" height="28" rx="6"/>
-      <text class="step" x="522.5" y="1212">Simplify mesh</text>
-    </g>
+  <text class="small" x="86" y="1374">Merge is configurable; it removes redundant interior triangles while preserving borders and openings.</text>
+
+  <path class="connector" d="M480 1401v18"/>
+
+  <!-- Output -->
+  <rect class="output" x="54" y="1427" width="852" height="92" rx="16"/>
+  <g transform="translate(96 1447)" fill="url(#outputFill)" stroke="#059669" stroke-width="1.3">
+    <path d="m0 8 30-8 30 10-29 14Z"/>
+    <path d="m31 24 29-14 30 13-29 17Z"/>
+    <path d="m1 42 30-18 30 16-29 17Z"/>
+    <path d="m32 40 29-17 29 18-29 17Z"/>
   </g>
-  <path class="connector" d="M320 1239v15"/>
-  <g>
-    <rect class="card" x="30" y="1258" width="580" height="112" rx="12"/>
-    <text class="label output-label" x="246" y="1282">Output</text>
-    <text class="stage-title" x="246" y="1309">Mesh export</text>
-    <text class="detail" x="246" y="1335">Write the finished mesh in the chosen format.</text>
-    <text class="detail" x="246" y="1355">USD · GLB · PLY · OBJ · STL</text>
-    <g transform="translate(26 1259) scale(.74)">
-      <g transform="translate(-1158 -220)">
-        <polygon points="1237.0,245.0 1268.0,252.6 1246.0,280.5" fill="#ecfdf5" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1268.0,252.6 1277.0,282.8 1246.0,280.5" fill="#d1fae5" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1268.0,252.6 1299.0,253.2 1277.0,282.8" fill="#ecfdf5" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1299.0,253.2 1308.0,277.0 1277.0,282.8" fill="#a7f3d0" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1299.0,253.2 1330.0,246.3 1308.0,277.0" fill="#a7f3d0" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1330.0,246.3 1339.0,268.5 1308.0,277.0" fill="#a7f3d0" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1330.0,246.3 1361.0,238.2 1339.0,268.5" fill="#a7f3d0" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1361.0,238.2 1370.0,265.0 1339.0,268.5" fill="#a7f3d0" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1246.0,280.5 1277.0,282.8 1237.0,312.0" fill="#d1fae5" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1277.0,282.8 1268.0,307.6 1237.0,312.0" fill="#d1fae5" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1277.0,282.8 1308.0,277.0 1268.0,307.6" fill="#a7f3d0" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1308.0,277.0 1299.0,299.0 1268.0,307.6" fill="#a7f3d0" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1308.0,277.0 1339.0,268.5 1299.0,299.0" fill="#d1fae5" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1339.0,268.5 1330.0,294.1 1299.0,299.0" fill="#ecfdf5" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1339.0,268.5 1370.0,265.0 1330.0,294.1" fill="#a7f3d0" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1370.0,265.0 1361.0,297.3 1330.0,294.1" fill="#a7f3d0" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1237.0,312.0 1268.0,307.6 1246.0,338.1" fill="#a7f3d0" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1268.0,307.6 1277.0,329.7 1246.0,338.1" fill="#a7f3d0" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1268.0,307.6 1299.0,299.0 1277.0,329.7" fill="#a7f3d0" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1299.0,299.0 1308.0,323.4 1277.0,329.7" fill="#d1fae5" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1299.0,299.0 1330.0,294.1 1308.0,323.4" fill="#d1fae5" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1330.0,294.1 1339.0,325.0 1308.0,323.4" fill="#d1fae5" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1330.0,294.1 1361.0,297.3 1339.0,325.0" fill="#a7f3d0" stroke="#059669" stroke-width="1.2" />
-        <polygon points="1361.0,297.3 1370.0,333.0 1339.0,325.0" fill="#d1fae5" stroke="#059669" stroke-width="1.2" />
-      </g>
-    </g>
-  </g>
+  <text class="tag output-tag" x="220" y="1458">OUTPUT</text>
+  <text class="stage" x="220" y="1488">Mesh export</text>
+  <text class="body" x="510" y="1470">Write the finished mesh in the chosen format.</text>
+  <text class="small" x="510" y="1495">USD · GLB · PLY · OBJ · STL</text>
 </svg>

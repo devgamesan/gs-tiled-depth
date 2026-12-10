@@ -78,12 +78,11 @@ tied to their settings and Open3D version.
 ## Plane flattening
 
 The optional `pipelines.mesh_postprocess.plane_flattening` stage runs after
-smoothing and before final simplification. It selects the largest connected
-candidate region for each enabled surface and moves its interior toward a
-fitted plane. Open boundaries and vertices shared with other regions stay
+smoothing and before final simplification. It detects large connected regions
+at multiple heights for each enabled surface and moves their interiors toward
+fitted planes. Open boundaries and vertices shared with other regions stay
 fixed. Candidate tolerance, maximum displacement, and the boundary transition
-use the reconstruction TSDF voxel size. The stage does not remove triangles;
-the following simplification stage controls the output face count.
+use the reconstruction TSDF voxel size.
 
 Enable the surfaces that should be flattened:
 
@@ -94,9 +93,12 @@ pipelines:
       floor: true
       walls: true
       ceiling: true
+      merge: true
 ```
 
-All three options default to `false` when omitted.
+The `merge` option removes redundant triangles inside flattened regions while
+preserving their borders and openings. It defaults to `false`; the floor, wall,
+and ceiling switches also default to `false`.
 
 ## Output coordinate precision
 

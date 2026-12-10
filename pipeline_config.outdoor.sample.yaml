@@ -91,11 +91,12 @@ pipelines:
       preserve_boundary: true      # true / false. When true, keep vertices along open mesh boundaries fixed.
 
     plane_flattening:
-      # Flatten the largest connected floor, wall, or ceiling region before final simplification.
-      # Candidate distance and maximum displacement are based on tsdf.voxel_size.
+      # Flatten detected floor, wall, and ceiling regions before final simplification.
+      # Set merge to true to remove redundant triangles while preserving region borders.
       floor: false
       walls: false
       ceiling: false
+      merge: false
 
     simplification:
       # Collapse edges with low quadric error to reduce triangle count while approximating the original surface.
