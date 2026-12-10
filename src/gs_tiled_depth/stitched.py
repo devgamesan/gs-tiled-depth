@@ -1427,6 +1427,7 @@ def reconstruct_stitched(
         del vertices, faces, source_vertices, data
 
         stage_elapsed: dict[str, float] = {}
+        stage_metrics: dict[str, dict] = {}
         stage_topology_elapsed: dict[str, float] = {}
         post_started = time.perf_counter()
         mesh_owner = [mesh]
@@ -1444,6 +1445,7 @@ def reconstruct_stitched(
             log=log_message,
             scratch_dir=run_root,
             stage_elapsed_seconds=stage_elapsed,
+            stage_metrics=stage_metrics,
             stage_topology=mesh_topology,
             topology_elapsed_seconds=(stage_topology_elapsed if profiler is not None else None),
             stage_changed=stage_changed,
@@ -1456,7 +1458,13 @@ def reconstruct_stitched(
         last_stage = next(
             (
                 name
-                for name in ("simplification", "smoothing", "hole_filling", "cleaning")
+                for name in (
+                    "simplification",
+                    "plane_flattening",
+                    "smoothing",
+                    "hole_filling",
+                    "cleaning",
+                )
                 if name in mesh_topology
             ),
             "stitched",
@@ -1465,6 +1473,7 @@ def reconstruct_stitched(
         report["mesh_topology"] = mesh_topology
         report["postprocess_elapsed_seconds"] = time.perf_counter() - post_started
         report["postprocess_stage_elapsed_seconds"] = stage_elapsed
+        report["postprocess_stage_metrics"] = stage_metrics
         report["output_vertices"] = int(len(mesh.vertices))
         report["output_faces"] = int(len(mesh.faces))
         output.parent.mkdir(parents=True, exist_ok=True)

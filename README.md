@@ -194,7 +194,7 @@ and benchmark usage, see the [tool documentation](tools/README.md).
 
 ## Run one mesh postprocessing stage
 
-Use `clean`, `fill-holes`, `smooth`, or `simplify` to process an existing mesh.
+Use `clean`, `fill-holes`, `smooth`, `flatten-planes`, or `simplify` to process an existing mesh. Set the selected surface to `true` under `pipelines.mesh_postprocess.plane_flattening` to use `flatten-planes`.
 For example:
 
 ```bash
