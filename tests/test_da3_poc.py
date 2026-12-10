@@ -9,6 +9,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools" / "da3_poc"))
 
 from compare import compare_reprojection, project_samples
+from hybrid import count_multiview_support
 from pose_scale import align_poses_umeyama, camera_to_world
 from render import _camera_directions
 
@@ -72,6 +73,19 @@ def test_arc_camera_elevation_is_fixed_across_view_counts(views):
 
     np.testing.assert_allclose(directions[:, 2], reference[2], atol=1e-12)
     np.testing.assert_allclose(directions[views // 2], reference, atol=1e-12)
+
+
+def test_multiview_support_counts_only_depth_consistent_other_views():
+    depth = np.full((2, 3, 3), 4.0)
+    depth[1, 1, 1] = 2.0
+    valid = np.ones_like(depth, dtype=bool)
+    intrinsics = np.repeat(np.array([[[1, 0, 1], [0, 1, 1], [0, 0, 1]]]), 2, axis=0)
+    poses = np.repeat(np.eye(4)[None], 2, axis=0)
+
+    support = count_multiview_support(depth, valid, intrinsics, poses)
+
+    assert np.all(support[:, 0, 0] == 1)
+    assert np.all(support[:, 1, 1] == 0)
 
 
 def test_reprojection_uses_camera_z_and_counts_occlusion_and_missing_target_pixels():

@@ -99,6 +99,7 @@ def render_preview(
     da3_faces: np.ndarray,
     bounds_source: np.ndarray,
     camera_count: int,
+    method_names: tuple[str, str] = ("ED", "DA3"),
 ) -> None:
     # Rotate source coordinates into the plotting frame without reflecting faces.
     ed_points = ed_vertices @ _UP_Y_TO_Z.T
@@ -114,7 +115,7 @@ def render_preview(
     light = LightSource(azdeg=315, altdeg=45)
     figure = plt.figure(figsize=(15, 9), layout="constrained")
     for row, (name, points, faces) in enumerate(
-        (("ED", ed_points, ed_faces), ("DA3", da3_points, da3_faces))
+        ((method_names[0], ed_points, ed_faces), (method_names[1], da3_points, da3_faces))
     ):
         polygons = points[faces]
         for column, (elevation, azimuth, title) in enumerate(
