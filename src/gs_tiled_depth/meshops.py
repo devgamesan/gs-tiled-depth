@@ -8,6 +8,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import trimesh
@@ -15,6 +16,9 @@ from scipy.sparse import coo_matrix, csr_matrix
 from scipy.sparse.csgraph import connected_components, dijkstra
 
 from .console import log as log_message
+
+if TYPE_CHECKING:
+    from .profiling import RunProfiler
 
 _FACE_BATCH_SIZE = 250_000
 _UINT32_MAX = np.iinfo(np.uint32).max
@@ -1158,6 +1162,7 @@ def apply_pipeline(
     stage_topology: dict[str, dict[str, int]] | None = None,
     topology_elapsed_seconds: dict[str, float] | None = None,
     mesh_source: Callable[[], trimesh.Trimesh] | None = None,
+    profiler: RunProfiler | None = None,
 ) -> trimesh.Trimesh:
     settings = config["pipelines"]["mesh_postprocess"]
     if mesh_source is None:
@@ -1182,6 +1187,11 @@ def apply_pipeline(
         if enabled:
             if stage_changed is not None:
                 stage_changed(name)
+            if profiler is not None:
+                profiler.set_stage(f"postprocess_{name}")
+                profiler.buffers(
+                    input_vertices=result.vertices.nbytes, input_faces=result.faces.nbytes
+                )
             log(f"[{name}] started")
             stage_started = time.perf_counter()
             previous = result
@@ -1207,7 +1217,16 @@ def apply_pipeline(
             finally:
                 if stage_elapsed_seconds is not None:
                     stage_elapsed_seconds[name] = time.perf_counter() - stage_started
+            if profiler is not None and result is not previous:
+                profiler.buffers(
+                    retained_input_vertices=previous.vertices.nbytes,
+                    retained_input_faces=previous.faces.nbytes,
+                    output_vertices=result.vertices.nbytes,
+                    output_faces=result.faces.nbytes,
+                )
             if stage_topology is not None:
+                if profiler is not None:
+                    profiler.set_stage(f"postprocess_{name}_topology")
                 topology_started = (
                     time.perf_counter() if topology_elapsed_seconds is not None else 0.0
                 )
@@ -1221,6 +1240,8 @@ def apply_pipeline(
                         - topology_started
                     )
             if result is not previous:
+                if profiler is not None:
+                    profiler.set_stage(f"postprocess_{name}_cleanup")
                 del previous
                 gc.collect()
             log(f"[{name}] completed vertices={len(result.vertices)} faces={len(result.faces)}")

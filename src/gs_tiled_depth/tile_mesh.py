@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -13,6 +14,10 @@ from trimesh.intersections import slice_faces_plane
 from .meshops import _UINT32_MAX, _singleton_edges_from_keys, _sorted_edge_keys
 
 _FACE_VALIDATION_BATCH_SIZE = 250_000
+
+
+if TYPE_CHECKING:
+    from .profiling import RunProfiler
 
 
 def clip_tile(vertices, faces, lower, upper):
@@ -152,6 +157,7 @@ def join_tiles_from_loader(
     match_tolerance_voxels: float = 0.25,
     plane_tolerance_voxels: float = 0.0001,
     stage_elapsed_seconds: dict[str, float] | None = None,
+    profiler: RunProfiler | None = None,
 ):
     """Join tiles from a loader while keeping at most one tile's arrays in memory."""
     return _join_tiles_from_loader(
@@ -161,6 +167,7 @@ def join_tiles_from_loader(
         match_tolerance_voxels=match_tolerance_voxels,
         plane_tolerance_voxels=plane_tolerance_voxels,
         stage_elapsed_seconds=stage_elapsed_seconds,
+        profiler=profiler,
     )
 
 
@@ -172,6 +179,7 @@ def _join_tiles_from_loader(
     match_tolerance_voxels: float,
     plane_tolerance_voxels: float,
     stage_elapsed_seconds: dict[str, float] | None = None,
+    profiler: RunProfiler | None = None,
 ):
     ordered_tiles = sorted(tile_keys)
     boundary = {}
@@ -198,6 +206,8 @@ def _join_tiles_from_loader(
 
     points = np.empty((offset, 3), dtype=np.float64)
     triangles = np.empty((face_count, 3), dtype=np.int64)
+    if profiler is not None:
+        profiler.buffers(staged_vertices=points.nbytes, staged_faces=triangles.nbytes)
     face_offset = 0
     for tile in ordered_tiles:
         source_points, source_faces, _, _ = load_part(tile)
@@ -220,7 +230,14 @@ def _join_tiles_from_loader(
 
     epsilon = voxel_width * plane_tolerance_voxels
     match_tolerance = voxel_width * match_tolerance_voxels
+    if profiler is not None:
+        profiler.set_stage("tile_welding")
     parent = np.arange(len(points))
+    if profiler is not None:
+        profiler.buffers(
+            weld_parent=parent.nbytes,
+            boundary_edges=sum(edges.nbytes for edges in boundary.values()),
+        )
     owners = {}
     pairs_found = 0
     interfaces = []
@@ -267,12 +284,18 @@ def _join_tiles_from_loader(
 
     for vertex in np.flatnonzero(parent != np.arange(len(parent))):
         parent[vertex] = parent[parent[vertex]]
+    if profiler is not None:
+        profiler.set_stage("tile_remapping")
+        profiler.buffers(remapped_face_array_estimate=triangles.nbytes)
     triangles = parent[triangles]
     valid = _nondegenerate_face_mask(points, triangles)
     triangles = _unique_faces(triangles[valid])
     referenced, compact = np.unique(triangles.reshape(-1), return_inverse=True)
     points = points[referenced]
     triangles = compact.reshape(-1, 3)
+    if profiler is not None:
+        profiler.set_stage("topology_aggregation")
+        profiler.buffers(stitched_vertices=points.nbytes, stitched_faces=triangles.nbytes)
     topology_started = time.perf_counter() if stage_elapsed_seconds is not None else 0.0
     boundary_edges, topology = _boundary_edges(triangles, return_topology=True)
     if stage_elapsed_seconds is not None:
@@ -281,6 +304,8 @@ def _join_tiles_from_loader(
             + time.perf_counter()
             - topology_started
         )
+    if profiler is not None:
+        profiler.set_stage("seam_measurement")
     edges = points[boundary_edges]
     on_seam = np.zeros(len(edges), dtype=bool)
     for axis, plane, face_bounds in interfaces:
