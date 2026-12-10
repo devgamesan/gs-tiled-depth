@@ -11,8 +11,8 @@ from pathlib import Path
 
 import numpy as np
 import trimesh
-from scipy.sparse import coo_matrix
-from scipy.sparse.csgraph import connected_components
+from scipy.sparse import coo_matrix, csr_matrix
+from scipy.sparse.csgraph import connected_components, dijkstra
 
 from .console import log as log_message
 
@@ -587,6 +587,565 @@ def simplify_mesh(
     return result
 
 
+def _face_geometry_arrays(vertices: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    triangles = vertices[faces]
+    cross = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    double_area = np.linalg.norm(cross, axis=1)
+    normals = cross / np.maximum(double_area[:, None], 1e-30)
+    return double_area * 0.5, normals
+
+
+def _plane_hypotheses(
+    centers: np.ndarray,
+    normals: np.ndarray,
+    areas: np.ndarray,
+    up: np.ndarray,
+    enabled: list[str],
+    voxel_size: float,
+) -> list[tuple[str, np.ndarray, float]]:
+    heights = centers @ up
+    hypotheses: list[tuple[str, np.ndarray, float]] = []
+    if "floor" in enabled or "ceiling" in enabled:
+        horizontal = np.abs(normals @ up) >= np.cos(np.deg2rad(30))
+        lower, upper = np.quantile(heights, [0.005, 0.995])
+        bins = np.arange(lower, max(upper, lower + 3 * voxel_size) + voxel_size, voxel_size)
+        if len(bins) >= 4:
+            candidate_heights: list[tuple[float, set[str]]] = []
+            quantiles = {"floor": 0.85, "ceiling": 0.15}
+            for kind in ("floor", "ceiling"):
+                cutoff = float(np.quantile(heights, quantiles[kind]))
+                side = heights <= cutoff if kind == "floor" else heights >= cutoff
+                side_mask = horizontal & side & (areas > 0)
+                if not np.any(side_mask):
+                    continue
+                side_histogram, _ = np.histogram(
+                    heights[side_mask], bins=bins, weights=areas[side_mask]
+                )
+                scores = np.convolve(side_histogram.astype(np.float64), np.ones(3), mode="same")
+                if len(scores) != len(side_histogram):
+                    continue
+                padded = np.pad(scores, (1, 1))
+                peaks = np.flatnonzero(
+                    (padded[1:-1] >= padded[:-2])
+                    & (padded[1:-1] >= padded[2:])
+                    & (scores >= scores.max(initial=0.0) * 0.02)
+                )
+                if not len(peaks):
+                    continue
+                selected: list[tuple[float, float]] = []
+                for index in peaks[np.argsort(scores[peaks])[::-1]]:
+                    if len(selected) >= 6:
+                        break
+                    first_bin = max(0, int(index) - 1)
+                    last_boundary = min(len(side_histogram), int(index) + 2)
+                    supported = (
+                        side_mask & (heights >= bins[first_bin]) & (heights < bins[last_boundary])
+                    )
+                    if not np.any(supported):
+                        continue
+                    height = float(np.average(heights[supported], weights=areas[supported]))
+                    if any(abs(height - previous) <= 3 * voxel_size for previous, _ in selected):
+                        continue
+                    selected.append((height, float(scores[index])))
+                for height, _ in selected:
+                    match = next(
+                        (
+                            record
+                            for record in candidate_heights
+                            if abs(record[0] - height) <= 3 * voxel_size
+                        ),
+                        None,
+                    )
+                    if match is None:
+                        candidate_heights.append((height, {kind}))
+                    else:
+                        match[1].add(kind)
+
+            for height, _ in candidate_heights:
+                hypotheses.append(("horizontal", up.copy(), -height))
+    if "walls" in enabled:
+        vertical_indices = np.flatnonzero(
+            (np.abs(normals @ up) < np.sin(np.deg2rad(25))) & (areas > 0)
+        )
+        if len(vertical_indices):
+            generator = np.random.default_rng(73)
+            sampled_indices = generator.choice(
+                vertical_indices,
+                size=min(80_000, len(vertical_indices)),
+                replace=False,
+                p=areas[vertical_indices] / areas[vertical_indices].sum(),
+            )
+            origin = centers.mean(axis=0)
+            points = centers[sampled_indices] - origin
+            try:
+                import open3d as o3d
+            except ImportError as error:
+                raise RuntimeError("Open3D is required for wall plane detection") from error
+            o3d.utility.random.seed(73)
+            for _ in range(12):
+                if len(points) < 500:
+                    break
+                cloud = o3d.geometry.PointCloud()
+                cloud.points = o3d.utility.Vector3dVector(points)
+                equation, inliers = cloud.segment_plane(
+                    distance_threshold=0.9 * voxel_size,
+                    ransac_n=3,
+                    num_iterations=1600,
+                    probability=1.0,
+                )
+                if len(inliers) < 250:
+                    break
+                normal = np.asarray(equation[:3], dtype=np.float64)
+                if abs(normal @ up) < np.sin(np.deg2rad(15)):
+                    hypotheses.append(("walls", normal, float(equation[3] - origin @ normal)))
+                keep = np.ones(len(points), dtype=bool)
+                keep[np.asarray(inliers, dtype=np.int64)] = False
+                points = points[keep]
+    return hypotheses
+
+
+def _plane_components(
+    centers: np.ndarray,
+    normals: np.ndarray,
+    areas: np.ndarray,
+    adjacency: np.ndarray,
+    normal: np.ndarray,
+    offset: float,
+    kind: str,
+    voxel_size: float,
+) -> list[np.ndarray]:
+    alignment = np.abs(normals @ normal)
+    eligible = (
+        (alignment >= np.cos(np.deg2rad(48)))
+        & (np.abs(centers @ normal + offset) <= 2.4 * voxel_size)
+        & (areas > 0)
+    )
+    faces = np.flatnonzero(eligible)
+    if not len(faces):
+        return []
+    local_index = np.full(len(areas), -1, dtype=np.int32)
+    local_index[faces] = np.arange(len(faces), dtype=np.int32)
+    linked_faces = local_index[adjacency]
+    linked_faces = linked_faces[np.all(linked_faces >= 0, axis=1)]
+    graph = csr_matrix(
+        (
+            np.ones(len(linked_faces), dtype=np.uint8),
+            (linked_faces[:, 0], linked_faces[:, 1]),
+        ),
+        shape=(len(faces), len(faces)),
+    )
+    _, labels = connected_components(graph, directed=False)
+    component_areas = np.bincount(labels, weights=areas[faces])
+    component_counts = np.bincount(labels)
+    minimum_area = max(4.0 * voxel_size * voxel_size, float(component_areas.max()) * 0.20)
+    ordered_components = np.argsort(component_areas)[::-1]
+    regions = []
+    for component in ordered_components:
+        if component_counts[component] < 50 or component_areas[component] < minimum_area:
+            continue
+        regions.append(faces[labels == component])
+        if len(regions) == 2:
+            break
+    return regions
+
+
+def _refit_plane(
+    centers: np.ndarray,
+    areas: np.ndarray,
+    normal: np.ndarray,
+    kind: str,
+    up: np.ndarray,
+    voxel_size: float,
+) -> tuple[np.ndarray, float]:
+    fitted_normal = normal.copy()
+    offset = -float(np.average(centers @ fitted_normal, weights=areas))
+    for _ in range(5):
+        residual = np.abs(centers @ fitted_normal + offset)
+        weights = areas * np.minimum(1.0, voxel_size / np.maximum(residual, 1e-30))
+        center = np.average(centers, axis=0, weights=weights)
+        local = centers - center
+        _, vectors = np.linalg.eigh((local * weights[:, None]).T @ local)
+        candidate = vectors[:, 0]
+        if candidate @ normal < 0:
+            candidate = -candidate
+        is_horizontal = abs(candidate @ up) >= np.cos(np.deg2rad(10))
+        is_vertical = abs(candidate @ up) <= np.sin(np.deg2rad(15))
+        if (kind in {"floor", "ceiling", "horizontal"} and is_horizontal) or (
+            kind == "walls" and is_vertical
+        ):
+            fitted_normal = candidate
+        offset = -float(center @ fitted_normal)
+    if kind == "floor" and fitted_normal @ up < 0:
+        fitted_normal = -fitted_normal
+        offset = -offset
+    return fitted_normal, offset
+
+
+def _plane_quality_metrics(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    patch: np.ndarray,
+    normal: np.ndarray,
+    offset: float,
+    sample_faces: np.ndarray,
+) -> dict[str, float]:
+    triangles = vertices[faces[patch[sample_faces]]]
+    _, face_normals = _face_geometry_arrays(
+        triangles.reshape(-1, 3),
+        np.arange(len(triangles) * 3, dtype=np.int64).reshape(-1, 3),
+    )
+    centers = triangles.mean(axis=1)
+    distances = np.abs(centers @ normal + offset)
+    angles = np.degrees(np.arccos(np.clip(np.abs(face_normals @ normal), 0.0, 1.0)))
+    return {
+        "distance_p50": float(np.percentile(distances, 50)),
+        "distance_p95": float(np.percentile(distances, 95)),
+        "normal_angle_p95_degrees": float(np.percentile(angles, 95)),
+    }
+
+
+def _lossless_merge_patch(
+    points: np.ndarray,
+    faces: np.ndarray,
+    vertex_ids: np.ndarray,
+    anchors: np.ndarray,
+    unique_edges: np.ndarray,
+    edge_multiplicity: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    if np.any(edge_multiplicity > 2) or not np.any(edge_multiplicity == 1):
+        return None
+    anchor_indices = np.flatnonzero(anchors)
+    anchor_keys = {tuple(points[index]) for index in anchor_indices}
+    if len(anchor_keys) != len(anchor_indices):
+        return None
+
+    import fast_simplification
+
+    try:
+        merged_points, merged_faces = fast_simplification.simplify(
+            points,
+            faces,
+            lossless=True,
+            preserve_border=True,
+        )
+    except (RuntimeError, TypeError, ValueError):
+        return None
+    merged_points = np.asarray(merged_points, dtype=np.float64)
+    merged_faces = np.asarray(merged_faces, dtype=np.int64)
+    if len(merged_faces) >= len(faces) or not len(merged_faces):
+        return None
+    if not anchor_keys.issubset({tuple(point) for point in merged_points}):
+        return None
+    merged_areas, _ = _face_geometry_arrays(merged_points, merged_faces)
+    if np.any(merged_areas <= 1e-12):
+        return None
+
+    input_boundary = unique_edges[edge_multiplicity == 1]
+    expected_boundary = {
+        tuple(sorted((tuple(points[first]), tuple(points[second]))))
+        for first, second in input_boundary
+    }
+    output_edges = np.concatenate(
+        (merged_faces[:, [0, 1]], merged_faces[:, [1, 2]], merged_faces[:, [2, 0]])
+    )
+    output_edges.sort(axis=1)
+    output_unique_edges, output_counts = np.unique(output_edges, axis=0, return_counts=True)
+    output_boundary = output_unique_edges[output_counts == 1]
+    actual_boundary = {
+        tuple(sorted((tuple(merged_points[first]), tuple(merged_points[second]))))
+        for first, second in output_boundary
+    }
+    if actual_boundary != expected_boundary:
+        return None
+    return merged_points, merged_faces
+
+
+def _detect_plane_regions(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    up: np.ndarray,
+    enabled: list[str],
+    voxel_size: float,
+    orientation_sign: float,
+) -> list[tuple[str, np.ndarray, np.ndarray, float, np.ndarray]]:
+    centers = vertices[faces].mean(axis=1)
+    areas, normals = _face_geometry_arrays(vertices, faces)
+    adjacency = _face_adjacency_pairs(faces, len(vertices))
+    regions = []
+    accepted_faces = np.zeros(len(faces), dtype=bool)
+    for kind, candidate_normal, candidate_offset in _plane_hypotheses(
+        centers, normals, areas, up, enabled, voxel_size
+    ):
+        patches = _plane_components(
+            centers,
+            normals,
+            areas,
+            adjacency,
+            candidate_normal,
+            candidate_offset,
+            kind,
+            voxel_size,
+        )
+        for patch in patches:
+            if np.count_nonzero(accepted_faces[patch]) >= 0.8 * len(patch):
+                continue
+            normal, offset = _refit_plane(
+                centers[patch], areas[patch], candidate_normal, kind, up, voxel_size
+            )
+            overlap_mask = np.zeros(len(faces), dtype=bool)
+            overlap_mask[patch] = True
+            for _ in range(2):
+                refined_patches = _plane_components(
+                    centers,
+                    normals,
+                    areas,
+                    adjacency,
+                    normal,
+                    offset,
+                    kind,
+                    voxel_size,
+                )
+                if not refined_patches:
+                    break
+                refined_patch = max(
+                    refined_patches,
+                    key=lambda candidate: np.count_nonzero(overlap_mask[candidate]),
+                )
+                if not np.any(overlap_mask[refined_patch]):
+                    break
+                overlap_mask[patch] = False
+                patch = refined_patch
+                overlap_mask[patch] = True
+                normal, offset = _refit_plane(
+                    centers[patch], areas[patch], normal, kind, up, voxel_size
+                )
+
+            surface = kind
+            if kind == "horizontal":
+                vertical_normal = orientation_sign * (normals[patch] @ up)
+                horizontal_faces = np.abs(vertical_normal) >= np.cos(np.deg2rad(30))
+                upward_area = areas[patch][horizontal_faces & (vertical_normal > 0)].sum()
+                downward_area = areas[patch][horizontal_faces & (vertical_normal < 0)].sum()
+                directional_area = upward_area + downward_area
+                if directional_area <= 0:
+                    continue
+                if upward_area >= 0.8 * directional_area:
+                    surface = "floor"
+                elif downward_area >= 0.8 * directional_area:
+                    surface = "ceiling"
+                else:
+                    continue
+                if surface not in enabled:
+                    continue
+            normal, offset = _refit_plane(
+                centers[patch], areas[patch], normal, surface, up, voxel_size
+            )
+            if np.count_nonzero(accepted_faces[patch]) >= 0.8 * len(patch):
+                continue
+            accepted_faces[patch] = True
+            regions.append((surface, patch, normal, offset, areas[patch]))
+    return regions
+
+
+def flatten_mesh_planes(
+    mesh: trimesh.Trimesh,
+    settings: dict,
+    up_axis: str,
+    voxel_size: float,
+    *,
+    log=log_message,
+    metrics: dict | None = None,
+) -> trimesh.Trimesh:
+    """Flatten detected plane regions and optionally merge coplanar triangles."""
+    enabled = [name for name in ("floor", "walls", "ceiling") if settings[name]]
+    merge_enabled = bool(settings.get("merge", False))
+    summary = {
+        "planes": {"floor": 0, "walls": 0, "ceiling": 0},
+        "moved_vertices": 0,
+        "new_degenerate_faces": 0,
+        "flipped_faces": 0,
+        "merge_enabled": merge_enabled,
+        "faces_before_merge": len(mesh.faces),
+        "faces_after_merge": len(mesh.faces),
+        "merged_faces": 0,
+    }
+    if not enabled or not len(mesh.faces):
+        if metrics is not None:
+            metrics.update(summary)
+        return mesh
+    if up_axis not in {"Y", "Z"}:
+        raise ValueError("scene.up_axis must be Y or Z")
+    if not np.isfinite(voxel_size) or voxel_size <= 0:
+        raise ValueError("voxel_size must be finite and > 0")
+    permutation = [0, 2, 1] if up_axis == "Z" else [0, 1, 2]
+    restore = np.argsort(permutation)
+    vertices = np.asarray(mesh.vertices, dtype=np.float64)[:, permutation].copy()
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    origin = (vertices.max(axis=0) + vertices.min(axis=0)) * 0.5
+    vertices -= origin
+    up = np.eye(3)[1]
+    orientation_sign = -1.0 if up_axis == "Z" else 1.0
+    regions = _detect_plane_regions(vertices, faces, up, enabled, voxel_size, orientation_sign)
+    updated = vertices.copy()
+    replacement_indices: list[np.ndarray] = []
+    replacement_faces: list[np.ndarray] = []
+    extra_vertex_chunks: list[np.ndarray] = []
+    merge_replaced_mask = np.zeros(len(faces), dtype=bool)
+    for region_index, (kind, patch, normal, offset, areas) in enumerate(regions):
+        summary["planes"][kind] += 1
+        patch_faces = faces[patch]
+        vertex_ids, inverse = np.unique(patch_faces, return_inverse=True)
+        local_faces = inverse.reshape(-1, 3)
+        edges = np.concatenate(
+            (local_faces[:, [0, 1]], local_faces[:, [1, 2]], local_faces[:, [2, 0]])
+        )
+        unique_edges, multiplicity = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
+        anchors = np.zeros(len(vertex_ids), dtype=bool)
+        anchors[unique_edges[multiplicity != 2].ravel()] = True
+        outside = np.ones(len(faces), dtype=bool)
+        outside[patch] = False
+        other_vertex_mask = np.zeros(len(vertices), dtype=bool)
+        other_vertex_mask[faces[outside].ravel()] = True
+        anchors |= other_vertex_mask[vertex_ids]
+        edge_lengths = np.linalg.norm(
+            vertices[vertex_ids[unique_edges[:, 0]]] - vertices[vertex_ids[unique_edges[:, 1]]],
+            axis=1,
+        )
+        graph = csr_matrix(
+            (
+                edge_lengths,
+                (unique_edges[:, 0], unique_edges[:, 1]),
+            ),
+            shape=(len(vertex_ids), len(vertex_ids)),
+        )
+        anchor_indices = np.flatnonzero(anchors)
+        if not len(anchor_indices):
+            log(f"[plane_flattening] {kind}: selected region has no safe boundary")
+            continue
+        fade_distance = 4.0 * voxel_size
+        boundary_distance = dijkstra(
+            graph,
+            directed=False,
+            indices=anchor_indices,
+            min_only=True,
+            limit=fade_distance,
+        )
+        strength = np.clip(boundary_distance / fade_distance, 0.0, 1.0)
+        strength = strength * strength * (3.0 - 2.0 * strength)
+        points = updated[vertex_ids]
+        displacement = np.clip(points @ normal + offset, -2 * voxel_size, 2 * voxel_size)
+        delta = (-displacement * strength)[:, None] * normal
+        source_area, source_normals = _face_geometry_arrays(points, local_faces)
+        sample_count = min(50_000, len(patch))
+        sample_faces = np.random.default_rng(73 + region_index).choice(
+            len(patch),
+            size=sample_count,
+            replace=False,
+            p=areas / areas.sum(),
+        )
+        quality_before = _plane_quality_metrics(
+            vertices, faces, patch, normal, offset, sample_faces
+        )
+        for _ in range(15):
+            candidate_points = points + delta
+            candidate_area, candidate_normals = _face_geometry_arrays(candidate_points, local_faces)
+            dot = np.sum(source_normals * candidate_normals, axis=1)
+            unstable = (candidate_area < 0.15 * source_area) | (dot < np.cos(np.deg2rad(65)))
+            if not np.any(unstable):
+                break
+            delta[np.unique(local_faces[unstable])] *= 0.5
+        corrected = points + delta
+        updated[vertex_ids] = corrected
+        after_area, after_normals = _face_geometry_arrays(corrected, local_faces)
+        summary["new_degenerate_faces"] += int(
+            np.count_nonzero((after_area <= 1e-12) & (source_area > 1e-12))
+        )
+        summary["flipped_faces"] += int(
+            np.count_nonzero(np.sum(after_normals * source_normals, axis=1) < 0)
+        )
+        summary["moved_vertices"] += int(np.count_nonzero(np.linalg.norm(delta, axis=1) > 1e-9))
+        quality_after = _plane_quality_metrics(updated, faces, patch, normal, offset, sample_faces)
+        merge_applied = False
+        merged_face_count = len(patch)
+        if merge_enabled:
+            merged = _lossless_merge_patch(
+                corrected, local_faces, vertex_ids, anchors, unique_edges, multiplicity
+            )
+            if merged is not None:
+                merged_points, merged_local_faces = merged
+                point_lookup: dict[tuple[float, float, float], int] = {}
+                duplicate_point = False
+                for local_index, global_index in enumerate(vertex_ids):
+                    key = tuple(corrected[local_index])
+                    existing = point_lookup.get(key)
+                    if existing is not None and existing != int(global_index):
+                        duplicate_point = True
+                        break
+                    point_lookup[key] = int(global_index)
+                pending_vertices = []
+                if not duplicate_point:
+                    first_extra_index = len(vertices) + sum(
+                        len(chunk) for chunk in extra_vertex_chunks
+                    )
+                    output_vertex_ids = np.empty(len(merged_points), dtype=np.int64)
+                    for output_index, point in enumerate(merged_points):
+                        key = tuple(point)
+                        global_index = point_lookup.get(key)
+                        if global_index is None:
+                            global_index = first_extra_index + len(pending_vertices)
+                            pending_vertices.append(point)
+                        output_vertex_ids[output_index] = global_index
+                    replacement = output_vertex_ids[merged_local_faces]
+                    if not np.any(merge_replaced_mask[patch]):
+                        merge_replaced_mask[patch] = True
+                        replacement_indices.append(patch)
+                        replacement_faces.append(replacement)
+                        if pending_vertices:
+                            extra_vertex_chunks.append(
+                                np.asarray(pending_vertices, dtype=np.float64).reshape((-1, 3))
+                            )
+                        merged_face_count = len(replacement)
+                        summary["merged_faces"] += len(patch) - merged_face_count
+                        merge_applied = True
+        summary.setdefault("regions", []).append(
+            {
+                "surface": kind,
+                "faces": int(len(patch)),
+                "area": float(areas.sum()),
+                "maximum_displacement": float(np.linalg.norm(delta, axis=1).max(initial=0)),
+                "quality_before": quality_before,
+                "quality_after": quality_after,
+                "merge_applied": merge_applied,
+                "faces_after_merge": int(merged_face_count),
+            }
+        )
+    if replacement_indices:
+        replace_mask = np.zeros(len(faces), dtype=bool)
+        for patch in replacement_indices:
+            replace_mask[patch] = True
+        final_faces = np.concatenate((faces[~replace_mask], *replacement_faces), axis=0)
+        final_vertices = np.concatenate((updated, *extra_vertex_chunks), axis=0)
+        referenced = np.zeros(len(final_vertices), dtype=bool)
+        referenced[final_faces] = True
+        remap = np.full(len(final_vertices), -1, dtype=np.int64)
+        remap[referenced] = np.arange(np.count_nonzero(referenced), dtype=np.int64)
+        mesh.vertices = (final_vertices[referenced] + origin)[:, restore]
+        mesh.faces = remap[final_faces]
+        summary["faces_after_merge"] = int(len(final_faces))
+    elif summary["moved_vertices"]:
+        mesh.vertices = (updated + origin)[:, restore]
+    summary["outside_faces_changed"] = 0
+    if metrics is not None:
+        metrics.update(summary)
+    log(
+        "[plane_flattening] "
+        f"planes={summary['planes']} moved_vertices={summary['moved_vertices']:,} "
+        f"merged_faces={summary['merged_faces']:,} "
+        f"faces={summary['faces_before_merge']:,}->{summary['faces_after_merge']:,}"
+    )
+    return mesh
+
+
 def apply_pipeline(
     mesh: trimesh.Trimesh | None,
     config: dict,
@@ -595,6 +1154,7 @@ def apply_pipeline(
     stage_changed: Callable[[str], None] | None = None,
     scratch_dir: str | Path | None = None,
     stage_elapsed_seconds: dict[str, float] | None = None,
+    stage_metrics: dict[str, dict] | None = None,
     stage_topology: dict[str, dict[str, int]] | None = None,
     topology_elapsed_seconds: dict[str, float] | None = None,
     mesh_source: Callable[[], trimesh.Trimesh] | None = None,
@@ -612,12 +1172,14 @@ def apply_pipeline(
         ("cleaning", clean_mesh),
         ("hole_filling", fill_holes),
         ("smoothing", smooth_mesh),
+        ("plane_flattening", flatten_mesh_planes),
         ("simplification", simplify_mesh),
     )
     topology = stage_topology.get("stitched") if stage_topology is not None else None
     for name, operation in stages:
         stage = settings[name]
-        if stage["enabled"]:
+        enabled = any(stage.values()) if name == "plane_flattening" else stage["enabled"]
+        if enabled:
             if stage_changed is not None:
                 stage_changed(name)
             log(f"[{name}] started")
@@ -626,6 +1188,18 @@ def apply_pipeline(
             try:
                 if name == "hole_filling":
                     result = operation(result, stage, log=log)
+                elif name == "plane_flattening":
+                    metrics = {}
+                    result = operation(
+                        result,
+                        stage,
+                        config["scene"]["up_axis"],
+                        config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
+                        log=log,
+                        metrics=metrics,
+                    )
+                    if stage_metrics is not None:
+                        stage_metrics[name] = metrics
                 elif name == "simplification" and scratch_dir is not None:
                     result = operation(result, stage, scratch_dir=scratch_dir, log=log)
                 else:

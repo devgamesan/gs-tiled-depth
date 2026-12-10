@@ -12,13 +12,14 @@ from . import __version__
 from .config import load_config
 from .console import log
 from .meshio import MESH_EXTENSIONS, load_mesh, save_mesh_atomic, usd_scene_settings
-from .meshops import clean_mesh, fill_holes, simplify_mesh, smooth_mesh
+from .meshops import clean_mesh, fill_holes, flatten_mesh_planes, simplify_mesh, smooth_mesh
 from .stitched import reconstruct_stitched as reconstruct
 
 STAGE_OPERATIONS = {
     "clean": ("cleaning", clean_mesh),
     "fill-holes": ("hole_filling", fill_holes),
     "smooth": ("smoothing", smooth_mesh),
+    "flatten-planes": ("plane_flattening", flatten_mesh_planes),
     "simplify": ("simplification", simplify_mesh),
 }
 
@@ -95,6 +96,20 @@ def _run_stage(args, config: dict) -> None:
     _log(f"[{stage_name}] started vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
     if args.command == "fill-holes":
         mesh = operation(mesh, settings, log=_log)
+    elif args.command == "flatten-planes":
+        metrics = {}
+        tsdf_settings = config["pipelines"]["reconstruction"]["tsdf"]
+        mesh = operation(
+            mesh,
+            settings,
+            usd_scene_settings(source)["up_axis"]
+            if source.suffix.lower() in {".usd", ".usda", ".usdc"}
+            else config["scene"]["up_axis"],
+            tsdf_settings["voxel_size"],
+            log=_log,
+            metrics=metrics,
+        )
+        _log(f"[plane_flattening] metrics={json.dumps(metrics, sort_keys=True)}")
     elif args.command == "simplify":
         scratch_dir = output.parent / f".{output.name}.scratch"
         mesh = operation(mesh, settings, scratch_dir=scratch_dir, log=_log)

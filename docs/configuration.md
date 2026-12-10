@@ -75,6 +75,40 @@ Other GPU allocations require additional VRAM. Reconstruction stops if a tile
 exceeds the block capacity or available GPU memory. Tensor checkpoints are
 tied to their settings and Open3D version.
 
+## Plane flattening
+
+The optional `pipelines.mesh_postprocess.plane_flattening` stage runs after
+smoothing and before final simplification. It detects large connected regions
+at multiple heights for each enabled surface and moves their interiors toward
+fitted planes. Open boundaries and vertices shared with other regions stay
+fixed. Candidate tolerance, maximum displacement, and the boundary transition
+use the reconstruction TSDF voxel size.
+
+Enable the surfaces that should be flattened:
+
+```yaml
+pipelines:
+  mesh_postprocess:
+    plane_flattening:
+      floor: true
+      walls: true
+      ceiling: true
+      merge: true
+```
+
+The `merge` option removes redundant triangles inside flattened regions while
+preserving their borders and openings. It defaults to `false`; the floor, wall,
+and ceiling switches also default to `false`.
+
+Floor and ceiling regions are classified by the majority direction of their
+near-horizontal face normals. Upward-facing regions are floors and
+downward-facing regions are ceilings. Regions with mixed or inconsistent face
+orientation are skipped.
+
+For each candidate plane, the stage processes at most two connected regions.
+Each must contain at least 50 faces and have an area at least the larger of
+four voxel areas or 20% of the largest region's area for that candidate.
+
 ## Output coordinate precision
 
 USD stores the mesh origin as a double-precision transform and vertex offsets
