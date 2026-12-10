@@ -27,6 +27,8 @@ dependencies in that environment as well.
 | --- | --- | --- |
 | Depth Anything 3 | Apache-2.0 | https://github.com/ByteDance-Seed/Depth-Anything-3/blob/3d835ec1a5802d64a8b8b15f817a1ab54809bfe4/LICENSE |
 | DA3-Small checkpoint | Apache-2.0 | https://huggingface.co/depth-anything/DA3-SMALL/blob/e08cab65ca0ec38e7826075418411ab90cab4da3/README.md |
+| DA3-Base checkpoint | Apache-2.0 | https://huggingface.co/depth-anything/DA3-BASE/blob/f4a6c9b3c95e41c82048423e3493a81ec3fa810e/README.md |
+| DA3-Large-1.1 checkpoint | Apache-2.0 | https://huggingface.co/depth-anything/DA3-LARGE-1.1/blob/0e109ae307c5982f319a67cf6f9f99ccdc0ec97c/README.md |
 | Addict | MIT | https://github.com/mewwts/addict/blob/master/LICENSE |
 | einops | MIT | https://github.com/arogozhnikov/einops/blob/main/LICENSE |
 | huggingface-hub | Apache-2.0 | https://github.com/huggingface/huggingface_hub/blob/main/LICENSE |

@@ -98,6 +98,7 @@ def render_preview(
     da3_vertices: np.ndarray,
     da3_faces: np.ndarray,
     bounds_source: np.ndarray,
+    camera_count: int,
 ) -> None:
     # Rotate source coordinates into the plotting frame without reflecting faces.
     ed_points = ed_vertices @ _UP_Y_TO_Z.T
@@ -142,7 +143,7 @@ def render_preview(
             axis.view_init(elev=elevation, azim=azimuth)
             axis.set_axis_off()
             axis.set_title(f"{name} · {title} · {len(faces):,} faces")
-    figure.suptitle("Raw TSDF meshes · same eight cameras · no postprocessing")
+    figure.suptitle(f"Raw TSDF meshes · same {camera_count} cameras · no postprocessing")
     figure.savefig(path, dpi=145)
     plt.close(figure)
 
@@ -152,6 +153,7 @@ def process_scene(
     destination: Path,
     voxel_size: float,
     truncation_voxels: float,
+    confidence_percentile: float | None,
 ) -> dict:
     render_path = source / "render.npz"
     inference_path = source / "da3.npz"
@@ -162,6 +164,7 @@ def process_scene(
         ed = render["ed"]
         alpha = render["alpha"]
         da3 = inference["depth"]
+        confidence = inference["confidence"] if "confidence" in inference.files else None
         extrinsics = render["extrinsics"]
         intrinsics = render["intrinsics"]
         da3_intrinsics = inference["intrinsics"]
@@ -178,6 +181,23 @@ def process_scene(
         raise ValueError(f"Depth and alpha must share the same pixel grid: {source}")
     ed_valid = (alpha >= ALPHA_MIN) & np.isfinite(ed) & (ed >= near) & (ed < far)
     da3_valid = (alpha >= ALPHA_MIN) & np.isfinite(da3) & (da3 >= near) & (da3 < far)
+    confidence_filter = None
+    if confidence_percentile is not None:
+        if confidence is None or confidence.shape != da3.shape:
+            raise ValueError(f"DA3 confidence is missing or has a different shape: {source}")
+        thresholds = []
+        for view, valid in enumerate(da3_valid):
+            if not np.any(valid):
+                raise ValueError(f"No valid DA3 depths for confidence filtering: {source}")
+            thresholds.append(
+                float(np.quantile(confidence[view][valid], confidence_percentile / 100))
+            )
+        thresholds = np.asarray(thresholds)[:, None, None]
+        da3_valid &= confidence >= thresholds
+        confidence_filter = {
+            "retained_percentile_per_view": 100 - confidence_percentile,
+            "thresholds_by_view": thresholds[:, 0, 0].tolist(),
+        }
     common_camera_valid = ed_valid & da3_valid
     if not np.any(common_camera_valid):
         raise ValueError(f"No common valid depth samples: {source}")
@@ -235,6 +255,7 @@ def process_scene(
         *meshes["ed"],
         *meshes["da3"],
         bounds_source,
+        len(extrinsics),
     )
     report = {
         "render_archive_sha256": render_hash,
@@ -244,6 +265,7 @@ def process_scene(
         "crop_bounds_source_xyz": bounds_source.tolist(),
         "near_far": [near, far],
         "alpha_threshold": ALPHA_MIN,
+        "da3_confidence_filter": confidence_filter,
         "valid_depth_pixels_before_intersection": {
             "ed": int(ed_valid.sum()),
             "da3": int(da3_valid.sum()),
@@ -270,11 +292,18 @@ def main() -> None:
     parser.add_argument("scenes", nargs="*", default=["council", "tucson", "muggia", "gold-king"])
     parser.add_argument("--voxel-size", type=float, default=0.05)
     parser.add_argument("--truncation-voxels", type=float, default=4.0)
+    parser.add_argument(
+        "--confidence-percentile",
+        type=float,
+        help="Discard this bottom percentile of valid DA3 confidence scores per view.",
+    )
     parser.add_argument("--output-dir", type=Path, help="Directory for scene meshes and reports.")
     args = parser.parse_args()
     dimensions = np.array([args.voxel_size, args.truncation_voxels])
     if not np.isfinite(dimensions).all() or (dimensions <= 0).any():
         parser.error("TSDF dimensions must be finite and positive.")
+    if args.confidence_percentile is not None and not 0 <= args.confidence_percentile < 100:
+        parser.error("--confidence-percentile must be in [0, 100).")
     output = args.output_dir if args.output_dir is not None else args.results / "mesh"
     for scene in args.scenes:
         process_scene(
@@ -282,6 +311,7 @@ def main() -> None:
             output / scene,
             args.voxel_size,
             args.truncation_voxels,
+            args.confidence_percentile,
         )
 
 

@@ -21,6 +21,28 @@ from gs_tiled_depth.stitched import (
 )
 
 
+def _camera_directions(views: int, camera_arc_degrees: float | None) -> np.ndarray:
+    directions = _fibonacci_directions(2 * views)[:views]
+    if camera_arc_degrees is None:
+        return directions
+
+    # Use the default eight-view center elevation so view-count sweeps change only
+    # azimuth spacing, not the camera tilt.
+    x, y, z = _fibonacci_directions(2 * VIEWS)[2]
+    azimuth = np.arctan2(y, x) + np.deg2rad(
+        np.linspace(
+            -camera_arc_degrees / 2,
+            camera_arc_degrees / 2,
+            views,
+            endpoint=camera_arc_degrees < 360,
+        )
+    )
+    horizontal = np.hypot(x, y)
+    return np.column_stack(
+        (horizontal * np.cos(azimuth), horizontal * np.sin(azimuth), np.full(views, z))
+    )
+
+
 @torch.inference_mode()
 def render(
     path: Path,
@@ -29,6 +51,8 @@ def render(
     background: float,
     device: torch.device,
     camera_arc_degrees: float | None = None,
+    resolution: int = RESOLUTION,
+    views: int = VIEWS,
 ) -> None:
     lower, upper = bounds.reshape(2, 3)
     if not np.isfinite(bounds).all() or (lower >= upper).any():
@@ -54,23 +78,13 @@ def render(
     distance = radius * 1.05 / math.sin(fov / 2)
     near = max(distance - 1.3 * radius, 1e-5)
     far = distance + 1.3 * radius
-    focal = RESOLUTION / (2 * math.tan(fov / 2))
-    principal = (RESOLUTION - 1) / 2
+    focal = resolution / (2 * math.tan(fov / 2))
+    principal = (resolution - 1) / 2
     intrinsic = np.array([[focal, 0, principal], [0, focal, principal], [0, 0, 1]])
     raster_intrinsic = intrinsic.copy()
     # gsplat samples pixels at (column + 0.5, row + 0.5).
     raster_intrinsic[:2, 2] += 0.5
-    directions = _fibonacci_directions(2 * VIEWS)[:VIEWS]
-    if camera_arc_degrees is not None:
-        # Center the arc on hemisphere view 2, keeping its elevation and distance.
-        x, y, z = directions[2]
-        azimuth = np.arctan2(y, x) + np.deg2rad(
-            np.linspace(-camera_arc_degrees / 2, camera_arc_degrees / 2, VIEWS)
-        )
-        horizontal = np.hypot(x, y)
-        directions = np.column_stack(
-            (horizontal * np.cos(azimuth), horizontal * np.sin(azimuth), np.full(VIEWS, z))
-        )
+    directions = _camera_directions(views, camera_arc_degrees)
     extrinsics = np.stack([_camera_matrices(d * distance, np.zeros(3))[1] for d in directions])
 
     options = {
@@ -80,8 +94,8 @@ def render(
         "opacities": torch.as_tensor(_sigmoid(data.columns["opacity"][indices]), device=device),
         "colors": torch.as_tensor(colors[:, None], device=device),
         "Ks": torch.as_tensor(raster_intrinsic[None], dtype=torch.float32, device=device),
-        "width": RESOLUTION,
-        "height": RESOLUTION,
+        "width": resolution,
+        "height": resolution,
         "near_plane": near,
         "far_plane": far,
         "sh_degree": 0,
@@ -104,14 +118,16 @@ def render(
         rgb=rgb,
         ed=ed,
         alpha=alpha,
-        intrinsics=np.repeat(intrinsic[None], VIEWS, axis=0),
+        intrinsics=np.repeat(intrinsic[None], len(directions), axis=0),
         extrinsics=extrinsics,
         center=center,
         near=near,
         far=far,
     )
-    Image.fromarray(np.concatenate(rgb[:4], axis=1)).save(output / "rgb-00-03.png")
-    Image.fromarray(np.concatenate(rgb[4:], axis=1)).save(output / "rgb-04-07.png")
+    for first in range(0, len(rgb), 4):
+        last = min(first + 3, len(rgb) - 1)
+        preview = np.concatenate(rgb[first : last + 1], axis=1)
+        Image.fromarray(preview).save(output / f"rgb-{first:02d}-{last:02d}.png")
     write_report(
         output / "render.json",
         {
@@ -121,8 +137,8 @@ def render(
             "source_up_axis": "Y",
             "camera_world": "crop-centered, right-handed Z-up, source coordinate units",
             "gaussians": len(indices),
-            "resolution": [RESOLUTION, RESOLUTION],
-            "views": VIEWS,
+            "resolution": [resolution, resolution],
+            "views": len(directions),
             "camera_arc_degrees": camera_arc_degrees,
             "alpha_min": ALPHA_MIN,
             "fov_degrees": 50,
@@ -132,7 +148,7 @@ def render(
             "resources": finish_profile(profiler, started, device),
         },
     )
-    print(f"Rendered {VIEWS} views of {len(indices):,} Gaussians in {output}.")
+    print(f"Rendered {len(directions)} views of {len(indices):,} Gaussians in {output}.")
 
 
 def main() -> None:
@@ -143,9 +159,15 @@ def main() -> None:
     parser.add_argument("--background", type=float, choices=(0.0, 0.5), default=0.5)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--camera-arc-degrees", type=float)
+    parser.add_argument("--resolution", type=int, default=RESOLUTION)
+    parser.add_argument("--views", type=int, default=VIEWS)
     args = parser.parse_args()
-    if args.camera_arc_degrees is not None and not 0 < args.camera_arc_degrees <= 180:
-        parser.error("--camera-arc-degrees must be in (0, 180].")
+    if args.camera_arc_degrees is not None and not 0 < args.camera_arc_degrees <= 360:
+        parser.error("--camera-arc-degrees must be in (0, 360].")
+    if args.resolution < 14 or args.resolution % 14:
+        parser.error("--resolution must be a positive multiple of 14.")
+    if args.views < 3:
+        parser.error("--views must be at least 3.")
     render(
         args.ply,
         args.output,
@@ -153,6 +175,8 @@ def main() -> None:
         args.background,
         torch.device(args.device),
         args.camera_arc_degrees,
+        args.resolution,
+        args.views,
     )
 
 

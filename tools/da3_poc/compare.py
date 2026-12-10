@@ -84,7 +84,10 @@ def save_depth_views(output, rgb, ed, da3, visibility):
     if not visibility.any():
         raise ValueError("The alpha mask has no valid ED pixels for display.")
     lower, upper = np.quantile(ed[visibility], [0.02, 0.98])
-    figure, axes = plt.subplots(4, 6, figsize=(14, 9), layout="constrained")
+    rows = (len(rgb) + 1) // 2
+    figure, axes = plt.subplots(
+        rows, 6, figsize=(14, 2.4 * rows), squeeze=False, layout="constrained"
+    )
     for view in range(len(rgb)):
         row = view // 2
         groups = axes[row, view % 2 * 3 : view % 2 * 3 + 3]

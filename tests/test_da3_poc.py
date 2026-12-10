@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "tools" / "da3_poc"))
 
 from compare import compare_reprojection, project_samples
 from pose_scale import align_poses_umeyama, camera_to_world
+from render import _camera_directions
 
 
 def test_umeyama_uses_camera_centers_and_recovers_positive_scale():
@@ -31,6 +32,46 @@ def test_umeyama_uses_camera_centers_and_recovers_positive_scale():
     np.testing.assert_allclose(fitted_translation, translation, atol=1e-12)
     assert fitted_scale == pytest.approx(2.5)
     np.testing.assert_allclose(aligned, reference_w2c, atol=1e-12)
+
+
+def test_ransac_umeyama_handles_da3s_twelve_view_alignment_path():
+    angles = np.arange(12) * (2 * np.pi / 12)
+    estimate = np.repeat(np.eye(4)[None], 12, axis=0)
+    estimate[:, :3, 3] = np.column_stack((4 * np.cos(angles), 4 * np.sin(angles), np.ones(12)))
+    rotation = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+    translation = np.array([2, -4, 3])
+    reference = estimate.copy()
+    reference[:, :3, :3] = rotation @ estimate[:, :3, :3]
+    reference[:, :3, 3] = 1.7 * (estimate[:, :3, 3] @ rotation.T) + translation
+    reference[3, :3, 3] += [8, -4, 2]
+
+    reference_w2c = camera_to_world(reference)
+    estimate_w2c = camera_to_world(estimate)
+    fitted_rotation, fitted_translation, fitted_scale, aligned = align_poses_umeyama(
+        reference_w2c,
+        estimate_w2c,
+        return_aligned=True,
+        ransac=True,
+        random_state=42,
+    )
+
+    np.testing.assert_allclose(fitted_rotation, rotation, atol=1e-12)
+    np.testing.assert_allclose(fitted_translation, translation, atol=1e-12)
+    assert fitted_scale == pytest.approx(1.7)
+    np.testing.assert_allclose(
+        camera_to_world(aligned)[[i for i in range(12) if i != 3]],
+        reference[[i for i in range(12) if i != 3]],
+        atol=1e-12,
+    )
+
+
+@pytest.mark.parametrize("views", [8, 12, 16, 20, 24])
+def test_arc_camera_elevation_is_fixed_across_view_counts(views):
+    directions = _camera_directions(views, 360)
+    reference = _camera_directions(8, 360)[4]
+
+    np.testing.assert_allclose(directions[:, 2], reference[2], atol=1e-12)
+    np.testing.assert_allclose(directions[views // 2], reference, atol=1e-12)
 
 
 def test_reprojection_uses_camera_z_and_counts_occlusion_and_missing_target_pixels():
