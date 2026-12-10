@@ -613,8 +613,6 @@ def _plane_hypotheses(
             candidate_heights: list[tuple[float, set[str]]] = []
             quantiles = {"floor": 0.85, "ceiling": 0.15}
             for kind in ("floor", "ceiling"):
-                if kind not in enabled:
-                    continue
                 cutoff = float(np.quantile(heights, quantiles[kind]))
                 side = heights <= cutoff if kind == "floor" else heights >= cutoff
                 side_mask = horizontal & side & (areas > 0)
@@ -636,7 +634,7 @@ def _plane_hypotheses(
                     continue
                 selected: list[tuple[float, float]] = []
                 for index in peaks[np.argsort(scores[peaks])[::-1]]:
-                    if len(selected) >= 12:
+                    if len(selected) >= 6:
                         break
                     first_bin = max(0, int(index) - 1)
                     last_boundary = min(len(side_histogram), int(index) + 2)
@@ -663,19 +661,8 @@ def _plane_hypotheses(
                     else:
                         match[1].add(kind)
 
-            if "floor" in enabled and "ceiling" in enabled and candidate_heights:
-                middle_height = float(np.median([height for height, _ in candidate_heights]))
-                for height, kinds in candidate_heights:
-                    kind = (
-                        "floor"
-                        if "floor" in kinds and ("ceiling" not in kinds or height <= middle_height)
-                        else "ceiling"
-                    )
-                    hypotheses.append((kind, up.copy(), -height))
-            else:
-                for height, kinds in candidate_heights:
-                    kind = "floor" if "floor" in kinds else "ceiling"
-                    hypotheses.append((kind, up.copy(), -height))
+            for height, _ in candidate_heights:
+                hypotheses.append(("horizontal", up.copy(), -height))
     if "walls" in enabled:
         vertical_indices = np.flatnonzero(
             (np.abs(normals @ up) < np.sin(np.deg2rad(25))) & (areas > 0)
@@ -750,11 +737,16 @@ def _plane_components(
     _, labels = connected_components(graph, directed=False)
     component_areas = np.bincount(labels, weights=areas[faces])
     component_counts = np.bincount(labels)
-    largest = int(component_areas.argmax())
-    minimum_area = 4.0 * voxel_size * voxel_size
-    if component_counts[largest] < 50 or component_areas[largest] < minimum_area:
-        return []
-    return [faces[labels == largest]]
+    minimum_area = max(4.0 * voxel_size * voxel_size, float(component_areas.max()) * 0.20)
+    ordered_components = np.argsort(component_areas)[::-1]
+    regions = []
+    for component in ordered_components:
+        if component_counts[component] < 50 or component_areas[component] < minimum_area:
+            continue
+        regions.append(faces[labels == component])
+        if len(regions) == 2:
+            break
+    return regions
 
 
 def _refit_plane(
@@ -778,7 +770,9 @@ def _refit_plane(
             candidate = -candidate
         is_horizontal = abs(candidate @ up) >= np.cos(np.deg2rad(10))
         is_vertical = abs(candidate @ up) <= np.sin(np.deg2rad(15))
-        if (kind in {"floor", "ceiling"} and is_horizontal) or (kind == "walls" and is_vertical):
+        if (kind in {"floor", "ceiling", "horizontal"} and is_horizontal) or (
+            kind == "walls" and is_vertical
+        ):
             fitted_normal = candidate
         offset = -float(center @ fitted_normal)
     if kind == "floor" and fitted_normal @ up < 0:
@@ -872,6 +866,7 @@ def _detect_plane_regions(
     up: np.ndarray,
     enabled: list[str],
     voxel_size: float,
+    orientation_sign: float,
 ) -> list[tuple[str, np.ndarray, np.ndarray, float, np.ndarray]]:
     centers = vertices[faces].mean(axis=1)
     areas, normals = _face_geometry_arrays(vertices, faces)
@@ -891,27 +886,64 @@ def _detect_plane_regions(
             kind,
             voxel_size,
         )
-        if not patches:
-            continue
-        for _ in range(2):
-            normal, offset = _refit_plane(
-                centers[patches[0]], areas[patches[0]], candidate_normal, kind, up, voxel_size
-            )
-            patches = _plane_components(
-                centers, normals, areas, adjacency, normal, offset, kind, voxel_size
-            )
-            if not patches:
-                break
-        if not patches:
-            continue
         for patch in patches:
+            if np.count_nonzero(accepted_faces[patch]) >= 0.8 * len(patch):
+                continue
             normal, offset = _refit_plane(
-                centers[patch], areas[patch], normal, kind, up, voxel_size
+                centers[patch], areas[patch], candidate_normal, kind, up, voxel_size
+            )
+            overlap_mask = np.zeros(len(faces), dtype=bool)
+            overlap_mask[patch] = True
+            for _ in range(2):
+                refined_patches = _plane_components(
+                    centers,
+                    normals,
+                    areas,
+                    adjacency,
+                    normal,
+                    offset,
+                    kind,
+                    voxel_size,
+                )
+                if not refined_patches:
+                    break
+                refined_patch = max(
+                    refined_patches,
+                    key=lambda candidate: np.count_nonzero(overlap_mask[candidate]),
+                )
+                if not np.any(overlap_mask[refined_patch]):
+                    break
+                overlap_mask[patch] = False
+                patch = refined_patch
+                overlap_mask[patch] = True
+                normal, offset = _refit_plane(
+                    centers[patch], areas[patch], normal, kind, up, voxel_size
+                )
+
+            surface = kind
+            if kind == "horizontal":
+                vertical_normal = orientation_sign * (normals[patch] @ up)
+                horizontal_faces = np.abs(vertical_normal) >= np.cos(np.deg2rad(30))
+                upward_area = areas[patch][horizontal_faces & (vertical_normal > 0)].sum()
+                downward_area = areas[patch][horizontal_faces & (vertical_normal < 0)].sum()
+                directional_area = upward_area + downward_area
+                if directional_area <= 0:
+                    continue
+                if upward_area >= 0.8 * directional_area:
+                    surface = "floor"
+                elif downward_area >= 0.8 * directional_area:
+                    surface = "ceiling"
+                else:
+                    continue
+                if surface not in enabled:
+                    continue
+            normal, offset = _refit_plane(
+                centers[patch], areas[patch], normal, surface, up, voxel_size
             )
             if np.count_nonzero(accepted_faces[patch]) >= 0.8 * len(patch):
                 continue
             accepted_faces[patch] = True
-            regions.append((kind, patch, normal, offset, areas[patch]))
+            regions.append((surface, patch, normal, offset, areas[patch]))
     return regions
 
 
@@ -952,7 +984,8 @@ def flatten_mesh_planes(
     origin = (vertices.max(axis=0) + vertices.min(axis=0)) * 0.5
     vertices -= origin
     up = np.eye(3)[1]
-    regions = _detect_plane_regions(vertices, faces, up, enabled, voxel_size)
+    orientation_sign = -1.0 if up_axis == "Z" else 1.0
+    regions = _detect_plane_regions(vertices, faces, up, enabled, voxel_size, orientation_sign)
     updated = vertices.copy()
     replacement_indices: list[np.ndarray] = []
     replacement_faces: list[np.ndarray] = []
@@ -1067,7 +1100,10 @@ def flatten_mesh_planes(
                         merge_replaced_mask[patch] = True
                         replacement_indices.append(patch)
                         replacement_faces.append(replacement)
-                        extra_vertex_chunks.append(np.asarray(pending_vertices, dtype=np.float64))
+                        if pending_vertices:
+                            extra_vertex_chunks.append(
+                                np.asarray(pending_vertices, dtype=np.float64).reshape((-1, 3))
+                            )
                         merged_face_count = len(replacement)
                         summary["merged_faces"] += len(patch) - merged_face_count
                         merge_applied = True
