@@ -183,7 +183,7 @@ apply the corresponding transform when placing the mesh.
 
 Use `--report` to save the JSON run report to a file. By default the CLI prints
 it after the progress messages. Add `--profile` for per-stage timings and
-sampled resource use. See the [report fields](docs/configuration.md#json-run-report)
+a memory timeline saved alongside the mesh. See the [report fields](docs/configuration.md#json-run-report)
 for details.
 
 ## Compare collider quality

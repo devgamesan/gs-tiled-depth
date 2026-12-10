@@ -1655,6 +1655,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda device=None: None)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device=None: 0)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     render_calls = []
 
@@ -1756,6 +1757,8 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     assert report["tiles"][0]["historical_gpu_peak_memory_bytes"] is None
     assert report["profile"]["enabled"] is True
     assert "tile_depth_generation" in report["profile"]["stage_metrics"]
+    assert report["profile"]["checkpoint_reuse"] == {"tiles": 0, "stitched_mesh": False}
+    assert Path(report["profile"]["timeline_path"]).is_file()
 
     stitched_checkpoint = next(checkpoint_dir.rglob("stitched.npz"))
     with np.load(stitched_checkpoint, allow_pickle=False) as archive:
@@ -1788,6 +1791,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
                 str(checkpoint_dir),
                 "--report",
                 str(cached_report_path),
+                "--profile",
             ]
         )
         == 0
@@ -1795,6 +1799,10 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     cached_report = yaml.safe_load(cached_report_path.read_text(encoding="utf-8"))
     assert cached_report["checkpoint_reused_tiles"] == cached_report["tile_count"]
     assert cached_report["stitched_checkpoint_reused"] is True
+    assert cached_report["profile"]["checkpoint_reuse"] == {
+        "tiles": cached_report["tile_count"],
+        "stitched_mesh": True,
+    }
     assert cached_report["mesh_topology"] == report["mesh_topology"]
     assert cached_report["gpu_peak_memory_bytes"] == 0
     assert cached_report["tiles"][0]["gpu_peak_memory_bytes"] is None

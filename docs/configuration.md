@@ -137,5 +137,37 @@ Use `--report` to write the report to a file, replacing it if it exists.
 Without `--report`, the CLI prints the JSON after the progress messages on
 stdout.
 
-With `--profile`, the report also includes per-stage timings and sampled
-resource usage.
+With `--profile`, reconstruction also writes a per-run
+`<output>.profile-<id>.jsonl` timeline beside the mesh and adds a `profile`
+summary to the run report. The CLI logs the timeline path at startup.
+Each line is a JSON object. Stage boundary and periodic records include
+the elapsed time, stage, tile when applicable, and measurements in bytes.
+Buffer records describe selected arrays and capacity estimates. A final
+record summarizes the measurements and reports a handled failure if one
+occurred. An externally killed process may leave a partial timeline.
+
+- RSS is measured at stage boundaries and periodically. Linux's RSS
+  high-water mark can show an increase within a short stage even if the
+  allocation was released before the next sample. It is a cumulative
+  process value. PSS is sampled periodically. Array sizes and memory-mapped
+  attribute sizes describe logical data sizes rather than resident pages.
+- PyTorch allocated and reserved peaks cover allocator activity within
+  each stage interval. The top-level legacy GPU peak still summarizes
+  newly computed tiles. Sampled process VRAM includes CUDA memory outside
+  the PyTorch allocator and is matched by GPU UUID and process ID.
+- Periodic sampling targets a 0.5-second interval. Native calls that hold
+  Python's interpreter lock can delay sampling. Use the observation counts
+  to check coverage and the RSS high-water mark to detect missed host-memory
+  peaks. PSS or VRAM queries that span stage transitions count only toward
+  the run-wide summary. The `attributed_peaks` field reports
+  the highest observations with a stage assignment. CUDA work may outlive
+  the host stage that launched it. Missing readings are represented by
+  null values or zero observations in the coverage counts.
+- Checkpoint reuse is reported separately. A current sample taken while
+  loading a checkpoint describes the load, while any historical tile GPU
+  peak comes from the run that computed that tile.
+
+To measure profiling overhead, run the same input and configuration with
+and without `--profile` in separate fresh checkpoint directories, using
+the same GPU and a prepared gsplat extension. Compare elapsed time and
+process peak RSS, and confirm that the resulting meshes agree.
