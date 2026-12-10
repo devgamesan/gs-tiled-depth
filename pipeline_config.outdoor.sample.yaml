@@ -90,6 +90,13 @@ pipelines:
       mu: -0.53                    # Finite number >= -1 and < -lambda. A more negative value increases shrinkage correction.
       preserve_boundary: true      # true / false. When true, keep vertices along open mesh boundaries fixed.
 
+    plane_flattening:
+      # Flatten the largest connected floor, wall, or ceiling region before final simplification.
+      # Candidate distance and maximum displacement are based on tsdf.voxel_size.
+      floor: false
+      walls: false
+      ceiling: false
+
     simplification:
       # Collapse edges with low quadric error to reduce triangle count while approximating the original surface.
       # Use this to reduce file size or rendering cost. The standalone command is simplify.

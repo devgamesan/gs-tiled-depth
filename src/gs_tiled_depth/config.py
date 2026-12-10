@@ -109,8 +109,28 @@ def _validate(config: dict[str, Any]) -> None:
     mesh = _expect_mapping(
         pipelines.get("mesh_postprocess"),
         "pipelines.mesh_postprocess",
-        {"cleaning", "hole_filling", "smoothing", "simplification", "appearance"},
+        {
+            "cleaning",
+            "hole_filling",
+            "smoothing",
+            "plane_flattening",
+            "simplification",
+            "appearance",
+        },
     )
+
+    plane_flattening = mesh.setdefault(
+        "plane_flattening",
+        {"floor": False, "walls": False, "ceiling": False},
+    )
+    _expect_mapping(
+        plane_flattening,
+        "mesh_postprocess.plane_flattening",
+        {"floor", "walls", "ceiling"},
+    )
+    for surface in ("floor", "walls", "ceiling"):
+        plane_flattening.setdefault(surface, False)
+        _boolean(plane_flattening[surface], f"plane_flattening.{surface}")
 
     floater = _expect_mapping(
         reconstruction.get("floater_removal"),
@@ -311,6 +331,7 @@ def _validate(config: dict[str, Any]) -> None:
         "cleaning": {"enabled", "min_component_area", "min_triangle_area"},
         "hole_filling": {"enabled", "max_boundary_edges", "max_diameter"},
         "smoothing": {"enabled", "iterations", "lambda", "mu", "preserve_boundary"},
+        "plane_flattening": {"floor", "walls", "ceiling"},
         "simplification": {
             "enabled",
             "target_face_ratio",
