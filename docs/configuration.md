@@ -103,9 +103,9 @@ The plane area is in squared input units, the plane-distance tolerance is in
 base voxels, and the feature margin is in coarse voxels. Set `enabled: false`
 to run the same backend at the base resolution. As with `shared_grid`,
 disable tile simplification and hole filling, and preserve boundaries when
-smoothing or simplifying. The backend stores temporary depth images under the
-work directory and can use more memory and time when a scene has many fine
-regions. The JSON report includes occupied voxel counts by resolution and
+smoothing or simplifying. The backend uses the work directory for temporary
+depth and mesh data and can use more storage, memory, and time when a scene has
+many fine regions. The JSON report includes occupied voxel counts by resolution and
 paths to the resolution map and held-out depth samples.
 
 ## Plane flattening

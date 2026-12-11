@@ -383,14 +383,36 @@ class AdaptiveGrid:
         levels = np.asarray([self.resolution[int(key)] for key in keys], dtype=np.int8)
         local_indices = np.empty(len(keys), dtype=np.int64)
         values, weights, indices = [], [], {}
+        sample_bytes = sum(
+            int(np.count_nonzero(levels == level)) * (self._native_size(level) + 1) ** 3 * 8
+            for level in range(3)
+        )
         for level in range(3):
             selected = keys[levels == level]
             local_indices[levels == level] = np.arange(len(selected))
             indices.update({int(key): (level, i) for i, key in enumerate(selected)})
             size = self._native_size(level) + 1
             shape = (len(selected), size, size, size)
-            values.append(np.zeros(shape, dtype=np.float32))
-            weights.append(np.zeros(shape, dtype=np.float32))
+            if len(selected) and sample_bytes > 2 * 1024**3:
+                values.append(
+                    np.memmap(
+                        self.scratch / f"level-{level}-distance.bin",
+                        mode="w+",
+                        dtype=np.float32,
+                        shape=shape,
+                    )
+                )
+                weights.append(
+                    np.memmap(
+                        self.scratch / f"level-{level}-weight.bin",
+                        mode="w+",
+                        dtype=np.float32,
+                        shape=shape,
+                    )
+                )
+            else:
+                values.append(np.zeros(shape, dtype=np.float32))
+                weights.append(np.zeros(shape, dtype=np.float32))
         offsets = [
             torch.as_tensor(_offsets(self._native_size(level) + 1), device=self.device)
             * (self.block_width / self._native_size(level))
@@ -462,78 +484,87 @@ class AdaptiveGrid:
         for coord in coordinates:
             groups[tuple(coord // chunk_size)].append(coord)
 
-        vertex_parts, face_parts, merge_parts = [], [], []
-        vertex_count = 0
+        merge_parts = []
+        vertex_path = self.scratch / "vertices.bin"
+        face_path = self.scratch / "faces.bin"
+        vertex_count = face_count = 0
         log(f"[tsdf] extracting {len(groups):,} shared mesh chunks")
         # An Open3D block stores samples for [lower, upper). Include neighboring
         # sample blocks so every owned edge and face can be extracted at the boundary.
         chunk_width = chunk_size * self.block_width
-        for chunk_index, (chunk, owned) in enumerate(groups.items(), 1):
-            if chunk_index % 256 == 0:
-                log(f"[tsdf] extracted {chunk_index:,}/{len(groups):,} mesh chunks")
-            owned = np.asarray(owned)
-            halo = np.unique(_pack(owned[:, None] + _NEIGHBORS[None, :]).ravel())
-            selected = [int(key) for key in halo if key in indices]
-            block_coordinates = _unpack(selected)
-            grid = o3d.t.geometry.VoxelBlockGrid(
-                ("tsdf", "weight"),
-                (o3d.core.float32,) * 2,
-                ((1,),) * 2,
-                logical_voxel,
-                logical_size,
-                len(selected),
-                device,
-            )
-            coordinates_tensor = o3d.core.Tensor(block_coordinates, o3d.core.int32, device)
-            hashmap = grid.hashmap()
-            hashmap.activate(coordinates_tensor)
-            slots, _ = hashmap.find(coordinates_tensor)
-            samples, support = self._logical_blocks(
-                selected, values, weights, indices, logical_size
-            )
-            grid.attribute("tsdf")[slots.to(o3d.core.int64)] = o3d.core.Tensor(
-                samples[..., None], device=device
-            )
-            grid.attribute("weight")[slots.to(o3d.core.int64)] = o3d.core.Tensor(
-                support[..., None], device=device
-            )
-            try:
-                mesh = grid.extract_triangle_mesh(weight_threshold=0.5)
-            except RuntimeError as error:
-                # Open3D CUDA can reject the empty color tensor when no cells cross zero.
-                if "Tensor has shape {0}" not in str(error):
-                    raise
-                continue
-            if mesh.is_empty():
-                continue
-            vertices = mesh.vertex.positions.cpu().numpy()
-            faces = mesh.triangle.indices.cpu().numpy()
-            centroids = vertices[faces].mean(axis=1, dtype=np.float64)
-            owners = np.floor(centroids / self.block_width + 1e-8).astype(np.int32) // chunk_size
-            faces = faces[np.all(owners == chunk, axis=1)]
-            if not len(faces):
-                continue
-            used, local = np.unique(faces, return_inverse=True)
-            part = vertices[used]
-            lattice_position = part.astype(np.float64) / logical_voxel
-            chunk_position = lattice_position / (chunk_width / logical_voxel)
-            on_chunk_plane = np.any(
-                np.abs(chunk_position - np.rint(chunk_position))
-                <= 2e-4 * logical_voxel / chunk_width,
-                axis=1,
-            )
-            on_lattice_vertex = (
-                np.max(np.abs(lattice_position - np.rint(lattice_position)), axis=1) <= 2e-4
-            )
-            merge_parts.append(np.flatnonzero(on_chunk_plane | on_lattice_vertex) + vertex_count)
-            vertex_parts.append(part)
-            face_parts.append(local.reshape(-1, 3) + vertex_count)
-            vertex_count += len(used)
-        if not vertex_parts:
+        with vertex_path.open("wb") as vertex_file, face_path.open("wb") as face_file:
+            for chunk_index, (chunk, owned) in enumerate(groups.items(), 1):
+                if chunk_index % 256 == 0:
+                    log(f"[tsdf] extracted {chunk_index:,}/{len(groups):,} mesh chunks")
+                owned = np.asarray(owned)
+                halo = np.unique(_pack(owned[:, None] + _NEIGHBORS[None, :]).ravel())
+                selected = [int(key) for key in halo if key in indices]
+                block_coordinates = _unpack(selected)
+                grid = o3d.t.geometry.VoxelBlockGrid(
+                    ("tsdf", "weight"),
+                    (o3d.core.float32,) * 2,
+                    ((1,),) * 2,
+                    logical_voxel,
+                    logical_size,
+                    len(selected),
+                    device,
+                )
+                coordinates_tensor = o3d.core.Tensor(block_coordinates, o3d.core.int32, device)
+                hashmap = grid.hashmap()
+                hashmap.activate(coordinates_tensor)
+                slots, _ = hashmap.find(coordinates_tensor)
+                samples, support = self._logical_blocks(
+                    selected, values, weights, indices, logical_size
+                )
+                grid.attribute("tsdf")[slots.to(o3d.core.int64)] = o3d.core.Tensor(
+                    samples[..., None], device=device
+                )
+                grid.attribute("weight")[slots.to(o3d.core.int64)] = o3d.core.Tensor(
+                    support[..., None], device=device
+                )
+                try:
+                    mesh = grid.extract_triangle_mesh(weight_threshold=0.5)
+                except RuntimeError as error:
+                    # Open3D CUDA can reject the empty color tensor when no cells cross zero.
+                    if "Tensor has shape {0}" not in str(error):
+                        raise
+                    continue
+                if mesh.is_empty():
+                    continue
+                vertices = mesh.vertex.positions.cpu().numpy()
+                faces = mesh.triangle.indices.cpu().numpy()
+                centroids = vertices[faces].mean(axis=1, dtype=np.float64)
+                owners = (
+                    np.floor(centroids / self.block_width + 1e-8).astype(np.int32) // chunk_size
+                )
+                faces = faces[np.all(owners == chunk, axis=1)]
+                if not len(faces):
+                    continue
+                used, local = np.unique(faces, return_inverse=True)
+                part = vertices[used]
+                lattice_position = part.astype(np.float64) / logical_voxel
+                chunk_position = lattice_position / (chunk_width / logical_voxel)
+                on_chunk_plane = np.any(
+                    np.abs(chunk_position - np.rint(chunk_position))
+                    <= 2e-4 * logical_voxel / chunk_width,
+                    axis=1,
+                )
+                on_lattice_vertex = (
+                    np.max(np.abs(lattice_position - np.rint(lattice_position)), axis=1) <= 2e-4
+                )
+                merge_parts.append(
+                    np.flatnonzero(on_chunk_plane | on_lattice_vertex) + vertex_count
+                )
+                if vertex_count + len(used) > np.iinfo(np.int32).max:
+                    raise ValueError("Adaptive TSDF mesh exceeds the supported vertex index range")
+                part.tofile(vertex_file)
+                (local.reshape(-1, 3) + vertex_count).astype(np.int32).tofile(face_file)
+                vertex_count += len(used)
+                face_count += len(faces)
+        if not face_count:
             return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64)
-        vertices = np.concatenate(vertex_parts)
-        faces = np.concatenate(face_parts)
-        del vertex_parts, face_parts
+        vertices = np.memmap(vertex_path, mode="r", dtype=np.float32, shape=(vertex_count, 3))
+        faces = np.memmap(face_path, mode="r+", dtype=np.int32, shape=(face_count, 3))
         vertices, faces = _merge_grid_edges(
             vertices, faces, logical_voxel, np.concatenate(merge_parts)
         )
@@ -624,12 +655,17 @@ def _merge_grid_edges(vertices, faces, voxel, merge_indices):
     retain = np.ones(len(vertices), dtype=bool)
     retain[merge_indices] = False
     retain[merge_indices[first]] = True
-    mapping = np.cumsum(retain, dtype=np.int64) - 1
+    mapping = np.cumsum(retain, dtype=np.int32) - 1
     mapping[merge_indices] = mapping[merge_indices[first[inverse]]]
-    remapped = mapping[faces]
-    valid = (
-        (remapped[:, 0] != remapped[:, 1])
-        & (remapped[:, 0] != remapped[:, 2])
-        & (remapped[:, 1] != remapped[:, 2])
-    )
-    return vertices[retain], remapped[valid]
+    written = 0
+    for start in range(0, len(faces), 1_000_000):
+        remapped = mapping[faces[start : start + 1_000_000]]
+        valid = (
+            (remapped[:, 0] != remapped[:, 1])
+            & (remapped[:, 0] != remapped[:, 2])
+            & (remapped[:, 1] != remapped[:, 2])
+        )
+        selected = remapped[valid]
+        faces[written : written + len(selected)] = selected
+        written += len(selected)
+    return vertices[retain], faces[:written]

@@ -1155,7 +1155,7 @@ def _reconstruct_stitched(
     if adaptive_backend:
         generation["tsdf_backend"] = tsdf_backend
         generation["tsdf_settings"] = tsdf_settings
-        generation["adaptive_algorithm"] = 5
+        generation["adaptive_algorithm"] = 6
         generation["open3d_version"] = importlib.metadata.version("open3d")
     if use_3d_tiling:
         generation.update(
