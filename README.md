@@ -203,6 +203,27 @@ uv run gs-tiled-depth simplify mesh.usdc --config pipeline_config.outdoor.sample
 
 The stage's `enabled` setting controls whether it runs as part of `reconstruct`.
 
+## Merge splats and a mesh into one USD file
+
+Combine the original Gaussian splats and the reconstructed mesh into one
+self-contained `.usdc` for viewers that support the
+`ParticleField3DGaussianSplat` schema, such as Isaac Sim 6 and Omniverse.
+
+```bash
+uv run gs-tiled-depth merge scene.ply scene.usdc --output scene-merged.usdc
+```
+
+- The input up axis and unit scale are read from the mesh USD stage metadata
+  that `reconstruct` writes. `--output-up-axis` selects the up axis of the
+  merged stage (default `Z`, the Isaac Sim convention). When the axes differ,
+  the merged content is rotated 90 degrees around X on `/World`.
+- The output stage flattens `/World/GaussianSplats` and `/World/Mesh` into one
+  `.usdc` that no longer references the input files.
+- The output must end in `.usdc` and differ from both inputs. Use `--overwrite`
+  to replace an existing file.
+- Splats require Isaac Sim 6 or an Omniverse-based viewer; USD builds without
+  the `ParticleField3DGaussianSplat` schema still show the mesh.
+
 ## Development
 
 ```bash

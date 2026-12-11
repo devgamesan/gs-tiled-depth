@@ -15,6 +15,7 @@ from .console import log
 from .meshio import MESH_EXTENSIONS, load_mesh, save_mesh_atomic, usd_scene_settings
 from .meshops import clean_mesh, fill_holes, flatten_mesh_planes, simplify_mesh, smooth_mesh
 from .stitched import reconstruct_stitched as reconstruct
+from .usdmerge import merge_splat_mesh
 
 STAGE_OPERATIONS = {
     "clean": ("cleaning", clean_mesh),
@@ -76,6 +77,28 @@ def build_parser() -> argparse.ArgumentParser:
         )
         stage_parser.add_argument("input", type=Path, help="input mesh file")
         _common_options(stage_parser)
+
+    merge_parser = commands.add_parser(
+        "merge",
+        help="combine a Gaussian PLY and a mesh USD file into one self-contained USDC",
+    )
+    merge_parser.add_argument("input", type=Path, help="Graphdeco Gaussian PLY")
+    merge_parser.add_argument("mesh_usd", type=Path, help="mesh .usd, .usda, or .usdc file")
+    merge_parser.add_argument(
+        "--output",
+        required=True,
+        type=_output_path,
+        help="output .usdc file",
+    )
+    merge_parser.add_argument(
+        "--overwrite", action="store_true", help="replace an existing output file"
+    )
+    merge_parser.add_argument(
+        "--output-up-axis",
+        choices=("Y", "Z"),
+        default="Z",
+        help="up-axis of the merged stage (default: Z, the Isaac Sim convention)",
+    )
     return parser
 
 
@@ -140,6 +163,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.command == "merge":
+            _log(f"[input] splat={args.input} mesh={args.mesh_usd}")
+            output = merge_splat_mesh(
+                args.input,
+                args.mesh_usd,
+                args.output,
+                output_up_axis=args.output_up_axis,
+                overwrite=args.overwrite,
+            )
+            _log(f"[done] {output}")
+            return 0
         config = load_config(args.config)
         if args.command == "reconstruct":
             result = reconstruct(

@@ -20,6 +20,7 @@ dependencies = [
   "trimesh>=4.6,<5",
   "gsplat==1.5.3",
   "usd-core>=25.5,<27",
+  "usd-convert-gsplat>=0.2.1,<0.3",
 ]
 
 [project.scripts]

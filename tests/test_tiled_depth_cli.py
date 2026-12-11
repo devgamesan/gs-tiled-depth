@@ -33,6 +33,7 @@ from gs_tiled_depth.meshops import (
     smooth_mesh,
 )
 from gs_tiled_depth.plyio import read_gaussian_ply
+from gs_tiled_depth.usdmerge import merge_splat_mesh
 
 PROJECT_ROOT = Path(__file__).parents[1]
 
@@ -2080,3 +2081,130 @@ def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(tm
     for axis in (0, 1):
         on_tile_plane = np.all(np.abs(boundary_vertices[:, :, axis]) < 1e-5, axis=1)
         assert not on_tile_plane.any()
+
+
+def test_merge_cli_combines_splats_and_mesh_into_self_contained_usdc(tmp_path):
+    pytest.importorskip("pxr")
+    pytest.importorskip("usd_convert_gsplat")
+    from pxr import Usd, UsdGeom
+
+    config = sample_config()
+    ply_path = tmp_path / "scene.ply"
+    write_gaussian_ply(ply_path)
+    mesh_path = tmp_path / "scene.usdc"
+    save_mesh(trimesh.creation.box(), mesh_path, config)
+
+    argv = ["merge", str(ply_path), str(mesh_path), "--output", str(tmp_path / "merged")]
+    assert main(argv) == 0
+    output = tmp_path / "merged.usdc"
+    assert output.is_file()
+
+    stage = Usd.Stage.Open(str(output))
+    assert stage.GetDefaultPrim().GetPath() == "/World"
+    assert UsdGeom.GetStageUpAxis(stage) == "Z"
+    assert UsdGeom.GetStageMetersPerUnit(stage) == config["scene"]["meters_per_unit"]
+    ops = UsdGeom.Xform(stage.GetPrimAtPath("/World")).GetOrderedXformOps()
+    assert [op.Get() for op in ops if op.GetOpName().endswith("rotateX")] == [90.0]
+    splat_prim = stage.GetPrimAtPath("/World/GaussianSplats")
+    assert splat_prim.GetTypeName() == "ParticleField3DGaussianSplat"
+    assert len(splat_prim.GetAttribute("positions").Get()) == 4
+    assert stage.GetPrimAtPath("/World/Mesh/Mesh").IsA(UsdGeom.Mesh)
+
+    ply_path.unlink()
+    mesh_path.unlink()
+    reopened = Usd.Stage.Open(str(output))
+    assert reopened.GetPrimAtPath("/World/GaussianSplats").IsValid()
+
+
+def test_merge_cli_preserves_up_axis_and_skips_rotation_when_axes_match(tmp_path):
+    pytest.importorskip("pxr")
+    pytest.importorskip("usd_convert_gsplat")
+    from pxr import Usd, UsdGeom
+
+    config = sample_config()
+    ply_path = tmp_path / "scene.ply"
+    write_gaussian_ply(ply_path)
+    mesh_path = tmp_path / "scene.usdc"
+    save_mesh(trimesh.creation.box(), mesh_path, config)
+    output = tmp_path / "merged.usdc"
+
+    argv = [
+        "merge",
+        str(ply_path),
+        str(mesh_path),
+        "--output",
+        str(output),
+        "--output-up-axis",
+        "Y",
+    ]
+    assert main(argv) == 0
+
+    stage = Usd.Stage.Open(str(output))
+    assert UsdGeom.GetStageUpAxis(stage) == "Y"
+    ops = UsdGeom.Xform(stage.GetPrimAtPath("/World")).GetOrderedXformOps()
+    assert not ops
+    assert stage.GetPrimAtPath("/World/GaussianSplats").IsValid()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["output-usdz", "output-equals-mesh", "missing-ply", "mesh-ply-extension"],
+)
+def test_merge_cli_rejects_invalid_arguments(tmp_path, case):
+    pytest.importorskip("pxr")
+    pytest.importorskip("usd_convert_gsplat")
+    config = sample_config()
+    ply_path = tmp_path / "scene.ply"
+    write_gaussian_ply(ply_path)
+    mesh_path = tmp_path / "scene.usdc"
+    save_mesh(trimesh.creation.box(), mesh_path, config)
+    output = tmp_path / "merged.usdc"
+
+    argv = ["merge", str(ply_path), str(mesh_path), "--output", str(output)]
+    if case == "output-usdz":
+        argv[-1] = str(tmp_path / "merged.usdz")
+    elif case == "output-equals-mesh":
+        argv[-1] = str(mesh_path)
+    elif case == "missing-ply":
+        argv[1] = str(tmp_path / "missing.ply")
+    elif case == "mesh-ply-extension":
+        argv[2] = str(ply_path)
+
+    assert main(argv) == 2
+    assert not output.exists()
+    if case == "output-usdz":
+        assert not (tmp_path / "merged.usdz").exists()
+
+
+def test_merge_cli_refuses_existing_output_and_overwrites_with_flag(tmp_path):
+    pytest.importorskip("pxr")
+    pytest.importorskip("usd_convert_gsplat")
+    config = sample_config()
+    ply_path = tmp_path / "scene.ply"
+    write_gaussian_ply(ply_path)
+    mesh_path = tmp_path / "scene.usdc"
+    save_mesh(trimesh.creation.box(), mesh_path, config)
+    output = tmp_path / "merged.usdc"
+    argv = ["merge", str(ply_path), str(mesh_path), "--output", str(output)]
+
+    assert main(argv) == 0
+    original = output.read_bytes()
+    assert main(argv) == 2
+    assert output.read_bytes() == original
+    assert main([*argv, "--overwrite"]) == 0
+
+
+def test_merge_rejects_mesh_usd_without_stage_metadata(tmp_path):
+    pytest.importorskip("pxr")
+    from pxr import Usd, UsdGeom
+
+    ply_path = tmp_path / "scene.ply"
+    write_gaussian_ply(ply_path)
+    mesh_path = tmp_path / "bare.usdc"
+    stage = Usd.Stage.CreateNew(str(mesh_path))
+    UsdGeom.Xform.Define(stage, "/Root")
+    stage.SetDefaultPrim(stage.GetPrimAtPath("/Root"))
+    stage.GetRootLayer().Save()
+
+    with pytest.raises(ValueError, match="metadata is missing upAxis"):
+        merge_splat_mesh(ply_path, mesh_path, tmp_path / "merged.usdc")
