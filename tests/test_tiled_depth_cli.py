@@ -90,7 +90,7 @@ def test_sample_config_and_range_validation(tmp_path):
         (
             "backend",
             "unknown",
-            "tsdf.backend must be open3d_scalable, open3d_tensor, or shared_grid",
+            "tsdf.backend must be open3d_scalable, open3d_tensor, shared_grid, or adaptive_grid",
         ),
         (
             "open3d_tensor.block_count",
@@ -161,6 +161,24 @@ def test_shared_grid_backend_requires_open_boundaries(tmp_path):
     path.write_text(yaml.safe_dump(loaded), encoding="utf-8")
     with pytest.raises(ValueError, match="shared_grid does not support hole_filling"):
         load_config(path)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_adaptive_grid_uses_shared_mesh_constraints(tmp_path, enabled):
+    config = sample_config()
+    tsdf = config["pipelines"]["reconstruction"]["tsdf"]
+    tsdf["backend"] = "adaptive_grid"
+    tsdf["adaptive_resolution"] = {"enabled": enabled}
+    path = tmp_path / "adaptive.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="adaptive_grid does not support hole_filling"):
+        load_config(path)
+    config["pipelines"]["mesh_postprocess"]["hole_filling"]["enabled"] = False
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    loaded = load_config(path)
+    assert (
+        loaded["pipelines"]["reconstruction"]["tsdf"]["adaptive_resolution"]["enabled"] is enabled
+    )
 
 
 def test_tensor_depth_image_shares_cuda_storage_and_synchronizes_stream():

@@ -75,6 +75,39 @@ Other GPU allocations require additional VRAM. Reconstruction stops if a tile
 exceeds the block capacity or available GPU memory. Tensor checkpoints are
 tied to their settings and Open3D version.
 
+### Experimental adaptive grid
+
+`adaptive_grid` fuses the core-owned views into a shared sparse grid on CUDA.
+Enable adaptive resolution to use twice the base voxel width inside well-observed
+connected floor and wall patches, and half the base width around features supported
+by more than one viewing direction. Other regions keep the base width. All
+levels use the same physical truncation distance.
+
+```yaml
+pipelines:
+  reconstruction:
+    tsdf:
+      backend: adaptive_grid
+      voxel_size: 0.05
+      truncation_voxels: 4.0
+      adaptive_resolution:
+        enabled: true
+        min_plane_area: 1.0
+        max_plane_distance_p95_voxels: 0.5
+        max_normal_angle_p95_degrees: 12
+        min_supporting_views: 3
+        feature_margin_coarse_voxels: 2
+```
+
+The plane area is in squared input units, the plane-distance tolerance is in
+base voxels, and the feature margin is in coarse voxels. Set `enabled: false`
+to run the same backend at the base resolution. As with `shared_grid`,
+disable tile simplification and hole filling, and preserve boundaries when
+smoothing or simplifying. The backend stores temporary depth images under the
+work directory and can use more memory and time when a scene has many fine
+regions. The JSON report includes occupied voxel counts by resolution and
+paths to the resolution map and held-out depth samples.
+
 ## Plane flattening
 
 The optional `pipelines.mesh_postprocess.plane_flattening` stage runs after

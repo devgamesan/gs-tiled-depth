@@ -7,6 +7,15 @@ from typing import Any
 
 import yaml
 
+ADAPTIVE_DEFAULTS = {
+    "enabled": False,
+    "min_plane_area": 1.0,
+    "max_plane_distance_p95_voxels": 0.5,
+    "max_normal_angle_p95_degrees": 12.0,
+    "min_supporting_views": 3,
+    "feature_margin_coarse_voxels": 2,
+}
+
 
 class UniqueKeyLoader(yaml.SafeLoader):
     """YAML loader that rejects duplicate mapping keys."""
@@ -202,7 +211,11 @@ def _validate(config: dict[str, Any]) -> None:
             "truncation_voxels",
             "backend",
             "open3d_tensor",
+            "adaptive_resolution",
         },
+    )
+    adaptive = _expect_mapping(
+        tsdf.get("adaptive_resolution", {}), "tsdf.adaptive_resolution", ADAPTIVE_DEFAULTS.keys()
     )
     open3d_tensor = _expect_mapping(
         tsdf.get("open3d_tensor", {}),
@@ -318,8 +331,34 @@ def _validate(config: dict[str, Any]) -> None:
         "open3d_scalable",
         "open3d_tensor",
         "shared_grid",
+        "adaptive_grid",
     }:
-        raise ValueError("tsdf.backend must be open3d_scalable, open3d_tensor, or shared_grid")
+        raise ValueError(
+            "tsdf.backend must be open3d_scalable, open3d_tensor, shared_grid, or adaptive_grid"
+        )
+    if adaptive and backend != "adaptive_grid":
+        raise ValueError("tsdf.adaptive_resolution requires tsdf.backend adaptive_grid")
+    if backend == "adaptive_grid":
+        _boolean(adaptive.get("enabled", False), "tsdf.adaptive_resolution.enabled")
+        for key in ("min_plane_area", "max_plane_distance_p95_voxels"):
+            _finite_number(
+                adaptive.get(key, ADAPTIVE_DEFAULTS[key]),
+                f"tsdf.adaptive_resolution.{key}",
+                0,
+                minimum_inclusive=False,
+            )
+        key = "max_normal_angle_p95_degrees"
+        _finite_number(
+            adaptive.get(key, ADAPTIVE_DEFAULTS[key]),
+            f"tsdf.adaptive_resolution.{key}",
+            0,
+            minimum_inclusive=False,
+            maximum=45,
+        )
+        key = "min_supporting_views"
+        _integer(adaptive.get(key, ADAPTIVE_DEFAULTS[key]), f"tsdf.adaptive_resolution.{key}", 2)
+        key = "feature_margin_coarse_voxels"
+        _integer(adaptive.get(key, ADAPTIVE_DEFAULTS[key]), f"tsdf.adaptive_resolution.{key}", 0)
     if "block_count" in open3d_tensor:
         _integer(open3d_tensor["block_count"], "tsdf.open3d_tensor.block_count", 1)
     if "weight_threshold" in open3d_tensor:
@@ -343,15 +382,15 @@ def _validate(config: dict[str, Any]) -> None:
         _expect_mapping(mesh.get(key), f"mesh_postprocess.{key}", allowed)
     for key in ("cleaning", "hole_filling", "smoothing", "simplification"):
         _boolean(mesh[key].get("enabled"), f"mesh_postprocess.{key}.enabled")
-    if backend == "shared_grid":
+    if backend in {"shared_grid", "adaptive_grid"}:
         tile_simplification = reconstruction.get("tile_simplification", {})
         if tile_simplification.get("enabled", False):
-            raise ValueError("tsdf.backend shared_grid does not support tile simplification")
+            raise ValueError(f"tsdf.backend {backend} does not support tile simplification")
         if mesh["hole_filling"].get("enabled"):
-            raise ValueError("tsdf.backend shared_grid does not support hole_filling")
+            raise ValueError(f"tsdf.backend {backend} does not support hole_filling")
         if mesh["smoothing"].get("enabled") and not mesh["smoothing"].get("preserve_boundary"):
             raise ValueError(
-                "tsdf.backend shared_grid requires smoothing.preserve_boundary when smoothing"
+                f"tsdf.backend {backend} requires smoothing.preserve_boundary when smoothing"
             )
     cleaning = mesh["cleaning"]
     _finite_number(cleaning.get("min_component_area"), "cleaning.min_component_area", 0)
@@ -376,10 +415,10 @@ def _validate(config: dict[str, Any]) -> None:
     simplification = mesh["simplification"]
     if "preserve_border" in simplification:
         _boolean(simplification["preserve_border"], "simplification.preserve_border")
-    if backend == "shared_grid" and simplification["enabled"]:
+    if backend in {"shared_grid", "adaptive_grid"} and simplification["enabled"]:
         preserve_border = simplification.setdefault("preserve_border", True)
         if not preserve_border:
-            raise ValueError("tsdf.backend shared_grid requires simplification.preserve_border")
+            raise ValueError(f"tsdf.backend {backend} requires simplification.preserve_border")
     _finite_number(
         simplification.get("target_face_ratio"),
         "simplification.target_face_ratio",

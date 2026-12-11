@@ -9,6 +9,8 @@ import json
 import math
 import os
 import resource
+import shutil
+import tempfile
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -16,6 +18,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from .adaptive import AdaptiveGrid
+from .config import ADAPTIVE_DEFAULTS
 from .console import log as log_message
 from .meshio import MESH_EXTENSIONS, mesh_from_arrays, save_mesh_atomic
 from .meshops import apply_pipeline, edge_topology_counts
@@ -468,6 +472,7 @@ def _render_tile_mesh(
     shared_core_lower=None,
     shared_core_upper=None,
     shared_dimensions=2,
+    adaptive_grid=None,
 ):
     import open3d as o3d
     from gsplat import rasterization
@@ -515,7 +520,9 @@ def _render_tile_mesh(
     settings = tsdf_settings or {}
     tensor_backend = settings.get("backend", "open3d_scalable") == "open3d_tensor"
     shared_grid_backend = settings.get("backend") == "shared_grid"
-    if tensor_backend:
+    if adaptive_grid is not None:
+        volume = None
+    elif tensor_backend:
         tensor_settings = settings.get("open3d_tensor", {})
         backend_device = _open3d_cuda_device(o3d, torch.device(device).index or 0)
         block_count = int(tensor_settings.get("block_count", 16384))
@@ -555,6 +562,16 @@ def _render_tile_mesh(
         )
     color = o3d.geometry.Image(np.zeros((height, width, 3), dtype=np.uint8))
     directions = _fibonacci_directions(views)
+    if adaptive_grid is not None:
+        angle = math.pi / 7
+        rotation = np.asarray(
+            (
+                (math.cos(angle), -math.sin(angle), 0),
+                (math.sin(angle), math.cos(angle), 0),
+                (0, 0, 1),
+            )
+        )
+        directions = np.concatenate((directions, _fibonacci_directions(4) @ rotation.T))
     cameras = [
         _camera_matrices(target + direction * camera_distance, target) for direction in directions
     ]
@@ -628,7 +645,30 @@ def _render_tile_mesh(
             profiler.set_stage("device_to_host_transfer_and_wait")
         transfer_started = time.perf_counter()
         masked_depth = torch.where(valid, depth, 0.0).to(torch.float32)
-        if tensor_backend:
+        if adaptive_grid is not None:
+            depth_array = masked_depth.cpu().numpy()
+            core_depth = _mask_depth_to_tile_core(
+                depth_array,
+                intrinsic_matrix,
+                world_to_camera,
+                shared_core_lower,
+                shared_core_upper,
+                shared_dimensions,
+            )
+            transfer_seconds += time.perf_counter() - transfer_started
+            if profiler is not None:
+                profiler.set_stage("adaptive_view_indexing")
+            integration_started = time.perf_counter()
+            adaptive_grid.add_view(
+                depth_array,
+                intrinsic_matrix,
+                world_to_camera,
+                core_depth,
+                held_out=view_index >= views,
+            )
+            integration_seconds += time.perf_counter() - integration_started
+            valid_count = int(np.count_nonzero(core_depth)) if view_index < views else 0
+        elif tensor_backend:
             if profiler is not None:
                 profiler.set_stage("tsdf_integration")
             integration_started = time.perf_counter()
@@ -726,11 +766,14 @@ def _render_tile_mesh(
                     raster_cuda_events[0][0].elapsed_time(raster_cuda_events[0][1]) / 1000.0,
                 )
         return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), 0
-    if shared_grid_backend:
+    if shared_grid_backend or adaptive_grid is not None:
         if profiler is not None:
             profiler.record("rasterization_host_calls", rasterization_host_seconds)
             profiler.record("device_to_host_transfer_and_wait", transfer_seconds)
-            profiler.record("tsdf_integration", integration_seconds)
+            profiler.record(
+                "adaptive_view_indexing" if adaptive_grid is not None else "tsdf_integration",
+                integration_seconds,
+            )
         return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
     if profiler is not None:
         profiler.set_stage("cuda_event_synchronization")
@@ -911,6 +954,13 @@ def _reconstruct_stitched(
     truncation_voxels = float(tsdf["truncation_voxels"])
     tsdf_backend = tsdf.get("backend", "open3d_scalable")
     tsdf_settings = {"backend": tsdf_backend}
+    adaptive_backend = tsdf_backend == "adaptive_grid"
+    shared_backend = tsdf_backend in {"shared_grid", "adaptive_grid"}
+    if adaptive_backend:
+        tsdf_settings["adaptive_resolution"] = {
+            **ADAPTIVE_DEFAULTS,
+            **tsdf.get("adaptive_resolution", {}),
+        }
     if tsdf_backend == "open3d_tensor":
         open3d_tensor = tsdf.get("open3d_tensor", {})
         tsdf_settings["open3d_tensor"] = {
@@ -927,6 +977,8 @@ def _reconstruct_stitched(
         "method": (
             "core-owned virtual depth integrated into one CPU TSDF volume and extracted once"
             if tsdf_backend == "shared_grid"
+            else "core-owned depth fused on a sparse shared GPU grid"
+            if adaptive_backend
             else "direct virtual depth per overlapping tile, clipped and seam-welded"
         ),
         "status": "running",
@@ -1093,6 +1145,11 @@ def _reconstruct_stitched(
         generation["tsdf_backend"] = tsdf_backend
         generation["tsdf_settings"] = tsdf_settings
         generation["open3d_version"] = importlib.metadata.version("open3d")
+    if adaptive_backend:
+        generation["tsdf_backend"] = tsdf_backend
+        generation["tsdf_settings"] = tsdf_settings
+        generation["adaptive_algorithm"] = 3
+        generation["open3d_version"] = importlib.metadata.version("open3d")
     if use_3d_tiling:
         generation.update(
             {
@@ -1140,7 +1197,17 @@ def _reconstruct_stitched(
         os.close(descriptor)
         raise RuntimeError(f"tile checkpoint is already in use: {run_root}") from exc
 
+    adaptive_scratch = None
     try:
+        stitched_path = run_root / "stitched.npz"
+        stitched_key = hashlib.sha256(
+            json.dumps({"run": run_hash, "stitched_mesh": 1}, sort_keys=True).encode()
+        ).hexdigest()
+        adaptive_checkpoint = (
+            _load_tile(stitched_path, stitched_key)
+            if adaptive_backend and stitched_path.exists()
+            else None
+        )
         if profiler is not None:
             profiler.set_stage("tile_selection")
         active_count = data.count if active_indices is None else len(active_indices)
@@ -1212,10 +1279,22 @@ def _reconstruct_stitched(
             profiler.buffers(
                 tile_candidate_indices=sum(indices.nbytes for indices in candidate_indices.values())
             )
+        if adaptive_checkpoint is not None:
+            tile_keys = []
         tile_reports = []
         tile_paths = {}
         run_gpu_peak_memory_bytes = 0
         shared_volume = None
+        adaptive_grid = None
+        if adaptive_backend and adaptive_checkpoint is None:
+            adaptive_scratch = tempfile.TemporaryDirectory(prefix="depth-", dir=run_root)
+            adaptive_grid = AdaptiveGrid(
+                normalized_voxel_size,
+                normalized_voxel_size * truncation_voxels,
+                tsdf_settings["adaptive_resolution"],
+                device,
+                adaptive_scratch.name,
+            )
         if tsdf_backend == "shared_grid":
             if profiler is not None:
                 profiler.set_stage("tsdf_volume_setup")
@@ -1241,7 +1320,7 @@ def _reconstruct_stitched(
             ).hexdigest()
             cached = (
                 _load_tile(tile_path, cache_key)
-                if tsdf_backend != "shared_grid" and tile_path.exists()
+                if not shared_backend and tile_path.exists()
                 else None
             )
             if cached is not None:
@@ -1304,12 +1383,13 @@ def _reconstruct_stitched(
                                 "shared_core_lower": lower,
                                 "shared_core_upper": upper,
                                 "shared_dimensions": len(key),
+                                **({"adaptive_grid": adaptive_grid} if adaptive_backend else {}),
                             }
-                            if tsdf_backend == "shared_grid"
+                            if shared_backend
                             else {}
                         ),
                     )
-                    if tsdf_backend != "shared_grid":
+                    if not shared_backend:
                         if profiler is not None:
                             profiler.set_stage("tile_clipping")
                         clip_started = time.perf_counter()
@@ -1319,7 +1399,7 @@ def _reconstruct_stitched(
                     rendered_count = int(len(indices))
                     status = (
                         "integrated-into-shared-grid"
-                        if tsdf_backend == "shared_grid"
+                        if shared_backend
                         else "completed"
                         if len(faces)
                         else "empty-after-clip"
@@ -1371,7 +1451,7 @@ def _reconstruct_stitched(
                             "tile_simplification_seconds": tile_simplification_seconds,
                         }
                     )
-                if tsdf_backend != "shared_grid":
+                if not shared_backend:
                     if profiler is not None:
                         profiler.set_stage("tile_checkpoint_write")
                         profiler.buffers(vertices=vertices.nbytes, faces=faces.nbytes)
@@ -1415,42 +1495,69 @@ def _reconstruct_stitched(
                 tile.get("faces_after_tile_simplification", tile["faces"]) for tile in tile_reports
             )
 
-        if tsdf_backend == "shared_grid":
+        if shared_backend:
             log_message("[tsdf] finalizing shared grid")
         else:
             log_message(f"[stitch] joining {len(tile_paths)} clipped tiles")
         if profiler is not None:
             profiler.set_stage("stitched_checkpoint_lookup")
         stitch_started = time.perf_counter()
-        stitched_path = run_root / "stitched.npz"
-        stitched_key = hashlib.sha256(
-            json.dumps({"run": run_hash, "stitched_mesh": 1}, sort_keys=True).encode()
-        ).hexdigest()
-        stitched = _load_tile(stitched_path, stitched_key) if stitched_path.exists() else None
+        stitched = (
+            adaptive_checkpoint
+            if adaptive_backend
+            else (_load_tile(stitched_path, stitched_key) if stitched_path.exists() else None)
+        )
+        del adaptive_checkpoint
         report["stitched_checkpoint_reused"] = stitched is not None
         stitch_topology_elapsed: dict[str, float] = {}
         if stitched is not None:
             vertices, faces, seam_metrics = stitched
             del stitched
             log_message("[stitch] reusing stitched mesh checkpoint")
-        elif tsdf_backend == "shared_grid":
+        elif shared_backend:
             if profiler is not None:
                 profiler.set_stage("mesh_extraction")
             extraction_started = time.perf_counter()
             log_message("[tsdf] extracting shared grid")
-            shared_mesh = None
-            try:
-                shared_mesh = shared_volume.extract_triangle_mesh()
-                vertices = np.asarray(shared_mesh.vertices, dtype=np.float64)
-                faces = np.asarray(shared_mesh.triangles, dtype=np.int64)
-            except RuntimeError as exc:
-                if "Tensor has shape {0}" not in str(exc):
-                    raise
-                vertices = np.empty((0, 3), dtype=np.float64)
-                faces = np.empty((0, 3), dtype=np.int64)
+            adaptive_metrics = {}
+            if adaptive_backend:
+                vertices, faces, adaptive_metrics = adaptive_grid.finish(voxel_size, profiler)
+                if adaptive_metrics:
+                    resolution_path = run_root / "resolution.npz"
+                    holdout_path = run_root / "holdout.npz"
+                    shutil.move(Path(adaptive_scratch.name) / "resolution.npz", resolution_path)
+                    transform = _UP_Y_TO_Z if up_axis == "Y" else np.eye(3)
+                    origin = normalization_center @ transform
+                    adaptive_grid.save_holdout(holdout_path, normalization_scale, transform, origin)
+                    adaptive_metrics.update(
+                        {
+                            "resolution_map": str(resolution_path),
+                            "heldout_observations": str(holdout_path)
+                            if holdout_path.exists()
+                            else None,
+                            "map_scale": normalization_scale,
+                            "map_origin": origin.tolist(),
+                        }
+                    )
+                del adaptive_grid
+                run_gpu_peak_memory_bytes = max(
+                    run_gpu_peak_memory_bytes, int(torch.cuda.max_memory_allocated(device))
+                )
+            else:
+                shared_mesh = None
+                try:
+                    shared_mesh = shared_volume.extract_triangle_mesh()
+                    vertices = np.asarray(shared_mesh.vertices, dtype=np.float64)
+                    faces = np.asarray(shared_mesh.triangles, dtype=np.int64)
+                except RuntimeError as exc:
+                    if "Tensor has shape {0}" not in str(exc):
+                        raise
+                    vertices = np.empty((0, 3), dtype=np.float64)
+                    faces = np.empty((0, 3), dtype=np.int64)
             report["mesh_extraction_seconds"] = time.perf_counter() - extraction_started
             if profiler is not None:
-                profiler.record("mesh_extraction", report["mesh_extraction_seconds"])
+                if not adaptive_backend:
+                    profiler.record("mesh_extraction", report["mesh_extraction_seconds"])
                 profiler.buffers(vertices=vertices.nbytes, faces=faces.nbytes)
                 profiler.set_stage("topology_aggregation")
             shared_grid_topology = edge_topology_counts(faces, len(vertices))
@@ -1464,11 +1571,16 @@ def _reconstruct_stitched(
             seam_metrics = {
                 "welded_pairs": 0,
                 "seam_boundary_edges": shared_seam_edges,
-                "seam_boundary_length": shared_seam_length,
+                "seam_boundary_length": shared_seam_length / normalization_scale
+                if adaptive_backend
+                else shared_seam_length,
                 "shared_grid": True,
                 "mesh_topology": {"stitched": shared_grid_topology},
             }
-            del shared_mesh, shared_volume
+            if adaptive_backend:
+                seam_metrics["adaptive_grid"] = adaptive_metrics
+            else:
+                del shared_mesh, shared_volume
             if profiler is not None:
                 profiler.set_stage("stitched_checkpoint_write")
             _save_tile(stitched_path, stitched_key, vertices, faces, seam_metrics)
@@ -1515,13 +1627,13 @@ def _reconstruct_stitched(
                 profiler.set_stage("topology_aggregation")
             mesh_topology = {"stitched": edge_topology_counts(faces, len(vertices))}
             seam_metrics["mesh_topology"] = mesh_topology
-        if tsdf_backend == "shared_grid":
+        if shared_backend:
             report["mesh_extraction_and_topology_seconds"] = time.perf_counter() - stitch_started
         else:
             report["stitching_seconds"] = time.perf_counter() - stitch_started
         if profiler is not None:
             topology_seconds = stitch_topology_elapsed.get("topology_aggregation", 0.0)
-            if tsdf_backend != "shared_grid":
+            if not shared_backend:
                 profiler.record(
                     "tile_stitching", max(0.0, report["stitching_seconds"] - topology_seconds)
                 )
@@ -1623,6 +1735,8 @@ def _reconstruct_stitched(
                 },
             )
     finally:
+        if adaptive_scratch is not None:
+            adaptive_scratch.cleanup()
         fcntl.flock(descriptor, fcntl.LOCK_UN)
         os.close(descriptor)
     return report

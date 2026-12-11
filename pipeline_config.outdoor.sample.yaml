@@ -64,7 +64,10 @@ pipelines:
         block_count: 16384
         weight_threshold: 0.0
         vram_budget_mib: 4096
-      # shared_grid requires tile simplification and hole filling disabled.
+      # shared_grid and adaptive_grid require tile simplification and hole filling disabled.
+      # To try adaptive_grid, select that backend and uncomment:
+      # adaptive_resolution:
+      #   enabled: true
 
   mesh_postprocess:
     cleaning:

@@ -166,7 +166,8 @@ outdoor scenes.
 
 The tool reconstructs a mesh for each tile, clips it to the tile's core,
 and joins neighboring meshes along their seams.
-See the [configuration guide](docs/configuration.md) for tuning and TSDF backends.
+See the [configuration guide](docs/configuration.md) for tuning and TSDF backends,
+including the experimental adaptive grid for flat surfaces and fine features.
 
 ## Output formats and reporting
 
