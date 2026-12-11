@@ -1323,6 +1323,41 @@ def test_pipeline_records_topology_after_stages_and_reuses_noop_counts():
     assert edge_topology_counts(result.faces, len(result.vertices)) == topology["hole_filling"]
 
 
+@pytest.mark.parametrize("replace_faces", [False, True])
+def test_pipeline_reuses_topology_until_flattening_changes_connectivity(monkeypatch, replace_faces):
+    from gs_tiled_depth import meshops
+
+    mesh = trimesh.creation.icosphere(subdivisions=1)
+    config = sample_config()
+    stages = config["pipelines"]["mesh_postprocess"]
+    for name in ("cleaning", "hole_filling", "simplification"):
+        stages[name]["enabled"] = False
+    stages["smoothing"].update(enabled=True, iterations=1)
+    stages["plane_flattening"]["floor"] = True
+    topology = {"stitched": edge_topology_counts(mesh.faces, len(mesh.vertices))}
+    counted = []
+
+    def flatten(result, *_args, **_kwargs):
+        result.vertices = result.vertices + [0, 1, 0]
+        if replace_faces:
+            faces = result.faces.copy()
+            faces[0] = faces[1]
+            result.faces = faces
+        return result
+
+    def count(faces, vertex_count):
+        counted.append(len(faces))
+        return edge_topology_counts(faces, vertex_count)
+
+    monkeypatch.setattr(meshops, "flatten_mesh_planes", flatten)
+    monkeypatch.setattr(meshops, "edge_topology_counts", count)
+    result = apply_pipeline(mesh, config, stage_topology=topology, log=lambda _: None)
+
+    assert topology["smoothing"] is topology["stitched"]
+    assert topology["plane_flattening"] == edge_topology_counts(result.faces, len(result.vertices))
+    assert counted == ([len(result.faces)] if replace_faces else [])
+
+
 def test_packed_face_deduplication_keeps_first_occurrence():
     faces = np.array([[2, 0, 1], [3, 4, 5], [1, 2, 0], [0, 1, 2]], dtype=np.int64)
     keep = _unique_face_keep_mask(faces, 6)
@@ -1407,6 +1442,40 @@ def test_disk_backed_simplification_matches_in_memory_output(tmp_path):
     assert not list(tmp_path.glob(".simplification-input-*"))
 
 
+def test_disk_backed_simplification_cleans_up_partial_scratch(tmp_path, monkeypatch):
+    from gs_tiled_depth import meshops
+
+    mesh = trimesh.creation.icosphere(subdivisions=2)
+    settings = {"target_face_ratio": 0.5, "target_face_count": None}
+    copy_array = meshops._copy_array_to_memmap
+
+    def write_array(source, path, dtype):
+        if path.name == "faces.npy":
+            raise OSError("scratch write failed")
+        return copy_array(source, path, dtype)
+
+    monkeypatch.setattr(meshops, "_copy_array_to_memmap", write_array)
+    with pytest.raises(OSError, match="scratch write failed"):
+        simplify_mesh(mesh, settings, scratch_dir=tmp_path, log=lambda _: None)
+
+    assert len(mesh.faces) > 0
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("indices", "dtype"),
+    [
+        ([-(2**31), 2**31 - 1], np.int32),
+        ([-(2**31) - 1, 0], np.int64),
+        ([0, 2**31], np.int64),
+    ],
+)
+def test_simplification_scratch_face_dtype_guards_narrowing(indices, dtype):
+    from gs_tiled_depth.meshops import _scratch_face_dtype
+
+    assert _scratch_face_dtype(np.array(indices, dtype=np.int64)) == np.dtype(dtype)
+
+
 def test_apply_pipeline_releases_owned_mesh_after_stage_replaces_it(monkeypatch):
     import weakref
 
@@ -1453,7 +1522,7 @@ def test_simplify_cli_uses_and_cleans_file_backed_scratch(tmp_path):
         main(["simplify", str(source), "--config", str(config_path), "--output", str(output)]) == 0
     )
     assert output.is_file()
-    assert not (tmp_path / ".simplified.ply.scratch").exists()
+    assert not list(tmp_path.glob(".simplified.ply.scratch-*"))
 
 
 def test_smoothing_keeps_duplicate_neighbor_edges_with_compact_sparse_values():

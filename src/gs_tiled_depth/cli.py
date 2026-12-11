@@ -6,6 +6,7 @@ import argparse
 import copy
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 from . import __version__
@@ -111,10 +112,11 @@ def _run_stage(args, config: dict) -> None:
         )
         _log(f"[plane_flattening] metrics={json.dumps(metrics, sort_keys=True)}")
     elif args.command == "simplify":
-        scratch_dir = output.parent / f".{output.name}.scratch"
-        mesh = operation(mesh, settings, scratch_dir=scratch_dir, log=_log)
-        if scratch_dir.exists() and not any(scratch_dir.iterdir()):
-            scratch_dir.rmdir()
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(
+            prefix=f".{output.name}.scratch-", dir=output.parent
+        ) as scratch_dir:
+            mesh = operation(mesh, settings, scratch_dir=scratch_dir, log=_log)
     else:
         mesh = operation(mesh, settings)
     _log(f"[{stage_name}] completed vertices={len(mesh.vertices)} faces={len(mesh.faces)}")

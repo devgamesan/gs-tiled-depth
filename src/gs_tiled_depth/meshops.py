@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import gc
-import shutil
+import sys
 import tempfile
 import time
 from collections.abc import Callable
@@ -481,14 +482,19 @@ def smooth_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
         boundary_vertices = np.unique(np.concatenate(_boundary_edges(result.faces)))
     fixed = np.zeros(vertex_count, dtype=bool)
     fixed[boundary_vertices] = True
-    vertices = np.asarray(result.vertices).copy()
+    vertices = np.asarray(result.vertices)
+    degree_divisors = np.maximum(degrees[:, None], 1.0)
+    movable = ~fixed[:, None]
     lam = float(settings["lambda"])
     mu = float(settings["mu"])
     for _ in range(int(settings["iterations"])):
         for coefficient in (lam, mu):
-            average = adjacency @ vertices / np.maximum(degrees[:, None], 1.0)
-            updated = vertices + coefficient * (average - vertices)
-            vertices[~fixed] = updated[~fixed]
+            updated = adjacency @ vertices
+            np.divide(updated, degree_divisors, out=updated)
+            np.subtract(updated, vertices, out=updated)
+            np.multiply(coefficient, updated, out=updated)
+            np.add(vertices, updated, out=updated)
+            np.copyto(vertices, updated, where=movable)
     result.vertices = vertices
     return result
 
@@ -499,10 +505,8 @@ def _boundary_edges(faces: np.ndarray) -> list[np.ndarray]:
         edges.sort(axis=1)
         unique, counts = np.unique(edges, axis=0, return_counts=True)
         return [unique[counts == 1]]
-    sorted_keys, _ = _sorted_edge_keys_and_indices(faces)
-    singleton = np.ones(len(sorted_keys), dtype=bool)
-    singleton[1:] &= sorted_keys[1:] != sorted_keys[:-1]
-    singleton[:-1] &= sorted_keys[:-1] != sorted_keys[1:]
+    sorted_keys = _sorted_edge_keys(faces)
+    singleton = _singleton_edges_from_keys(sorted_keys)
     boundary_keys = sorted_keys[singleton]
     left = (boundary_keys >> 32).astype(np.int64)
     right = (boundary_keys & _UINT32_MAX).astype(np.int64)
@@ -516,6 +520,21 @@ def _copy_array_to_memmap(source: np.ndarray, path: Path, dtype: np.dtype) -> np
         np.copyto(mapped[start:stop], source[start:stop], casting="unsafe")
     mapped.flush()
     return mapped
+
+
+def _scratch_face_dtype(faces: np.ndarray) -> np.dtype:
+    limit = np.iinfo(np.int32)
+    if faces.min(initial=0) >= limit.min and faces.max(initial=0) <= limit.max:
+        return np.dtype(np.int32)
+    return np.dtype(np.int64)
+
+
+def _trim_free_heap_pages() -> None:
+    """Return freed mesh buffers to the kernel when the Linux allocator supports it."""
+    if sys.platform == "linux":
+        malloc_trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+        if malloc_trim is not None:
+            malloc_trim(ctypes.c_size_t(0))
 
 
 def simplify_mesh(
@@ -539,9 +558,6 @@ def simplify_mesh(
         return mesh
     import fast_simplification
 
-    # Trimesh and fast_simplification keep their input arrays alive for the
-    # whole native call. On large meshes, use file-backed arrays so the kernel
-    # can reclaim their pages while the native simplifier allocates its mesh.
     if scratch_dir is None:
         vertices, faces = fast_simplification.simplify(
             np.asarray(mesh.vertices, dtype=np.float64),
@@ -552,26 +568,26 @@ def simplify_mesh(
             preserve_border=settings.get("preserve_border", False),
         )
     else:
+        # File-backed inputs let the kernel reclaim pages while the native
+        # simplifier allocates its mesh. Narrow only the scratch face array.
         scratch_root = Path(scratch_dir)
         scratch_root.mkdir(parents=True, exist_ok=True)
-        for stale in scratch_root.glob(".simplification-input-*"):
-            if stale.is_dir():
-                shutil.rmtree(stale, ignore_errors=True)
         source_vertices = np.asarray(mesh.vertices, dtype=np.float64)
         source_faces = np.asarray(mesh.faces, dtype=np.int64)
         log("[simplification] copying input arrays to temporary files")
         with tempfile.TemporaryDirectory(
             prefix=".simplification-input-", dir=scratch_root
         ) as temporary_directory:
+            scratch = Path(temporary_directory)
             mapped_vertices = _copy_array_to_memmap(
                 source_vertices,
-                Path(temporary_directory) / "vertices.npy",
+                scratch / "vertices.npy",
                 np.dtype(np.float64),
             )
             mapped_faces = _copy_array_to_memmap(
                 source_faces,
-                Path(temporary_directory) / "faces.npy",
-                np.dtype(np.int64),
+                scratch / "faces.npy",
+                _scratch_face_dtype(source_faces),
             )
             # The reconstruction pipeline consumes its intermediate mesh.
             # Detach the in-memory arrays before entering the native call.
@@ -579,6 +595,7 @@ def simplify_mesh(
             mesh.faces = None
             del source_vertices, source_faces
             gc.collect()
+            _trim_free_heap_pages()
             log("[simplification] released source arrays; starting simplification")
             vertices, faces = fast_simplification.simplify(
                 mapped_vertices,
@@ -1195,11 +1212,14 @@ def apply_pipeline(
             log(f"[{name}] started")
             stage_started = time.perf_counter()
             previous = result
+            connectivity_changed = False
             try:
                 if name == "hole_filling":
                     result = operation(result, stage, log=log)
                 elif name == "plane_flattening":
                     metrics = {}
+                    previous_faces = result.faces
+                    previous_vertex_count = len(result.vertices)
                     result = operation(
                         result,
                         stage,
@@ -1210,6 +1230,11 @@ def apply_pipeline(
                     )
                     if stage_metrics is not None:
                         stage_metrics[name] = metrics
+                    connectivity_changed = (
+                        result.faces is not previous_faces
+                        or len(result.vertices) != previous_vertex_count
+                    )
+                    del previous_faces
                 elif name == "simplification" and scratch_dir is not None:
                     result = operation(result, stage, scratch_dir=scratch_dir, log=log)
                 else:
@@ -1230,7 +1255,11 @@ def apply_pipeline(
                 topology_started = (
                     time.perf_counter() if topology_elapsed_seconds is not None else 0.0
                 )
-                if result is not previous or topology is None:
+                if (
+                    topology is None
+                    or connectivity_changed
+                    or (result is not previous and name != "smoothing")
+                ):
                     topology = edge_topology_counts(result.faces, len(result.vertices))
                 stage_topology[name] = topology
                 if topology_elapsed_seconds is not None:
