@@ -215,6 +215,27 @@ class AdaptiveGrid:
         ):
             self.planes[int(key)].append((center, normal, direction, float(distance)))
 
+    def _separate_surfaces(self, records, reference, min_cosine):
+        center, normal = reference[:2]
+        aligned = sorted(
+            (
+                (float((record[0] - center) @ normal), index)
+                for index, record in enumerate(records)
+                if abs(record[1] @ normal) >= min_cosine
+            ),
+        )
+        if len(aligned) < 4:
+            return False
+        offsets = np.asarray([item[0] for item in aligned])
+        for split in np.flatnonzero(np.diff(offsets) >= 0.5 * self.voxel) + 1:
+            if min(split, len(aligned) - split) < 2:
+                continue
+            if _independent_views(
+                (records[index][2] for _, index in aligned[:split]), 2
+            ) and _independent_views((records[index][2] for _, index in aligned[split:]), 2):
+                return True
+        return False
+
     def _assign_levels(self, keys):
         if not self.settings["enabled"]:
             return {int(key): 1 for key in keys}
@@ -222,10 +243,17 @@ class AdaptiveGrid:
         min_cosine = math.cos(math.radians(self.settings["max_normal_angle_p95_degrees"]))
         max_dist = self.settings["max_plane_distance_p95_voxels"] * self.voxel
         planes = {}
+        feature_keys = {
+            key for key, directions in self.features.items() if _independent_views(directions, 2)
+        }
         for key, records in self.planes.items():
             if key not in resolution or len(records) < self.settings["min_supporting_views"]:
                 continue
             reference = min(records, key=lambda record: record[3])
+            # Distinct nearly parallel surfaces can remain hidden from the pixel-edge detector.
+            if self._separate_surfaces(records, reference, min_cosine):
+                feature_keys.add(key)
+                continue
             # All accepted fits contribute to the angle and plane-distance percentiles.
             distances = [
                 abs((record[0] - reference[0]) @ reference[1]) + record[3] for record in records
@@ -243,9 +271,6 @@ class AdaptiveGrid:
             ):
                 planes[key] = reference[:2]
 
-        feature_keys = {
-            key for key, directions in self.features.items() if _independent_views(directions, 2)
-        }
         for key in feature_keys & resolution.keys():
             resolution[key] = 0
         # A block-width neighborhood is a conservative buffer around the observed

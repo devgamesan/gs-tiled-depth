@@ -17,11 +17,17 @@ def test_observed_connected_plane_is_coarse_and_discontinuity_is_fine(tmp_path):
         normal = np.array((0.0, 0.0, 1.0))
         grid.planes[int(key)] = [(center, normal, direction, 0.0) for direction in directions]
     feature = int(_pack((2, 2, 0)))
+    layered = int(_pack((1, 6, 0)))
     missing = int(_pack((0, 4, 0)))
     grid.features[feature] = list(directions[:2])
+    grid.planes[layered].extend(
+        (center + np.array((0, 0, 0.04)), normal, direction, error)
+        for center, normal, direction, error in grid.planes[layered][:2]
+    )
     grid.planes.pop(missing)
     selected = grid._assign_levels(keys)
     assert selected[feature] == 0
+    assert selected[layered] == 0
     assert selected[int(_pack((2, 3, 0)))] == selected[missing] == 1
     assert selected[int(_pack((5, 5, 0)))] == 2
 
