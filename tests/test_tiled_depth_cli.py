@@ -328,6 +328,71 @@ def test_3d_tile_join_welds_vertical_seam_and_corner():
     assert metrics["welded_pairs"] > 0
 
 
+def test_sparse_weld_remapping_and_face_compaction_are_chunked(monkeypatch):
+    from gs_tiled_depth import tile_mesh
+
+    monkeypatch.setattr(tile_mesh, "_FACE_REMAP_BATCH_SIZE", 2)
+    monkeypatch.setattr(tile_mesh, "_FACE_VALIDATION_BATCH_SIZE", 2)
+    points = np.asarray(
+        [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0], [2, 0, 0], [0, 0, 1]], dtype=float
+    )
+    faces = np.asarray([[0, 1, 2], [1, 3, 4], [0, 2, 3], [1, 4, 5]], dtype=np.int64)
+    parent = {0: 0, 2: 0, 3: 1, 1: 1}
+
+    tile_mesh._remap_faces_in_place(faces, parent)
+    np.testing.assert_array_equal(faces, [[0, 1, 0], [1, 1, 4], [0, 0, 1], [1, 4, 5]])
+
+    faces = tile_mesh._remove_degenerate_faces_in_place(points, faces)
+    np.testing.assert_array_equal(faces, [[1, 4, 5]])
+
+    unique_vertices = np.unique(faces)
+    compact_faces = tile_mesh._compact_faces(faces, unique_vertices)
+    np.testing.assert_array_equal(unique_vertices[compact_faces], faces)
+
+
+def test_tile_join_welds_on_tolerance_endpoint_and_rejects_just_outside():
+    from gs_tiled_depth.tile_mesh import join_tiles
+
+    left_lower = np.asarray((-np.inf, -np.inf))
+    left_upper = np.asarray((1.0, np.inf))
+    right_lower = np.asarray((1.0, -np.inf))
+    right_upper = np.asarray((np.inf, np.inf))
+    left_vertices = np.asarray([[1, 0, 0], [0.5, -1, 0], [0.5, 0, 1]], dtype=float)
+    right_vertices = np.asarray([[1, 0, 0], [1.5, 1, 0], [1.5, 0, 1]], dtype=float)
+    faces = np.asarray([[0, 1, 2]], dtype=np.int64)
+
+    def join_with_offset(offset):
+        moved_right = right_vertices.copy()
+        moved_right[0, 1] = offset
+        return join_tiles(
+            {
+                (0, 0): (left_vertices, faces, left_lower, left_upper),
+                (1, 0): (moved_right, faces, right_lower, right_upper),
+            },
+            1.0,
+            match_tolerance_voxels=0.25,
+        )
+
+    _, _, endpoint_metrics = join_with_offset(0.25)
+    _, _, outside_metrics = join_with_offset(0.250001)
+    assert endpoint_metrics["welded_pairs"] == 1
+    assert outside_metrics["welded_pairs"] == 0
+
+
+def test_tile_join_removes_duplicate_and_degenerate_source_faces():
+    from gs_tiled_depth.tile_mesh import join_tiles
+
+    vertices = np.asarray([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=float)
+    faces = np.asarray([[0, 1, 2], [2, 1, 0], [0, 1, 1]], dtype=np.int64)
+    lower = np.asarray((-np.inf, -np.inf))
+    upper = np.asarray((np.inf, np.inf))
+
+    joined_vertices, joined_faces, _ = join_tiles({(0, 0): (vertices, faces, lower, upper)}, 1.0)
+
+    np.testing.assert_array_equal(joined_vertices, vertices)
+    np.testing.assert_array_equal(joined_faces, [[0, 1, 2]])
+
+
 def test_shared_grid_reports_open_edges_on_tile_planes():
     from gs_tiled_depth.stitched import _mask_depth_to_tile_core, _shared_grid_seam_metrics
 

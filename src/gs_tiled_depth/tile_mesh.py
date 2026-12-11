@@ -14,6 +14,7 @@ from trimesh.intersections import slice_faces_plane
 from .meshops import _UINT32_MAX, _singleton_edges_from_keys, _sorted_edge_keys
 
 _FACE_VALIDATION_BATCH_SIZE = 250_000
+_FACE_REMAP_BATCH_SIZE = 250_000
 
 
 if TYPE_CHECKING:
@@ -132,6 +133,59 @@ def _mutual_matches(left, right, tolerance):
     return np.column_stack((left_index[match], nearest_right[match]))
 
 
+def _weld_root(parent, vertex):
+    root = vertex
+    while root in parent and parent[root] != root:
+        root = parent[root]
+    while vertex in parent and parent[vertex] != vertex:
+        next_vertex = parent[vertex]
+        parent[vertex] = root
+        vertex = next_vertex
+    return root
+
+
+def _remap_faces_in_place(faces, parent):
+    if not parent:
+        return
+    welded_vertices = np.fromiter(parent, dtype=np.int64, count=len(parent))
+    roots = np.fromiter(
+        (_weld_root(parent, int(vertex)) for vertex in welded_vertices),
+        dtype=np.int64,
+        count=len(welded_vertices),
+    )
+    order = np.argsort(welded_vertices)
+    welded_vertices = welded_vertices[order]
+    roots = roots[order]
+    for start in range(0, len(faces), _FACE_REMAP_BATCH_SIZE):
+        stop = min(start + _FACE_REMAP_BATCH_SIZE, len(faces))
+        batch = faces[start:stop]
+        positions = np.searchsorted(welded_vertices, batch)
+        matched = positions < len(welded_vertices)
+        matched &= welded_vertices[np.minimum(positions, len(welded_vertices) - 1)] == batch
+        batch[matched] = roots[positions[matched]]
+
+
+def _remove_degenerate_faces_in_place(points, faces):
+    write = 0
+    for start in range(0, len(faces), _FACE_VALIDATION_BATCH_SIZE):
+        stop = min(start + _FACE_VALIDATION_BATCH_SIZE, len(faces))
+        batch = faces[start:stop]
+        valid = _nondegenerate_face_mask(points, batch)
+        retained = batch[valid]
+        next_write = write + len(retained)
+        faces[write:next_write] = retained
+        write = next_write
+    return faces[:write]
+
+
+def _compact_faces(faces, referenced):
+    compact = np.empty(faces.shape, dtype=np.int64)
+    for start in range(0, len(faces), _FACE_REMAP_BATCH_SIZE):
+        stop = min(start + _FACE_REMAP_BATCH_SIZE, len(faces))
+        compact[start:stop] = np.searchsorted(referenced, faces[start:stop])
+    return compact
+
+
 def join_tiles(
     parts,
     voxel_width,
@@ -182,7 +236,7 @@ def _join_tiles_from_loader(
     profiler: RunProfiler | None = None,
 ):
     ordered_tiles = sorted(tile_keys)
-    boundary = {}
+    boundary_vertices = {}
     bounds = {}
     offsets = {}
     retained_face_masks = {}
@@ -198,7 +252,8 @@ def _join_tiles_from_loader(
             keep_mask[face_indices] = True
             retained_face_masks[tile] = np.packbits(keep_mask)
         points = np.asarray(points, dtype=np.float64)
-        boundary[tile] = _boundary_edges(triangles)
+        boundary_edges = _boundary_edges(triangles)
+        boundary_vertices[tile] = np.unique(boundary_edges)
         bounds[tile] = (np.asarray(lower), np.asarray(upper))
         offsets[tile] = offset
         offset += len(points)
@@ -232,12 +287,11 @@ def _join_tiles_from_loader(
     match_tolerance = voxel_width * match_tolerance_voxels
     if profiler is not None:
         profiler.set_stage("tile_welding")
-    parent = np.arange(len(points))
     if profiler is not None:
         profiler.buffers(
-            weld_parent=parent.nbytes,
-            boundary_edges=sum(edges.nbytes for edges in boundary.values()),
+            boundary_vertices=sum(vertices.nbytes for vertices in boundary_vertices.values()),
         )
+    parent = {}
     owners = {}
     pairs_found = 0
     interfaces = []
@@ -253,7 +307,7 @@ def _join_tiles_from_loader(
             interfaces.append((axis, plane, face_bounds))
             candidates = []
             for key in (tile, neighbor):
-                ids = np.unique(boundary[key]) + offsets[key]
+                ids = boundary_vertices[key] + offsets[key]
                 candidates.append(ids[_on_plane(points[ids], axis, plane, epsilon)])
             left, right = candidates
             matches = _mutual_matches(points[left], points[right], match_tolerance)
@@ -269,30 +323,30 @@ def _join_tiles_from_loader(
             for first_match, second_match in matches:
                 first = int(left[first_match])
                 second = int(right[second_match])
-                while parent[first] != first:
-                    first = parent[first]
-                while parent[second] != second:
-                    second = parent[second]
+                first = _weld_root(parent, first)
+                second = _weld_root(parent, second)
                 first_owners = owners.get(first, {tile})
                 second_owners = owners.get(second, {neighbor})
                 if first == second or first_owners & second_owners:
                     continue
                 representative, other = sorted((first, second))
+                parent[representative] = representative
                 parent[other] = representative
                 owners[representative] = first_owners | second_owners
                 pairs_found += 1
 
-    for vertex in np.flatnonzero(parent != np.arange(len(parent))):
-        parent[vertex] = parent[parent[vertex]]
     if profiler is not None:
         profiler.set_stage("tile_remapping")
-        profiler.buffers(remapped_face_array_estimate=triangles.nbytes)
-    triangles = parent[triangles]
-    valid = _nondegenerate_face_mask(points, triangles)
-    triangles = _unique_faces(triangles[valid])
-    referenced, compact = np.unique(triangles.reshape(-1), return_inverse=True)
+        profiler.buffers(
+            weld_parent_entries=len(parent),
+            remapped_face_array=triangles.nbytes,
+        )
+    _remap_faces_in_place(triangles, parent)
+    triangles = _remove_degenerate_faces_in_place(points, triangles)
+    triangles = _unique_faces(triangles)
+    referenced = np.unique(triangles)
     points = points[referenced]
-    triangles = compact.reshape(-1, 3)
+    triangles = _compact_faces(triangles, referenced)
     if profiler is not None:
         profiler.set_stage("topology_aggregation")
         profiler.buffers(stitched_vertices=points.nbytes, stitched_faces=triangles.nbytes)
@@ -306,25 +360,54 @@ def _join_tiles_from_loader(
         )
     if profiler is not None:
         profiler.set_stage("seam_measurement")
-    edges = points[boundary_edges]
-    on_seam = np.zeros(len(edges), dtype=bool)
+    interface_bounds = {}
     for axis, plane, face_bounds in interfaces:
-        within_face = np.ones(len(edges), dtype=bool)
-        for other_axis, low, high in face_bounds:
-            within_face &= (
-                (edges[..., other_axis] >= low - epsilon)
-                & (edges[..., other_axis] <= high + epsilon)
-            ).all(axis=1)
-        on_seam |= _on_plane(edges, axis, plane, epsilon).all(axis=1) & within_face
+        interface_bounds.setdefault(axis, {}).setdefault(plane, []).append(face_bounds)
+    interface_planes = {
+        axis: np.asarray(sorted(planes), dtype=np.float64)
+        for axis, planes in interface_bounds.items()
+    }
+    seam_boundary_edges = 0
+    seam_boundary_length = 0.0
+    for start in range(0, len(boundary_edges), _FACE_REMAP_BATCH_SIZE):
+        stop = min(start + _FACE_REMAP_BATCH_SIZE, len(boundary_edges))
+        edges = points[boundary_edges[start:stop]]
+        on_seam = np.zeros(len(edges), dtype=bool)
+        for axis, planes in interface_planes.items():
+            midpoint = edges[:, 0, axis] + (edges[:, 1, axis] - edges[:, 0, axis]) * 0.5
+            plane_indices = np.searchsorted(planes, midpoint).clip(max=len(planes) - 1)
+            previous_indices = np.maximum(plane_indices - 1, 0)
+            closer_to_previous = np.abs(midpoint - planes[previous_indices]) < np.abs(
+                midpoint - planes[plane_indices]
+            )
+            plane_indices[closer_to_previous] = previous_indices[closer_to_previous]
+            on_plane = np.all(
+                np.abs(edges[:, :, axis] - planes[plane_indices, None]) <= epsilon,
+                axis=1,
+            )
+            for plane_index in np.unique(plane_indices[on_plane]):
+                selected = np.flatnonzero(on_plane & (plane_indices == plane_index))
+                within_face = np.zeros(len(selected), dtype=bool)
+                for face_bounds in interface_bounds[axis][planes[plane_index]]:
+                    within_interface = np.ones(len(selected), dtype=bool)
+                    for other_axis, low, high in face_bounds:
+                        within_interface &= (
+                            (edges[selected, :, other_axis] >= low - epsilon)
+                            & (edges[selected, :, other_axis] <= high + epsilon)
+                        ).all(axis=1)
+                    within_face |= within_interface
+                on_seam[selected] |= within_face
+        seam_boundary_edges += int(on_seam.sum())
+        seam_boundary_length += float(
+            np.linalg.norm(edges[on_seam, 1] - edges[on_seam, 0], axis=1).sum()
+        )
     return (
         points,
         triangles,
         {
             "welded_pairs": pairs_found,
-            "seam_boundary_edges": int(on_seam.sum()),
-            "seam_boundary_length": float(
-                np.linalg.norm(edges[on_seam, 1] - edges[on_seam, 0], axis=1).sum()
-            ),
+            "seam_boundary_edges": seam_boundary_edges,
+            "seam_boundary_length": seam_boundary_length,
             "mesh_topology": {"stitched": topology},
         },
     )
