@@ -328,6 +328,28 @@ def test_3d_tile_join_welds_vertical_seam_and_corner():
     assert metrics["welded_pairs"] > 0
 
 
+def test_sparse_weld_remapping_and_face_compaction_are_chunked(monkeypatch):
+    from gs_tiled_depth import tile_mesh
+
+    monkeypatch.setattr(tile_mesh, "_FACE_REMAP_BATCH_SIZE", 2)
+    monkeypatch.setattr(tile_mesh, "_FACE_VALIDATION_BATCH_SIZE", 2)
+    points = np.asarray(
+        [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0], [2, 0, 0], [0, 0, 1]], dtype=float
+    )
+    faces = np.asarray([[0, 1, 2], [1, 3, 4], [0, 2, 3], [1, 4, 5]], dtype=np.int64)
+    parent = {0: 0, 2: 0, 3: 1, 1: 1}
+
+    tile_mesh._remap_faces_in_place(faces, parent)
+    np.testing.assert_array_equal(faces, [[0, 1, 0], [1, 1, 4], [0, 0, 1], [1, 4, 5]])
+
+    faces = tile_mesh._remove_degenerate_faces_in_place(points, faces)
+    np.testing.assert_array_equal(faces, [[1, 4, 5]])
+
+    unique_vertices = np.unique(faces)
+    compact_faces = tile_mesh._compact_faces(faces, unique_vertices)
+    np.testing.assert_array_equal(unique_vertices[compact_faces], faces)
+
+
 def test_shared_grid_reports_open_edges_on_tile_planes():
     from gs_tiled_depth.stitched import _mask_depth_to_tile_core, _shared_grid_seam_metrics
 
