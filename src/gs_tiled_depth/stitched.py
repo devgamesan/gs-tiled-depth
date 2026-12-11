@@ -169,26 +169,26 @@ def _shared_grid_seam_metrics(vertices, faces, tiles, dimensions, epsilon, *, bo
         boundary_edges = _boundary_edges(faces)
     endpoints = np.asarray(vertices)[boundary_edges]
     on_seam = np.zeros(len(endpoints), dtype=bool)
-    for tile, (_, high, _, _) in tiles.items():
+    planes = {}
+    for tile, (low, high, _, _) in tiles.items():
         for axis in range(dimensions):
             neighbor = tuple(value + (index == axis) for index, value in enumerate(tile))
-            if neighbor not in tiles:
-                continue
-            plane = high[axis]
-            candidates = np.flatnonzero(
-                ~on_seam & (np.abs(endpoints[..., axis] - plane) <= epsilon).all(axis=1)
-            )
-            if not len(candidates):
-                continue
-            matching = endpoints[candidates]
-            other_axes = [index for index in range(dimensions) if index != axis]
+            if neighbor in tiles:
+                planes.setdefault((axis, high[axis]), []).append((low, high))
+    for (axis, plane), bounds in planes.items():
+        candidates = np.flatnonzero(
+            ~on_seam & (np.abs(endpoints[..., axis] - plane) <= epsilon).all(axis=1)
+        )
+        if not len(candidates):
+            continue
+        matching = endpoints[candidates]
+        other_axes = [index for index in range(dimensions) if index != axis]
+        for low, high in bounds:
             within_face = np.ones(len(candidates), dtype=bool)
             for other_axis in other_axes:
-                low = tiles[tile][0][other_axis]
-                upper = high[other_axis]
                 within_face &= (
-                    (matching[..., other_axis] >= low - epsilon)
-                    & (matching[..., other_axis] <= upper + epsilon)
+                    (matching[..., other_axis] >= low[other_axis] - epsilon)
+                    & (matching[..., other_axis] <= high[other_axis] + epsilon)
                 ).all(axis=1)
             on_seam[candidates[within_face]] = True
     lengths = np.linalg.norm(endpoints[:, 1] - endpoints[:, 0], axis=1)
@@ -1561,6 +1561,8 @@ def _reconstruct_stitched(
                     vertices = np.empty((0, 3), dtype=np.float64)
                     faces = np.empty((0, 3), dtype=np.int64)
             report["mesh_extraction_seconds"] = time.perf_counter() - extraction_started
+            if adaptive_backend:
+                log_message(f"[tsdf] extracted vertices={len(vertices):,} faces={len(faces):,}")
             if profiler is not None:
                 if not adaptive_backend:
                     profiler.record("mesh_extraction", report["mesh_extraction_seconds"])
