@@ -10,12 +10,15 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch.nn.functional import interpolate
 
 from .console import log
 
 # Each block spans eight base voxels at all resolutions. Coordinates use x-fast layout
 # to match the Open3D attribute buffer. Signed block coordinates are packed into int64.
 _BLOCK = 8
+# A single projective observation contributes at most one unit of weight.
+_MIN_MESH_SUPPORT = 1.5
 _KEY_OFFSET = 1 << 20
 _KEY_MASK = 2 * _KEY_OFFSET - 1
 _NEIGHBORS = np.asarray(list(itertools.product((-1, 0, 1), repeat=3)), dtype=np.int32)
@@ -480,7 +483,7 @@ class AdaptiveGrid:
         )
         coordinates = _unpack(list(indices))
         groups = defaultdict(list)
-        chunk_size = 6
+        chunk_size = 12
         for coord in coordinates:
             groups[tuple(coord // chunk_size)].append(coord)
 
@@ -516,11 +519,14 @@ class AdaptiveGrid:
                 samples, support = self._logical_blocks(
                     selected, values, weights, indices, logical_size
                 )
-                grid.attribute("tsdf")[slots.to(o3d.core.int64)] = o3d.core.Tensor(
-                    samples[..., None], device=device
+                if self.device.type == "cuda":
+                    torch.cuda.current_stream(self.device).synchronize()
+                slots = slots.to(o3d.core.int64)
+                grid.attribute("tsdf")[slots] = o3d.core.Tensor.from_dlpack(
+                    torch.utils.dlpack.to_dlpack(samples.unsqueeze(-1))
                 )
-                grid.attribute("weight")[slots.to(o3d.core.int64)] = o3d.core.Tensor(
-                    support[..., None], device=device
+                grid.attribute("weight")[slots] = o3d.core.Tensor.from_dlpack(
+                    torch.utils.dlpack.to_dlpack(support.unsqueeze(-1))
                 )
                 try:
                     mesh = grid.extract_triangle_mesh(weight_threshold=0.5)
@@ -572,8 +578,8 @@ class AdaptiveGrid:
 
     def _logical_blocks(self, selected, values, weights, indices, logical_size):
         shape = (len(selected), logical_size, logical_size, logical_size)
-        samples = np.zeros(shape, dtype=np.float32)
-        support = np.zeros(shape, dtype=np.float32)
+        samples = torch.empty(shape, dtype=torch.float32, device=self.device)
+        support = torch.empty_like(samples)
         for level in range(3):
             pairs = [
                 (slot, index)
@@ -583,36 +589,27 @@ class AdaptiveGrid:
             ]
             if not pairs:
                 continue
-            slots, native = np.asarray(pairs).T
-            native_size = self._native_size(level)
-            value = values[level][native]
-            weight = weights[level][native]
-            valid = weight > 0
-            mean = np.divide(value, weight, out=np.zeros_like(value), where=valid)
-            if logical_size == native_size:
-                samples[slots] = mean[:, :-1, :-1, :-1]
-                support[slots] = valid[:, :-1, :-1, :-1]
-                continue
-            # Trilinear interpolation keeps the sign and treats unknown corners as
-            # unknown. The half-open logical block gives each sample a single owner.
-            position = np.arange(logical_size, dtype=np.float32) * native_size / logical_size
-            lower = position.astype(int)
-            fraction = position - lower
-            interpolated = np.zeros((len(slots), *shape[1:]), dtype=np.float32)
-            complete = np.ones(interpolated.shape, dtype=bool)
-            for z, y, x in itertools.product((0, 1), repeat=3):
-                blend = (
-                    (fraction if z else 1 - fraction)[:, None, None]
-                    * (fraction if y else 1 - fraction)[None, :, None]
-                    * (fraction if x else 1 - fraction)[None, None, :]
+            destination, native = np.asarray(pairs).T
+            slots = torch.as_tensor(destination, device=self.device)
+            value = torch.as_tensor(values[level][native], device=self.device)
+            weight = torch.as_tensor(weights[level][native], device=self.device)
+            valid = weight >= _MIN_MESH_SUPPORT
+            mean = torch.where(valid, value / weight.clamp_min(1e-8), 0)
+            if logical_size != self._native_size(level):
+                # Native samples include both endpoints. Align them with the finer
+                # lattice and leave interpolated samples unknown if a corner is missing.
+                field = interpolate(
+                    torch.stack((mean, valid.to(torch.float32)), dim=1),
+                    size=(logical_size + 1,) * 3,
+                    mode="trilinear",
+                    align_corners=True,
                 )
-                corner = np.ix_(np.arange(len(slots)), lower + z, lower + y, lower + x)
-                interpolated += mean[corner] * blend
-                complete &= valid[corner] | (blend == 0)
-            samples[slots] = interpolated
-            support[slots] = complete
+                mean = field[:, 0]
+                valid = field[:, 1] >= 1 - 1e-6
+            samples[slots] = mean[:, :-1, :-1, :-1]
+            support[slots] = valid[:, :-1, :-1, :-1].to(torch.float32)
         # Give exact zero a consistent sign so adjacent chunks agree on grid vertices.
-        samples[(support > 0) & (samples == 0)] = np.finfo(np.float32).eps * self.voxel
+        samples.masked_fill_((support > 0) & (samples == 0), np.finfo(np.float32).eps * self.voxel)
         return samples, support
 
     def transition_boundary_length(self, vertices, boundary_edges):

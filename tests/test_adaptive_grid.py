@@ -47,8 +47,8 @@ def test_cross_chunk_grid_has_no_interior_plane_boundary(tmp_path, adaptive):
                 size = grid._native_size(level) + 1
                 positions = (coord + _offsets(size) / (size - 1)) * grid.block_width
                 distance = positions[:, 2] - 0.067 - 0.18 * positions[:, 1]
-                values[level].append(distance.reshape((size,) * 3).astype(np.float32))
-                weights[level].append(np.ones_like(values[level][-1]))
+                values[level].append((2 * distance).reshape((size,) * 3).astype(np.float32))
+                weights[level].append(np.full_like(values[level][-1], 2.0))
     vertices, faces = grid._extract(
         [np.asarray(data) for data in values],
         [np.asarray(data) for data in weights],

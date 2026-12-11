@@ -81,7 +81,8 @@ tied to their settings and Open3D version.
 Enable adaptive resolution to use twice the base voxel width inside well-observed
 connected floor and wall patches, and half the base width around features supported
 by more than one viewing direction. Other regions keep the base width. All
-levels use the same physical truncation distance.
+levels use the same physical truncation distance. Mesh extraction requires
+support from multiple depth observations.
 
 ```yaml
 pipelines:
