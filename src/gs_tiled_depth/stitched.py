@@ -162,10 +162,11 @@ def _tile_grid_3d(
     return tiles
 
 
-def _shared_grid_seam_metrics(vertices, faces, tiles, dimensions, epsilon):
+def _shared_grid_seam_metrics(vertices, faces, tiles, dimensions, epsilon, *, boundary_edges=None):
     if not len(faces):
         return 0, 0.0
-    boundary_edges = _boundary_edges(faces)
+    if boundary_edges is None:
+        boundary_edges = _boundary_edges(faces)
     endpoints = np.asarray(vertices)[boundary_edges]
     on_seam = np.zeros(len(endpoints), dtype=bool)
     for tile, (_, high, _, _) in tiles.items():
@@ -174,16 +175,22 @@ def _shared_grid_seam_metrics(vertices, faces, tiles, dimensions, epsilon):
             if neighbor not in tiles:
                 continue
             plane = high[axis]
+            candidates = np.flatnonzero(
+                ~on_seam & (np.abs(endpoints[..., axis] - plane) <= epsilon).all(axis=1)
+            )
+            if not len(candidates):
+                continue
+            matching = endpoints[candidates]
             other_axes = [index for index in range(dimensions) if index != axis]
-            within_face = np.ones(len(endpoints), dtype=bool)
+            within_face = np.ones(len(candidates), dtype=bool)
             for other_axis in other_axes:
                 low = tiles[tile][0][other_axis]
                 upper = high[other_axis]
                 within_face &= (
-                    (endpoints[..., other_axis] >= low - epsilon)
-                    & (endpoints[..., other_axis] <= upper + epsilon)
+                    (matching[..., other_axis] >= low - epsilon)
+                    & (matching[..., other_axis] <= upper + epsilon)
                 ).all(axis=1)
-            on_seam |= (np.abs(endpoints[..., axis] - plane) <= epsilon).all(axis=1) & within_face
+            on_seam[candidates[within_face]] = True
     lengths = np.linalg.norm(endpoints[:, 1] - endpoints[:, 0], axis=1)
     return int(on_seam.sum()), float(lengths[on_seam].sum())
 
@@ -1148,7 +1155,7 @@ def _reconstruct_stitched(
     if adaptive_backend:
         generation["tsdf_backend"] = tsdf_backend
         generation["tsdf_settings"] = tsdf_settings
-        generation["adaptive_algorithm"] = 4
+        generation["adaptive_algorithm"] = 5
         generation["open3d_version"] = importlib.metadata.version("open3d")
     if use_3d_tiling:
         generation.update(
@@ -1539,7 +1546,6 @@ def _reconstruct_stitched(
                             "map_origin": origin.tolist(),
                         }
                     )
-                del adaptive_grid
                 run_gpu_peak_memory_bytes = max(
                     run_gpu_peak_memory_bytes, int(torch.cuda.max_memory_allocated(device))
                 )
@@ -1560,14 +1566,26 @@ def _reconstruct_stitched(
                     profiler.record("mesh_extraction", report["mesh_extraction_seconds"])
                 profiler.buffers(vertices=vertices.nbytes, faces=faces.nbytes)
                 profiler.set_stage("topology_aggregation")
-            shared_grid_topology = edge_topology_counts(faces, len(vertices))
+            boundary = None
+            if adaptive_backend:
+                boundary, shared_grid_topology = _boundary_edges(faces, return_topology=True)
+                if adaptive_metrics:
+                    adaptive_metrics["transition_boundary_length"] = (
+                        adaptive_grid.transition_boundary_length(vertices, boundary)
+                        / normalization_scale
+                    )
+                del adaptive_grid
+            else:
+                shared_grid_topology = edge_topology_counts(faces, len(vertices))
             shared_seam_edges, shared_seam_length = _shared_grid_seam_metrics(
                 vertices,
                 faces,
                 tiles,
                 len(next(iter(tiles))) if tiles else 2,
                 normalized_voxel_size * seam_plane_tolerance_voxels,
+                boundary_edges=boundary,
             )
+            del boundary
             seam_metrics = {
                 "welded_pairs": 0,
                 "seam_boundary_edges": shared_seam_edges,

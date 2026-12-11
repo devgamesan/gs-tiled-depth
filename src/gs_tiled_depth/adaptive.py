@@ -87,7 +87,6 @@ class AdaptiveGrid:
         self.planes = defaultdict(list)
         self.features = defaultdict(list)
         self.resolution = {}
-        self.transition_length = 0.0
 
     def add_view(self, depth, intrinsic, extrinsic, core_depth, *, held_out=False):
         """Record a rendered view and sparse blocks touched by its truncation band."""
@@ -349,7 +348,6 @@ class AdaptiveGrid:
                 "occupied_voxels": int(occupied),
                 "allocated_samples": len(block_values) * (size + 1) ** 3,
             }
-        metrics["transition_boundary_length"] = self.transition_length * input_voxel / self.voxel
         np.savez_compressed(
             self.scratch / "resolution.npz",
             blocks=_unpack(keys),
@@ -539,8 +537,6 @@ class AdaptiveGrid:
         vertices, faces = _merge_grid_edges(
             vertices, faces, logical_voxel, np.concatenate(merge_parts)
         )
-        if self.settings["enabled"]:
-            self.transition_length = self._transition_boundary_length(vertices, faces)
         return vertices, faces
 
     def _logical_blocks(self, selected, values, weights, indices, logical_size):
@@ -588,22 +584,23 @@ class AdaptiveGrid:
         samples[(support > 0) & (samples == 0)] = np.finfo(np.float32).eps * self.voxel
         return samples, support
 
-    def _transition_boundary_length(self, vertices, faces):
-        from .tile_mesh import _boundary_edges
-
-        edges = _boundary_edges(faces)
-        endpoints = vertices[edges]
+    def transition_boundary_length(self, vertices, boundary_edges):
+        if not self.settings["enabled"] or not len(boundary_edges):
+            return 0.0
+        endpoints = vertices[boundary_edges]
         coords = np.floor(endpoints.mean(axis=1) / self.block_width).astype(np.int32)
         keys = _pack(coords)
         resolution = np.asarray([self.resolution.get(int(key), -1) for key in keys])
-        transition = np.zeros(len(edges), dtype=bool)
+        transition = np.zeros(len(endpoints), dtype=bool)
         for offset in _FACE_NEIGHBORS:
             axis = int(np.flatnonzero(offset)[0])
             plane = (coords[:, axis] + (offset[axis] == 1)) * self.block_width
             near = np.abs(endpoints[:, :, axis] - plane[:, None]).max(axis=1) <= self.voxel
-            for index in np.flatnonzero(near & (resolution >= 0)):
-                neighbor = self.resolution.get(int(_pack(coords[index] + offset)), -1)
-                transition[index] |= neighbor >= 0 and neighbor != resolution[index]
+            selected = np.flatnonzero(near & (resolution >= 0))
+            neighbors = np.asarray(
+                [self.resolution.get(int(key), -1) for key in _pack(coords[selected] + offset)]
+            )
+            transition[selected] |= (neighbors >= 0) & (neighbors != resolution[selected])
         return float(
             np.linalg.norm(endpoints[transition, 1] - endpoints[transition, 0], axis=1).sum()
         )
