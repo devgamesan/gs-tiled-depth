@@ -352,10 +352,23 @@ def _tile_gaussian_indices_3d(positions, lower, upper, overlap) -> np.ndarray:
     return np.flatnonzero(keep)
 
 
+def _selection_positions(data, indices, transform, center, scale, dimensions):
+    # Keep support endpoints in double precision through the half-open tile tests.
+    # Rounding before adding the extent can drop splats crossing a halo by less than one ULP.
+    count = data.count if indices is None else len(indices)
+    result = np.empty((count, dimensions), dtype=np.float64)
+    for start in range(0, count, 1_000_000):
+        chunk = slice(start, start + 1_000_000)
+        source = chunk if indices is None else indices[chunk]
+        positions = data.positions_at(source).astype(np.float64, copy=False)
+        result[chunk] = ((positions @ transform.T - center) * scale)[:, :dimensions]
+    return result
+
+
 def _gaussian_support_half_extents(data, indices, normalization_scale, up_axis):
     """Return opacity-aware normalized-space support bounds for selected Gaussians."""
     count = data.count if indices is None else len(indices)
-    half_extents = np.empty((count, 3), dtype=np.float32)
+    half_extents = np.empty((count, 3), dtype=np.float64)
     eligible = np.empty(count, dtype=bool)
     for chunk_start in range(0, count, 1_000_000):
         chunk_stop = min(chunk_start + 1_000_000, count)
@@ -645,6 +658,37 @@ def _covariance_support_half_extents(scales, quaternions, opacity):
     return np.sqrt(np.maximum(covariance_diagonal, 0.0)) * sigma_extent[:, None], visible
 
 
+def _tile_cameras(
+    points,
+    tile_lower,
+    tile_upper,
+    views,
+    resolution,
+    fov_degrees,
+    camera_margin,
+    clip_radius_factor,
+):
+    """Share the renderer's framing and clip planes with coverage diagnostics."""
+    bounds_minimum = points.min(axis=0)
+    bounds_maximum = points.max(axis=0)
+    if tile_lower is not None:
+        dimensions = len(tile_lower)
+        bounds_minimum[:dimensions] = np.minimum(bounds_minimum[:dimensions], tile_lower)
+        bounds_maximum[:dimensions] = np.maximum(bounds_maximum[:dimensions], tile_upper)
+    target = (bounds_minimum + bounds_maximum) / 2.0
+    scene_radius = max(float(np.linalg.norm(bounds_maximum - bounds_minimum)) / 2.0, 1e-5)
+    camera_distance = scene_radius * camera_margin / math.sin(math.radians(fov_degrees) / 2.0)
+    near = max(camera_distance - scene_radius * clip_radius_factor, 1e-5)
+    far = camera_distance + scene_radius * clip_radius_factor
+    height = int(resolution[1])
+    focal = height / (2.0 * math.tan(math.radians(fov_degrees) / 2.0))
+    directions = _fibonacci_directions(views)
+    cameras = [
+        _camera_matrices(target + direction * camera_distance, target) for direction in directions
+    ]
+    return cameras, focal, near, far
+
+
 @torch.inference_mode()
 def _render_tile_mesh(
     data,
@@ -693,19 +737,17 @@ def _render_tile_mesh(
     opacity_logits = np.asarray(data.columns["opacity"][indices], dtype=np.float64)
     opacity = _sigmoid(opacity_logits).astype(np.float32)
     del opacity_logits
-    bounds_minimum = points.min(axis=0)
-    bounds_maximum = points.max(axis=0)
-    if tile_lower is not None:
-        dimensions = len(tile_lower)
-        bounds_minimum[:dimensions] = np.minimum(bounds_minimum[:dimensions], tile_lower)
-        bounds_maximum[:dimensions] = np.maximum(bounds_maximum[:dimensions], tile_upper)
-    target = (bounds_minimum + bounds_maximum) / 2.0
-    scene_radius = max(float(np.linalg.norm(bounds_maximum - bounds_minimum)) / 2.0, 1e-5)
-    camera_distance = scene_radius * camera_margin / math.sin(math.radians(fov_degrees) / 2.0)
-    near = max(camera_distance - scene_radius * clip_radius_factor, 1e-5)
-    far = camera_distance + scene_radius * clip_radius_factor
     width, height = map(int, resolution)
-    focal = height / (2.0 * math.tan(math.radians(fov_degrees) / 2.0))
+    cameras, focal, near, far = _tile_cameras(
+        points,
+        tile_lower,
+        tile_upper,
+        views,
+        resolution,
+        fov_degrees,
+        camera_margin,
+        clip_radius_factor,
+    )
     intrinsic_matrix = np.asarray(
         ((focal, 0.0, width / 2.0), (0.0, focal, height / 2.0), (0.0, 0.0, 1.0)),
         dtype=np.float64,
@@ -763,10 +805,6 @@ def _render_tile_mesh(
             color_type=o3d.pipelines.integration.TSDFVolumeColorType.NoColor,
         )
     color = o3d.geometry.Image(np.zeros((height, width, 3), dtype=np.uint8))
-    directions = _fibonacci_directions(views)
-    cameras = [
-        _camera_matrices(target + direction * camera_distance, target) for direction in directions
-    ]
     target_device = torch.device(device)
     if profiler is not None:
         profiler.set_stage("gaussian_host_to_device_transfer")
@@ -1271,7 +1309,7 @@ def _reconstruct_stitched(
         )
         normalized_overlaps = np.asarray(
             (normalized_overlap, normalized_overlap, vertical_overlap * normalization_scale),
-            dtype=np.float32,
+            dtype=np.float64,
         )
     else:
         vertical_tile_size = None
@@ -1287,7 +1325,7 @@ def _reconstruct_stitched(
         )
     generation = {
         "algorithm": 3,
-        "tile_assignment": 1,
+        "tile_assignment": 2,
         "input_sha256": data.source_sha256,
         "tile_size": tile_size,
         "overlap": overlap,
@@ -1374,42 +1412,18 @@ def _reconstruct_stitched(
     try:
         if profiler is not None:
             profiler.set_stage("tile_selection")
-        active_count = data.count if active_indices is None else len(active_indices)
         tile_selection_started = time.perf_counter()
-        if use_3d_tiling:
-            normalized_positions = np.empty((active_count, 3), dtype=np.float32)
-        else:
-            x = np.empty(active_count, dtype=np.float32)
-            y = np.empty(active_count, dtype=np.float32)
         coordinate_transform = _UP_Y_TO_Z if up_axis == "Y" else np.eye(3)
-        for chunk_start in range(0, active_count, 1_000_000):
-            chunk_stop = min(chunk_start + 1_000_000, active_count)
-            if active_indices is None:
-                source_indices = slice(chunk_start, chunk_stop)
-                positions = np.column_stack(
-                    (
-                        data.columns["x"][source_indices],
-                        data.columns["y"][source_indices],
-                        data.columns["z"][source_indices],
-                    )
-                ).astype(np.float64)
-            else:
-                source_indices = active_indices[chunk_start:chunk_stop]
-                positions = data.positions_at(source_indices).astype(np.float64)
-            rotated = positions @ coordinate_transform.T
-            normalized = (rotated - normalization_center) * normalization_scale
-            if use_3d_tiling:
-                normalized_positions[chunk_start:chunk_stop] = normalized
-            else:
-                x[chunk_start:chunk_stop] = normalized[:, 0]
-                y[chunk_start:chunk_stop] = normalized[:, 1]
-            del positions, rotated, normalized
+        normalized_positions = _selection_positions(
+            data,
+            active_indices,
+            coordinate_transform,
+            normalization_center,
+            normalization_scale,
+            3 if use_3d_tiling else 2,
+        )
         if profiler is not None:
-            profiler.buffers(
-                normalized_coordinates=normalized_positions.nbytes
-                if use_3d_tiling
-                else x.nbytes + y.nbytes
-            )
+            profiler.buffers(normalized_coordinates=normalized_positions.nbytes)
         support_half_extents, eligible_gaussians = _gaussian_support_half_extents(
             data, active_indices, normalization_scale, up_axis
         )
@@ -1434,13 +1448,12 @@ def _reconstruct_stitched(
                 support_half_extents,
                 eligible_gaussians,
             )
-            del normalized_positions
         else:
             first_key = next(iter(tiles))
             origin = tiles[first_key][0] - np.asarray(first_key) * normalized_tile_size
             core_counts, candidate_indices = _tile_gaussian_buckets_2d(
-                x,
-                y,
+                normalized_positions[:, 0],
+                normalized_positions[:, 1],
                 origin,
                 normalized_tile_size,
                 normalized_overlap,
@@ -1448,7 +1461,7 @@ def _reconstruct_stitched(
                 support_half_extents,
                 eligible_gaussians,
             )
-            del x, y
+        del normalized_positions, support_half_extents, eligible_gaussians
         tile_keys = sorted(tiles.keys() & candidate_indices.keys())
         if selected_tiles is not None:
             if not selected_tiles or not set(selected_tiles).issubset(tile_keys):

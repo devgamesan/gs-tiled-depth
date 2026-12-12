@@ -47,6 +47,12 @@ backends, neighboring tiles share input near their edges because their
 reconstruction regions overlap. Gaussian centers are assigned to every tile
 their opacity-aware, rotated 3D support intersects, including tiles with no
 Gaussian centers of their own.
+Tile selection excludes Gaussians with sigmoid opacity below 1/255. For
+opacity `a` at or above that threshold, the support box extends by
+`min(3.33, sqrt(2 * ln(255 * a)))` standard deviations along each world
+axis, using the rotated covariance. The overlap expands each tile before
+the intersection test. Lower bounds are inclusive and upper bounds exclusive.
+This threshold is independent of the rendered depth setting `min_alpha`.
 
 `tsdf.backend` selects the TSDF integration and extraction path. The default
 `open3d_scalable` uses Open3D's CPU `ScalableTSDFVolume` separately for each
