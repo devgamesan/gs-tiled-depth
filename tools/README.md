@@ -41,3 +41,38 @@ default. Surface retention means the fraction of reference feature samples
 within half a voxel of the candidate mesh. Collision probes include finite
 raycasts and swept spheres and capsules along paths that cross the synthetic
 defects.
+
+## Compare floor correction on fixed replays
+
+Use the Y-up, meter-scale `fixed.usdc` replays from PR #88 (0.05 m spacing,
+triangles at `/MeshAsset/Mesh`). These research tools run independently of the
+reconstruction CLI. They use the experimental height field from a pinned revision.
+From the repository root, with that commit available locally, run:
+
+```bash
+trial_dir=$(mktemp -d)
+git show d5cca592e57ec43bdd817508b6cdfbf63bf222498a6d88cf27144969f7eb6d40:tools/trial_floor.py > "$trial_dir/trial_floor.py"
+export PYTHONPATH="$trial_dir${PYTHONPATH:+:$PYTHONPATH}"
+export OPENBLAS_NUM_THREADS=1
+uv run python tools/floor_probes.py
+source_mesh=/path/to/trogir/fixed.usdc
+out=$(mktemp -d)
+for method in fixed plane field report; do
+    uv run python tools/compare_floor.py "$source_mesh" "$out" "$method" || break
+done
+```
+
+Use a fresh output directory per input. The first three processes print elapsed
+correction time (excluding USD load and disk output) and Linux peak RSS through
+correction, including input loading. Allow space for two float32 point arrays and
+the guide grid. The report prints JSON and writes `comparison.png`. The area
+counts each original triangle touching a displaced vertex once. The face audit
+uses an area threshold of 1e-12 square meters and flags nonpositive normal dot
+products separately from new degeneracies.
+
+Downward rays sample the height field's supported interior at 5 cm spacing,
+within 16 cm of the guide. Each 1 m square needs 90% common hits. The two P95
+values measure absolute vertical residuals from each result's local fit and
+from the original fit. They describe that shared subset only. The feature probes
+use exact geometric meshes to expose changes in small structures independently
+of the replay measurements.
