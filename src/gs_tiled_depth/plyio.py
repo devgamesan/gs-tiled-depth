@@ -35,6 +35,7 @@ class GaussianPly:
     source_sha256: str
     minimum: np.ndarray
     maximum: np.ndarray
+    invalid_opacity_indices: np.ndarray
 
     @property
     def positions(self) -> np.ndarray:
@@ -126,6 +127,7 @@ def read_gaussian_ply(path: str | Path) -> GaussianPly:
         columns = {name: records[name] for name, _ in properties}
     minimum = np.full(3, np.inf, dtype=np.float64)
     maximum = np.full(3, -np.inf, dtype=np.float64)
+    invalid_opacity_chunks = []
     axes = tuple(np.asarray(columns[name]) for name in ("x", "y", "z"))
     chunk_size = 1_000_000
     for start in range(0, count, chunk_size):
@@ -133,8 +135,32 @@ def read_gaussian_ply(path: str | Path) -> GaussianPly:
         positions = np.column_stack([axis[start:stop] for axis in axes])
         if not np.isfinite(positions).all():
             raise ValueError("PLY positions contain non-finite values")
-        minimum = np.minimum(minimum, positions.min(axis=0))
-        maximum = np.maximum(maximum, positions.max(axis=0))
+        for name in (
+            "scale_0",
+            "scale_1",
+            "scale_2",
+            "rot_0",
+            "rot_1",
+            "rot_2",
+            "rot_3",
+        ):
+            if not np.isfinite(columns[name][start:stop]).all():
+                raise ValueError(f"PLY {name} values contain non-finite values")
+        opacity = columns["opacity"][start:stop]
+        # Opacity stores logits. Infinite logits describe saturated opacities.
+        valid_opacity = ~np.isnan(opacity)
+        if not valid_opacity.all():
+            invalid_opacity_chunks.append(np.flatnonzero(~valid_opacity).astype(np.int64) + start)
+        if valid_opacity.any():
+            minimum = np.minimum(minimum, positions[valid_opacity].min(axis=0))
+            maximum = np.maximum(maximum, positions[valid_opacity].max(axis=0))
+    if not np.isfinite(minimum).all() or not np.isfinite(maximum).all():
+        raise ValueError("PLY has no Gaussians with defined opacity")
+    invalid_opacity_indices = (
+        np.concatenate(invalid_opacity_chunks)
+        if invalid_opacity_chunks
+        else np.empty(0, dtype=np.int64)
+    )
     return GaussianPly(
         path=source,
         count=count,
@@ -142,6 +168,7 @@ def read_gaussian_ply(path: str | Path) -> GaussianPly:
         source_sha256=_file_sha256(source),
         minimum=minimum,
         maximum=maximum,
+        invalid_opacity_indices=invalid_opacity_indices,
     )
 
 

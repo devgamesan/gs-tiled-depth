@@ -6,10 +6,12 @@ Use the [README](../README.md#reconstruct-a-mesh) to run your first reconstructi
 
 The indoor samples use 3D tiling and the outdoor samples use 2D tiling.
 Set `vertical_tile_size` for 3D tiling. Tile sizes and overlaps use source
-coordinate units. Tile assignment includes each Gaussian's rotated 3-sigma
-axis-aligned footprint, in addition to the configured overlap. The tile grid
-extends to cover these footprints, including tiles that contain no Gaussian
-centers.
+coordinate units. Tile assignment includes each Gaussian's rotated k-sigma
+axis-aligned support footprint, in addition to the configured overlap. Set
+`virtual_depth.support_sigmas` to control the footprint multiplier; its default
+is `3.33`, matching gsplat 1.5.3's projection radius. The tile grid is stored
+sparsely and includes intersecting tiles even when they contain no Gaussian
+centers. Excessive assignment estimates stop the run with a safety error.
 
 - Set `floater_removal.enabled: true` to filter isolated Gaussians before
   tiling. The filter can remove isolated low-opacity Gaussians and large
@@ -18,11 +20,19 @@ centers.
 - Use `tsdf.voxel_size` to control the reconstruction detail. Smaller voxels
   preserve finer details and can increase time and memory use. Under
   `pipelines.mesh_postprocess`, you can clean the mesh, fill small holes,
-  smooth the surface, and simplify the result. The sample enables all four
-  stages and aims to keep about 10% of the faces present before simplification.
-  Set `simplification.target_face_count` to use a triangle count instead.
-  Simplification is skipped if it would increase the number of non-manifold
-  edges, so the configured face target is not guaranteed when it damages topology.
+  smooth the surface, and simplify the result. Virtual-depth images are
+  upscaled when needed to target one pixel per TSDF voxel at the camera target;
+  per-tile pixel size and render resolution are included in the run report. A
+  safety limit stops runs that would exceed 8192 pixels per dimension or about
+  16.8 million pixels per image.
+- Simplification aims for the configured face count or ratio, then checks
+  topology and sampled geometry against the input mesh. It requires no increase
+  in non-manifold edge counts, boundary length growth of at most 1%, unchanged
+  connected-component count when measurable, symmetric surface-distance P95 at
+  most half a voxel, sampled maximum at most two voxels, and normal-deviation
+  P95 at most 30 degrees. If the target fails, the operation retries at 25%,
+  50%, and 75% of the input faces, then keeps the original mesh if none pass.
+  The configured target is therefore not guaranteed.
 
 ## Simplify tiles before stitching
 
@@ -141,6 +151,11 @@ not detect self-intersections.
 Use `--report` to write the report to a file, replacing it if it exists.
 Without `--report`, the CLI prints the JSON after the progress messages on
 stdout.
+
+Use `--simplification-candidate-output` with `reconstruct` or `simplify` to
+save the configured target-face candidate separately for comparison. The
+companion `<candidate>.quality.json` reports its measured quality and the
+retry/fallback decision.
 
 With `--profile`, reconstruction also writes a per-run
 `<output>.profile-<id>.jsonl` timeline beside the mesh and adds a `profile`

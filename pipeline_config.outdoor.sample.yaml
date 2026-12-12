@@ -45,10 +45,11 @@ pipelines:
       # Place virtual cameras around each tile and use gsplat to render expected depth and alpha for every view.
       # TSDF integration uses valid depths within the clipping range that meet min_alpha.
       views: 24                    # Integer >= 4. More Fibonacci-distributed views improve coverage and take longer.
-      resolution: [768, 768]       # [width, height], each integer >= 32 pixels. Higher resolution preserves detail and uses more GPU.
+      resolution: [768, 768]       # [width, height], each integer >= 32 pixels. The renderer upscales to roughly one pixel per TSDF voxel when needed.
       vertical_fov_degrees: 60     # Finite number > 0 and < 179 degrees. A wider field sees more area but uses fewer pixels per detail.
       camera_margin: 1.35          # Finite multiplier >= 1. A larger margin places the cameras farther from the tile.
       clip_radius_factor: 1.15     # Finite number > 0. Radius factor used to set near/far camera clipping planes.
+      support_sigmas: 3.33         # Finite number > 0 and <= 8. Gaussian support for tile assignment; 3.33 matches gsplat 1.5.3 projection.
       min_alpha: 0.5               # 0 to 1. Higher values reject weak observations but can also remove translucent parts.
 
     tsdf:

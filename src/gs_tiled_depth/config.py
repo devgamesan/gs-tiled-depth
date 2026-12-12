@@ -191,6 +191,7 @@ def _validate(config: dict[str, Any]) -> None:
             "vertical_fov_degrees",
             "camera_margin",
             "clip_radius_factor",
+            "support_sigmas",
             "min_alpha",
         },
     )
@@ -307,6 +308,13 @@ def _validate(config: dict[str, Any]) -> None:
         "virtual_depth.clip_radius_factor",
         0,
         minimum_inclusive=False,
+    )
+    _finite_number(
+        depth.get("support_sigmas", 3.33),
+        "virtual_depth.support_sigmas",
+        0,
+        minimum_inclusive=False,
+        maximum=8,
     )
     _finite_number(depth.get("min_alpha"), "virtual_depth.min_alpha", 0, maximum=1)
     _finite_number(tsdf.get("voxel_size"), "tsdf.voxel_size", 0, minimum_inclusive=False)

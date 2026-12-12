@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import ctypes
 import gc
-import sys
-import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -513,28 +510,141 @@ def _boundary_edges(faces: np.ndarray) -> list[np.ndarray]:
     return [np.column_stack((left, right))]
 
 
-def _copy_array_to_memmap(source: np.ndarray, path: Path, dtype: np.dtype) -> np.memmap:
-    mapped = np.lib.format.open_memmap(path, mode="w+", dtype=dtype, shape=source.shape)
-    for start in range(0, len(source), _FACE_BATCH_SIZE):
-        stop = min(start + _FACE_BATCH_SIZE, len(source))
-        np.copyto(mapped[start:stop], source[start:stop], casting="unsafe")
-    mapped.flush()
-    return mapped
+_SIMPLIFICATION_SURFACE_SAMPLES = 20_000
+_SIMPLIFICATION_MAX_COMPONENT_FACES = 40_000_000
 
 
-def _scratch_face_dtype(faces: np.ndarray) -> np.dtype:
-    limit = np.iinfo(np.int32)
-    if faces.min(initial=0) >= limit.min and faces.max(initial=0) <= limit.max:
-        return np.dtype(np.int32)
-    return np.dtype(np.int64)
+def _mesh_topology_quality(vertices: np.ndarray, faces: np.ndarray) -> dict:
+    """Collect topology metrics used to accept or reject simplification."""
+    if len(faces):
+        keys = _sorted_edge_keys(faces)
+        singleton = _singleton_edges_from_keys(keys)
+        group_end = np.empty(len(keys), dtype=bool)
+        group_end[:-1] = keys[:-1] != keys[1:]
+        group_end[-1] = True
+        non_manifold_mask = np.zeros(len(keys), dtype=bool)
+        non_manifold_mask[2:] = group_end[2:] & (keys[2:] == keys[1:-1]) & (keys[1:-1] == keys[:-2])
+        nondegenerate = (keys >> 32) != (keys & _UINT32_MAX)
+        boundary_keys = keys[singleton & nondegenerate]
+        non_manifold_keys = keys[non_manifold_mask & nondegenerate]
+        boundary_vertices = np.column_stack(
+            (boundary_keys >> 32, boundary_keys & _UINT32_MAX)
+        ).astype(np.int64, copy=False)
+        boundary_length = float(
+            np.linalg.norm(
+                vertices[boundary_vertices[:, 0]] - vertices[boundary_vertices[:, 1]], axis=1
+            ).sum(dtype=np.float64)
+        )
+        non_manifold_vertices = np.unique(
+            np.column_stack((non_manifold_keys >> 32, non_manifold_keys & _UINT32_MAX))
+        ).size
+    else:
+        boundary_keys = np.empty(0, dtype=np.uint64)
+        non_manifold_keys = np.empty(0, dtype=np.uint64)
+        non_manifold_vertices = 0
+        boundary_length = 0.0
+
+    degenerate_faces = 0
+    for start in range(0, len(faces), _FACE_BATCH_SIZE):
+        stop = min(start + _FACE_BATCH_SIZE, len(faces))
+        batch = faces[start:stop]
+        repeated = (
+            (batch[:, 0] == batch[:, 1])
+            | (batch[:, 1] == batch[:, 2])
+            | (batch[:, 2] == batch[:, 0])
+        )
+        triangles = vertices[batch]
+        cross = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+        double_area = np.linalg.norm(cross, axis=1)
+        degenerate_faces += int(np.count_nonzero(repeated | (double_area <= 1e-12)))
+
+    component_count = None
+    if len(faces) <= _SIMPLIFICATION_MAX_COMPONENT_FACES:
+        adjacency = _face_adjacency_pairs(faces, len(vertices))
+        if len(adjacency):
+            graph = coo_matrix(
+                (
+                    np.ones(len(adjacency) * 2, dtype=np.uint8),
+                    (
+                        np.r_[adjacency[:, 0], adjacency[:, 1]],
+                        np.r_[adjacency[:, 1], adjacency[:, 0]],
+                    ),
+                ),
+                shape=(len(faces), len(faces)),
+            ).tocsr()
+            component_count = int(connected_components(graph, directed=False, return_labels=False))
+        else:
+            component_count = int(len(faces))
+
+    return {
+        "boundary_edges": int(len(boundary_keys)),
+        "boundary_edge_length": boundary_length,
+        "non_manifold_edges": int(len(non_manifold_keys)),
+        "non_manifold_vertices": int(non_manifold_vertices),
+        "degenerate_faces": int(degenerate_faces),
+        "connected_components": component_count,
+    }
 
 
-def _trim_free_heap_pages() -> None:
-    """Return freed mesh buffers to the kernel when the Linux allocator supports it."""
-    if sys.platform == "linux":
-        malloc_trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
-        if malloc_trim is not None:
-            malloc_trim(ctypes.c_size_t(0))
+def _surface_quality_metrics(
+    source_vertices: np.ndarray,
+    source_faces: np.ndarray,
+    candidate_vertices: np.ndarray,
+    candidate_faces: np.ndarray,
+) -> dict[str, float]:
+    """Measure symmetric sampled point-to-surface and normal deviation."""
+    import open3d as o3d
+
+    def sample(vertices, faces, seed):
+        mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+        points, face_indices = trimesh.sample.sample_surface(
+            mesh, _SIMPLIFICATION_SURFACE_SAMPLES, seed=seed
+        )
+        triangles = vertices[faces[face_indices]]
+        normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+        normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-30)
+        return np.asarray(points, dtype=np.float32), normals.astype(np.float32, copy=False)
+
+    def scene(vertices, faces):
+        result = o3d.t.geometry.RaycastingScene()
+        result.add_triangles(
+            o3d.core.Tensor(np.ascontiguousarray(vertices, dtype=np.float32)),
+            o3d.core.Tensor(np.ascontiguousarray(faces, dtype=np.uint32)),
+        )
+        return result
+
+    def measure(target_scene, points, normals):
+        distances = np.empty(len(points), dtype=np.float32)
+        normal_errors = np.empty(len(points), dtype=np.float32)
+        for start in range(0, len(points), 20_000):
+            stop = min(start + 20_000, len(points))
+            closest = target_scene.compute_closest_points(
+                o3d.core.Tensor(np.ascontiguousarray(points[start:stop]))
+            )
+            closest_points = closest["points"].numpy()
+            closest_normals = closest["primitive_normals"].numpy()
+            distances[start:stop] = np.linalg.norm(points[start:stop] - closest_points, axis=1)
+            dots = np.abs(np.sum(normals[start:stop] * closest_normals, axis=1))
+            normal_errors[start:stop] = np.degrees(np.arccos(np.clip(dots, 0.0, 1.0)))
+        return distances, normal_errors
+
+    source_points, source_normals = sample(source_vertices, source_faces, 42)
+    candidate_points, candidate_normals = sample(candidate_vertices, candidate_faces, 43)
+    source_scene = scene(source_vertices, source_faces)
+    candidate_scene = scene(candidate_vertices, candidate_faces)
+    source_to_candidate, source_normal_errors = measure(
+        candidate_scene, source_points, source_normals
+    )
+    candidate_to_source, candidate_normal_errors = measure(
+        source_scene, candidate_points, candidate_normals
+    )
+    distances = np.concatenate((source_to_candidate, candidate_to_source))
+    normal_errors = np.concatenate((source_normal_errors, candidate_normal_errors))
+    return {
+        "surface_deviation_p95": float(np.percentile(distances, 95)),
+        "surface_deviation_sampled_max": float(np.max(distances)),
+        "normal_deviation_p95_degrees": float(np.percentile(normal_errors, 95)),
+    }
 
 
 def simplify_mesh(
@@ -542,10 +652,27 @@ def simplify_mesh(
     settings: dict,
     *,
     scratch_dir: str | Path | None = None,
+    voxel_size: float = 0.05,
+    candidate_callback: Callable[[trimesh.Trimesh, dict], None] | None = None,
+    quality_report: dict | None = None,
     log=log_message,
 ) -> trimesh.Trimesh:
-    """Simplify a mesh; ``scratch_dir`` enables file-backed, consuming input mode."""
+    """Simplify a mesh, retrying with gentler targets until quality checks pass."""
+    del scratch_dir  # The original arrays remain the zero-copy fallback on rejection.
     if len(mesh.faces) < 4:
+        skipped = {
+            "source_faces": int(len(mesh.faces)),
+            "target_faces": int(len(mesh.faces)),
+            "attempts": [],
+            "accepted": False,
+            "fallback": "original_mesh",
+            "skip_reason": "mesh_has_fewer_than_four_faces",
+        }
+        if quality_report is not None:
+            quality_report.clear()
+            quality_report.update(skipped)
+        if candidate_callback is not None:
+            candidate_callback(mesh, skipped)
         return mesh.copy()
     target = settings.get("target_face_count")
     target_count = (
@@ -555,78 +682,138 @@ def simplify_mesh(
     )
     target_count = max(4, target_count)
     if target_count >= len(mesh.faces):
+        skipped = {
+            "source_faces": int(len(mesh.faces)),
+            "target_faces": int(target_count),
+            "attempts": [],
+            "accepted": False,
+            "fallback": "original_mesh",
+            "skip_reason": "target_is_not_below_source_face_count",
+        }
+        if quality_report is not None:
+            quality_report.clear()
+            quality_report.update(skipped)
+        if candidate_callback is not None:
+            candidate_callback(mesh, skipped)
         return mesh
     import fast_simplification
 
-    if scratch_dir is None:
-        source_vertices = np.asarray(mesh.vertices, dtype=np.float64)
-        source_faces = np.asarray(mesh.faces, dtype=np.int64)
+    source_vertices = np.asarray(mesh.vertices)
+    source_faces = np.asarray(mesh.faces)
+    source_quality = _mesh_topology_quality(source_vertices, source_faces)
+    targets = [target_count]
+    for ratio in (0.25, 0.5, 0.75):
+        retry_target = max(4, int(len(source_faces) * ratio))
+        if retry_target > targets[-1] and retry_target < len(source_faces):
+            targets.append(retry_target)
+
+    report = {
+        "source_faces": int(len(source_faces)),
+        "target_faces": int(target_count),
+        "voxel_size": float(voxel_size),
+        "thresholds": {
+            "surface_deviation_p95_voxels": 0.5,
+            "surface_deviation_sampled_max_voxels": 2.0,
+            "normal_deviation_p95_degrees": 30.0,
+            "boundary_edge_length_increase_ratio": 0.01,
+        },
+        "source_topology": source_quality,
+        "attempts": [],
+        "accepted": False,
+        "selected_target_faces": None,
+        "selected_faces": int(len(source_faces)),
+    }
+    if quality_report is not None:
+        quality_report.clear()
+        quality_report.update(report)
+
+    for attempt_index, current_target in enumerate(targets):
+        log(
+            f"[simplification] attempt={attempt_index + 1}/{len(targets)} "
+            f"target_faces={current_target:,}"
+        )
         vertices, faces = fast_simplification.simplify(
             source_vertices,
-            # Keep Trimesh's int64 face indices; converting to int32 creates a
-            # second face array that remains alive for the native call.
             source_faces,
-            target_count=target_count,
+            target_count=current_target,
             preserve_border=settings.get("preserve_border", False),
         )
-        source_topology = edge_topology_counts(source_faces, len(source_vertices))
-        candidate_topology = edge_topology_counts(faces, len(vertices))
-        if candidate_topology["non_manifold_edges"] > source_topology["non_manifold_edges"]:
+        candidate = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+        candidate_quality = _mesh_topology_quality(vertices, faces)
+        if attempt_index == 0 and candidate_callback is not None:
+            candidate_callback(
+                candidate,
+                {
+                    "target_faces": int(current_target),
+                    "actual_faces": int(len(faces)),
+                    "topology": candidate_quality,
+                },
+            )
+
+        checks = {
+            "non_manifold_edges": candidate_quality["non_manifold_edges"]
+            <= source_quality["non_manifold_edges"],
+            "non_manifold_vertices": candidate_quality["non_manifold_vertices"]
+            <= source_quality["non_manifold_vertices"],
+            "degenerate_faces": candidate_quality["degenerate_faces"]
+            <= source_quality["degenerate_faces"],
+            "boundary_edge_length": candidate_quality["boundary_edge_length"]
+            <= source_quality["boundary_edge_length"] * 1.01 + 1e-9,
+            "connected_components": (
+                candidate_quality["connected_components"] == source_quality["connected_components"]
+                if candidate_quality["connected_components"] is not None
+                and source_quality["connected_components"] is not None
+                else None
+            ),
+        }
+        reasons = [key for key, passed in checks.items() if passed is False]
+        geometry = None
+        if not reasons:
+            geometry = _surface_quality_metrics(source_vertices, source_faces, vertices, faces)
+            checks.update(
+                {
+                    "surface_deviation_p95": geometry["surface_deviation_p95"] <= 0.5 * voxel_size,
+                    "surface_deviation_sampled_max": geometry["surface_deviation_sampled_max"]
+                    <= 2.0 * voxel_size,
+                    "normal_deviation_p95": geometry["normal_deviation_p95_degrees"] <= 30.0,
+                }
+            )
+            reasons = [key for key, passed in checks.items() if passed is False]
+        attempt = {
+            "target_faces": int(current_target),
+            "actual_faces": int(len(faces)),
+            "topology": candidate_quality,
+            "geometry": geometry,
+            "checks": checks,
+            "accepted": not reasons,
+            "rejection_reasons": reasons,
+        }
+        report["attempts"].append(attempt)
+        if quality_report is not None:
+            quality_report.clear()
+            quality_report.update(report)
+        if not reasons:
+            report["accepted"] = True
+            report["selected_target_faces"] = int(current_target)
+            report["selected_faces"] = int(len(faces))
+            if quality_report is not None:
+                quality_report.clear()
+                quality_report.update(report)
             log(
-                "Simplification skipped: it would increase non-manifold edges "
-                f"({source_topology['non_manifold_edges']} -> "
-                f"{candidate_topology['non_manifold_edges']})"
+                f"[simplification] accepted faces={len(source_faces):,}->{len(faces):,} "
+                f"target={current_target:,}"
             )
-            return mesh
-    else:
-        # File-backed inputs let the kernel reclaim pages while the native
-        # simplifier allocates its mesh. Narrow only the scratch face array.
-        scratch_root = Path(scratch_dir)
-        scratch_root.mkdir(parents=True, exist_ok=True)
-        source_vertices = np.asarray(mesh.vertices, dtype=np.float64)
-        source_faces = np.asarray(mesh.faces, dtype=np.int64)
-        log("[simplification] copying input arrays to temporary files")
-        with tempfile.TemporaryDirectory(
-            prefix=".simplification-input-", dir=scratch_root
-        ) as temporary_directory:
-            scratch = Path(temporary_directory)
-            mapped_vertices = _copy_array_to_memmap(
-                source_vertices,
-                scratch / "vertices.npy",
-                np.dtype(np.float64),
-            )
-            mapped_faces = _copy_array_to_memmap(
-                source_faces,
-                scratch / "faces.npy",
-                _scratch_face_dtype(source_faces),
-            )
-            # The reconstruction pipeline consumes its intermediate mesh.
-            # Detach the in-memory arrays before entering the native call.
-            mesh.vertices = None
-            mesh.faces = None
-            del source_vertices, source_faces
-            gc.collect()
-            _trim_free_heap_pages()
-            log("[simplification] released source arrays; starting simplification")
-            vertices, faces = fast_simplification.simplify(
-                mapped_vertices,
-                mapped_faces,
-                target_count=target_count,
-                preserve_border=settings.get("preserve_border", False),
-            )
-            source_topology = edge_topology_counts(mapped_faces, len(mapped_vertices))
-            candidate_topology = edge_topology_counts(faces, len(vertices))
-            if candidate_topology["non_manifold_edges"] > source_topology["non_manifold_edges"]:
-                log(
-                    "Simplification skipped: it would increase non-manifold edges "
-                    f"({source_topology['non_manifold_edges']} -> "
-                    f"{candidate_topology['non_manifold_edges']})"
-                )
-                vertices = np.asarray(mapped_vertices).copy()
-                faces = np.asarray(mapped_faces, dtype=np.int64).copy()
-            del mapped_vertices, mapped_faces
-    result = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
-    return result
+            return candidate
+        log(f"[simplification] rejected target={current_target:,} reasons={','.join(reasons)}")
+        del candidate, vertices, faces
+        gc.collect()
+
+    report["fallback"] = "original_mesh"
+    if quality_report is not None:
+        quality_report.clear()
+        quality_report.update(report)
+    log("[simplification] all candidates failed quality checks; keeping original mesh")
+    return mesh
 
 
 def _face_geometry_arrays(vertices: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1201,6 +1388,8 @@ def apply_pipeline(
     topology_elapsed_seconds: dict[str, float] | None = None,
     mesh_source: Callable[[], trimesh.Trimesh] | None = None,
     profiler: RunProfiler | None = None,
+    simplification_candidate_callback: Callable[[trimesh.Trimesh, dict], None] | None = None,
+    simplification_quality_report: dict | None = None,
 ) -> trimesh.Trimesh:
     settings = config["pipelines"]["mesh_postprocess"]
     if mesh_source is None:
@@ -1256,8 +1445,23 @@ def apply_pipeline(
                         or len(result.vertices) != previous_vertex_count
                     )
                     del previous_faces
-                elif name == "simplification" and scratch_dir is not None:
-                    result = operation(result, stage, scratch_dir=scratch_dir, log=log)
+                elif name == "simplification":
+                    quality = (
+                        simplification_quality_report
+                        if simplification_quality_report is not None
+                        else {}
+                    )
+                    result = operation(
+                        result,
+                        stage,
+                        scratch_dir=scratch_dir,
+                        voxel_size=config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
+                        candidate_callback=simplification_candidate_callback,
+                        quality_report=quality,
+                        log=log,
+                    )
+                    if stage_metrics is not None:
+                        stage_metrics[name] = quality
                 else:
                     result = operation(result, stage)
             finally:

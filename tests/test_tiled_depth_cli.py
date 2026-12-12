@@ -85,6 +85,34 @@ def test_sample_config_and_range_validation(tmp_path):
         load_config(invalid)
 
 
+def test_nan_opacity_is_excluded_and_infinite_logits_are_retained(tmp_path):
+    values = np.asarray(
+        [
+            [0, 0, 0, 4, -2.2, -2.2, -2.2, 1, 0, 0, 0],
+            [100, 0, 0, np.nan, -2.2, -2.2, -2.2, 1, 0, 0, 0],
+            [1, 0, 0, np.inf, -2.2, -2.2, -2.2, 1, 0, 0, 0],
+            [2, 0, 0, -np.inf, -2.2, -2.2, -2.2, 1, 0, 0, 0],
+        ],
+        dtype=np.float64,
+    )
+    source = tmp_path / "nonfinite-opacity.ply"
+    write_gaussian_ply(source, values=values, value_dtype=np.float64)
+
+    data = read_gaussian_ply(source)
+    active, minimum, maximum, removed, _, _ = stitched._filter_floater_gaussians(
+        data, sample_config()["pipelines"]["reconstruction"], 0.1
+    )
+
+    np.testing.assert_array_equal(data.invalid_opacity_indices, [1])
+    np.testing.assert_array_equal(active, [0, 2, 3])
+    np.testing.assert_array_equal(minimum, [0, 0, 0])
+    np.testing.assert_array_equal(maximum, [2, 0, 0])
+    np.testing.assert_allclose(
+        stitched._sigmoid(data.columns["opacity"][active[1:]]), [1, 0], atol=1e-30
+    )
+    assert removed == 1
+
+
 @pytest.mark.parametrize(
     ("setting", "value", "message"),
     [
@@ -1254,9 +1282,9 @@ def test_gaussian_support_radii_use_rotated_covariance_and_cover_adjacent_tiles(
     )
     radii = _gaussian_support_radii(data, np.asarray([0]), "Z")
     assert radii[0, 1] > radii[0, 0]
-    np.testing.assert_allclose(radii[0, 0], 0.3)
-    np.testing.assert_allclose(radii[0, 1], 1.2)
-    np.testing.assert_allclose(radii[0, 2], 0.3)
+    np.testing.assert_allclose(radii[0, 0], 0.333)
+    np.testing.assert_allclose(radii[0, 1], 1.332)
+    np.testing.assert_allclose(radii[0, 2], 0.333)
 
     points = np.asarray([[0.8, 0.5, 0.5]])
     core, buckets_3d = _tile_gaussian_buckets_3d(
@@ -1280,11 +1308,60 @@ def test_gaussian_support_radii_use_rotated_covariance_and_cover_adjacent_tiles(
 
 
 def test_camera_distance_accounts_for_portrait_aspect_ratio():
-    from gs_tiled_depth.stitched import _camera_distance_for_bounds
+    from gs_tiled_depth.stitched import (
+        _camera_distance_for_bounds,
+        _voxel_matched_resolution,
+    )
 
     square = _camera_distance_for_bounds(1.0, 60.0, 1.0, 1.0)
     portrait = _camera_distance_for_bounds(1.0, 60.0, 0.5, 1.0)
     assert portrait > square
+
+    width, height, pixel_size = _voxel_matched_resolution((768, 512), 5.0, 60.0, 0.01)
+    assert width >= 768
+    assert height >= 512
+    assert width / height == pytest.approx(1.5, abs=1 / height)
+    assert pixel_size <= 0.01
+    with pytest.raises(ValueError, match="safety limit"):
+        _voxel_matched_resolution((768, 768), 100.0, 60.0, 0.001)
+
+
+def test_gaussian_tile_buckets_scale_with_each_support_and_sparse_grid_keys():
+    from gs_tiled_depth.stitched import _tile_gaussian_buckets_2d, _tile_grid
+
+    _, buckets = _tile_gaussian_buckets_2d(
+        np.asarray([0.0, 1000.0]),
+        np.asarray([0.0, 1000.0]),
+        np.zeros(2),
+        1.0,
+        0.0,
+        support_radii=np.asarray([[3.0, 3.0], [0.0, 0.0]]),
+    )
+    np.testing.assert_array_equal(buckets[(1000, 1000)], [1])
+    assert len(buckets) == 50
+
+    sparse = _tile_grid(
+        np.asarray([-3.0, -3.0, 0.0]),
+        np.asarray([1000.0, 1000.0, 0.0]),
+        1.0,
+        0.1,
+        None,
+        None,
+        grid_origin=np.zeros(2),
+        tile_keys=((0, 0), (1000, 1000)),
+    )
+    assert set(sparse) == {(0, 0), (1000, 1000)}
+
+
+def test_giant_3d_gaussian_fails_at_assignment_safety_limit():
+    with pytest.raises(ValueError, match="assignment safety limit"):
+        stitched._tile_gaussian_buckets_3d(
+            np.asarray([[0.0, 0.0, 0.0]]),
+            np.zeros(3),
+            np.ones(3),
+            np.zeros(3),
+            support_radii=np.full((1, 3), 300.0),
+        )
 
 
 def test_expanded_gaussian_bounds_keep_the_existing_two_dimensional_grid_origin():
@@ -1331,7 +1408,85 @@ def test_simplification_rejects_a_nonmanifold_edge_regression(tmp_path, monkeypa
     np.testing.assert_array_equal(result.vertices, source_vertices)
     np.testing.assert_array_equal(result.faces, source_faces)
     assert edge_topology_counts(result.faces, len(result.vertices))["non_manifold_edges"] == 0
-    assert any("would increase non-manifold edges" in message for message in messages)
+    assert any("reasons=non_manifold_edges" in message for message in messages)
+
+
+def test_simplification_retries_gentler_target_and_keeps_first_candidate_report(monkeypatch):
+    import fast_simplification
+
+    from gs_tiled_depth import meshops
+
+    mesh = trimesh.creation.icosphere(subdivisions=1)
+    source_topology = {
+        "boundary_edges": 0,
+        "boundary_edge_length": 0.0,
+        "non_manifold_edges": 0,
+        "non_manifold_vertices": 0,
+        "degenerate_faces": 0,
+        "connected_components": 1,
+    }
+    candidate_topology = dict(source_topology)
+    topology_calls = 0
+
+    def topology(vertices, faces):
+        nonlocal topology_calls
+        if topology_calls == 0:
+            topology_calls += 1
+            return source_topology
+        topology_calls += 1
+        result = dict(candidate_topology)
+        if topology_calls == 2:
+            result["non_manifold_edges"] = 1
+        return result
+
+    monkeypatch.setattr(meshops, "_mesh_topology_quality", topology)
+    monkeypatch.setattr(
+        meshops,
+        "_surface_quality_metrics",
+        lambda *args: {
+            "surface_deviation_p95": 0.0,
+            "surface_deviation_sampled_max": 0.0,
+            "normal_deviation_p95_degrees": 0.0,
+        },
+    )
+    targets = []
+
+    def simplify(vertices, faces, *, target_count, **kwargs):
+        targets.append(target_count)
+        return vertices, faces.copy()
+
+    monkeypatch.setattr(fast_simplification, "simplify", simplify)
+    report = {}
+    target_candidates = []
+    result = simplify_mesh(
+        mesh,
+        {"target_face_ratio": 0.25, "target_face_count": None},
+        voxel_size=0.1,
+        candidate_callback=lambda candidate, metrics: target_candidates.append(metrics),
+        quality_report=report,
+        log=lambda _: None,
+    )
+
+    assert len(targets) == 2
+    assert targets[1] > targets[0]
+    assert result is not mesh
+    assert report["accepted"] is True
+    assert report["selected_target_faces"] == targets[1]
+    assert len(report["attempts"]) == 2
+    assert len(target_candidates) == 1
+    assert target_candidates[0]["target_faces"] == targets[0]
+
+
+def test_surface_quality_metrics_are_zero_for_identical_meshes():
+    pytest.importorskip("open3d")
+    from gs_tiled_depth.meshops import _surface_quality_metrics
+
+    mesh = trimesh.creation.box()
+    metrics = _surface_quality_metrics(mesh.vertices, mesh.faces, mesh.vertices, mesh.faces)
+
+    assert metrics["surface_deviation_p95"] < 1e-6
+    assert metrics["surface_deviation_sampled_max"] < 1e-6
+    assert metrics["normal_deviation_p95_degrees"] < 1e-3
 
 
 def test_duplicate_triangle_cleanup_and_hole_fill():
@@ -1567,7 +1722,9 @@ def test_smoothing_preserves_open_boundary_and_simplification_reduces_faces():
     settings = {"iterations": 1, "lambda": 0.5, "mu": -0.53, "preserve_boundary": True}
     smoothed = smooth_mesh(open_mesh, settings)
     np.testing.assert_allclose(smoothed.vertices, open_mesh.vertices)
-    result = simplify_mesh(mesh, {"target_face_ratio": 0.5, "target_face_count": None})
+    result = simplify_mesh(
+        mesh, {"target_face_ratio": 0.5, "target_face_count": None}, voxel_size=0.5
+    )
     assert len(result.faces) < len(mesh.faces)
 
 
@@ -1597,49 +1754,17 @@ def test_simplification_keeps_mesh_when_target_reaches_input_face_count(
         assert not scratch_dir.exists()
 
 
-def test_disk_backed_simplification_matches_in_memory_output(tmp_path):
+def test_scratch_simplification_matches_in_memory_output(tmp_path):
     mesh = trimesh.creation.icosphere(subdivisions=2)
     settings = {"target_face_ratio": 0.5, "target_face_count": None}
-    expected = simplify_mesh(mesh.copy(), settings)
-    actual = simplify_mesh(mesh.copy(), settings, scratch_dir=tmp_path, log=lambda _: None)
+    expected = simplify_mesh(mesh.copy(), settings, voxel_size=1.0, log=lambda _: None)
+    actual = simplify_mesh(
+        mesh.copy(), settings, scratch_dir=tmp_path, voxel_size=1.0, log=lambda _: None
+    )
 
     np.testing.assert_array_equal(actual.vertices, expected.vertices)
     np.testing.assert_array_equal(actual.faces, expected.faces)
-    assert not list(tmp_path.glob(".simplification-input-*"))
-
-
-def test_disk_backed_simplification_cleans_up_partial_scratch(tmp_path, monkeypatch):
-    from gs_tiled_depth import meshops
-
-    mesh = trimesh.creation.icosphere(subdivisions=2)
-    settings = {"target_face_ratio": 0.5, "target_face_count": None}
-    copy_array = meshops._copy_array_to_memmap
-
-    def write_array(source, path, dtype):
-        if path.name == "faces.npy":
-            raise OSError("scratch write failed")
-        return copy_array(source, path, dtype)
-
-    monkeypatch.setattr(meshops, "_copy_array_to_memmap", write_array)
-    with pytest.raises(OSError, match="scratch write failed"):
-        simplify_mesh(mesh, settings, scratch_dir=tmp_path, log=lambda _: None)
-
-    assert len(mesh.faces) > 0
     assert not list(tmp_path.iterdir())
-
-
-@pytest.mark.parametrize(
-    ("indices", "dtype"),
-    [
-        ([-(2**31), 2**31 - 1], np.int32),
-        ([-(2**31) - 1, 0], np.int64),
-        ([0, 2**31], np.int64),
-    ],
-)
-def test_simplification_scratch_face_dtype_guards_narrowing(indices, dtype):
-    from gs_tiled_depth.meshops import _scratch_face_dtype
-
-    assert _scratch_face_dtype(np.array(indices, dtype=np.int64)) == np.dtype(dtype)
 
 
 def test_apply_pipeline_releases_owned_mesh_after_stage_replaces_it(monkeypatch):
@@ -1675,9 +1800,11 @@ def test_apply_pipeline_releases_owned_mesh_after_stage_replaces_it(monkeypatch)
     assert original_mesh() is None
 
 
-def test_simplify_cli_uses_and_cleans_file_backed_scratch(tmp_path):
+def test_simplify_cli_exports_target_candidate_and_quality_report(tmp_path):
     source = tmp_path / "input.ply"
     output = tmp_path / "simplified.ply"
+    candidate_output = tmp_path / "target-candidate.ply"
+    quality_report = tmp_path / "target-candidate.quality.json"
     config_path = tmp_path / "config.yaml"
     config = sample_config()
     config["pipelines"]["mesh_postprocess"]["simplification"]["target_face_ratio"] = 0.5
@@ -1685,9 +1812,25 @@ def test_simplify_cli_uses_and_cleans_file_backed_scratch(tmp_path):
     save_mesh(trimesh.creation.icosphere(subdivisions=2), source, config)
 
     assert (
-        main(["simplify", str(source), "--config", str(config_path), "--output", str(output)]) == 0
+        main(
+            [
+                "simplify",
+                str(source),
+                "--config",
+                str(config_path),
+                "--output",
+                str(output),
+                "--simplification-candidate-output",
+                str(candidate_output),
+            ]
+        )
+        == 0
     )
     assert output.is_file()
+    assert candidate_output.is_file()
+    quality = json.loads(quality_report.read_text(encoding="utf-8"))
+    assert quality["candidate"] == str(candidate_output)
+    assert quality["quality_decision"]["attempts"]
     assert not list(tmp_path.glob(".simplified.ply.scratch-*"))
 
 
@@ -1894,8 +2037,10 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     render_calls = []
 
-    def fake_render(data, indices, *args):
+    def fake_render(data, indices, *args, **kwargs):
         render_calls.append(args[-3])
+        if "render_metrics" in kwargs:
+            kwargs["render_metrics"].update({"render_resolution": [768, 768]})
         vertices = np.asarray(
             [[-0.5, -0.5, -0.5], [0.5, -0.5, 0.5], [-0.5, 0.5, 0.5]],
             dtype=np.float64,

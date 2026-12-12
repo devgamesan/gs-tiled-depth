@@ -85,6 +85,11 @@ uv run gs-tiled-depth reconstruct /path/to/scene.ply \
   --output /path/to/scene.usdc
 ```
 
+Add `--simplification-candidate-output /path/to/scene-target.usdc` to save the
+configured face-target candidate alongside the quality-checked output. The
+candidate gets a companion `.quality.json` report with the measured geometry,
+topology checks, and retry decision.
+
 Use the same input, reconstruction settings, and checkpoint directory to
 resume a run. Checkpoints are saved beside the output mesh by default. Use
 `--work-dir` to choose a different directory.

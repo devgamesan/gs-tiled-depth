@@ -6,7 +6,6 @@ import argparse
 import copy
 import json
 import sys
-import tempfile
 from pathlib import Path
 
 from . import __version__
@@ -68,6 +67,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     reconstruct_parser.add_argument("--report", type=Path, help="write JSON run report")
     reconstruct_parser.add_argument(
+        "--simplification-candidate-output",
+        type=_output_path,
+        help="also save the configured target-face simplification candidate and its quality report",
+    )
+    reconstruct_parser.add_argument(
         "--profile", action="store_true", help="include detailed process and GPU profiling"
     )
 
@@ -77,6 +81,12 @@ def build_parser() -> argparse.ArgumentParser:
         )
         stage_parser.add_argument("input", type=Path, help="input mesh file")
         _common_options(stage_parser)
+        if name == "simplify":
+            stage_parser.add_argument(
+                "--simplification-candidate-output",
+                type=_output_path,
+                help="save the configured target-face candidate and its quality report",
+            )
 
     merge_parser = commands.add_parser(
         "merge",
@@ -113,6 +123,24 @@ def _run_stage(args, config: dict) -> None:
         raise FileExistsError(f"output exists (pass --overwrite): {output}")
     if output.suffix.lower() not in MESH_EXTENSIONS:
         raise ValueError(f"unsupported output format: {output.suffix}")
+    candidate_output = getattr(args, "simplification_candidate_output", None)
+    quality_report_path = None
+    if candidate_output is not None:
+        candidate_output = candidate_output.resolve()
+        quality_report_path = candidate_output.with_suffix(".quality.json")
+        if args.command != "simplify":
+            raise ValueError("simplification candidate output is available only for simplify")
+        if not config["pipelines"]["mesh_postprocess"]["simplification"]["enabled"]:
+            raise ValueError("simplification candidate output requires simplification.enabled")
+        if candidate_output.suffix.lower() not in MESH_EXTENSIONS:
+            raise ValueError(f"unsupported candidate output format: {candidate_output.suffix}")
+        if candidate_output in {source, output} or quality_report_path in {source, output}:
+            raise ValueError(
+                "candidate output and its quality report must differ from input/output"
+            )
+        for path in (candidate_output, quality_report_path):
+            if path.exists() and not args.overwrite:
+                raise FileExistsError(f"output exists (pass --overwrite): {path}")
     _log(f"[input] {source}")
     mesh = load_mesh(source)
     stage_name, operation = STAGE_OPERATIONS[args.command]
@@ -136,10 +164,38 @@ def _run_stage(args, config: dict) -> None:
         _log(f"[plane_flattening] metrics={json.dumps(metrics, sort_keys=True)}")
     elif args.command == "simplify":
         output.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(
-            prefix=f".{output.name}.scratch-", dir=output.parent
-        ) as scratch_dir:
-            mesh = operation(mesh, settings, scratch_dir=scratch_dir, log=_log)
+        quality_report = {}
+        target_candidate_report = {}
+
+        def save_candidate(candidate, candidate_metrics):
+            target_candidate_report.update(candidate_metrics)
+            candidate_output.parent.mkdir(parents=True, exist_ok=True)
+            save_mesh_atomic(candidate, candidate_output, config, overwrite=args.overwrite)
+            _log(f"[simplification] target candidate saved: {candidate_output}")
+
+        mesh = operation(
+            mesh,
+            settings,
+            voxel_size=config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
+            candidate_callback=save_candidate if candidate_output is not None else None,
+            quality_report=quality_report,
+            log=_log,
+        )
+        if quality_report_path is not None:
+            quality_report_path.write_text(
+                json.dumps(
+                    {
+                        "candidate": str(candidate_output),
+                        "target_candidate": target_candidate_report,
+                        "quality_decision": quality_report,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            _log(f"[simplification] quality report saved: {quality_report_path}")
     else:
         mesh = operation(mesh, settings)
     _log(f"[{stage_name}] completed vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
@@ -185,6 +241,7 @@ def main(argv: list[str] | None = None) -> int:
                 report_path=args.report,
                 overwrite=args.overwrite,
                 profile=args.profile,
+                simplification_candidate_path=args.simplification_candidate_output,
             )
             if args.report is None:
                 _log(json.dumps(result, ensure_ascii=False, indent=2))
