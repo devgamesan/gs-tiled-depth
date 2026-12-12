@@ -10,6 +10,7 @@ import math
 import os
 import resource
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -1080,8 +1081,8 @@ def _reconstruct_stitched(
     overwrite: bool,
     profiler: RunProfiler | None,
     *,
-    selected_tiles=None,
-    capture=None,
+    selected_tiles: list[tuple[int, ...]] | None = None,
+    capture: Callable[[str, tuple[int, ...] | None, np.ndarray, np.ndarray], None] | None = None,
 ) -> dict:
     source = Path(input_path).resolve()
     if source == output:
@@ -1380,6 +1381,7 @@ def _reconstruct_stitched(
         else:
             x = np.empty(active_count, dtype=np.float32)
             y = np.empty(active_count, dtype=np.float32)
+        coordinate_transform = _UP_Y_TO_Z if up_axis == "Y" else np.eye(3)
         for chunk_start in range(0, active_count, 1_000_000):
             chunk_stop = min(chunk_start + 1_000_000, active_count)
             if active_indices is None:
@@ -1394,7 +1396,6 @@ def _reconstruct_stitched(
             else:
                 source_indices = active_indices[chunk_start:chunk_stop]
                 positions = data.positions_at(source_indices).astype(np.float64)
-            coordinate_transform = _UP_Y_TO_Z if up_axis == "Y" else np.eye(3)
             rotated = positions @ coordinate_transform.T
             normalized = (rotated - normalization_center) * normalization_scale
             if use_3d_tiling:
@@ -1455,8 +1456,9 @@ def _reconstruct_stitched(
             tile_keys = sorted(set(selected_tiles))
 
         def capture_tile(stage, key, vertices, faces):
-            source = (vertices / normalization_scale + normalization_center) @ coordinate_transform
-            capture(stage, key, source, faces)
+            # Tiles are normalized Z-up. Postprocessing uses centered source units instead.
+            points = (vertices / normalization_scale + normalization_center) @ coordinate_transform
+            capture(stage, key, points, faces)
 
         if profiler is not None:
             profiler.record("tile_selection", time.perf_counter() - tile_selection_started)
@@ -1795,7 +1797,6 @@ def _reconstruct_stitched(
             profiler.set_stage("scene_transform")
             profiler.buffers(vertices=vertices.nbytes, faces=faces.nbytes)
         # Match the reference import transform, then restore the source PLY frame.
-        coordinate_transform = _UP_Y_TO_Z if up_axis == "Y" else np.eye(3)
         source_origin = normalization_center @ coordinate_transform
         source_vertices = (vertices / normalization_scale) @ coordinate_transform
         mesh = mesh_from_arrays(source_vertices, faces)

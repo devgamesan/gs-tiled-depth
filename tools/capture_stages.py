@@ -73,7 +73,7 @@ def main():
         output = root / "mesh.usdc"
         stages = {}
 
-        def capture(stage, key, vertices, faces):
+        def capture(stage, key, vertices, faces, root=root, stages=stages):
             suffix = "" if key is None else "_" + "_".join(map(str, key))
             path = root / f"{stage}{suffix}.ply"
             if len(faces):
