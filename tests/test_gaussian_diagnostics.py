@@ -1,12 +1,17 @@
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 
 from gs_tiled_depth import stitched as s
 
+sys.path.insert(0, str(Path(__file__).parents[1]))
+from tools.check_gaussians import audit_tiles, coverage  # noqa: E402
+
 
 def test_trogir_support_crosses_vertical_halo():
-    # Measured center, scale and support for vertex 116635 of the Trogir crop.
+    # Vertex 116635 from the Trogir crop (Paolo Tosolini, CC BY 4.0, see README).
     xyz = np.array([[8.408457756, -1.065299749, -29.742486954]], dtype=np.float32)
     center = np.array([1.0408973693847656, 18.697575569152832, 20.627551555633545])
     scale = 0.01684575369010134
@@ -29,3 +34,68 @@ def test_opacity_infinities_are_valid_and_nan_is_distinct():
     assert alpha[0] < 1 / 255
     assert alpha[1] == 1
     assert np.isnan(alpha[2])
+
+
+def test_fixed_square_camera_support_and_sampling(monkeypatch):
+    # Fixed projection, f=100, depth=10: one voxel spans half a pixel.
+    monkeypatch.setattr(s, "_tile_cameras", lambda *args: ([(None, np.eye(4))], 100, 1, 20))
+    depth = dict(
+        resolution=[200, 200],
+        views=1,
+        vertical_fov_degrees=90,
+        camera_margin=1,
+        clip_radius_factor=1,
+    )
+    centers = np.array([[0, 0, 10], [9, 0, 10], [0, 0, 10]], float)
+    boxes = np.array([[1, 1, 1], [1, 1, 1], [11, 11, 11]], float)
+    metrics = coverage(centers, boxes, None, None, 0.05, depth)
+    assert metrics["partial_or_outside_views"] == 2
+    assert metrics["never_fully_inside"] == 2
+    assert metrics["depth_clipped_views"] == 1
+    np.testing.assert_allclose(metrics["mean_view_pixels_per_voxel_p05_p50_p95"], [0.5] * 3)
+
+
+def test_selection_oracle_detects_missing_candidate(monkeypatch):
+    monkeypatch.setattr(s, "_tile_gaussian_buckets_2d", lambda *args: ({}, {}))
+    result = audit_tiles(
+        np.array([[0.99, 0.5, 0.5]]),
+        np.array([[0.1, 0.1, 0.1]]),
+        np.array([True]),
+        np.zeros(3),
+        np.array([1.2, 0.8, 0.8]),
+        np.zeros(2),
+        np.ones(2),
+        np.zeros(2),
+        0.05,
+        {},
+    )
+    assert result["missing"] == 2
+
+
+def test_trogir_low_opacity_rejections():
+    # The complete 0.15-unit neighborhoods of two low-opacity centers in the
+    # seating crop (Paolo Tosolini, CC BY 4.0, see README). IDs 3012017 and
+    # 3103782 have zero and one neighbor respectively. Include a distant control.
+    xyz = np.array(
+        [
+            [4.809248924, -0.124310359, -13.242412567],
+            [4.909955978, -0.236364648, -13.063408852],
+            [4.893879414, -0.092519738, -13.035870552],
+            [5.029982567, 1.441880703, -16.732206345],
+        ],
+        dtype=np.float32,
+    )
+    columns = dict(zip("xyz", xyz.T, strict=True))
+    columns["opacity"] = np.array([-3.3081069, -2.8457396, -0.6233514, 0.05491576])
+    data = SimpleNamespace(
+        count=4, columns=columns, minimum=xyz.min(axis=0), maximum=xyz.max(axis=0)
+    )
+    rule = dict(
+        enabled=True,
+        isolated_scale_enabled=False,
+        opacity_max=0.1,
+        neighbor_radius_voxels=3,
+        min_neighbors=3,
+    )
+    kept, *_ = s._filter_floater_gaussians(data, {"floater_removal": rule}, 0.05)
+    np.testing.assert_array_equal(kept, [2, 3])

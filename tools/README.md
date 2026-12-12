@@ -128,3 +128,37 @@ Each `metrics.json` contains the following measurements in input units.
   half-width `radius` around the center. Before welding, tile meshes are
   concatenated with separate vertices. Extraction includes overlapping halos,
   so a drop in area or faces at clipping alone does not establish feature loss.
+
+## Audit Gaussian selection and camera coverage
+
+Run the CPU audit on a real PLY and an unanchored sample configuration with
+square views and vertical tiling settings. Supply a feature cube in input
+coordinates (center and half-width). Use a cube around a thin structure to
+measure how many of its nearby centers the filters reject.
+
+```bash
+OPENBLAS_NUM_THREADS=1 uv run python tools/check_gaussians.py \
+  /path/to/scene.ply pipeline_config.outdoor.sample.yaml audit.json \
+  --center 5.03 -0.46 -13.45 --radius 0.48
+```
+
+- Input errors and float32 spacing are in voxels. A zero cast error for a
+  float32 file says nothing about rounding before the file was written.
+  Infinite opacity logits are valid. NaN logits, non-finite scales and
+  unusable quaternions stop the audit.
+- Both grids use the original unfiltered bounds. The audit counts the tile
+  intervals intersected by each support box and verifies bucket membership
+  against the [selection thresholds](../docs/configuration.md#tsdf-backends).
+- Each tile reports candidate-view pairs where the support box extends
+  beyond any image or depth plane, the subset crossing depth limits, and
+  candidates never fully inside a view. These conservative box tests do
+  not measure occlusion or establish visible feature loss. Sampling is
+  focal length times voxel size divided by center depth, with per-view
+  percentiles averaged over the camera rig.
+- Filter counts are rejections relative to the unfiltered input, including
+  centers inside the cube and a large planar proxy (at least two scales
+  of four voxels or more and one of at most one voxel). To compare meshes,
+  run `capture_stages.py --case baseline` in fresh directories with the same
+  tiles and separate YAML copies enabling each rule alone and together.
+  Check retained bounds before attributing changes to individual splats,
+  since filtering can shift the grid.

@@ -680,7 +680,7 @@ def _tile_cameras(
     camera_distance = scene_radius * camera_margin / math.sin(math.radians(fov_degrees) / 2.0)
     near = max(camera_distance - scene_radius * clip_radius_factor, 1e-5)
     far = camera_distance + scene_radius * clip_radius_factor
-    width, height = map(int, resolution)
+    height = int(resolution[1])
     focal = height / (2.0 * math.tan(math.radians(fov_degrees) / 2.0))
     directions = _fibonacci_directions(views)
     cameras = [
@@ -1461,7 +1461,7 @@ def _reconstruct_stitched(
                 support_half_extents,
                 eligible_gaussians,
             )
-        del normalized_positions
+        del normalized_positions, support_half_extents, eligible_gaussians
         tile_keys = sorted(tiles.keys() & candidate_indices.keys())
         if selected_tiles is not None:
             if not selected_tiles or not set(selected_tiles).issubset(tile_keys):
