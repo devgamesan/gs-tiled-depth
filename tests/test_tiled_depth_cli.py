@@ -2499,3 +2499,41 @@ def test_merge_rejects_mesh_usd_without_stage_metadata(tmp_path):
 
     with pytest.raises(ValueError, match="metadata is missing upAxis"):
         merge_splat_mesh(ply_path, mesh_path, tmp_path / "merged.usdc")
+
+
+@pytest.mark.parametrize("reason", ["geometry", "float32"])
+def test_plane_rejection_is_atomic(monkeypatch, reason):
+    from gs_tiled_depth import meshops
+
+    axis = np.linspace(-1, 1, 21)
+    x, z = np.meshgrid(axis, axis)
+    vertices = np.column_stack((x.ravel(), 0.02 * np.sin(x.ravel() * 3), z.ravel()))
+    ids = np.arange(x.size).reshape(x.shape)[:-1, :-1].ravel()
+    faces = np.vstack([ids[:, None] + [0, 21, 1], ids[:, None] + [1, 21, 22]])
+    mesh = trimesh.Trimesh(vertices.copy(), faces.copy(), process=False)
+    checks = []
+
+    def unsafe(area, normals, candidate, triangles):
+        checks.append(len(candidate))
+        return np.full(len(area), reason == "geometry" or len(checks) > 1)
+
+    monkeypatch.setattr(meshops, "_unsafe_plane_faces", unsafe)
+    metrics = {}
+    meshops.flatten_mesh_planes(
+        mesh, dict(floor=True, walls=False, ceiling=False, merge=True), "Y", 0.05, metrics=metrics
+    )
+    assert len(checks) == (16 if reason == "geometry" else 2)
+    assert metrics["rejected_patches"][reason] == 1
+    assert metrics["moved_vertices"] == metrics["merged_faces"] == 0
+    np.testing.assert_array_equal(mesh.vertices, vertices)
+    np.testing.assert_array_equal(mesh.faces, faces)
+
+
+@pytest.mark.parametrize("height", [-1, 0, 0.1, np.nan])
+def test_plane_rejects_unsafe_faces(height):
+    from gs_tiled_depth.meshops import _unsafe_plane_faces
+
+    points = np.array([[0.0, 0, 0], [1, 0, 0], [0, height, 0]])
+    assert _unsafe_plane_faces(
+        np.array([0.5]), np.array([[0.0, 0, 1]]), points, np.array([[0, 1, 2]])
+    ).all()

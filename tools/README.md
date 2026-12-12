@@ -115,6 +115,16 @@ not ground-truth geometry.
 
 Each `metrics.json` contains the following measurements in input units.
 
+- Cleaning lists removed component areas and world bounds. Hole filling lists
+  added area and triangle centers. Inspect these locations in the source views
+  to distinguish real openings from gaps.
+- Smoothing and plane correction report P95 and maximum vertex displacement,
+  nonpositive normal alignment and new degeneracies (area at most 1e-12).
+  Keep plane merging disabled for corresponding-face comparisons.
+- Export checks the reopened USD axis, units, connectivity, world bounds and
+  up to 4,096 evenly spaced vertex indices against the final captured PLY.
+  Position tolerance is twice float32 epsilon times the largest absolute
+  coordinate, with a minimum scale of one.
 - `held_out` pools pixels across the three feature views. `views` separates them.
   Coverage is the fraction of valid reference pixels with a mesh hit within
   one voxel in depth. IoU compares hit masks. Depth P95 uses common hits.

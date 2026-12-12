@@ -13,7 +13,7 @@ from PIL import Image
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
-from gs_tiled_depth.meshio import load_mesh
+from gs_tiled_depth.meshio import load_mesh, usd_scene_settings
 from gs_tiled_depth.plyio import read_gaussian_ply
 from gs_tiled_depth.stitched import _render_depth_view, _sigmoid, _transformed_quaternions
 from gs_tiled_depth.tile_mesh import _boundary_edges
@@ -136,6 +136,56 @@ def fixed_settings(report):
     return settings
 
 
+def postprocess_changes(name, before, after):
+    if name in ("smoothing", "plane_flattening"):
+        if not np.array_equal(before.faces, after.faces):
+            raise ValueError("Disable plane merging for face correspondence")
+        displacement = np.linalg.norm(after.vertices - before.vertices, axis=1)
+        valid = before.area_faces > 1e-12
+        collapsed = after.area_faces <= 1e-12
+        dot = np.einsum("ij,ij->i", before.face_normals, after.face_normals)
+        return dict(
+            displacement_p95_max=np.percentile(displacement, [95, 100]).tolist(),
+            flips=int(np.sum(valid & ~collapsed & (dot <= 0))),
+            new_degenerate=int(np.sum(valid & collapsed)),
+        )
+    if name == "cleaning":
+        # Cleaning preserves coordinates. Track discarded connected surfaces by face.
+        def face_keys(mesh):
+            triangles = np.ascontiguousarray(mesh.triangles)
+            return (
+                triangles.reshape(-1, 9).view(np.dtype((np.void, 9 * triangles.itemsize))).ravel()
+            )
+
+        removed = ~np.isin(face_keys(before), face_keys(after))
+        if not removed.any():
+            return dict(removed_components=[])
+        groups = trimesh.graph.connected_components(
+            before.face_adjacency, nodes=np.flatnonzero(removed), min_len=1
+        )
+        return dict(
+            removed_components=[
+                dict(
+                    area=float(before.area_faces[group].sum()),
+                    bounds=np.array(
+                        [
+                            before.triangles[group].min(axis=(0, 1)),
+                            before.triangles[group].max(axis=(0, 1)),
+                        ]
+                    ).tolist(),
+                )
+                for group in groups
+            ]
+        )
+    if name == "hole_filling":
+        added = slice(len(before.faces), None)
+        return dict(
+            added_area=float(after.area_faces[added].sum()),
+            fill_centers=after.triangles_center[added].tolist(),
+        )
+    return {}
+
+
 def analyze(root, center, radius):
     config = yaml.safe_load((root / "baseline/config.yaml").read_text())
     if config["scene"]["up_axis"] != "Y":
@@ -166,6 +216,7 @@ def analyze(root, center, radius):
             raise ValueError(f"Inconsistent reconstruction settings in {path}")
         previous_faces = 0
         previous = None
+        previous_mesh = None
         metrics = {}
         for name, parts in report["stages"].items():
             meshes = [load_mesh(path.parent / p["file"]) for p in parts if p["file"]]
@@ -180,10 +231,34 @@ def analyze(root, center, radius):
                 view_metrics(a, b, voxel) for a, b in zip(reference, current[2], strict=True)
             ]
             if previous is not None:
+                stats.update(postprocess_changes(name, previous_mesh, mesh))
+                if name == "export":
+                    scene = usd_scene_settings(path.parent / parts[0]["file"])
+                    if scene != report["scene_settings"] or not np.array_equal(
+                        previous_mesh.faces, mesh.faces
+                    ):
+                        raise ValueError("USD scene or face mismatch")
+                    ids = np.linspace(
+                        0, len(mesh.vertices) - 1, min(4096, len(mesh.vertices)), dtype=int
+                    )
+                    error = np.abs(mesh.vertices[ids] - previous_mesh.vertices[ids]).max()
+                    bounds_error = np.abs(mesh.bounds - previous_mesh.bounds).max()
+                    tolerance = (
+                        2 * np.finfo(np.float32).eps * max(1.0, np.abs(previous_mesh.bounds).max())
+                    )
+                    if max(error, bounds_error) > tolerance:
+                        raise ValueError("USD world coordinates differ from final stage")
+                    stats.update(
+                        scene=scene,
+                        bounds=mesh.bounds.tolist(),
+                        sample_error=float(error),
+                        bounds_error=float(bounds_error),
+                    )
                 stats["previous"] = compare(previous, current, voxel)
                 stats["retention"] = stats["faces"] / previous_faces
             stats["baseline"] = compare(baseline, current, voxel)
             metrics[name] = stats
+            previous_mesh = mesh
             previous = current
             previous_faces = stats["faces"]
             # Red is missing, cyan is extra. Depth disagreement is yellow.
