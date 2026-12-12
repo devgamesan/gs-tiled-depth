@@ -62,6 +62,13 @@ from different tile camera rigs as repeated observations. Smoothing must
 preserve mesh boundaries. Final mesh simplification keeps border vertices
 fixed. All backends still use CUDA for virtual-depth rendering.
 
+`open3d_scalable` remains the default and reference backend. `open3d_tensor`
+is an optional CUDA path; benchmark it with the target scenes and hardware
+before use because performance and memory use are workload dependent.
+`shared_grid` is an experimental diagnostic for inspecting tile seams and may
+use substantially more host RAM, so ensure sufficient memory before running
+it.
+
 Tensor-only options belong under `tsdf.open3d_tensor`:
 
 ```yaml
