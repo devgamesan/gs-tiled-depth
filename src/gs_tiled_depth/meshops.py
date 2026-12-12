@@ -1173,6 +1173,7 @@ def apply_pipeline(
     *,
     log=log_message,
     stage_changed: Callable[[str], None] | None = None,
+    stage_completed: Callable[[str, trimesh.Trimesh], None] | None = None,
     scratch_dir: str | Path | None = None,
     stage_elapsed_seconds: dict[str, float] | None = None,
     stage_metrics: dict[str, dict] | None = None,
@@ -1242,6 +1243,8 @@ def apply_pipeline(
             finally:
                 if stage_elapsed_seconds is not None:
                     stage_elapsed_seconds[name] = time.perf_counter() - stage_started
+            if stage_completed is not None:
+                stage_completed(name, result)
             if profiler is not None and result is not previous:
                 profiler.buffers(
                     retained_input_vertices=previous.vertices.nbytes,

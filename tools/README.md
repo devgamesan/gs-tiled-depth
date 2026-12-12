@@ -76,3 +76,55 @@ values measure absolute vertical residuals from each result's local fit and
 from the original fit. They describe that shared subset only. The feature probes
 use exact geometric meshes to expose changes in small structures independently
 of the replay measurements.
+
+## Diagnose reconstruction stages
+
+Run from the repository root on a CUDA host. Use a real Y-up PLY, a
+`tile_simplification_25` sample and tile indices from the `tiles` list in a
+full reconstruction report. Choose adjacent tiles for a seam or one tile for
+an interior feature. Use a new output directory per selection.
+
+```bash
+uv run python tools/capture_stages.py scene.ply \
+  pipeline_config.outdoor.tile_simplification_25.sample.yaml diagnostics \
+  --tile 2,3 --tile 3,3
+uv run python tools/compare_stages.py diagnostics --center 0 1 0 --radius 0.5
+```
+
+Replace the example center and radius with a feature location and scale in
+source coordinates. Keep the feature away from the outer cut planes. Capture
+keeps the full input for normalization, grid placement and Gaussian selection.
+Only the chosen tiles participate in welding and postprocessing, which can
+change component sizes and plane detection relative to a whole scene.
+
+Capture runs the four combinations of tile and final simplification, each
+other postprocess in isolation, and the unchanged sample. Use repeatable
+`--case` arguments to run a subset. Comparison requires `baseline`. Each case
+creates a fresh work directory, configuration, stage PLYs, final USDC, profile
+and `report.json` with file order, hashes and Git revision. Empty tile stages
+have a null file. Profile memory includes diagnostic I/O and can miss short
+peaks. First use may compile CUDA code.
+
+Comparison saves camera matrices and Gaussian expected depths in `views.npz`.
+Three held-out views use a 256-pixel square sensor with 256-pixel focal length
+at twice the radius, covering depths from one to three radii. Gaussian clipping
+uses splat centers, so interpret slab boundaries with care. The PNGs show
+agreement in white, missing mesh in red, extra mesh in cyan and depth differences
+above one voxel in yellow. These views measure agreement with the source splats,
+not ground-truth geometry.
+
+Each `metrics.json` contains the following measurements in input units.
+
+- `held_out` pools pixels across the three feature views. `views` separates them.
+  Coverage is the fraction of valid reference pixels with a mesh hit within
+  one voxel in depth. IoU compares hit masks. Depth P95 uses common hits.
+  Undefined ratios and percentiles are null.
+- `previous` and `baseline` compare against the preceding stage and the
+  unsimplified welded mesh. Forward and reverse arrays give P50, P95 and P99
+  distances from 20,000 area-weighted surface samples per direction.
+  Retention is the face count divided by the preceding count.
+- Components use vertex connectivity. Total open length includes crop edges.
+  Feature open length counts boundary edges with midpoints inside a cube of
+  half-width `radius` around the center. Before welding, tile meshes are
+  concatenated with separate vertices. Extraction includes overlapping halos,
+  so a drop in area or faces at clipping alone does not establish feature loss.
