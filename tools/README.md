@@ -162,3 +162,20 @@ OPENBLAS_NUM_THREADS=1 uv run python tools/check_gaussians.py \
   tiles and separate YAML copies enabling each rule alone and together.
   Check retained bounds before attributing changes to individual splats,
   since filtering can shift the grid.
+
+## Replay a scalable TSDF tile
+
+Set `pipelines.reconstruction.virtual_depth.save_maps` to `true` and use a
+fresh work directory and output name with `open3d_scalable`. Reused mesh
+checkpoints skip rendering. Keep each tile's `params.npz` and numbered
+`view_*.npz` together. Older maps without camera metadata require a new run.
+
+```bash
+uv run python tools/replay_depth.py scene_artifacts/tile_5_5 pipeline_config.outdoor.sample.yaml tile.usdc --truncation 3
+```
+
+Use the original config for export settings. The tool integrates masked
+camera-Z depths in view order, using saved poses, intrinsics and normalized
+voxel length. Omit `--truncation` to reuse the captured band in voxels.
+Output is the extracted mesh in input coordinates before clipping or
+simplification. Neighboring tiles overlap. No PLY or GPU is needed for replay.

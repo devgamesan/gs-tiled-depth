@@ -25,7 +25,7 @@ contribution that reaches 50% of the pixel's final opacity, excluding
 background transmittance. Median uses separate checkpoints from Expected
 Depth. Set `pipelines.reconstruction.virtual_depth.save_maps: true` to save
 per-tile depth, opacity, and validity arrays as compressed NPZ files beside
-the output.
+the output. For scalable TSDF, see [tile replay](../tools/README.md#replay-a-scalable-tsdf-tile) for camera metadata and offline fusion.
 
 ## Simplify tiles before stitching
 
