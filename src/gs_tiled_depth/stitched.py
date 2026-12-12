@@ -39,6 +39,122 @@ def _sigmoid(values: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-np.clip(values, -80, 80)))
 
 
+def _render_opacity_median(meta, final_alpha):
+    """Render the first depth reaching half of gsplat's final pixel opacity."""
+    from gsplat.cuda._wrapper import rasterize_to_indices_in_range
+
+    means2d = meta["means2d"]
+    conics = meta["conics"]
+    opacities = meta["opacities"]
+    depths = meta["depths"]
+    offsets = meta["isect_offsets"][0]
+    flatten_ids = meta["flatten_ids"]
+    width, height = meta["width"], meta["height"]
+    tile_size = meta["tile_size"]
+    all_offsets = torch.cat((offsets.reshape(-1), offsets.new_tensor([len(flatten_ids)])))
+    max_intersections = int((all_offsets[1:] - all_offsets[:-1]).max().item())
+    batches = (max_intersections + tile_size * tile_size - 1) // (tile_size * tile_size)
+    transmittance = torch.ones((height, width), dtype=means2d.dtype, device=means2d.device)
+    precise_transmittance = torch.ones((height, width), dtype=torch.float64, device=means2d.device)
+    median = torch.full((height, width), torch.inf, dtype=means2d.dtype, device=means2d.device)
+    final_opacity = final_alpha.reshape(-1).to(torch.float64)
+    target_opacity = 0.5 * final_opacity
+
+    for step in range(batches):
+        gaussian_ids, pixel_ids, _ = rasterize_to_indices_in_range(
+            step,
+            step + 1,
+            transmittance,
+            means2d,
+            conics,
+            opacities,
+            width,
+            height,
+            tile_size,
+            offsets,
+            flatten_ids,
+        )
+        if not len(gaussian_ids):
+            continue
+
+        x = pixel_ids.remainder(width).to(means2d.dtype) + 0.5
+        y = torch.div(pixel_ids, width, rounding_mode="floor").to(means2d.dtype) + 0.5
+        delta = means2d[gaussian_ids] - torch.stack((x, y), dim=-1)
+        conic = conics[gaussian_ids]
+        sigma = (
+            0.5 * (conic[:, 0] * delta[:, 0].square() + conic[:, 2] * delta[:, 1].square())
+            + conic[:, 1] * delta[:, 0] * delta[:, 1]
+        )
+        alpha = torch.clamp(opacities[gaussian_ids] * torch.exp(-sigma), max=0.999)
+        alpha = torch.where((sigma >= 0) & (alpha >= 1.0 / 255.0), alpha, 0.0)
+
+        counts = torch.bincount(pixel_ids, minlength=height * width)
+        starts = counts.cumsum(0) - counts
+        log_transmittance = torch.log1p(-alpha).to(torch.float64)
+        prefixes = torch.cat((log_transmittance.new_zeros(1), log_transmittance.cumsum(0)))
+        nonempty = counts > 0
+        prior_log_transmittance = prefixes[starts[pixel_ids]]
+        local_log_transmittance = prefixes[1:] - prior_log_transmittance
+        local_before_transmittance = torch.exp(local_log_transmittance - log_transmittance)
+        batch_start_transmittance = precise_transmittance.reshape(-1)[pixel_ids]
+        before_transmittance = batch_start_transmittance * local_before_transmittance
+        after_transmittance = before_transmittance * (1.0 - alpha.to(torch.float64))
+        cumulative_opacity = 1.0 - after_transmittance
+        crossed = cumulative_opacity >= target_opacity[pixel_ids]
+        candidates = torch.where(crossed, depths[gaussian_ids], torch.inf)
+        median.reshape(-1).scatter_reduce_(
+            0, pixel_ids, candidates, reduce="amin", include_self=True
+        )
+
+        segment_log_transmittance = torch.zeros(
+            height * width, dtype=torch.float64, device=pixel_ids.device
+        )
+        segment_log_transmittance[nonempty] = (
+            prefixes[starts[nonempty] + counts[nonempty]] - prefixes[starts[nonempty]]
+        )
+        precise_transmittance.mul_(torch.exp(segment_log_transmittance).reshape(height, width))
+        transmittance.copy_(precise_transmittance.to(transmittance.dtype))
+
+    median[~torch.isfinite(median)] = 0
+    return median
+
+
+def _render_depth_view(
+    rasterization,
+    points,
+    quaternions,
+    scales,
+    opacity,
+    colors,
+    view_matrix,
+    intrinsics,
+    width,
+    height,
+    near,
+    far,
+    method,
+):
+    rendered, alpha, meta = rasterization(
+        means=points,
+        quats=quaternions,
+        scales=scales,
+        opacities=opacity,
+        colors=colors,
+        viewmats=view_matrix.unsqueeze(0),
+        Ks=intrinsics,
+        width=width,
+        height=height,
+        near_plane=near,
+        far_plane=far,
+        render_mode="ED",
+        packed=True,
+    )
+    depth = rendered[0, ..., 0]
+    if method == "median":
+        depth = _render_opacity_median(meta, alpha)
+    return depth, alpha[0, ..., 0]
+
+
 def _fibonacci_directions(count: int) -> np.ndarray:
     indices = np.arange(count, dtype=np.float64) + 0.5
     z = 1.0 - 2.0 * indices / count
@@ -550,6 +666,9 @@ def _render_tile_mesh(
     shared_core_lower=None,
     shared_core_upper=None,
     shared_dimensions=2,
+    depth_method="expected",
+    artifact_dir=None,
+    tile_key=(),
     tile_lower=None,
     tile_upper=None,
 ):
@@ -681,21 +800,21 @@ def _render_tile_mesh(
             cuda_start = torch.cuda.Event(enable_timing=True)
             cuda_end = torch.cuda.Event(enable_timing=True)
             cuda_start.record()
-        rendered, alpha, _ = rasterization(
-            means=points_gpu,
-            quats=quaternions_gpu,
-            scales=scales_gpu,
-            opacities=opacity_gpu,
-            colors=colors_gpu,
-            viewmats=torch.as_tensor(
-                world_to_camera, dtype=torch.float32, device=target_device
-            ).unsqueeze(0),
-            Ks=intrinsics_gpu,
-            width=width,
-            height=height,
-            near_plane=near,
-            far_plane=far,
-            render_mode="ED",
+        camera_tensor = torch.as_tensor(world_to_camera, dtype=torch.float32, device=target_device)
+        depth, alpha_image = _render_depth_view(
+            rasterization,
+            points_gpu,
+            quaternions_gpu,
+            scales_gpu,
+            opacity_gpu,
+            colors_gpu,
+            camera_tensor,
+            intrinsics_gpu,
+            width,
+            height,
+            near,
+            far,
+            depth_method,
         )
         if profiler is not None:
             cuda_end.record()
@@ -706,17 +825,27 @@ def _render_tile_mesh(
             first_rasterization_host_seconds = render_call_seconds
         if profiler is not None:
             profiler.set_stage("depth_masking")
-        depth = rendered[0, ..., 0]
         valid = (
             torch.isfinite(depth)
             & (depth >= near)
             & (depth <= far)
-            & (alpha[0, ..., 0] >= alpha_threshold)
+            & (alpha_image >= alpha_threshold)
         )
         if profiler is not None:
             profiler.set_stage("device_to_host_transfer_and_wait")
         transfer_started = time.perf_counter()
         masked_depth = torch.where(valid, depth, 0.0).to(torch.float32)
+        if artifact_dir is not None:
+            tile_name = "_".join(str(value) for value in tile_key)
+            tile_artifact_dir = Path(artifact_dir) / f"tile_{tile_name}"
+            tile_artifact_dir.mkdir(parents=True, exist_ok=True)
+            artifact_path = tile_artifact_dir / f"view_{view_index:03d}.npz"
+            np.savez_compressed(
+                artifact_path,
+                depth=masked_depth.cpu().numpy(),
+                alpha=alpha_image.cpu().numpy(),
+                valid=valid.cpu().numpy(),
+            )
         if tensor_backend:
             if profiler is not None:
                 profiler.set_stage("tsdf_integration")
@@ -790,7 +919,7 @@ def _render_tile_mesh(
             valid_count = int(np.count_nonzero(depth_array))
             del depth_array
         valid_depth_pixels += valid_count
-        del rendered, alpha, depth, valid, masked_depth
+        del camera_tensor, depth, alpha_image, valid, masked_depth
     del points_gpu, scales_gpu, quaternions_gpu, opacity_gpu, colors_gpu, intrinsics_gpu
     if not valid_depth_pixels:
         if not shared_grid_backend:
@@ -980,6 +1109,7 @@ def _reconstruct_stitched(
     tile_simplification_preserve_border = tile_simplification.get("preserve_border", True)
     use_3d_tiling = tiling.get("mode", "2d") == "3d"
     depth = reconstruction["virtual_depth"]
+    depth_method = depth.get("method", "expected")
     tsdf = reconstruction["tsdf"]
     anchor_center = tiling.get("grid_anchor_center")
     anchor_size = tiling.get("grid_anchor_size")
@@ -1019,6 +1149,7 @@ def _reconstruct_stitched(
             else "direct virtual depth per overlapping tile, clipped and seam-welded"
         ),
         "status": "running",
+        "virtual_depth_method": depth_method,
         "tsdf_backend": tsdf_backend,
         "tsdf_settings": tsdf_settings,
         "scene_settings": config["scene"],
@@ -1174,6 +1305,10 @@ def _reconstruct_stitched(
         "normalized_overlap": normalized_overlap,
         "normalized_voxel_size": normalized_voxel_size,
     }
+    if depth_method != "expected":
+        generation["virtual_depth_method"] = depth_method
+        generation["virtual_depth_algorithm"] = 2
+    artifact_dir = output.with_name(f"{output.stem}_artifacts") if depth.get("save_maps") else None
     if tsdf_backend == "open3d_tensor":
         generation["tsdf_backend"] = tsdf_backend
         generation["tsdf_settings"] = tsdf_settings
@@ -1402,6 +1537,9 @@ def _reconstruct_stitched(
                         up_axis,
                         profiler,
                         tsdf_settings,
+                        depth_method=depth_method,
+                        artifact_dir=artifact_dir,
+                        tile_key=key,
                         tile_lower=render_lower,
                         tile_upper=render_upper,
                         **(

@@ -78,11 +78,142 @@ def write_gaussian_ply(path: Path, *, binary: bool = True, values=None, value_dt
 def test_sample_config_and_range_validation(tmp_path):
     config = sample_config()
     assert config["scene"]["up_axis"] == "Y"
+    assert config["pipelines"]["reconstruction"]["virtual_depth"]["method"] == "expected"
     invalid = tmp_path / "invalid.yaml"
     config["pipelines"]["reconstruction"]["virtual_depth"]["min_alpha"] = 1.1
     invalid.write_text(yaml.safe_dump(config), encoding="utf-8")
     with pytest.raises(ValueError, match=r"virtual_depth\.min_alpha must be ≥ 0 and ≤ 1"):
         load_config(invalid)
+
+
+@pytest.mark.parametrize("method", ["expected", "median"])
+def test_virtual_depth_method_is_validated(tmp_path, method):
+    config = sample_config()
+    config["pipelines"]["reconstruction"]["virtual_depth"]["method"] = method
+    path = tmp_path / f"{method}.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert load_config(path)["pipelines"]["reconstruction"]["virtual_depth"]["method"] == method
+
+
+@pytest.mark.parametrize("method", ["median_multiview", ["median"]])
+def test_invalid_virtual_depth_method_is_rejected(tmp_path, method):
+    config = sample_config()
+    config["pipelines"]["reconstruction"]["virtual_depth"]["method"] = method
+    path = tmp_path / "invalid-method.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="virtual_depth.method must be expected or median"):
+        load_config(path)
+
+
+def test_removed_multiview_settings_are_rejected(tmp_path):
+    config = sample_config()
+    config["pipelines"]["reconstruction"]["virtual_depth"]["support_views"] = 4
+    path = tmp_path / "removed-multiview-setting.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="unknown setting virtual_depth.support_views"):
+        load_config(path)
+
+
+def _median_meta(opacities, depths, tile_size):
+    count = len(opacities)
+    return {
+        "means2d": torch.full((count, 2), 0.5),
+        "conics": torch.zeros((count, 3)),
+        "opacities": torch.tensor(opacities),
+        "depths": torch.tensor(depths),
+        "isect_offsets": torch.tensor([[0]], dtype=torch.int64),
+        "flatten_ids": torch.arange(count, dtype=torch.int64),
+        "width": 1,
+        "height": 1,
+        "tile_size": tile_size,
+    }
+
+
+def _patch_median_rasterizer(monkeypatch, ids_by_batch, pixels_by_batch=None):
+    from gsplat.cuda import _wrapper
+
+    def fake_rasterize_to_indices(
+        range_start,
+        range_end,
+        transmittance,
+        means2d,
+        conics,
+        opacities,
+        width,
+        height,
+        tile_size,
+        offsets,
+        flatten_ids,
+    ):
+        gaussian_ids = torch.tensor(ids_by_batch[range_start], dtype=torch.int64)
+        if pixels_by_batch is None:
+            pixel_ids = torch.zeros_like(gaussian_ids)
+        else:
+            pixel_ids = torch.tensor(pixels_by_batch[range_start], dtype=torch.int64)
+        return gaussian_ids, pixel_ids, None
+
+    monkeypatch.setattr(_wrapper, "rasterize_to_indices_in_range", fake_rasterize_to_indices)
+
+
+@pytest.mark.parametrize("tile_size", [1, 2])
+def test_median_depth_carries_cumulative_opacity_across_batches(monkeypatch, tile_size):
+    batches = [[0], [1]] if tile_size == 1 else [[0, 1]]
+    _patch_median_rasterizer(monkeypatch, batches)
+    meta = _median_meta([0.2, 0.4], [2.0, 8.0], tile_size)
+    final_alpha = torch.tensor([[[[0.52]]]])
+
+    result = stitched._render_opacity_median(meta, final_alpha)
+
+    torch.testing.assert_close(result, torch.tensor([[8.0]]))
+
+
+def test_median_depth_selects_single_high_opacity_gaussian(monkeypatch):
+    _patch_median_rasterizer(monkeypatch, [[0]])
+    meta = _median_meta([0.8], [3.0], tile_size=1)
+
+    result = stitched._render_opacity_median(meta, torch.tensor([[[[0.8]]]]))
+
+    torch.testing.assert_close(result, torch.tensor([[3.0]]))
+
+
+def test_median_depth_matches_sequential_reference_across_pixels_and_batches(monkeypatch):
+    batches = [[0, 1, 2, 3], [4, 5]]
+    pixel_batches = [[0, 0, 0, 1], [1, 1]]
+    _patch_median_rasterizer(monkeypatch, batches, pixel_batches)
+    meta = _median_meta([0.25, 0.6, 0.3, 0.4, 0.2, 0.6], [1, 2, 3, 4, 5, 6], 2)
+    meta.update(width=2, height=1)
+
+    result = stitched._render_opacity_median(
+        meta, torch.tensor([[[[0.79], [0.808]]]], dtype=torch.float64)
+    )
+
+    # Sequential alpha compositing crosses 50% at depths 2 and 5.
+    torch.testing.assert_close(result, torch.tensor([[2.0, 5.0]]))
+
+
+def test_median_depth_includes_contributor_at_exactly_half_opacity(monkeypatch):
+    _patch_median_rasterizer(monkeypatch, [[0]])
+    meta = _median_meta([0.5], [7.0], tile_size=1)
+
+    result = stitched._render_opacity_median(meta, torch.tensor([[[[0.5]]]]))
+
+    torch.testing.assert_close(result, torch.tensor([[7.0]]))
+
+
+def test_median_depth_uses_final_opacity_for_low_alpha_and_empty_pixels(monkeypatch):
+    _patch_median_rasterizer(monkeypatch, [[0]])
+    meta = _median_meta([0.1], [5.0], tile_size=1)
+
+    result = stitched._render_opacity_median(meta, torch.tensor([[[[0.1]]]]))
+
+    torch.testing.assert_close(result, torch.tensor([[5.0]]))
+
+    _patch_median_rasterizer(monkeypatch, [])
+    empty_meta = _median_meta([], [], tile_size=1)
+    empty_meta["flatten_ids"] = torch.empty(0, dtype=torch.int64)
+    empty = stitched._render_opacity_median(empty_meta, torch.zeros((1, 1, 1, 1)))
+    torch.testing.assert_close(empty, torch.zeros((1, 1)))
 
 
 @pytest.mark.parametrize(
@@ -2059,7 +2190,10 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA is required for virtual-depth rendering"
 )
-def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(tmp_path):
+@pytest.mark.parametrize("depth_method", ["expected", "median"])
+def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(
+    tmp_path, depth_method
+):
     count = 256
     index = np.arange(count)
     z = 1 - 2 * (index + 0.5) / count
@@ -2092,6 +2226,7 @@ def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(tm
     reconstruction_config["tiling"].update({"tile_size": 4.0, "overlap": 0.5})
     reconstruction_config["virtual_depth"].update(
         {
+            "method": depth_method,
             "views": 4,
             "resolution": [32, 32],
         }

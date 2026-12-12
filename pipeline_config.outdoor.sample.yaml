@@ -42,6 +42,8 @@ pipelines:
       seam_plane_tolerance_voxels: 0.0001 # Finite number > 0, in voxels. Identifies vertices on tile planes.
 
     virtual_depth:
+      method: expected           # expected or median; ED remains the default.
+      save_maps: false            # Save per-tile depth, opacity, and validity arrays for evaluation.
       # Place virtual cameras around each tile and use gsplat to render expected depth and alpha for every view.
       # TSDF integration uses valid depths within the clipping range that meet min_alpha.
       views: 24                    # Integer >= 4. More Fibonacci-distributed views improve coverage and take longer.

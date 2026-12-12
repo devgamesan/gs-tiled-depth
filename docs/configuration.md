@@ -19,6 +19,14 @@ coordinate units.
   stages and aims to keep about 10% of the faces present before simplification.
   Set `simplification.target_face_count` to use a triangle count instead.
 
+`pipelines.reconstruction.virtual_depth.method` selects `expected` (the
+default) or `median`. Median depth selects the first front-to-back Gaussian
+contribution that reaches 50% of the pixel's final opacity, excluding
+background transmittance. Median uses separate checkpoints from Expected
+Depth. Set `pipelines.reconstruction.virtual_depth.save_maps: true` to save
+per-tile depth, opacity, and validity arrays as compressed NPZ files beside
+the output.
+
 ## Simplify tiles before stitching
 
 The standard samples leave this stage disabled. The 25% samples set

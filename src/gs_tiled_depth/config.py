@@ -186,6 +186,8 @@ def _validate(config: dict[str, Any]) -> None:
         reconstruction.get("virtual_depth"),
         "virtual_depth",
         {
+            "method",
+            "save_maps",
             "views",
             "resolution",
             "vertical_fov_degrees",
@@ -194,6 +196,9 @@ def _validate(config: dict[str, Any]) -> None:
             "min_alpha",
         },
     )
+    method = depth.get("method", "expected")
+    if not isinstance(method, str) or method not in {"expected", "median"}:
+        raise ValueError("virtual_depth.method must be expected or median")
     tsdf = _expect_mapping(
         reconstruction.get("tsdf"),
         "tsdf",
@@ -252,6 +257,7 @@ def _validate(config: dict[str, Any]) -> None:
             0,
             minimum_inclusive=False,
         )
+    _boolean(depth.get("save_maps", False), "virtual_depth.save_maps")
     _finite_number(tiling.get("vertical_overlap", 0.0), "tiling.vertical_overlap", 0)
     _finite_number(
         tiling.get("vertical_grid_origin", 0.0),
