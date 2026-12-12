@@ -1234,6 +1234,106 @@ def test_two_dimensional_buckets_match_per_tile_selection():
             )
 
 
+def test_gaussian_support_radii_use_rotated_covariance_and_cover_adjacent_tiles():
+    from gs_tiled_depth.stitched import (
+        _gaussian_support_radii,
+        _tile_gaussian_buckets_2d,
+        _tile_gaussian_buckets_3d,
+    )
+
+    data = SimpleNamespace(
+        columns={
+            "scale_0": np.log(np.asarray([0.4])),
+            "scale_1": np.log(np.asarray([0.1])),
+            "scale_2": np.log(np.asarray([0.1])),
+            "rot_0": np.asarray([np.sqrt(0.5)]),
+            "rot_1": np.asarray([0.0]),
+            "rot_2": np.asarray([0.0]),
+            "rot_3": np.asarray([np.sqrt(0.5)]),
+        }
+    )
+    radii = _gaussian_support_radii(data, np.asarray([0]), "Z")
+    assert radii[0, 1] > radii[0, 0]
+    np.testing.assert_allclose(radii[0, 0], 0.3)
+    np.testing.assert_allclose(radii[0, 1], 1.2)
+    np.testing.assert_allclose(radii[0, 2], 0.3)
+
+    points = np.asarray([[0.8, 0.5, 0.5]])
+    core, buckets_3d = _tile_gaussian_buckets_3d(
+        points,
+        np.zeros(3),
+        np.ones(3),
+        np.zeros(3),
+        support_radii=np.full((1, 3), 0.3),
+    )
+    assert core[(0, 0, 0)] == 1
+    assert 0 in buckets_3d[(1, 0, 0)]
+    _, buckets_2d = _tile_gaussian_buckets_2d(
+        points[:, 0],
+        points[:, 1],
+        np.zeros(2),
+        1.0,
+        0.0,
+        support_radii=np.full((1, 2), 0.3),
+    )
+    assert 0 in buckets_2d[(1, 0)]
+
+
+def test_camera_distance_accounts_for_portrait_aspect_ratio():
+    from gs_tiled_depth.stitched import _camera_distance_for_bounds
+
+    square = _camera_distance_for_bounds(1.0, 60.0, 1.0, 1.0)
+    portrait = _camera_distance_for_bounds(1.0, 60.0, 0.5, 1.0)
+    assert portrait > square
+
+
+def test_expanded_gaussian_bounds_keep_the_existing_two_dimensional_grid_origin():
+    from gs_tiled_depth.stitched import _tile_grid
+
+    tiles = _tile_grid(
+        np.asarray([-0.2, -0.2, -0.2]),
+        np.asarray([1.2, 1.2, 1.2]),
+        1.0,
+        0.1,
+        None,
+        None,
+        grid_origin=np.asarray([0.0, 0.0]),
+    )
+    np.testing.assert_array_equal(tiles[(0, 0)][0], [0.0, 0.0])
+    np.testing.assert_array_equal(tiles[(0, 0)][1], [1.0, 1.0])
+    assert (-1, 0) in tiles
+
+
+@pytest.mark.parametrize("use_scratch", [False, True])
+def test_simplification_rejects_a_nonmanifold_edge_regression(tmp_path, monkeypatch, use_scratch):
+    import fast_simplification
+
+    mesh = trimesh.creation.icosphere(subdivisions=1)
+    source_vertices = np.asarray(mesh.vertices).copy()
+    source_faces = np.asarray(mesh.faces).copy()
+    candidate_vertices = np.asarray(
+        [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1]], dtype=np.float64
+    )
+    candidate_faces = np.asarray([[0, 1, 2], [1, 0, 3], [0, 1, 4]], dtype=np.int64)
+    monkeypatch.setattr(
+        fast_simplification,
+        "simplify",
+        lambda *args, **kwargs: (candidate_vertices, candidate_faces),
+    )
+    messages = []
+    result = simplify_mesh(
+        mesh,
+        {"target_face_ratio": 0.5, "target_face_count": None},
+        scratch_dir=tmp_path if use_scratch else None,
+        log=messages.append,
+    )
+
+    np.testing.assert_array_equal(result.vertices, source_vertices)
+    np.testing.assert_array_equal(result.faces, source_faces)
+    assert edge_topology_counts(result.faces, len(result.vertices))["non_manifold_edges"] == 0
+    assert any("would increase non-manifold edges" in message for message in messages)
+
+
 def test_duplicate_triangle_cleanup_and_hole_fill():
     vertices = np.array([[10, 20, 30], [11, 20, 30], [10, 21, 30], [10, 20, 31]], dtype=float)
     mesh = trimesh.Trimesh(

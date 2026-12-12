@@ -559,14 +559,25 @@ def simplify_mesh(
     import fast_simplification
 
     if scratch_dir is None:
+        source_vertices = np.asarray(mesh.vertices, dtype=np.float64)
+        source_faces = np.asarray(mesh.faces, dtype=np.int64)
         vertices, faces = fast_simplification.simplify(
-            np.asarray(mesh.vertices, dtype=np.float64),
+            source_vertices,
             # Keep Trimesh's int64 face indices; converting to int32 creates a
             # second face array that remains alive for the native call.
-            np.asarray(mesh.faces, dtype=np.int64),
+            source_faces,
             target_count=target_count,
             preserve_border=settings.get("preserve_border", False),
         )
+        source_topology = edge_topology_counts(source_faces, len(source_vertices))
+        candidate_topology = edge_topology_counts(faces, len(vertices))
+        if candidate_topology["non_manifold_edges"] > source_topology["non_manifold_edges"]:
+            log(
+                "Simplification skipped: it would increase non-manifold edges "
+                f"({source_topology['non_manifold_edges']} -> "
+                f"{candidate_topology['non_manifold_edges']})"
+            )
+            return mesh
     else:
         # File-backed inputs let the kernel reclaim pages while the native
         # simplifier allocates its mesh. Narrow only the scratch face array.
@@ -603,6 +614,16 @@ def simplify_mesh(
                 target_count=target_count,
                 preserve_border=settings.get("preserve_border", False),
             )
+            source_topology = edge_topology_counts(mapped_faces, len(mapped_vertices))
+            candidate_topology = edge_topology_counts(faces, len(vertices))
+            if candidate_topology["non_manifold_edges"] > source_topology["non_manifold_edges"]:
+                log(
+                    "Simplification skipped: it would increase non-manifold edges "
+                    f"({source_topology['non_manifold_edges']} -> "
+                    f"{candidate_topology['non_manifold_edges']})"
+                )
+                vertices = np.asarray(mapped_vertices).copy()
+                faces = np.asarray(mapped_faces, dtype=np.int64).copy()
             del mapped_vertices, mapped_faces
     result = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
     return result

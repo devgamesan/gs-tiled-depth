@@ -6,7 +6,10 @@ Use the [README](../README.md#reconstruct-a-mesh) to run your first reconstructi
 
 The indoor samples use 3D tiling and the outdoor samples use 2D tiling.
 Set `vertical_tile_size` for 3D tiling. Tile sizes and overlaps use source
-coordinate units.
+coordinate units. Tile assignment includes each Gaussian's rotated 3-sigma
+axis-aligned footprint, in addition to the configured overlap. The tile grid
+extends to cover these footprints, including tiles that contain no Gaussian
+centers.
 
 - Set `floater_removal.enabled: true` to filter isolated Gaussians before
   tiling. The filter can remove isolated low-opacity Gaussians and large
@@ -18,6 +21,8 @@ coordinate units.
   smooth the surface, and simplify the result. The sample enables all four
   stages and aims to keep about 10% of the faces present before simplification.
   Set `simplification.target_face_count` to use a triangle count instead.
+  Simplification is skipped if it would increase the number of non-manifold
+  edges, so the configured face target is not guaranteed when it damages topology.
 
 ## Simplify tiles before stitching
 
