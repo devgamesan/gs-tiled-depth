@@ -79,8 +79,6 @@ def test_sample_config_and_range_validation(tmp_path):
     config = sample_config()
     assert config["scene"]["up_axis"] == "Y"
     assert config["pipelines"]["reconstruction"]["virtual_depth"]["method"] == "expected"
-    assert config["pipelines"]["reconstruction"]["virtual_depth"]["support_views"] == 8
-    assert config["pipelines"]["reconstruction"]["virtual_depth"]["min_supporting_views"] == 1
     invalid = tmp_path / "invalid.yaml"
     config["pipelines"]["reconstruction"]["virtual_depth"]["min_alpha"] = 1.1
     invalid.write_text(yaml.safe_dump(config), encoding="utf-8")
@@ -88,7 +86,7 @@ def test_sample_config_and_range_validation(tmp_path):
         load_config(invalid)
 
 
-@pytest.mark.parametrize("method", ["expected", "median", "median_multiview"])
+@pytest.mark.parametrize("method", ["expected", "median"])
 def test_virtual_depth_method_is_validated(tmp_path, method):
     config = sample_config()
     config["pipelines"]["reconstruction"]["virtual_depth"]["method"] = method
@@ -97,35 +95,23 @@ def test_virtual_depth_method_is_validated(tmp_path, method):
     assert load_config(path)["pipelines"]["reconstruction"]["virtual_depth"]["method"] == method
 
 
-def test_invalid_virtual_depth_method_is_rejected(tmp_path):
+@pytest.mark.parametrize("method", ["median_multiview", ["median"]])
+def test_invalid_virtual_depth_method_is_rejected(tmp_path, method):
     config = sample_config()
-    config["pipelines"]["reconstruction"]["virtual_depth"]["method"] = ["median"]
+    config["pipelines"]["reconstruction"]["virtual_depth"]["method"] = method
     path = tmp_path / "invalid-method.yaml"
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    with pytest.raises(
-        ValueError, match="virtual_depth.method must be expected, median, or median_multiview"
-    ):
+    with pytest.raises(ValueError, match="virtual_depth.method must be expected or median"):
         load_config(path)
 
 
-def test_multiview_support_settings_are_validated(tmp_path):
+def test_removed_multiview_settings_are_rejected(tmp_path):
     config = sample_config()
-    depth = config["pipelines"]["reconstruction"]["virtual_depth"]
-    depth.update(
-        {
-            "method": "median_multiview",
-            "support_views": 8,
-            "min_supporting_views": 2,
-            "depth_tolerance_voxels": 2.0,
-        }
-    )
-    path = tmp_path / "multiview.yaml"
+    config["pipelines"]["reconstruction"]["virtual_depth"]["support_views"] = 4
+    path = tmp_path / "removed-multiview-setting.yaml"
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    assert load_config(path)["pipelines"]["reconstruction"]["virtual_depth"]["support_views"] == 8
 
-    depth["support_views"] = depth["min_supporting_views"] - 1
-    path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    with pytest.raises(ValueError, match="min_supporting_views must be less than or equal"):
+    with pytest.raises(ValueError, match="unknown setting virtual_depth.support_views"):
         load_config(path)
 
 
@@ -228,33 +214,6 @@ def test_median_depth_uses_final_opacity_for_low_alpha_and_empty_pixels(monkeypa
     empty_meta["flatten_ids"] = torch.empty(0, dtype=torch.int64)
     empty = stitched._render_opacity_median(empty_meta, torch.zeros((1, 1, 1, 1)))
     torch.testing.assert_close(empty, torch.zeros((1, 1)))
-
-
-def test_multiview_support_counts_reprojected_surface_and_respects_tolerance():
-    depth_maps = [np.zeros((5, 5), dtype=np.float32) for _ in range(3)]
-    alpha_maps = [np.zeros((5, 5), dtype=np.float32) for _ in range(3)]
-    for depth, alpha in zip(depth_maps, alpha_maps, strict=True):
-        depth[2, 3] = 2.0  # A one-pixel thin detail beside a deliberately empty opening.
-        alpha[2, 3] = 1.0
-    cameras = []
-    for x_position in (-0.01, 0.0, 0.01):
-        camera_to_world = np.eye(4)
-        camera_to_world[0, 3] = x_position
-        cameras.append((camera_to_world, np.linalg.inv(camera_to_world)))
-    intrinsic = np.asarray(((1.0, 0.0, 2.5), (0.0, 1.0, 2.5), (0.0, 0.0, 1.0)))
-
-    supported = stitched._multiview_support_counts(
-        depth_maps, alpha_maps, cameras, intrinsic, 0.5, 0.1, 2
-    )
-    assert [int(counts[2, 3]) for counts in supported] == [2, 2, 2]
-    assert [int(counts[2, 2]) for counts in supported] == [0, 0, 0]
-
-    depth_maps[1][2, 3] = 3.0
-    depth_maps[2][2, 3] = 3.0
-    unsupported = stitched._multiview_support_counts(
-        depth_maps, alpha_maps, cameras, intrinsic, 0.5, 0.1, 2
-    )
-    assert int(unsupported[0][2, 3]) == 0
 
 
 @pytest.mark.parametrize(
@@ -2269,7 +2228,6 @@ def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(
         {
             "method": depth_method,
             "views": 4,
-            "support_views": 3,
             "resolution": [32, 32],
         }
     )

@@ -20,19 +20,12 @@ coordinate units.
   Set `simplification.target_face_count` to use a triangle count instead.
 
 `pipelines.reconstruction.virtual_depth.method` selects `expected` (the
-default), `median`, or `median_multiview`. Median depth selects the first
-front-to-back Gaussian contribution that reaches 50% of the pixel's final
-opacity, excluding background transmittance. The multiview option uses
-reprojection agreement with other virtual views before TSDF integration.
-Candidate methods are experimental and use separate checkpoints.
-Set `pipelines.reconstruction.virtual_depth.save_maps: true` to save per-tile
-depth, opacity, and support arrays as compressed NPZ files beside the output.
-For `median_multiview`, `support_views` selects how many other virtual views
-to check, `min_supporting_views` sets the required agreement count, and
-`depth_tolerance_voxels` sets the camera-space depth tolerance in TSDF voxels.
-The sample configuration requires one other view to agree; higher support
-counts can remove substantial surface coverage and should be evaluated for the
-input scene.
+default) or `median`. Median depth selects the first front-to-back Gaussian
+contribution that reaches 50% of the pixel's final opacity, excluding
+background transmittance. Median uses separate checkpoints from Expected
+Depth. Set `pipelines.reconstruction.virtual_depth.save_maps: true` to save
+per-tile depth, opacity, and validity arrays as compressed NPZ files beside
+the output.
 
 ## Simplify tiles before stitching
 

@@ -119,78 +119,6 @@ def _render_opacity_median(meta, final_alpha):
     return median
 
 
-def _multiview_support_counts(
-    depth_maps, alpha_maps, cameras, intrinsic, min_alpha, tolerance, support_views
-):
-    """Count nearby virtual views that observe the same camera-space surface depth."""
-    height, width = depth_maps[0].shape
-    focal_x, focal_y = intrinsic[0, 0], intrinsic[1, 1]
-    center_x, center_y = intrinsic[0, 2], intrinsic[1, 2]
-    camera_centers = np.asarray([camera_to_world[:3, 3] for camera_to_world, _ in cameras])
-    support_counts = []
-    for source_index, (camera_to_world, _) in enumerate(cameras):
-        depth = depth_maps[source_index]
-        valid = np.isfinite(depth) & (depth > 0) & (alpha_maps[source_index] >= min_alpha)
-        source_y, source_x = np.nonzero(valid)
-        support_count = np.zeros((height, width), dtype=np.uint16)
-        if len(source_x):
-            z = depth[source_y, source_x]
-            points_camera = np.column_stack(
-                (
-                    (source_x + 0.5 - center_x) * z / focal_x,
-                    (source_y + 0.5 - center_y) * z / focal_y,
-                    z,
-                )
-            )
-            points_world = points_camera @ camera_to_world[:3, :3].T + camera_to_world[:3, 3]
-            source_direction = camera_centers[source_index] - np.mean(camera_centers, axis=0)
-            source_direction /= max(np.linalg.norm(source_direction), 1e-8)
-            candidate_indices = []
-            for target_index, (_, world_to_camera) in enumerate(cameras):
-                if target_index == source_index:
-                    continue
-                direction = camera_centers[target_index] - np.mean(camera_centers, axis=0)
-                direction /= max(np.linalg.norm(direction), 1e-8)
-                angle = math.degrees(
-                    math.acos(float(np.clip(np.dot(source_direction, direction), -1, 1)))
-                )
-                if angle >= 15:
-                    candidate_indices.append((angle, target_index, world_to_camera))
-            candidate_indices.sort(key=lambda item: (item[0], item[1]))
-            for _, target_index, world_to_camera in candidate_indices[:support_views]:
-                target_points = points_world @ world_to_camera[:3, :3].T + world_to_camera[:3, 3]
-                target_z = target_points[:, 2]
-                target_x = np.rint(
-                    focal_x * target_points[:, 0] / np.maximum(target_z, 1e-8) + center_x - 0.5
-                ).astype(np.int64)
-                target_y = np.rint(
-                    focal_y * target_points[:, 1] / np.maximum(target_z, 1e-8) + center_y - 0.5
-                ).astype(np.int64)
-                in_frame = (
-                    (target_z > 0)
-                    & (target_x >= 0)
-                    & (target_x < width)
-                    & (target_y >= 0)
-                    & (target_y < height)
-                )
-                locations = np.flatnonzero(in_frame)
-                if not len(locations):
-                    continue
-                tx, ty = target_x[locations], target_y[locations]
-                target_depth = depth_maps[target_index][ty, tx]
-                target_valid = (
-                    np.isfinite(target_depth)
-                    & (target_depth > 0)
-                    & (alpha_maps[target_index][ty, tx] >= min_alpha)
-                    & (np.abs(target_z[locations] - target_depth) <= tolerance)
-                )
-                support_count[
-                    source_y[locations[target_valid]], source_x[locations[target_valid]]
-                ] += 1
-        support_counts.append(support_count)
-    return support_counts
-
-
 def _render_depth_view(
     rasterization,
     points,
@@ -222,7 +150,7 @@ def _render_depth_view(
         packed=True,
     )
     depth = rendered[0, ..., 0]
-    if method in {"median", "median_multiview"}:
+    if method == "median":
         depth = _render_opacity_median(meta, alpha)
     return depth, alpha[0, ..., 0]
 
@@ -741,9 +669,6 @@ def _render_tile_mesh(
     depth_method="expected",
     artifact_dir=None,
     tile_key=(),
-    support_views=8,
-    min_supporting_views=1,
-    depth_tolerance_voxels=2.0,
     tile_lower=None,
     tile_upper=None,
 ):
@@ -867,99 +792,36 @@ def _render_tile_mesh(
     first_rasterization_host_seconds = 0.0
     transfer_seconds = 0.0
     integration_seconds = 0.0
-    multiview_depth_maps = None
-    multiview_alpha_maps = None
-    multiview_masks = None
-    multiview_support_counts = None
-    if depth_method == "median_multiview":
-        multiview_depth_maps = []
-        multiview_alpha_maps = []
-        for _, world_to_camera in cameras:
-            if profiler is not None:
-                profiler.set_stage("rasterization_host_call")
-            render_started = time.perf_counter()
-            if profiler is not None:
-                cuda_start = torch.cuda.Event(enable_timing=True)
-                cuda_end = torch.cuda.Event(enable_timing=True)
-                cuda_start.record()
-            camera_tensor = torch.as_tensor(
-                world_to_camera, dtype=torch.float32, device=target_device
-            )
-            depth_image, alpha_image = _render_depth_view(
-                rasterization,
-                points_gpu,
-                quaternions_gpu,
-                scales_gpu,
-                opacity_gpu,
-                colors_gpu,
-                camera_tensor,
-                intrinsics_gpu,
-                width,
-                height,
-                near,
-                far,
-                depth_method,
-            )
-            if profiler is not None:
-                cuda_end.record()
-                raster_cuda_events.append((cuda_start, cuda_end))
-            render_call_seconds = time.perf_counter() - render_started
-            rasterization_host_seconds += render_call_seconds
-            if not first_rasterization_host_seconds:
-                first_rasterization_host_seconds = render_call_seconds
-            valid = (
-                torch.isfinite(depth_image)
-                & (depth_image >= near)
-                & (depth_image <= far)
-                & (alpha_image >= alpha_threshold)
-            )
-            multiview_depth_maps.append(torch.where(valid, depth_image, 0).cpu().numpy())
-            multiview_alpha_maps.append(alpha_image.cpu().numpy())
-        multiview_support_counts = _multiview_support_counts(
-            multiview_depth_maps,
-            multiview_alpha_maps,
-            cameras,
-            intrinsic_matrix,
-            alpha_threshold,
-            voxel_size * depth_tolerance_voxels,
-            support_views,
-        )
-        multiview_masks = [counts >= min_supporting_views for counts in multiview_support_counts]
     for view_index, (_, world_to_camera) in enumerate(cameras):
         if profiler is not None:
             profiler.set_stage("rasterization_host_call")
         render_started = time.perf_counter()
-        if profiler is not None and multiview_depth_maps is None:
+        if profiler is not None:
             cuda_start = torch.cuda.Event(enable_timing=True)
             cuda_end = torch.cuda.Event(enable_timing=True)
             cuda_start.record()
         camera_tensor = torch.as_tensor(world_to_camera, dtype=torch.float32, device=target_device)
-        if multiview_depth_maps is None:
-            depth, alpha_image = _render_depth_view(
-                rasterization,
-                points_gpu,
-                quaternions_gpu,
-                scales_gpu,
-                opacity_gpu,
-                colors_gpu,
-                camera_tensor,
-                intrinsics_gpu,
-                width,
-                height,
-                near,
-                far,
-                depth_method,
-            )
-        else:
-            depth = torch.as_tensor(multiview_depth_maps[view_index], device=target_device)
-            alpha_image = torch.as_tensor(multiview_alpha_maps[view_index], device=target_device)
-        if profiler is not None and multiview_depth_maps is None:
+        depth, alpha_image = _render_depth_view(
+            rasterization,
+            points_gpu,
+            quaternions_gpu,
+            scales_gpu,
+            opacity_gpu,
+            colors_gpu,
+            camera_tensor,
+            intrinsics_gpu,
+            width,
+            height,
+            near,
+            far,
+            depth_method,
+        )
+        if profiler is not None:
             cuda_end.record()
             raster_cuda_events.append((cuda_start, cuda_end))
         render_call_seconds = time.perf_counter() - render_started
-        if multiview_depth_maps is None:
-            rasterization_host_seconds += render_call_seconds
-        if view_index == 0 and multiview_depth_maps is None:
+        rasterization_host_seconds += render_call_seconds
+        if view_index == 0:
             first_rasterization_host_seconds = render_call_seconds
         if profiler is not None:
             profiler.set_stage("depth_masking")
@@ -969,8 +831,6 @@ def _render_tile_mesh(
             & (depth <= far)
             & (alpha_image >= alpha_threshold)
         )
-        if multiview_masks is not None:
-            valid &= torch.as_tensor(multiview_masks[view_index], device=target_device)
         if profiler is not None:
             profiler.set_stage("device_to_host_transfer_and_wait")
         transfer_started = time.perf_counter()
@@ -984,16 +844,7 @@ def _render_tile_mesh(
                 artifact_path,
                 depth=masked_depth.cpu().numpy(),
                 alpha=alpha_image.cpu().numpy(),
-                support_count=(
-                    multiview_support_counts[view_index]
-                    if multiview_support_counts is not None
-                    else valid.cpu().numpy().astype(np.uint8)
-                ),
-                supported=(
-                    multiview_masks[view_index]
-                    if multiview_masks is not None
-                    else valid.cpu().numpy()
-                ),
+                valid=valid.cpu().numpy(),
             )
         if tensor_backend:
             if profiler is not None:
@@ -1259,9 +1110,6 @@ def _reconstruct_stitched(
     use_3d_tiling = tiling.get("mode", "2d") == "3d"
     depth = reconstruction["virtual_depth"]
     depth_method = depth.get("method", "expected")
-    support_views = int(depth.get("support_views", min(8, int(depth["views"]) - 1)))
-    min_supporting_views = int(depth.get("min_supporting_views", 1))
-    depth_tolerance_voxels = float(depth.get("depth_tolerance_voxels", 2.0))
     tsdf = reconstruction["tsdf"]
     anchor_center = tiling.get("grid_anchor_center")
     anchor_size = tiling.get("grid_anchor_size")
@@ -1460,12 +1308,6 @@ def _reconstruct_stitched(
     if depth_method != "expected":
         generation["virtual_depth_method"] = depth_method
         generation["virtual_depth_algorithm"] = 2
-    if depth_method == "median_multiview":
-        generation["multiview_support"] = {
-            "support_views": support_views,
-            "min_supporting_views": min_supporting_views,
-            "depth_tolerance_voxels": depth_tolerance_voxels,
-        }
     artifact_dir = output.with_name(f"{output.stem}_artifacts") if depth.get("save_maps") else None
     if tsdf_backend == "open3d_tensor":
         generation["tsdf_backend"] = tsdf_backend
@@ -1698,9 +1540,6 @@ def _reconstruct_stitched(
                         depth_method=depth_method,
                         artifact_dir=artifact_dir,
                         tile_key=key,
-                        support_views=support_views,
-                        min_supporting_views=min_supporting_views,
-                        depth_tolerance_voxels=depth_tolerance_voxels,
                         tile_lower=render_lower,
                         tile_upper=render_upper,
                         **(
