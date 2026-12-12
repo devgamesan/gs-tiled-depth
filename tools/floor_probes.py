@@ -53,6 +53,9 @@ def probe():
 def combinations():
     floor = surface(lambda x: 0.04 * (abs(x) < 0.1), True)
     wall = trimesh.creation.box([0.05, 4, 3])
+    # Give wall RANSAC enough vertical triangles to detect both sides.
+    for _ in range(4):
+        wall = wall.subdivide()
     wall.apply_translation([1, 0, 1.5])
     ceiling = surface(lambda x: x * 0)
     ceiling.invert()
