@@ -843,6 +843,12 @@ def _render_tile_mesh(
             np.savez_compressed(
                 artifact_path,
                 depth=masked_depth.cpu().numpy(),
+                intrinsic=intrinsic_matrix,
+                world_to_camera=world_to_camera,
+                normalization_center=normalization_center,
+                normalization_scale=normalization_scale,
+                core_lower=shared_core_lower if shared_core_lower is not None else tile_lower,
+                core_upper=shared_core_upper if shared_core_upper is not None else tile_upper,
                 alpha=alpha_image.cpu().numpy(),
                 valid=valid.cpu().numpy(),
             )
@@ -891,7 +897,7 @@ def _render_tile_mesh(
                 else:
                     raise
             valid_count = int(torch.count_nonzero(masked_depth).item())
-            del depth_image, camera_tensor
+            del depth_image
         else:
             depth_array = masked_depth.cpu().numpy()
             if shared_grid_backend:

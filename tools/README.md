@@ -41,3 +41,43 @@ default. Surface retention means the fraction of reference feature samples
 within half a voxel of the candidate mesh. Collision probes include finite
 raycasts and swept spheres and capsules along paths that cross the synthetic
 defects.
+
+## Replay a two-level TSDF trial
+
+Use `adaptive_trial.py` on Linux with a CUDA GPU. This is an experimental
+comparison tool. It does not change the reconstruction backend or defaults.
+It holds truncation at 0.20 input units and compares fixed 0.05 cells with
+0.05/0.10 cells. Only interiors of connected floor and wall patches observed
+from at least three directions can use coarse cells.
+
+Start with an empty scene directory and a fresh work directory so all views
+are saved. Place the pipeline configuration at `configs/scene.yaml` next to
+the scene directory. Set `virtual_depth.save_maps: true`, use at least eight
+views, and set `tsdf.backend: open3d_tensor`, `voxel_size: 0.05` and
+`truncation_voxels: 4`. Disable tile simplification and mesh postprocessing.
+
+```bash
+uv run gs-tiled-depth reconstruct "$PLY" --config configs/scene.yaml \
+  --output scene/baseline.usdc --work-dir scene/checkpoints --profile \
+  --report scene/baseline.json --device cuda:0
+uv run python tools/adaptive_trial.py scene prepare
+uv run python tools/adaptive_trial.py scene fixed
+uv run python tools/adaptive_trial.py scene adaptive
+uv run python tools/adaptive_trial.py scene evaluate
+```
+
+Check `classification.json` before running fusion. If no coarse blocks qualify,
+the adaptive run stops. The replay cache stores uncompressed depth images.
+Keep it with its original configuration and depth maps. Use a new directory
+when changing inputs. In `resolution_map.ply`, orange marks coarse blocks
+and blue marks fine blocks.
+
+The two replay runs share core-masked depths and reserve every eighth view
+for evaluation. The baseline uses all views and the normal tile pipeline.
+Compare replay times separately from rendering and USD export, adding
+`classification_seconds` to the adaptive cost. Peak CUDA allocation covers
+PyTorch tensors. Evaluation loads the full mesh, so allow extra RAM.
+The quality JSON files report held-out consistency near detected features.
+Open-edge length within one fine voxel of a transition includes natural
+openings. Compare both meshes at the same interfaces. Neither measure
+establishes ground-truth accuracy.

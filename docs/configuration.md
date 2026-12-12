@@ -24,8 +24,8 @@ default) or `median`. Median depth selects the first front-to-back Gaussian
 contribution that reaches 50% of the pixel's final opacity, excluding
 background transmittance. Median uses separate checkpoints from Expected
 Depth. Set `pipelines.reconstruction.virtual_depth.save_maps: true` to save
-per-tile depth, opacity, and validity arrays as compressed NPZ files beside
-the output.
+per-tile depth, opacity, validity, camera matrices, normalization parameters,
+and tile bounds as compressed NPZ files beside the output.
 
 ## Simplify tiles before stitching
 
