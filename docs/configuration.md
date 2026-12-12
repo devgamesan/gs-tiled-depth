@@ -32,8 +32,10 @@ the output. For scalable TSDF, see [tile replay](../tools/README.md#replay-a-sca
 The standard samples leave this stage disabled. The 25% samples set
 `target_face_ratio: 0.25` and `preserve_border: true` under
 `pipelines.reconstruction.tile_simplification`. The ratio applies to the
-face count of each clipped tile before stitching. Border preservation can leave
-more faces. Final simplification uses a separate target under
+face count of each clipped tile before stitching. The pipeline tries to undo local
+collapses when the number of non-manifold edges increases. If the count
+still increases or protected boundary vertices move, it retries with half
+the requested reduction and can retain the original tile. Final simplification uses a separate target under
 `pipelines.mesh_postprocess.simplification`.
 
 If an older YAML reports an unknown setting, start from a current sample and
