@@ -31,10 +31,10 @@ pipelines:
       # mode accepts 2d or 3d and defaults to 2d. 2d divides only horizontally; 3d also divides along the up axis.
       mode: 2d
       tile_size: 10.0              # Finite number > 0, in input-coordinate units. Larger tiles increase work per tile.
-      overlap: 1.0                 # Finite number >= 0, in input-coordinate units. More overlap increases coverage and compute.
+      overlap: 1.0                 # Finite number >= 0, in input-coordinate units. Expands horizontal Gaussian-support selection and compute.
       # Used only when mode is 3d. The vertical axis is scene.up_axis, with the same input-coordinate units as tile_size.
       vertical_tile_size: 5.0      # In 3d, finite number > 0. Sets the height of each tile.
-      vertical_overlap: 1.0        # In 3d, finite number >= 0. Extends Gaussian selection across vertical tile boundaries.
+      vertical_overlap: 1.0        # In 3d, finite number >= 0. Expands Gaussian-support selection and compute vertically.
       vertical_grid_origin: 0.0    # In 3d, any finite input-coordinate height. Vertical planes are origin + k * vertical_tile_size.
       grid_anchor_center: null     # Optional [x, y, z] input-coordinate center; set with grid_anchor_size for exact grid alignment.
       grid_anchor_size: null       # Optional [x, y, z] input-coordinate size; both anchor values must be set together.
