@@ -1234,6 +1234,57 @@ def test_two_dimensional_buckets_match_per_tile_selection():
             )
 
 
+def test_gaussian_support_assigns_boundary_crossing_and_empty_core_tiles():
+    positions = np.asarray([[0.95, 0.5, 0.5], [2.1, 0.5, 0.5]], dtype=np.float32)
+    support = np.asarray([[0.1, 0.1, 0.1], [0.0, 0.0, 0.0]], dtype=np.float32)
+    core_counts, candidates = stitched._tile_gaussian_buckets_2d(
+        positions[:, 0],
+        positions[:, 1],
+        np.asarray([0.0, 0.0]),
+        1.0,
+        0.0,
+        support_half_extents=support,
+    )
+
+    assert core_counts[(0, 0)] == 1
+    assert (1, 0) not in core_counts
+    np.testing.assert_array_equal(candidates[(1, 0)], [0])
+    tiles = stitched._tile_grid(
+        np.asarray([0.95, 0.5, 0.5]),
+        np.asarray([2.1, 0.5, 0.5]),
+        1.0,
+        0.1,
+        None,
+        None,
+    )
+    assert (1, 0) in tiles.keys() & candidates.keys()
+
+    core_counts, candidates = stitched._tile_gaussian_buckets_3d(
+        positions,
+        np.asarray([0.0, 0.0, 0.0]),
+        np.asarray([1.0, 1.0, 1.0]),
+        np.zeros(3),
+        support_half_extents=support,
+    )
+    assert (1, 0, 0) not in core_counts
+    np.testing.assert_array_equal(candidates[(1, 0, 0)], [0])
+
+
+def test_rotated_anisotropic_support_and_opacity_culling():
+    quaternion = np.asarray([[np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)]])
+    extents, eligible = stitched._covariance_support_half_extents(
+        np.asarray([[2.0, 1.0, 0.5]]), quaternion, np.asarray([1.0])
+    )
+
+    np.testing.assert_allclose(extents[0], [3.33, 6.66, 1.665], atol=0.002, rtol=1e-6)
+    assert eligible.tolist() == [True]
+    culled_extents, eligible = stitched._covariance_support_half_extents(
+        np.asarray([[2.0, 1.0, 0.5]]), quaternion, np.asarray([1.0 / 510.0])
+    )
+    np.testing.assert_array_equal(culled_extents, np.zeros((1, 3)))
+    assert eligible.tolist() == [False]
+
+
 def test_duplicate_triangle_cleanup_and_hole_fill():
     vertices = np.array([[10, 20, 30], [11, 20, 30], [10, 21, 30], [10, 20, 31]], dtype=float)
     mesh = trimesh.Trimesh(
@@ -1794,7 +1845,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     render_calls = []
 
-    def fake_render(data, indices, *args):
+    def fake_render(data, indices, *args, **kwargs):
         render_calls.append(args[-3])
         vertices = np.asarray(
             [[-0.5, -0.5, -0.5], [0.5, -0.5, 0.5], [-0.5, 0.5, 0.5]],
