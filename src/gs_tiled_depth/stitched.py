@@ -115,6 +115,15 @@ def _voxel_matched_resolution(base_resolution, camera_distance, fov_degrees, vox
     return width, height, pixel_size
 
 
+def _tile_camera_bounds(core_lower, core_upper, overlaps, tile_dimensions):
+    camera_minimum = np.asarray(core_lower, dtype=np.float32) - overlaps
+    camera_maximum = np.asarray(core_upper, dtype=np.float32) + overlaps
+    if tile_dimensions == 2:
+        camera_minimum[2] = core_lower[2]
+        camera_maximum[2] = core_upper[2]
+    return camera_minimum, camera_maximum
+
+
 def _camera_matrices(position: np.ndarray, target: np.ndarray):
     forward = target - position
     forward /= np.linalg.norm(forward)
@@ -691,6 +700,7 @@ def _render_tile_mesh(
     shared_core_lower=None,
     shared_core_upper=None,
     shared_dimensions=2,
+    tile_dimensions=2,
     render_metrics=None,
 ):
     import open3d as o3d
@@ -721,13 +731,9 @@ def _render_tile_mesh(
             np.float32
         )
         support_radii *= normalization_scale
-    camera_minimum = np.asarray(core_lower, dtype=np.float32) - tile_overlaps
-    camera_maximum = np.asarray(core_upper, dtype=np.float32) + tile_overlaps
-    if shared_dimensions == 2:
-        # The tile grid is horizontal in 2D mode. Keep the camera framing on
-        # the scene center envelope rather than the selected Gaussian support.
-        camera_minimum[2] = core_lower[2]
-        camera_maximum[2] = core_upper[2]
+    camera_minimum, camera_maximum = _tile_camera_bounds(
+        core_lower, core_upper, tile_overlaps, tile_dimensions
+    )
     target = (camera_minimum + camera_maximum) / 2.0
     extent = camera_maximum - camera_minimum
     scene_radius = max(float(np.linalg.norm(extent)) / 2.0, 1e-5)
@@ -1365,7 +1371,7 @@ def _reconstruct_stitched(
         )
     generation = {
         "algorithm": 3,
-        "pipeline_revision": 4,
+        "pipeline_revision": 5,
         "gaussian_tile_support_sigmas": support_sigmas,
         "input_sha256": data.source_sha256,
         "tile_size": tile_size,
@@ -1748,6 +1754,7 @@ def _reconstruct_stitched(
                         profiler,
                         tsdf_settings,
                         render_metrics=depth_sampling_metrics,
+                        tile_dimensions=len(key),
                         **(
                             {
                                 "shared_volume": shared_volume,

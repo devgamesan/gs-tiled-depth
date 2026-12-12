@@ -1310,6 +1310,7 @@ def test_gaussian_support_radii_use_rotated_covariance_and_cover_adjacent_tiles(
 def test_camera_distance_accounts_for_portrait_aspect_ratio():
     from gs_tiled_depth.stitched import (
         _camera_distance_for_bounds,
+        _tile_camera_bounds,
         _voxel_matched_resolution,
     )
 
@@ -1324,6 +1325,24 @@ def test_camera_distance_accounts_for_portrait_aspect_ratio():
     assert pixel_size <= 0.01
     with pytest.raises(ValueError, match="safety limit"):
         _voxel_matched_resolution((768, 768), 100.0, 60.0, 0.001)
+
+    lower, upper = _tile_camera_bounds(
+        np.asarray([0.0, 0.0, 0.0]),
+        np.asarray([1.0, 1.0, 1.0]),
+        np.asarray([0.1, 0.1, 0.2]),
+        tile_dimensions=3,
+    )
+    np.testing.assert_allclose(lower, [-0.1, -0.1, -0.2])
+    np.testing.assert_allclose(upper, [1.1, 1.1, 1.2])
+
+    lower, upper = _tile_camera_bounds(
+        np.asarray([0.0, 0.0, 0.0]),
+        np.asarray([1.0, 1.0, 1.0]),
+        np.asarray([0.1, 0.1, 0.2]),
+        tile_dimensions=2,
+    )
+    np.testing.assert_allclose(lower, [-0.1, -0.1, 0.0])
+    np.testing.assert_allclose(upper, [1.1, 1.1, 1.0])
 
 
 def test_gaussian_tile_buckets_scale_with_each_support_and_sparse_grid_keys():
@@ -1382,11 +1401,12 @@ def test_expanded_gaussian_bounds_keep_the_existing_two_dimensional_grid_origin(
 
 
 @pytest.mark.parametrize("use_scratch", [False, True])
-def test_simplification_rejects_a_nonmanifold_edge_regression(tmp_path, monkeypatch, use_scratch):
+def test_simplification_keeps_configured_target_despite_quality_warning(
+    tmp_path, monkeypatch, use_scratch
+):
     import fast_simplification
 
     mesh = trimesh.creation.icosphere(subdivisions=1)
-    source_vertices = np.asarray(mesh.vertices).copy()
     source_faces = np.asarray(mesh.faces).copy()
     candidate_vertices = np.asarray(
         [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1]], dtype=np.float64
@@ -1398,16 +1418,20 @@ def test_simplification_rejects_a_nonmanifold_edge_regression(tmp_path, monkeypa
         lambda *args, **kwargs: (candidate_vertices, candidate_faces),
     )
     messages = []
+    report = {}
     result = simplify_mesh(
         mesh,
         {"target_face_ratio": 0.5, "target_face_count": None},
         scratch_dir=tmp_path if use_scratch else None,
+        quality_report=report,
         log=messages.append,
     )
 
-    np.testing.assert_array_equal(result.vertices, source_vertices)
-    np.testing.assert_array_equal(result.faces, source_faces)
-    assert edge_topology_counts(result.faces, len(result.vertices))["non_manifold_edges"] == 0
+    np.testing.assert_array_equal(result.vertices, candidate_vertices)
+    np.testing.assert_array_equal(result.faces, candidate_faces)
+    assert report["selected_target_faces"] == len(source_faces) // 2
+    assert report["output_quality_accepted"] is False
+    assert report["selection_policy"] == "configured_target"
     assert any("reasons=non_manifold_edges" in message for message in messages)
 
 
@@ -1467,12 +1491,14 @@ def test_simplification_retries_gentler_target_and_keeps_first_candidate_report(
         log=lambda _: None,
     )
 
-    assert len(targets) == 2
+    assert len(targets) == 3
     assert targets[1] > targets[0]
+    assert targets[2] > targets[1]
     assert result is not mesh
-    assert report["accepted"] is True
-    assert report["selected_target_faces"] == targets[1]
-    assert len(report["attempts"]) == 2
+    assert report["accepted"] is False
+    assert report["selected_target_faces"] == targets[0]
+    assert report["retry_quality_passed"] is True
+    assert len(report["attempts"]) == 3
     assert len(target_candidates) == 1
     assert target_candidates[0]["target_faces"] == targets[0]
 

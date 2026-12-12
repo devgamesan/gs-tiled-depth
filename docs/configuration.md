@@ -154,8 +154,9 @@ stdout.
 
 Use `--simplification-candidate-output` with `reconstruct` or `simplify` to
 save the configured target-face candidate separately for comparison. The
-companion `<candidate>.quality.json` reports its measured quality and the
-retry/fallback decision.
+companion `<candidate>.quality.json` reports its measured quality and any
+gentler retry results. The configured face target still determines the main
+output when quality checks fail.
 
 With `--profile`, reconstruction also writes a per-run
 `<output>.profile-<id>.jsonl` timeline beside the mesh and adds a `profile`

@@ -657,7 +657,7 @@ def simplify_mesh(
     quality_report: dict | None = None,
     log=log_message,
 ) -> trimesh.Trimesh:
-    """Simplify a mesh, retrying with gentler targets until quality checks pass."""
+    """Honor the configured target and report quality for progressively gentler attempts."""
     del scratch_dir  # The original arrays remain the zero-copy fallback on rejection.
     if len(mesh.faces) < 4:
         skipped = {
@@ -727,6 +727,7 @@ def simplify_mesh(
         quality_report.clear()
         quality_report.update(report)
 
+    requested_candidate = None
     for attempt_index, current_target in enumerate(targets):
         log(
             f"[simplification] attempt={attempt_index + 1}/{len(targets)} "
@@ -739,6 +740,8 @@ def simplify_mesh(
             preserve_border=settings.get("preserve_border", False),
         )
         candidate = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+        if attempt_index == 0:
+            requested_candidate = candidate
         candidate_quality = _mesh_topology_quality(vertices, faces)
         if attempt_index == 0 and candidate_callback is not None:
             candidate_callback(
@@ -792,8 +795,9 @@ def simplify_mesh(
         if quality_report is not None:
             quality_report.clear()
             quality_report.update(report)
-        if not reasons:
+        if not reasons and attempt_index == 0:
             report["accepted"] = True
+            report["output_quality_accepted"] = True
             report["selected_target_faces"] = int(current_target)
             report["selected_faces"] = int(len(faces))
             if quality_report is not None:
@@ -804,16 +808,33 @@ def simplify_mesh(
                 f"target={current_target:,}"
             )
             return candidate
-        log(f"[simplification] rejected target={current_target:,} reasons={','.join(reasons)}")
-        del candidate, vertices, faces
+        if not reasons:
+            log(
+                f"[simplification] quality-passing retry target={current_target:,}; "
+                f"configured target remains {target_count:,}"
+            )
+        else:
+            log(f"[simplification] rejected target={current_target:,} reasons={','.join(reasons)}")
+        if candidate is not requested_candidate:
+            del candidate
+        del vertices, faces
         gc.collect()
 
-    report["fallback"] = "original_mesh"
+    report["selected_target_faces"] = int(target_count)
+    report["selected_faces"] = int(len(requested_candidate.faces))
+    report["selection_policy"] = "configured_target"
+    report["output_quality_accepted"] = bool(report["attempts"][0]["accepted"])
+    report["retry_quality_passed"] = any(attempt["accepted"] for attempt in report["attempts"][1:])
+    report["accepted"] = report["output_quality_accepted"]
     if quality_report is not None:
         quality_report.clear()
         quality_report.update(report)
-    log("[simplification] all candidates failed quality checks; keeping original mesh")
-    return mesh
+    log(
+        f"[simplification] exporting configured target with "
+        f"{len(requested_candidate.faces):,} faces; quality accepted="
+        f"{report['output_quality_accepted']}"
+    )
+    return requested_candidate
 
 
 def _face_geometry_arrays(vertices: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
