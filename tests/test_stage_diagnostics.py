@@ -110,3 +110,17 @@ def test_stage_report_round_trip(tmp_path, monkeypatch):
     assert metrics["simplification"]["retention"] == 0.5
     assert metrics["simplification"]["previous"]["forward"][1] > 0
     assert metrics["simplification"]["previous"]["reverse"][1] < 1e-5
+
+
+def test_postprocess_change_audit():
+    box = trimesh.creation.box()
+    shifted = box.copy().apply_translation([3, 0, 0])
+    before = trimesh.util.concatenate([box, shifted])
+    removed = compare_stages.postprocess_changes("cleaning", before, box)["removed_components"]
+    assert removed == [{"area": 6.0, "bounds": shifted.bounds.tolist()}]
+    reflected = box.copy()
+    reflected.vertices *= -1
+    reflected.vertices[:, 0] *= -1
+    stats = compare_stages.postprocess_changes("smoothing", box, reflected)
+    assert stats["flips"] == 8
+    assert stats["new_degenerate"] == 0

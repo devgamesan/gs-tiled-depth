@@ -968,6 +968,18 @@ def _detect_plane_regions(
     return regions
 
 
+def _unsafe_plane_faces(source_area, source_normals, points, faces):
+    area, normals = _face_geometry_arrays(points, faces)
+    dot = np.sum(source_normals * normals, axis=1)
+    return (
+        ~np.isfinite(area)
+        | ~np.isfinite(dot)
+        | (area < 0.15 * source_area)
+        | ((area <= 1e-12) & (source_area > 1e-12))
+        | (dot < np.cos(np.deg2rad(65)))
+    )
+
+
 def flatten_mesh_planes(
     mesh: trimesh.Trimesh,
     settings: dict,
@@ -985,6 +997,7 @@ def flatten_mesh_planes(
         "moved_vertices": 0,
         "new_degenerate_faces": 0,
         "flipped_faces": 0,
+        "rejected_patches": {"geometry": 0, "float32": 0},
         "merge_enabled": merge_enabled,
         "faces_before_merge": len(mesh.faces),
         "faces_after_merge": len(mesh.faces),
@@ -1067,15 +1080,23 @@ def flatten_mesh_planes(
         quality_before = _plane_quality_metrics(
             vertices, faces, patch, normal, offset, sample_faces
         )
-        for _ in range(15):
-            candidate_points = points + delta
-            candidate_area, candidate_normals = _face_geometry_arrays(candidate_points, local_faces)
-            dot = np.sum(source_normals * candidate_normals, axis=1)
-            unstable = (candidate_area < 0.15 * source_area) | (dot < np.cos(np.deg2rad(65)))
-            if not np.any(unstable):
+        # Inspect the final halved displacement too, before committing any vertices.
+        for attempt in range(16):
+            corrected = points + delta
+            unstable = _unsafe_plane_faces(source_area, source_normals, corrected, local_faces)
+            if not unstable.any() or attempt == 15:
                 break
             delta[np.unique(local_faces[unstable])] *= 0.5
-        corrected = points + delta
+        if unstable.any():
+            summary["rejected_patches"]["geometry"] += 1
+            continue
+        rounded = (points + origin).astype(np.float32).astype(np.float64)
+        rounded_candidate = (corrected + origin).astype(np.float32).astype(np.float64)
+        if _unsafe_plane_faces(
+            *_face_geometry_arrays(rounded, local_faces), rounded_candidate, local_faces
+        ).any():
+            summary["rejected_patches"]["float32"] += 1
+            continue
         updated[vertex_ids] = corrected
         after_area, after_normals = _face_geometry_arrays(corrected, local_faces)
         summary["new_degenerate_faces"] += int(
