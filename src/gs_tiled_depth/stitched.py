@@ -179,6 +179,10 @@ def _camera_matrices(position: np.ndarray, target: np.ndarray):
     return camera_to_world, np.linalg.inv(camera_to_world)
 
 
+def _valid_depth(depth, alpha, near, far, alpha_threshold):
+    return torch.isfinite(depth) & (depth >= near) & (depth <= far) & (alpha >= alpha_threshold)
+
+
 def _open3d_depth_image(depth: torch.Tensor, device: torch.device):
     import open3d as o3d
 
@@ -864,12 +868,7 @@ def _render_tile_mesh(
             first_rasterization_host_seconds = render_call_seconds
         if profiler is not None:
             profiler.set_stage("depth_masking")
-        valid = (
-            torch.isfinite(depth)
-            & (depth >= near)
-            & (depth <= far)
-            & (alpha_image >= alpha_threshold)
-        )
+        valid = _valid_depth(depth, alpha_image, near, far, alpha_threshold)
         if profiler is not None:
             profiler.set_stage("device_to_host_transfer_and_wait")
         transfer_started = time.perf_counter()
@@ -878,12 +877,29 @@ def _render_tile_mesh(
             tile_name = "_".join(str(value) for value in tile_key)
             tile_artifact_dir = Path(artifact_dir) / f"tile_{tile_name}"
             tile_artifact_dir.mkdir(parents=True, exist_ok=True)
+            if view_index == 0:
+                np.savez(
+                    tile_artifact_dir / "params.npz",
+                    views=views,
+                    intrinsic_matrix=intrinsic_matrix,
+                    far=far,
+                    near=near,
+                    alpha_threshold=alpha_threshold,
+                    voxel_size=voxel_size,
+                    truncation_voxels=truncation_voxels,
+                    normalization_center=normalization_center,
+                    normalization_scale=normalization_scale,
+                    coordinate_transform=coordinate_transform,
+                    method=depth_method,
+                    backend=settings.get("backend", "open3d_scalable"),
+                )
             artifact_path = tile_artifact_dir / f"view_{view_index:03d}.npz"
             np.savez_compressed(
                 artifact_path,
                 depth=masked_depth.cpu().numpy(),
                 alpha=alpha_image.cpu().numpy(),
                 valid=valid.cpu().numpy(),
+                pose=world_to_camera,
             )
         if tensor_backend:
             if profiler is not None:
