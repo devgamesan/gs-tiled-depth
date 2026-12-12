@@ -49,6 +49,11 @@ pipelines:
       preserve_border: true         # true / false. Keep open tile boundaries during simplification.
 
     virtual_depth:
+      method: expected           # expected, median, or median_multiview; ED remains the default.
+      save_maps: false            # Save per-tile depth, opacity, and view-support arrays for evaluation.
+      support_views: 8            # Candidate target views used by median_multiview.
+      min_supporting_views: 1     # Distinct target views that must agree.
+      depth_tolerance_voxels: 2.0 # Camera-space depth agreement tolerance for median_multiview.
       # Place virtual cameras around each tile and use gsplat to render expected depth and alpha for every view.
       # TSDF integration uses valid depths within the clipping range that meet min_alpha.
       views: 24                    # Integer >= 4. More Fibonacci-distributed views improve coverage and take longer.

@@ -89,6 +89,12 @@ Use the same input, reconstruction settings, and checkpoint directory to
 resume a run. Checkpoints are saved beside the output mesh by default. Use
 `--work-dir` to choose a different directory.
 
+`pipelines.reconstruction.virtual_depth.method` selects Expected Depth,
+opacity-median depth, or opacity-median depth with multiview support filtering.
+Expected Depth remains the default. See the
+[configuration guide](docs/configuration.md#adjust-reconstruction-and-postprocessing)
+for the method definitions and optional depth-map export.
+
 ## Examples and performance measurements
 
 The examples use four preprocessed 3D Gaussian Splatting scenes published on

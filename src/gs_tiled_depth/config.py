@@ -186,6 +186,11 @@ def _validate(config: dict[str, Any]) -> None:
         reconstruction.get("virtual_depth"),
         "virtual_depth",
         {
+            "method",
+            "save_maps",
+            "support_views",
+            "min_supporting_views",
+            "depth_tolerance_voxels",
             "views",
             "resolution",
             "vertical_fov_degrees",
@@ -194,6 +199,9 @@ def _validate(config: dict[str, Any]) -> None:
             "min_alpha",
         },
     )
+    method = depth.get("method", "expected")
+    if not isinstance(method, str) or method not in {"expected", "median", "median_multiview"}:
+        raise ValueError("virtual_depth.method must be expected, median, or median_multiview")
     tsdf = _expect_mapping(
         reconstruction.get("tsdf"),
         "tsdf",
@@ -252,6 +260,29 @@ def _validate(config: dict[str, Any]) -> None:
             0,
             minimum_inclusive=False,
         )
+    _boolean(depth.get("save_maps", False), "virtual_depth.save_maps")
+    support_views = _integer(
+        depth.get("support_views", min(8, depth["views"] - 1)),
+        "virtual_depth.support_views",
+        1,
+    )
+    min_supporting_views = _integer(
+        depth.get("min_supporting_views", 1),
+        "virtual_depth.min_supporting_views",
+        1,
+    )
+    if support_views >= depth["views"]:
+        raise ValueError("virtual_depth.support_views must be less than virtual_depth.views")
+    if min_supporting_views > support_views:
+        raise ValueError(
+            "virtual_depth.min_supporting_views must be less than or equal to support_views"
+        )
+    _finite_number(
+        depth.get("depth_tolerance_voxels", 2.0),
+        "virtual_depth.depth_tolerance_voxels",
+        0,
+        minimum_inclusive=False,
+    )
     _finite_number(tiling.get("vertical_overlap", 0.0), "tiling.vertical_overlap", 0)
     _finite_number(
         tiling.get("vertical_grid_origin", 0.0),
