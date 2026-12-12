@@ -39,32 +39,8 @@ def _sigmoid(values: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-np.clip(values, -80, 80)))
 
 
-def _select_median_depth(depths, pixel_ids, contributions, final_alpha, image_shape):
-    """Select the first front-to-back depth reaching half of final opacity."""
-    height, width = image_shape
-    pixel_count = height * width
-    depth_image = torch.full((pixel_count,), torch.inf, dtype=depths.dtype, device=depths.device)
-    if not len(pixel_ids):
-        return torch.zeros((height, width), dtype=depths.dtype, device=depths.device)
-
-    counts = torch.bincount(pixel_ids, minlength=pixel_count)
-    starts = counts.cumsum(0) - counts
-    prefixes = contributions.cumsum(0)
-    previous = torch.zeros(pixel_count, dtype=contributions.dtype, device=contributions.device)
-    nonempty = counts > 0
-    padded_prefixes = torch.cat((prefixes.new_zeros(1), prefixes))
-    previous[nonempty] = padded_prefixes[starts[nonempty]]
-    cumulative = prefixes - previous[pixel_ids]
-    target = 0.5 * final_alpha.reshape(-1)[pixel_ids]
-    selected = cumulative >= target
-    selected_depth = torch.where(selected, depths, torch.inf)
-    depth_image.scatter_reduce_(0, pixel_ids, selected_depth, reduce="amin", include_self=True)
-    depth_image[~torch.isfinite(depth_image)] = 0
-    return depth_image.reshape(height, width)
-
-
 def _render_opacity_median(meta, final_alpha):
-    """Render opacity-weighted median depth using bounded per-tile batches."""
+    """Render the first depth reaching half of gsplat's final pixel opacity."""
     from gsplat.cuda._wrapper import rasterize_to_indices_in_range
 
     means2d = meta["means2d"]
@@ -79,44 +55,11 @@ def _render_opacity_median(meta, final_alpha):
     max_intersections = int((all_offsets[1:] - all_offsets[:-1]).max().item())
     batches = (max_intersections + tile_size * tile_size - 1) // (tile_size * tile_size)
     transmittance = torch.ones((height, width), dtype=means2d.dtype, device=means2d.device)
-
-    for step in range(batches):
-        gaussian_ids, pixel_ids, _ = rasterize_to_indices_in_range(
-            step,
-            step + 1,
-            transmittance,
-            means2d,
-            conics,
-            opacities,
-            width,
-            height,
-            tile_size,
-            offsets,
-            flatten_ids,
-        )
-        if not len(gaussian_ids):
-            continue
-        x = pixel_ids.remainder(width).to(means2d.dtype) + 0.5
-        y = torch.div(pixel_ids, width, rounding_mode="floor").to(means2d.dtype) + 0.5
-        delta = means2d[gaussian_ids] - torch.stack((x, y), dim=-1)
-        conic = conics[gaussian_ids]
-        sigma = (
-            0.5 * (conic[:, 0] * delta[:, 0].square() + conic[:, 2] * delta[:, 1].square())
-            + conic[:, 1] * delta[:, 0] * delta[:, 1]
-        )
-        alpha = torch.clamp(opacities[gaussian_ids] * torch.exp(-sigma), max=0.999)
-        alpha = torch.where(sigma >= 0, alpha, 0.0)
-        alpha = torch.where(alpha >= 1.0 / 255.0, alpha, 0.0)
-        # The index kernel emits each pixel's contributors contiguously in depth order.
-        log_transmittance = torch.log1p(-alpha)
-        segment_logs = torch.zeros_like(transmittance.reshape(-1))
-        segment_logs.index_add_(0, pixel_ids, log_transmittance)
-        transmittance.mul_(torch.exp(segment_logs).reshape(height, width))
-
-    final_opacity = 1.0 - transmittance
+    precise_transmittance = torch.ones((height, width), dtype=torch.float64, device=means2d.device)
     median = torch.full((height, width), torch.inf, dtype=means2d.dtype, device=means2d.device)
-    # Re-enumerate contributors, now using the final per-pixel opacity as the target.
-    transmittance.fill_(1.0)
+    final_opacity = final_alpha.reshape(-1).to(torch.float64)
+    target_opacity = 0.5 * final_opacity
+
     for step in range(batches):
         gaussian_ids, pixel_ids, _ = rasterize_to_indices_in_range(
             step,
@@ -133,6 +76,7 @@ def _render_opacity_median(meta, final_alpha):
         )
         if not len(gaussian_ids):
             continue
+
         x = pixel_ids.remainder(width).to(means2d.dtype) + 0.5
         y = torch.div(pixel_ids, width, rounding_mode="floor").to(means2d.dtype) + 0.5
         delta = means2d[gaussian_ids] - torch.stack((x, y), dim=-1)
@@ -143,28 +87,34 @@ def _render_opacity_median(meta, final_alpha):
         )
         alpha = torch.clamp(opacities[gaussian_ids] * torch.exp(-sigma), max=0.999)
         alpha = torch.where((sigma >= 0) & (alpha >= 1.0 / 255.0), alpha, 0.0)
+
         counts = torch.bincount(pixel_ids, minlength=height * width)
         starts = counts.cumsum(0) - counts
-        log_transmittance = torch.log1p(-alpha)
-        prefixes = log_transmittance.cumsum(0)
-        prior = torch.zeros_like(transmittance.reshape(-1))
+        log_transmittance = torch.log1p(-alpha).to(torch.float64)
+        prefixes = torch.cat((log_transmittance.new_zeros(1), log_transmittance.cumsum(0)))
         nonempty = counts > 0
-        padded_prefixes = torch.cat((prefixes.new_zeros(1), prefixes))
-        prior[nonempty] = padded_prefixes[starts[nonempty]]
-        local_transmittance = torch.exp(prefixes - prior[pixel_ids])
-        weights = transmittance.reshape(-1)[pixel_ids] * local_transmittance * alpha
-        accumulated = weights.cumsum(0)
-        previous = torch.zeros_like(final_opacity.reshape(-1))
-        padded_accumulated = torch.cat((accumulated.new_zeros(1), accumulated))
-        previous[nonempty] = padded_accumulated[starts[nonempty]]
-        crossed = accumulated - previous[pixel_ids] >= 0.5 * final_opacity.reshape(-1)[pixel_ids]
+        prior_log_transmittance = prefixes[starts[pixel_ids]]
+        local_log_transmittance = prefixes[1:] - prior_log_transmittance
+        local_before_transmittance = torch.exp(local_log_transmittance - log_transmittance)
+        batch_start_transmittance = precise_transmittance.reshape(-1)[pixel_ids]
+        before_transmittance = batch_start_transmittance * local_before_transmittance
+        after_transmittance = before_transmittance * (1.0 - alpha.to(torch.float64))
+        cumulative_opacity = 1.0 - after_transmittance
+        crossed = cumulative_opacity >= target_opacity[pixel_ids]
         candidates = torch.where(crossed, depths[gaussian_ids], torch.inf)
         median.reshape(-1).scatter_reduce_(
             0, pixel_ids, candidates, reduce="amin", include_self=True
         )
-        segment_logs = torch.zeros_like(transmittance.reshape(-1))
-        segment_logs.index_add_(0, pixel_ids, log_transmittance)
-        transmittance.mul_(torch.exp(segment_logs).reshape(height, width))
+
+        segment_log_transmittance = torch.zeros(
+            height * width, dtype=torch.float64, device=pixel_ids.device
+        )
+        segment_log_transmittance[nonempty] = (
+            prefixes[starts[nonempty] + counts[nonempty]] - prefixes[starts[nonempty]]
+        )
+        precise_transmittance.mul_(torch.exp(segment_log_transmittance).reshape(height, width))
+        transmittance.copy_(precise_transmittance.to(transmittance.dtype))
+
     median[~torch.isfinite(median)] = 0
     return median
 
@@ -473,16 +423,44 @@ def _tile_gaussian_indices_3d(positions, lower, upper, overlap) -> np.ndarray:
     return np.flatnonzero(keep)
 
 
-def _tile_gaussian_buckets_3d(positions, origin, sizes, overlap, source_indices=None):
-    """Assign each Gaussian to its core tile and every overlapping tile."""
+def _gaussian_support_half_extents(data, indices, normalization_scale, up_axis):
+    """Return opacity-aware normalized-space support bounds for selected Gaussians."""
+    count = data.count if indices is None else len(indices)
+    half_extents = np.empty((count, 3), dtype=np.float32)
+    eligible = np.empty(count, dtype=bool)
+    for chunk_start in range(0, count, 1_000_000):
+        chunk_stop = min(chunk_start + 1_000_000, count)
+        source_indices = (
+            slice(chunk_start, chunk_stop) if indices is None else indices[chunk_start:chunk_stop]
+        )
+        scales = np.column_stack(
+            [data.columns[f"scale_{axis}"][source_indices] for axis in range(3)]
+        ).astype(np.float64)
+        scales = np.exp(scales) * normalization_scale
+        quaternions = _transformed_quaternions(data, source_indices, up_axis).astype(np.float64)
+        opacity = _sigmoid(data.columns["opacity"][source_indices]).astype(np.float64)
+        extents, visible = _covariance_support_half_extents(scales, quaternions, opacity)
+        half_extents[chunk_start:chunk_stop] = extents
+        eligible[chunk_start:chunk_stop] = visible
+    return half_extents, eligible
+
+
+def _tile_gaussian_buckets_3d(
+    positions,
+    origin,
+    sizes,
+    overlap,
+    source_indices=None,
+    support_half_extents=None,
+    eligible=None,
+):
+    """Assign each Gaussian support to every intersecting 3D tile."""
     core_keys = np.floor((positions - origin) / sizes).astype(np.int32)
     order = np.lexsort((core_keys[:, 2], core_keys[:, 1], core_keys[:, 0]))
     sorted_keys = core_keys[order]
     group_starts = np.flatnonzero(np.r_[True, np.any(sorted_keys[1:] != sorted_keys[:-1], axis=1)])
     group_stops = np.r_[group_starts[1:], len(order)]
 
-    reach = np.ceil(2.0 * overlap / sizes).astype(np.int64)
-    ranges = [range(-limit, limit + 1) for limit in reach]
     buckets: dict[tuple[int, int, int], list[np.ndarray]] = {}
     core_counts = {}
     for start, stop in zip(group_starts, group_stops, strict=True):
@@ -491,6 +469,15 @@ def _tile_gaussian_buckets_3d(positions, origin, sizes, overlap, source_indices=
         core_counts[core_tile] = int(stop - start)
         indices = order[start:stop]
         points = positions[indices]
+        extents = (
+            np.zeros_like(points) if support_half_extents is None else support_half_extents[indices]
+        )
+        visible = np.ones(len(indices), dtype=bool) if eligible is None else eligible[indices]
+        if not np.any(visible):
+            continue
+        maximum_extent = extents[visible].max(axis=0)
+        reach = np.ceil((maximum_extent + overlap) / sizes).astype(np.int64)
+        ranges = [range(-limit, limit + 1) for limit in reach]
         for x_offset in ranges[0]:
             for y_offset in ranges[1]:
                 for z_offset in ranges[2]:
@@ -501,7 +488,9 @@ def _tile_gaussian_buckets_3d(positions, origin, sizes, overlap, source_indices=
                     )
                     lower = origin + np.asarray(tile) * sizes - overlap
                     upper = origin + (np.asarray(tile) + 1) * sizes + overlap
-                    selected = np.all((points >= lower) & (points < upper), axis=1)
+                    selected = visible & np.all(
+                        (points + extents >= lower) & (points - extents < upper), axis=1
+                    )
                     if np.any(selected):
                         buckets.setdefault(tile, []).append(indices[selected])
     candidate_indices = {tile: np.sort(np.concatenate(chunks)) for tile, chunks in buckets.items()}
@@ -512,8 +501,17 @@ def _tile_gaussian_buckets_3d(positions, origin, sizes, overlap, source_indices=
     return core_counts, candidate_indices
 
 
-def _tile_gaussian_buckets_2d(x, y, origin, tile_size, overlap, source_indices=None):
-    """Assign each Gaussian to its core tile and every overlapping tile."""
+def _tile_gaussian_buckets_2d(
+    x,
+    y,
+    origin,
+    tile_size,
+    overlap,
+    source_indices=None,
+    support_half_extents=None,
+    eligible=None,
+):
+    """Assign each Gaussian support to every intersecting 2D tile."""
     positions = np.column_stack((x, y))
     sizes = np.asarray((tile_size, tile_size), dtype=np.float64)
     core_keys = np.floor((positions - origin) / sizes).astype(np.int32)
@@ -522,8 +520,6 @@ def _tile_gaussian_buckets_2d(x, y, origin, tile_size, overlap, source_indices=N
     group_starts = np.flatnonzero(np.r_[True, np.any(sorted_keys[1:] != sorted_keys[:-1], axis=1)])
     group_stops = np.r_[group_starts[1:], len(order)]
 
-    reach = np.ceil(2.0 * overlap / sizes).astype(np.int64)
-    ranges = [range(-limit, limit + 1) for limit in reach]
     buckets: dict[tuple[int, int], list[np.ndarray]] = {}
     core_counts = {}
     for start, stop in zip(group_starts, group_stops, strict=True):
@@ -531,12 +527,25 @@ def _tile_gaussian_buckets_2d(x, y, origin, tile_size, overlap, source_indices=N
         core_counts[core_tile] = int(stop - start)
         indices = order[start:stop]
         points = positions[indices]
+        extents = (
+            np.zeros_like(points)
+            if support_half_extents is None
+            else support_half_extents[indices, :2]
+        )
+        visible = np.ones(len(indices), dtype=bool) if eligible is None else eligible[indices]
+        if not np.any(visible):
+            continue
+        maximum_extent = extents[visible].max(axis=0)
+        reach = np.ceil((maximum_extent + overlap) / sizes).astype(np.int64)
+        ranges = [range(-limit, limit + 1) for limit in reach]
         for x_offset in ranges[0]:
             for y_offset in ranges[1]:
                 tile = (core_tile[0] + x_offset, core_tile[1] + y_offset)
                 lower = origin + np.asarray(tile) * sizes - overlap
                 upper = origin + (np.asarray(tile) + 1) * sizes + overlap
-                selected = np.all((points >= lower) & (points < upper), axis=1)
+                selected = visible & np.all(
+                    (points + extents >= lower) & (points - extents < upper), axis=1
+                )
                 if np.any(selected):
                     buckets.setdefault(tile, []).append(indices[selected])
     candidate_indices = {tile: np.sort(np.concatenate(chunks)) for tile, chunks in buckets.items()}
@@ -684,6 +693,29 @@ def _transformed_quaternions(data, indices, up_axis: str) -> np.ndarray:
     return transformed.astype(np.float32, copy=False)
 
 
+def _covariance_support_half_extents(scales, quaternions, opacity):
+    alpha_threshold = 1.0 / 255.0
+    w, x, y, z = quaternions.T
+    rotation = np.empty((len(quaternions), 3, 3), dtype=np.float64)
+    rotation[:, 0, 0] = 1.0 - 2.0 * (y * y + z * z)
+    rotation[:, 0, 1] = 2.0 * (x * y - z * w)
+    rotation[:, 0, 2] = 2.0 * (x * z + y * w)
+    rotation[:, 1, 0] = 2.0 * (x * y + z * w)
+    rotation[:, 1, 1] = 1.0 - 2.0 * (x * x + z * z)
+    rotation[:, 1, 2] = 2.0 * (y * z - x * w)
+    rotation[:, 2, 0] = 2.0 * (x * z - y * w)
+    rotation[:, 2, 1] = 2.0 * (y * z + x * w)
+    rotation[:, 2, 2] = 1.0 - 2.0 * (x * x + y * y)
+    covariance_diagonal = np.sum(rotation**2 * scales[:, None, :] ** 2, axis=2)
+    visible = opacity >= alpha_threshold
+    sigma_extent = np.zeros(len(opacity), dtype=np.float64)
+    sigma_extent[visible] = np.minimum(
+        3.33,
+        np.sqrt(2.0 * np.log(opacity[visible] / alpha_threshold)),
+    )
+    return np.sqrt(np.maximum(covariance_diagonal, 0.0)) * sigma_extent[:, None], visible
+
+
 @torch.inference_mode()
 def _render_tile_mesh(
     data,
@@ -712,6 +744,8 @@ def _render_tile_mesh(
     support_views=8,
     min_supporting_views=1,
     depth_tolerance_voxels=2.0,
+    tile_lower=None,
+    tile_upper=None,
 ):
     import open3d as o3d
     from gsplat import rasterization
@@ -733,9 +767,14 @@ def _render_tile_mesh(
     opacity_logits = np.asarray(data.columns["opacity"][indices], dtype=np.float64)
     opacity = _sigmoid(opacity_logits).astype(np.float32)
     del opacity_logits
-    target = (points.min(axis=0) + points.max(axis=0)) / 2.0
-    extent = points.max(axis=0) - points.min(axis=0)
-    scene_radius = max(float(np.linalg.norm(extent)) / 2.0, 1e-5)
+    bounds_minimum = points.min(axis=0)
+    bounds_maximum = points.max(axis=0)
+    if tile_lower is not None:
+        dimensions = len(tile_lower)
+        bounds_minimum[:dimensions] = np.minimum(bounds_minimum[:dimensions], tile_lower)
+        bounds_maximum[:dimensions] = np.maximum(bounds_maximum[:dimensions], tile_upper)
+    target = (bounds_minimum + bounds_maximum) / 2.0
+    scene_radius = max(float(np.linalg.norm(bounds_maximum - bounds_minimum)) / 2.0, 1e-5)
     camera_distance = scene_radius * camera_margin / math.sin(math.radians(fov_degrees) / 2.0)
     near = max(camera_distance - scene_radius * clip_radius_factor, 1e-5)
     far = camera_distance + scene_radius * clip_radius_factor
@@ -1396,6 +1435,7 @@ def _reconstruct_stitched(
         )
     generation = {
         "algorithm": 3,
+        "tile_assignment": 1,
         "input_sha256": data.source_sha256,
         "tile_size": tile_size,
         "overlap": overlap,
@@ -1419,7 +1459,7 @@ def _reconstruct_stitched(
     }
     if depth_method != "expected":
         generation["virtual_depth_method"] = depth_method
-        generation["virtual_depth_algorithm"] = 1
+        generation["virtual_depth_algorithm"] = 2
     if depth_method == "median_multiview":
         generation["multiview_support"] = {
             "support_views": support_views,
@@ -1522,6 +1562,9 @@ def _reconstruct_stitched(
                 if use_3d_tiling
                 else x.nbytes + y.nbytes
             )
+        support_half_extents, eligible_gaussians = _gaussian_support_half_extents(
+            data, active_indices, normalization_scale, up_axis
+        )
         if use_3d_tiling:
             tile_origin = np.asarray(
                 (*horizontal_origin, normalized_vertical_origin), dtype=np.float64
@@ -1540,13 +1583,22 @@ def _reconstruct_stitched(
                 tile_sizes,
                 normalized_overlaps,
                 active_indices,
+                support_half_extents,
+                eligible_gaussians,
             )
             del normalized_positions
         else:
             first_key = next(iter(tiles))
             origin = tiles[first_key][0] - np.asarray(first_key) * normalized_tile_size
             core_counts, candidate_indices = _tile_gaussian_buckets_2d(
-                x, y, origin, normalized_tile_size, normalized_overlap, active_indices
+                x,
+                y,
+                origin,
+                normalized_tile_size,
+                normalized_overlap,
+                active_indices,
+                support_half_extents,
+                eligible_gaussians,
             )
             del x, y
         tile_keys = sorted(tiles.keys() & candidate_indices.keys())
@@ -1577,6 +1629,8 @@ def _reconstruct_stitched(
             if profiler is not None:
                 profiler.set_tile(key, "tile_checkpoint_lookup")
             lower, upper, clip_lower, clip_upper = tiles[key]
+            render_lower = np.maximum(lower, normalized_minimum[: len(lower)])
+            render_upper = np.minimum(upper, normalized_maximum[: len(upper)])
             tile_name = f"tile-{'-'.join(map(str, key))}.npz"
             tile_path = run_root / tile_name
             cache_key = hashlib.sha256(
@@ -1615,8 +1669,8 @@ def _reconstruct_stitched(
                 else:
                     core_count = core_counts.get(key, 0)
                     indices = candidate_indices[key]
-                    should_render = core_count > 0
-                    rendered_count = int(len(indices)) if should_render else 0
+                    rendered_count = int(len(indices))
+                    should_render = rendered_count > 0
                     valid_pixels = 0
                     status = "empty-core"
                 if not should_render:
@@ -1647,6 +1701,8 @@ def _reconstruct_stitched(
                         support_views=support_views,
                         min_supporting_views=min_supporting_views,
                         depth_tolerance_voxels=depth_tolerance_voxels,
+                        tile_lower=render_lower,
+                        tile_upper=render_upper,
                         **(
                             {
                                 "shared_volume": shared_volume,

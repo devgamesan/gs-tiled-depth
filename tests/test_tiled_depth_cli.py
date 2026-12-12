@@ -129,27 +129,105 @@ def test_multiview_support_settings_are_validated(tmp_path):
         load_config(path)
 
 
-def test_median_depth_uses_half_of_final_opacity_and_ignores_background():
-    depths = torch.tensor([2.0, 10.0, 3.0, 8.0])
-    pixel_ids = torch.tensor([0, 0, 1, 1])
-    contributions = torch.tensor([0.2, 0.3, 0.05, 0.15])
-    final_alpha = torch.tensor([[0.5, 0.2]])
+def _median_meta(opacities, depths, tile_size):
+    count = len(opacities)
+    return {
+        "means2d": torch.full((count, 2), 0.5),
+        "conics": torch.zeros((count, 3)),
+        "opacities": torch.tensor(opacities),
+        "depths": torch.tensor(depths),
+        "isect_offsets": torch.tensor([[0]], dtype=torch.int64),
+        "flatten_ids": torch.arange(count, dtype=torch.int64),
+        "width": 1,
+        "height": 1,
+        "tile_size": tile_size,
+    }
 
-    result = stitched._select_median_depth(depths, pixel_ids, contributions, final_alpha, (1, 2))
 
-    torch.testing.assert_close(result, torch.tensor([[10.0, 8.0]]))
+def _patch_median_rasterizer(monkeypatch, ids_by_batch, pixels_by_batch=None):
+    from gsplat.cuda import _wrapper
+
+    def fake_rasterize_to_indices(
+        range_start,
+        range_end,
+        transmittance,
+        means2d,
+        conics,
+        opacities,
+        width,
+        height,
+        tile_size,
+        offsets,
+        flatten_ids,
+    ):
+        gaussian_ids = torch.tensor(ids_by_batch[range_start], dtype=torch.int64)
+        if pixels_by_batch is None:
+            pixel_ids = torch.zeros_like(gaussian_ids)
+        else:
+            pixel_ids = torch.tensor(pixels_by_batch[range_start], dtype=torch.int64)
+        return gaussian_ids, pixel_ids, None
+
+    monkeypatch.setattr(_wrapper, "rasterize_to_indices_in_range", fake_rasterize_to_indices)
 
 
-def test_median_depth_returns_zero_for_pixels_without_contributors():
-    result = stitched._select_median_depth(
-        torch.empty(0),
-        torch.empty(0, dtype=torch.int64),
-        torch.empty(0),
-        torch.zeros((1, 2)),
-        (1, 2),
+@pytest.mark.parametrize("tile_size", [1, 2])
+def test_median_depth_carries_cumulative_opacity_across_batches(monkeypatch, tile_size):
+    batches = [[0], [1]] if tile_size == 1 else [[0, 1]]
+    _patch_median_rasterizer(monkeypatch, batches)
+    meta = _median_meta([0.2, 0.4], [2.0, 8.0], tile_size)
+    final_alpha = torch.tensor([[[[0.52]]]])
+
+    result = stitched._render_opacity_median(meta, final_alpha)
+
+    torch.testing.assert_close(result, torch.tensor([[8.0]]))
+
+
+def test_median_depth_selects_single_high_opacity_gaussian(monkeypatch):
+    _patch_median_rasterizer(monkeypatch, [[0]])
+    meta = _median_meta([0.8], [3.0], tile_size=1)
+
+    result = stitched._render_opacity_median(meta, torch.tensor([[[[0.8]]]]))
+
+    torch.testing.assert_close(result, torch.tensor([[3.0]]))
+
+
+def test_median_depth_matches_sequential_reference_across_pixels_and_batches(monkeypatch):
+    batches = [[0, 1, 2, 3], [4, 5]]
+    pixel_batches = [[0, 0, 0, 1], [1, 1]]
+    _patch_median_rasterizer(monkeypatch, batches, pixel_batches)
+    meta = _median_meta([0.25, 0.6, 0.3, 0.4, 0.2, 0.6], [1, 2, 3, 4, 5, 6], 2)
+    meta.update(width=2, height=1)
+
+    result = stitched._render_opacity_median(
+        meta, torch.tensor([[[[0.79], [0.808]]]], dtype=torch.float64)
     )
 
-    torch.testing.assert_close(result, torch.zeros((1, 2)))
+    # Sequential alpha compositing crosses 50% at depths 2 and 5.
+    torch.testing.assert_close(result, torch.tensor([[2.0, 5.0]]))
+
+
+def test_median_depth_includes_contributor_at_exactly_half_opacity(monkeypatch):
+    _patch_median_rasterizer(monkeypatch, [[0]])
+    meta = _median_meta([0.5], [7.0], tile_size=1)
+
+    result = stitched._render_opacity_median(meta, torch.tensor([[[[0.5]]]]))
+
+    torch.testing.assert_close(result, torch.tensor([[7.0]]))
+
+
+def test_median_depth_uses_final_opacity_for_low_alpha_and_empty_pixels(monkeypatch):
+    _patch_median_rasterizer(monkeypatch, [[0]])
+    meta = _median_meta([0.1], [5.0], tile_size=1)
+
+    result = stitched._render_opacity_median(meta, torch.tensor([[[[0.1]]]]))
+
+    torch.testing.assert_close(result, torch.tensor([[5.0]]))
+
+    _patch_median_rasterizer(monkeypatch, [])
+    empty_meta = _median_meta([], [], tile_size=1)
+    empty_meta["flatten_ids"] = torch.empty(0, dtype=torch.int64)
+    empty = stitched._render_opacity_median(empty_meta, torch.zeros((1, 1, 1, 1)))
+    torch.testing.assert_close(empty, torch.zeros((1, 1)))
 
 
 def test_multiview_support_counts_reprojected_surface_and_respects_tolerance():
@@ -1328,6 +1406,57 @@ def test_two_dimensional_buckets_match_per_tile_selection():
             )
 
 
+def test_gaussian_support_assigns_boundary_crossing_and_empty_core_tiles():
+    positions = np.asarray([[0.95, 0.5, 0.5], [2.1, 0.5, 0.5]], dtype=np.float32)
+    support = np.asarray([[0.1, 0.1, 0.1], [0.0, 0.0, 0.0]], dtype=np.float32)
+    core_counts, candidates = stitched._tile_gaussian_buckets_2d(
+        positions[:, 0],
+        positions[:, 1],
+        np.asarray([0.0, 0.0]),
+        1.0,
+        0.0,
+        support_half_extents=support,
+    )
+
+    assert core_counts[(0, 0)] == 1
+    assert (1, 0) not in core_counts
+    np.testing.assert_array_equal(candidates[(1, 0)], [0])
+    tiles = stitched._tile_grid(
+        np.asarray([0.95, 0.5, 0.5]),
+        np.asarray([2.1, 0.5, 0.5]),
+        1.0,
+        0.1,
+        None,
+        None,
+    )
+    assert (1, 0) in tiles.keys() & candidates.keys()
+
+    core_counts, candidates = stitched._tile_gaussian_buckets_3d(
+        positions,
+        np.asarray([0.0, 0.0, 0.0]),
+        np.asarray([1.0, 1.0, 1.0]),
+        np.zeros(3),
+        support_half_extents=support,
+    )
+    assert (1, 0, 0) not in core_counts
+    np.testing.assert_array_equal(candidates[(1, 0, 0)], [0])
+
+
+def test_rotated_anisotropic_support_and_opacity_culling():
+    quaternion = np.asarray([[np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)]])
+    extents, eligible = stitched._covariance_support_half_extents(
+        np.asarray([[2.0, 1.0, 0.5]]), quaternion, np.asarray([1.0])
+    )
+
+    np.testing.assert_allclose(extents[0], [3.33, 6.66, 1.665], atol=0.002, rtol=1e-6)
+    assert eligible.tolist() == [True]
+    culled_extents, eligible = stitched._covariance_support_half_extents(
+        np.asarray([[2.0, 1.0, 0.5]]), quaternion, np.asarray([1.0 / 510.0])
+    )
+    np.testing.assert_array_equal(culled_extents, np.zeros((1, 3)))
+    assert eligible.tolist() == [False]
+
+
 def test_duplicate_triangle_cleanup_and_hole_fill():
     vertices = np.array([[10, 20, 30], [11, 20, 30], [10, 21, 30], [10, 20, 31]], dtype=float)
     mesh = trimesh.Trimesh(
@@ -2102,7 +2231,10 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA is required for virtual-depth rendering"
 )
-def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(tmp_path):
+@pytest.mark.parametrize("depth_method", ["expected", "median"])
+def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(
+    tmp_path, depth_method
+):
     count = 256
     index = np.arange(count)
     z = 1 - 2 * (index + 0.5) / count
@@ -2135,6 +2267,7 @@ def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(tm
     reconstruction_config["tiling"].update({"tile_size": 4.0, "overlap": 0.5})
     reconstruction_config["virtual_depth"].update(
         {
+            "method": depth_method,
             "views": 4,
             "support_views": 3,
             "resolution": [32, 32],

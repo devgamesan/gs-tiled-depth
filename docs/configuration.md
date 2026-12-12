@@ -51,7 +51,9 @@ copy over the settings you use.
 The tool fuses depth samples that meet the opacity threshold into a truncated
 signed distance field (TSDF) and extracts a surface mesh. With per-tile
 backends, neighboring tiles share input near their edges because their
-reconstruction regions overlap.
+reconstruction regions overlap. Gaussian centers are assigned to every tile
+their opacity-aware, rotated 3D support intersects, including tiles with no
+Gaussian centers of their own.
 
 `tsdf.backend` selects the TSDF integration and extraction path. The default
 `open3d_scalable` uses Open3D's CPU `ScalableTSDFVolume` separately for each
