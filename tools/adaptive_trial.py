@@ -309,18 +309,18 @@ def prepare(root, paths):
     np.savez(root / "selection.npz", coarse=coarse, features=features, surface=surface)
 
 
-def _layout(step):
+def _layout(step, size=8):
     # A node belongs to the block on its positive side. Keep the three
     # lower faces at fine spacing to serve adjacent fine cells.
-    xyz = np.indices((8, 8, 8)).reshape(3, -1).T
+    xyz = np.indices((size,) * 3).reshape(3, -1).T
     mask = (xyz % step == 0).all(1) | (xyz == 0).any(1)
-    lookup = np.full(512, -1, dtype=np.int32)
+    lookup = np.full(size**3, -1, dtype=np.int32)
     lookup[mask] = np.arange(mask.sum())
     return xyz[mask], lookup
 
 
-def fuse(paths, blocks, steps, device):
-    layouts = [_layout(s)[0] for s in (1, 2)]
+def fuse(paths, blocks, steps, device, size=8):
+    layouts = [_layout(s, size)[0] for s in (1, 2)]
     starts = np.r_[0, np.cumsum(np.where(steps == 1, len(layouts[0]), len(layouts[1])))]
     sums = torch.zeros(int(starts[-1]), device=device)
     weights = torch.zeros_like(sums)
@@ -334,10 +334,10 @@ def fuse(paths, blocks, steps, device):
         h, w = depth.shape
         for step, local in enumerate(offsets, 1):
             subset = ids[steps[ids] == step]
-            for i in range(0, len(subset), 4096):
-                group = subset[i : i + 4096]
-                origins = torch.as_tensor(_unpack(blocks[group]) * 8, device=device)
-                xyz = (origins[:, None] + local) * VOXEL
+            for i in range(0, len(subset), (32768 // size)):
+                group = subset[i : i + (32768 // size)]
+                origins = torch.as_tensor(_unpack(blocks[group]) * size, device=device)
+                xyz = (origins[:, None] + local) * (WIDTH / size)
                 camera = xyz @ t[:3, :3].T + t[:3, 3]
                 z = camera[..., 2].clamp_min(1e-8)
                 u = (camera[..., 0] / z * k[0, 0] + k[0, 2]).floor().long()
@@ -367,27 +367,27 @@ def fuse(paths, blocks, steps, device):
     return sums, weights >= _MIN_MESH_SUPPORT, starts, occupied
 
 
-def _stencil(step):
+def _stencil(step, size):
     """Endpoints and cyclic incident unit cells for each native edge."""
-    nodes = np.indices((8 // step + 1,) * 3).reshape(3, -1).T * step
+    nodes = np.indices((size // step + 1,) * 3).reshape(3, -1).T * step
     edges = []
     for axis in range(3):
-        a = nodes[nodes[:, axis] < 8]
+        a = nodes[nodes[:, axis] < size]
         b = a + np.eye(3, dtype=int)[axis] * step
         ring = np.roll([[0, -1, -1], [0, 0, -1], [0, 0, 0], [0, -1, 0]], axis, axis=1)
         edges.append((a, b, a[:, None, :] + ring))
     return nodes, tuple(np.concatenate([e[i] for e in edges]) for i in range(3))
 
 
-def _local(x):
-    return (x % 8) @ np.array([64, 8, 1])
+def _local(x, size):
+    return (x % size) @ np.array([size**2, size, 1])
 
 
-def _neighbor(x):
-    return (x // 8 + 1) @ np.array([9, 3, 1])
+def _neighbor(x, size):
+    return (x // size + 1) @ np.array([9, 3, 1])
 
 
-def crossings(blocks, steps, values, starts, strong):
+def crossings(blocks, steps, values, starts, strong, size=8):
     """Emit each minimal sign-changing edge once, owned by its first finest block."""
     device = values.device
 
@@ -395,23 +395,23 @@ def crossings(blocks, steps, values, starts, strong):
         return torch.as_tensor(x, device=device)
 
     neighbors = np.indices((3, 3, 3)).reshape(3, -1).T - 1
-    lookup = tensor(np.stack([_layout(s)[1] for s in (1, 2)]))
+    lookup = tensor(np.stack([_layout(s, size)[1] for s in (1, 2)]))
     bases = tensor(starts[:-1])
     levels = tensor(steps.astype(np.int64))
     for step in (1, 2):
         subset = np.flatnonzero(steps == step)
         if not len(subset):
             continue
-        nodes, (a, b, cells) = _stencil(step)
-        side = 8 // step + 1
+        nodes, (a, b, cells) = _stencil(step, size)
+        side = size // step + 1
         ia, ib = [tensor((x // step) @ np.array([side**2, side, 1])) for x in (a, b)]
-        corners = tensor(_neighbor(nodes))
-        local = tensor(_local(nodes))
-        around = tensor(_neighbor(cells))
-        cell_offsets = tensor(np.stack([_local(cells // s * s) for s in (1, 2)]))
+        corners = tensor(_neighbor(nodes, size))
+        local = tensor(_local(nodes, size))
+        around = tensor(_neighbor(cells, size))
+        cell_offsets = tensor(np.stack([_local(cells // s * s, size) for s in (1, 2)]))
         first, delta = tensor(a), tensor(b - a)
-        for start in range(0, len(subset), 2048):
-            ids = subset[start : start + 2048]
+        for start in range(0, len(subset), (16384 // size)):
+            ids = subset[start : start + (16384 // size)]
             origin = _unpack(blocks[ids])
             keys = _pack(origin[:, None] + neighbors)
             pos = np.searchsorted(blocks, keys).clip(max=len(blocks) - 1)
@@ -433,19 +433,19 @@ def crossings(blocks, steps, values, starts, strong):
             if not len(edge):
                 continue
             indices = (
-                incident * 512
+                incident * size**3
                 + cell_offsets[sizes - 1, edge[:, None], torch.arange(4, device=device)]
             )
             f, g = left[row, edge], right[row, edge]
-            points = tensor(origin)[row] * 8 + first[edge] + delta[edge] * (f / (f - g))[:, None]
+            points = tensor(origin)[row] * size + first[edge] + delta[edge] * (f / (f - g))[:, None]
             indices = torch.where((f < 0)[:, None], indices, indices.flip(1))
             yield indices.cpu().numpy(), points.cpu().numpy()
 
 
-def contour(blocks, steps, values, starts, strong):
+def contour(blocks, steps, values, starts, strong, size=8):
     # Mass-point dual contouring: each crossing contributes to the incident
     # cells. A coarse cell can occupy two consecutive slots at a transition.
-    parts = list(crossings(blocks, steps, values, starts, strong))
+    parts = list(crossings(blocks, steps, values, starts, strong, size))
     if not parts:
         raise ValueError("No supported surface crossings")
     quads = np.concatenate([p[0] for p in parts])
@@ -467,11 +467,13 @@ def contour(blocks, steps, values, starts, strong):
     # crossing. Keep dual vertices strictly inside their own cells.
     for i in range(0, len(keys), 500000):
         part = keys[i : i + 500000]
-        base = _unpack(blocks[part // 512]) * 8 + (part[:, None] // [64, 8, 1]) % 8
-        width = steps[part // 512, None]
+        base = (
+            _unpack(blocks[part // size**3]) * size + (part[:, None] // [size**2, size, 1]) % size
+        )
+        width = steps[part // size**3, None]
         chunk = vertices[i : i + len(part)]
         np.clip(chunk, base + 0.001, base + width - 0.001, out=chunk)
-    vertices *= VOXEL
+    vertices *= WIDTH / size
     faces = np.concatenate((index[:, [0, 1, 2]], index[:, [0, 2, 3]]))
     faces = faces[(faces != np.roll(faces, 1, axis=1)).all(1)]
     return vertices, faces
@@ -482,6 +484,8 @@ def _config(root):
 
 
 def reconstruct(root, kind, device):
+    if (root / f"{kind}.usdc").exists():
+        raise FileExistsError(root / f"{kind}.usdc")
     start = time.perf_counter()
     paths = sorted((root / "replay").glob("*.npz"))
     touched = []
@@ -494,14 +498,31 @@ def reconstruct(root, kind, device):
         coarse = data["coarse"]
         surface = data["surface"]
     steps = np.ones(len(blocks), dtype=np.int8)
-    if kind == "adaptive":
+    # The replay cache uses physical 0.40 blocks. Doubling the lattice
+    # resolution keeps the same keys, camera samples and TSDF weights.
+    size = 8
+    if kind == "detail":
+        from scipy.spatial import cKDTree
+
+        with np.load(root / "selection.npz") as selection:
+            features = selection["features"]
+        if not len(features):
+            raise ValueError("No corroborated features")
+        size = 16
+        candidates = (_unpack(features) + 0.5) * 0.1
+        # Include a 0.10 margin around supported features, including tile boundaries.
+        distance = cKDTree(candidates).query((_unpack(blocks) + 0.5) * WIDTH, p=np.inf)[0]
+        steps[:] = np.where(distance <= WIDTH / 2 + 0.1, 1, 2)
+        np.save(root / "detail_blocks.npy", blocks[steps == 1])
+        print("Refined blocks", np.count_nonzero(steps == 1), flush=True)
+    elif kind == "adaptive":
         if not len(coarse):
             raise ValueError("No coarse blocks selected")
         steps[np.isin(blocks, coarse)] = 2
-    values, strong, starts, occupied = fuse(paths, blocks, steps, device)
+    values, strong, starts, occupied = fuse(paths, blocks, steps, device, size)
     fused = time.perf_counter()
     print("Fused", occupied, fused - start, flush=True)
-    vertices, faces = contour(blocks, steps, values, starts, strong)
+    vertices, faces = contour(blocks, steps, values, starts, strong, size)
     elapsed = time.perf_counter() - start
     stats = dict(
         occupied=occupied,
@@ -552,7 +573,7 @@ def transition_open_length(v, edges, coarse):
     return length
 
 
-def evaluate(root, kind):
+def evaluate(root, kind, *, quality=False):
     import open3d as o
     from pxr import Usd, UsdGeom
     from scipy.spatial import cKDTree
@@ -576,10 +597,14 @@ def evaluate(root, kind):
         with np.load(root / "selection.npz") as selection:
             features = selection["features"]
             coarse = selection["coarse"]
+        if quality:
+            # The same interfaces are used for all four quality variants.
+            coarse = np.load(root / "detail_blocks.npy")
         edges, top = _boundary_edges(f, return_topology=True)
         out.update(top)
         out["transition_open_length"] = transition_open_length(v, edges, coarse)
 
+        del edges
         scene = o.t.geometry.RaycastingScene()
         scene.add_triangles(o.core.Tensor(v), o.core.Tensor(f.astype(np.uint32)))
         feat = cKDTree((_unpack(features) + 0.5) * 0.1)
@@ -625,10 +650,15 @@ def evaluate(root, kind):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("stage", choices=["prepare", "fixed", "adaptive", "evaluate"])
+    parser.add_argument(
+        "stage", choices=["prepare", "fixed", "adaptive", "detail", "evaluate", "quality"]
+    )
     args = parser.parse_args()
     if args.stage == "prepare":
         prepare(args.root, sorted((args.root / "baseline_artifacts").glob("*/view*.npz")))
+    elif args.stage == "quality":
+        for kind in ("fixed", "fixed_floor", "detail", "detail_floor"):
+            evaluate(args.root, kind, quality=True)
     elif args.stage == "evaluate":
         for kind in ("baseline", "fixed", "adaptive"):
             evaluate(args.root, kind)

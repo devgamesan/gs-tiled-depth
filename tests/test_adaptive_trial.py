@@ -156,3 +156,40 @@ def test_analytic_depth_preserves_opening_step_and_thin_bar(tmp_path):
         np.testing.assert_allclose(hits, references, atol=0.025)
         assert trial.transition_open_length(vertices, trial._boundary_edges(faces), coarse) == 0
     assert counts[1] < counts[0]
+
+
+def test_floor_correction_follows_a_ramp_and_preserves_a_step():
+    from tools.trial_floor import flatten, floor_grid
+
+    y, x = np.mgrid[0:101, 0:161]
+    base = 0.003 * x + 0.2 * (x >= 80)
+    z = base + 0.016 * np.sin(x) * np.cos(y)
+    v = np.column_stack((x.ravel() * 0.05, y.ravel() * 0.05, z.ravel())).astype(np.float32)
+    index = np.arange(x.size).reshape(x.shape)[:-1, :-1].ravel()
+    faces = np.vstack((index[:, None] + [0, 1, 162], index[:, None] + [0, 162, 161]))
+    before = v.copy()
+    metrics = flatten(v, faces, floor_grid(v, faces))
+    assert metrics["after_p95"] < 0.5 * metrics["before_p95"]
+    assert metrics["probes"] > 1000
+    np.testing.assert_array_equal(v[:, :2], before[:, :2])
+    h = v[:, 2].reshape(x.shape)
+    assert np.min(h[:, 80] - h[:, 79]) > 0.15
+    for region in (np.s_[20:-20, 20:60], np.s_[20:-20, 100:140]):
+        assert np.std((h - base)[region]) < 0.005
+
+
+def test_detail_grid_matches_fixed_spacing_away_from_features():
+    coords = np.indices((3, 3, 3)).reshape(3, -1).T - 1
+    blocks = trial._pack(coords)
+    meshes = []
+    for size, step in ((8, 1), (16, 2)):
+        steps = np.full(len(blocks), step)
+        local = trial._layout(step, size)[0]
+        xyz = (coords[:, None] * size + local).reshape(-1, 3) * (trial.WIDTH / size)
+        field = torch.tensor(np.linalg.norm(xyz, axis=1) - 0.28, dtype=torch.float32)
+        starts = np.arange(len(blocks) + 1) * len(local)
+        v, f = trial.contour(blocks, steps, field, starts, torch.isfinite(field), size)
+        meshes.append(trimesh.Trimesh(v, f, process=False))
+    assert meshes[0].is_volume and meshes[1].is_volume
+    np.testing.assert_allclose(meshes[0].vertices, meshes[1].vertices, atol=0.00005)
+    np.testing.assert_array_equal(meshes[0].faces, meshes[1].faces)

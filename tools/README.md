@@ -81,3 +81,34 @@ The quality JSON files report held-out consistency near detected features.
 Open-edge length within one fine voxel of a transition includes natural
 openings. Compare both meshes at the same interfaces. Neither measure
 establishes ground-truth accuracy.
+
+### Compare detail refinement and floor correction
+
+For a quality trial, run the baseline, `prepare` and `fixed` steps above.
+Then run these commands in order:
+
+```bash
+uv run python tools/adaptive_trial.py scene detail
+uv run python tools/trial_floor.py scene fixed
+uv run python tools/trial_floor.py scene detail
+uv run python tools/adaptive_trial.py scene quality
+```
+
+The detail run uses 0.025 cells around depth discontinuities seen from
+multiple directions and 0.05 elsewhere. It retains the same physical TSDF
+weighting and truncation as the fixed run. Allow extra GPU memory for the
+finer boundary samples. The last command compares `fixed.usdc`,
+`fixed_floor.usdc`, `detail.usdc` and `detail_floor.usdc` at the same
+detail interfaces. It replaces the fixed mesh's quality report, so use a
+separate directory if keeping both trials.
+
+The floor tool works on these replay outputs. It estimates one dominant
+floor band from the fixed mesh, then reuses its height field for both
+meshes. It moves vertices vertically, without changing face indices.
+The local fit follows gentle slopes and excludes sustained height jumps.
+Small ledges, low objects and shallow channels can still be smoothed.
+Inspect the result before using it. Other storeys outside the selected
+height band are left alone. The reported floor P95 values are absolute
+vertical residuals on supported interior vertices relative to the fitted
+field, in input units. These values describe smoothing, not absolute
+accuracy.
