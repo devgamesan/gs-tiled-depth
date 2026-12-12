@@ -340,6 +340,111 @@ def test_tensor_tsdf_rejects_block_capacity_over_vram_budget():
     stitched._check_tensor_vram_budget(128 * 1024**2, 256 * 1024**2, 1024 * 1024**2)
 
 
+def test_tensor_tsdf_renders_multiple_views(monkeypatch):
+    import sys
+
+    class FakeTensor:
+        def __init__(self, value, dtype=None):
+            self.value = np.asarray(value)
+
+        def to(self, device):
+            return self
+
+        def numpy(self):
+            return self.value
+
+    class FakeVolume:
+        def __init__(self, **kwargs):
+            self.integrated_views = 0
+
+        def compute_unique_block_coordinates(self, *args):
+            return SimpleNamespace(shape=(0,))
+
+        def extract_triangle_mesh(self, weight_threshold):
+            return SimpleNamespace(
+                vertex=SimpleNamespace(positions=FakeTensor(np.empty((0, 3)))),
+                triangle=SimpleNamespace(indices=FakeTensor(np.empty((0, 3), dtype=np.int32))),
+            )
+
+    class FakeTensorVolumeGrid:
+        def __new__(cls, **kwargs):
+            nonlocal volume
+            volume = FakeVolume(**kwargs)
+            return volume
+
+    volume = None
+    fake_open3d = SimpleNamespace(
+        core=SimpleNamespace(
+            float32=object(),
+            float64=object(),
+            int32=object(),
+            Tensor=FakeTensor,
+            Device=lambda name: name,
+            cuda=SimpleNamespace(synchronize=lambda: None),
+        ),
+        camera=SimpleNamespace(
+            PinholeCameraIntrinsic=lambda *args: object(),
+        ),
+        geometry=SimpleNamespace(Image=lambda value: object()),
+        t=SimpleNamespace(
+            geometry=SimpleNamespace(
+                VoxelBlockGrid=FakeTensorVolumeGrid,
+                TriangleMesh=object,
+            )
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "open3d", fake_open3d)
+    monkeypatch.setitem(sys.modules, "gsplat", SimpleNamespace(rasterization=object()))
+    monkeypatch.setattr(stitched, "_open3d_cuda_device", lambda *args: "CPU:0")
+    monkeypatch.setattr(stitched, "_open3d_depth_image", lambda depth, device: object())
+    monkeypatch.setattr(stitched, "_check_tensor_vram_budget", lambda *args: None)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (2**30, 2**30))
+    monkeypatch.setattr(stitched, "_fibonacci_directions", lambda count: np.zeros((count, 3)))
+    monkeypatch.setattr(
+        stitched,
+        "_camera_matrices",
+        lambda eye, target: (np.eye(4), np.eye(4)),
+    )
+    monkeypatch.setattr(stitched, "_transformed_quaternions", lambda *args: np.ones((1, 4)))
+    monkeypatch.setattr(
+        stitched,
+        "_render_depth_view",
+        lambda *args: (torch.full((2, 2), 2e-5), torch.ones((2, 2))),
+    )
+
+    class GaussianData:
+        columns = {
+            "scale_0": np.zeros(1),
+            "scale_1": np.zeros(1),
+            "scale_2": np.zeros(1),
+            "opacity": np.ones(1),
+        }
+
+        @staticmethod
+        def positions_at(indices):
+            return np.zeros((1, 3))
+
+    result = stitched._render_tile_mesh(
+        GaussianData(),
+        np.array([0]),
+        np.zeros(3),
+        1.0,
+        0.1,
+        3.0,
+        2,
+        (2, 2),
+        60.0,
+        0.0,
+        1.2,
+        3.0,
+        "cpu",
+        "Z",
+        tsdf_settings={"backend": "open3d_tensor", "open3d_tensor": {"block_count": 1}},
+    )
+
+    assert result[2] == 8
+
+
 @pytest.mark.parametrize("mode", ["2d", "3d"])
 def test_tiling_mode_configuration_and_vertical_ranges(tmp_path, mode):
     config = sample_config()

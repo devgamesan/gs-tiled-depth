@@ -891,7 +891,7 @@ def _render_tile_mesh(
                 else:
                     raise
             valid_count = int(torch.count_nonzero(masked_depth).item())
-            del depth_image, camera_tensor
+            del depth_image
         else:
             depth_array = masked_depth.cpu().numpy()
             if shared_grid_backend:
