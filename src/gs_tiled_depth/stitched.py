@@ -1079,6 +1079,9 @@ def _reconstruct_stitched(
     report_path: str | Path | None,
     overwrite: bool,
     profiler: RunProfiler | None,
+    *,
+    selected_tiles=None,
+    capture=None,
 ) -> dict:
     source = Path(input_path).resolve()
     if source == output:
@@ -1345,6 +1348,8 @@ def _reconstruct_stitched(
         }
     if up_axis == "Z":
         generation["up_axis"] = "Z"
+    if selected_tiles is not None:
+        generation["selected_tiles"] = sorted(selected_tiles)
     run_hash = hashlib.sha256(json.dumps(generation, sort_keys=True).encode()).hexdigest()
     cache_root = (
         Path(work_dir).resolve()
@@ -1444,6 +1449,15 @@ def _reconstruct_stitched(
             )
             del x, y
         tile_keys = sorted(tiles.keys() & candidate_indices.keys())
+        if selected_tiles is not None:
+            if not selected_tiles or not set(selected_tiles).issubset(tile_keys):
+                raise ValueError("Selected tiles must have Gaussian candidates")
+            tile_keys = sorted(set(selected_tiles))
+
+        def capture_tile(stage, key, vertices, faces):
+            source = (vertices / normalization_scale + normalization_center) @ coordinate_transform
+            capture(stage, key, source, faces)
+
         if profiler is not None:
             profiler.record("tile_selection", time.perf_counter() - tile_selection_started)
             profiler.buffers(
@@ -1556,6 +1570,8 @@ def _reconstruct_stitched(
                     if tsdf_backend != "shared_grid":
                         if profiler is not None:
                             profiler.set_stage("tile_clipping")
+                        if capture is not None:
+                            capture_tile("extracted", key, vertices, faces)
                         clip_started = time.perf_counter()
                         vertices, faces = clip_tile(vertices, faces, clip_lower, clip_upper)
                         if profiler is not None:
@@ -1570,6 +1586,8 @@ def _reconstruct_stitched(
                     )
                     del indices
                     torch.cuda.empty_cache()
+                if capture is not None:
+                    capture_tile("clipped", key, vertices, faces)
                 faces_before_tile_simplification = int(len(faces))
                 tile_simplification_seconds = 0.0
                 if tile_simplification_enabled:
@@ -1585,6 +1603,8 @@ def _reconstruct_stitched(
                     tile_simplification_seconds = time.perf_counter() - simplify_started_at
                     if profiler is not None:
                         profiler.record("tile_simplification", tile_simplification_seconds)
+                    if capture is not None:
+                        capture_tile("tile_simplified", key, vertices, faces)
                     if faces_before_tile_simplification and not len(faces):
                         status = "empty-after-tile-simplification"
                 tile_gpu_peak_memory_bytes = (
@@ -1779,6 +1799,12 @@ def _reconstruct_stitched(
         source_origin = normalization_center @ coordinate_transform
         source_vertices = (vertices / normalization_scale) @ coordinate_transform
         mesh = mesh_from_arrays(source_vertices, faces)
+
+        def capture_mesh(stage, result):
+            capture(stage, None, result.vertices + source_origin, result.faces)
+
+        if capture is not None:
+            capture_mesh("stitched", mesh)
         report["raw_vertices"] = int(len(mesh.vertices))
         report["raw_faces"] = int(len(mesh.faces))
         report.update(seam_metrics)
@@ -1803,6 +1829,7 @@ def _reconstruct_stitched(
             topology_elapsed_seconds=(stage_topology_elapsed if profiler is not None else None),
             profiler=profiler,
             mesh_source=mesh_owner.pop,
+            stage_completed=capture_mesh if capture is not None else None,
         )
         if profiler is not None:
             for stage_name, elapsed in stage_elapsed.items():
