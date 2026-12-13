@@ -1,0 +1,312 @@
+from pathlib import Path
+
+import numpy as np
+import pytest
+import trimesh
+import yaml
+
+from gs_tiled_depth.cli import main
+from gs_tiled_depth.config import load_config
+from gs_tiled_depth.meshio import load_mesh, save_mesh
+from gs_tiled_depth.meshops import (
+    _boundary_loops,
+    apply_pipeline,
+    edge_topology_counts,
+    fill_holes,
+)
+from gs_tiled_depth.plyio import read_gaussian_ply
+
+PROJECT_ROOT = Path(__file__).parents[1]
+
+_SETTINGS = {"max_boundary_edges": 32, "max_diameter": 2.0}
+
+
+def _sample_config():
+    return load_config(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml")
+
+
+def _sheet_with_interior_diagonals():
+    """Quad sheet plus a closed tetrahedron so both loop diagonals hit count-2 edges.
+
+    The sheet carries interior edge (0, 2) and the tetrahedron shares the other
+    diagonal (1, 3), so whichever chord the ear clipping picks for the boundary
+    loop [0, 1, 2, 3], the patch would place a fourth face on a count-2 edge.
+    """
+    vertices = np.asarray(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.25, 0.25, 0.0],
+            [0.6, 0.6, 0.5],
+            [0.6, 0.6, -0.5],
+        ]
+    )
+    faces = np.asarray([[0, 1, 2], [0, 2, 3], [1, 3, 4], [1, 3, 5], [1, 4, 5], [3, 4, 5]])
+    return trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+
+
+def _box_without_top():
+    """Unit box whose two top-cap faces are removed, leaving a square 4-edge hole."""
+    box = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+    vertices = np.asarray(box.vertices)
+    faces = np.asarray(box.faces)
+    keep = vertices[faces].mean(axis=1)[:, 2] < 0.4
+    return trimesh.Trimesh(vertices=vertices, faces=faces[keep], process=False)
+
+
+def _top_evidence(tolerance):
+    """Gaussian surface points on the removed top plane of _box_without_top."""
+    box = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+    top = np.unique(np.asarray(box.vertices)[np.asarray(box.vertices)[:, 2] > 0], axis=0)
+    positions = np.vstack((top, (top + np.roll(top, -1, axis=0)) / 2.0))
+    return {"positions": positions.astype(np.float32), "tolerance": tolerance}
+
+
+def _write_gaussian_ply(path, values):
+    header = (
+        "ply\nformat binary_little_endian 1.0\n"
+        f"element vertex {len(values)}\n"
+        "property float x\nproperty float y\nproperty float z\n"
+        "property float opacity\nproperty float scale_0\nproperty float scale_1\n"
+        "property float scale_2\nproperty float rot_0\nproperty float rot_1\n"
+        "property float rot_2\nproperty float rot_3\nend_header\n"
+    )
+    with path.open("wb") as stream:
+        stream.write(header.encode("ascii"))
+        stream.write(values.astype("<f4").tobytes())
+
+
+def test_fill_holes_rejects_a_patch_that_would_create_nonmanifold_edges():
+    mesh = _sheet_with_interior_diagonals()
+    before = edge_topology_counts(mesh.faces, len(mesh.vertices))
+    assert before == {"boundary_edges": 4, "non_manifold_edges": 0}
+    metrics = {}
+    result = fill_holes(mesh, _SETTINGS, metrics=metrics)
+    assert result is mesh
+    assert metrics["rejected"] == {"non_manifold_edges": 1}
+    assert metrics["accepted"]["loops"] == 0
+    record = metrics["fills"][0]
+    assert record["accepted"] is False
+    assert record["reason"] == "non_manifold_edges"
+    assert record["edges"] == 4
+    assert record["triangles"] == 2
+    assert np.allclose(record["center"], [0.5625, 0.3125, 0.0])
+    assert edge_topology_counts(result.faces, len(result.vertices)) == before
+
+
+def test_fill_holes_rejects_a_duplicate_isolated_triangle():
+    mesh = trimesh.Trimesh(
+        vertices=np.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+        faces=np.asarray([[0, 1, 2]]),
+        process=False,
+    )
+    metrics = {}
+    result = fill_holes(mesh, _SETTINGS, metrics=metrics)
+    assert result is mesh
+    assert metrics["rejected"] == {"duplicate_faces": 1}
+    assert metrics["fills"][0]["reason"] == "duplicate_faces"
+
+
+def test_fill_holes_records_cap_rejected_loops_with_locations():
+    mesh = _box_without_top()
+    settings = {"max_boundary_edges": 32, "max_diameter": 0.1}
+    metrics = {}
+    result = fill_holes(mesh, settings, metrics=metrics)
+    assert result is mesh
+    assert metrics["rejected"] == {"max_diameter": 1}
+    record = metrics["fills"][0]
+    assert record["reason"] == "max_diameter"
+    assert record["area"] is None
+    assert record["bounds"] == [[-0.5, -0.5, 0.5], [0.5, 0.5, 0.5]]
+    settings = {"max_boundary_edges": 3, "max_diameter": 2.0}
+    metrics = {}
+    result = fill_holes(mesh, settings, metrics=metrics)
+    assert result is mesh
+    assert metrics["rejected"] == {"max_boundary_edges": 1}
+
+
+def test_fill_holes_evidence_guard_preserves_supported_holes_and_skips_ambiguous_ones():
+    mesh = _box_without_top()
+    supported = fill_holes(mesh, _SETTINGS, evidence=_top_evidence(0.6))
+    assert supported is not mesh
+    assert supported.is_watertight
+    far = _top_evidence(0.6)
+    far["positions"] = far["positions"] + np.asarray([10.0, 0.0, 0.0])
+    metrics = {}
+    rejected = fill_holes(mesh, _SETTINGS, evidence=far, metrics=metrics)
+    assert rejected is mesh
+    assert metrics["rejected"] == {"no_surface_evidence": 1}
+    assert metrics["fills"][0]["evidence_distance_min"] > 8.0
+
+
+def test_fill_holes_empty_evidence_rejects_every_loop():
+    mesh = _box_without_top()
+    evidence = {"positions": np.empty((0, 3), dtype=np.float32), "tolerance": 1.0}
+    metrics = {}
+    result = fill_holes(mesh, _SETTINGS, evidence=evidence, metrics=metrics)
+    assert result is mesh
+    assert metrics["rejected"] == {"no_surface_evidence": 1}
+
+
+def test_fill_holes_without_evidence_keeps_filling():
+    mesh = _box_without_top()
+    metrics = {}
+    result = fill_holes(mesh, _SETTINGS, metrics=metrics)
+    assert result is not mesh
+    assert result.is_watertight
+    assert metrics["accepted"] == {"loops": 1, "triangles": 2, "area": pytest.approx(1.0)}
+    assert metrics["rejected"] == {}
+    assert metrics["boundary_loops"] == 1
+
+
+def test_fill_holes_rejects_second_patch_through_incremental_edge_counts(monkeypatch):
+    """Overlapping boundary loops collide only through accepted-patch bookkeeping.
+
+    _boundary_loops never yields vertex-sharing loops, so feed two identical
+    loops to exercise the accepted-patch side table: the first patch closes the
+    tetrahedron, the second would place a third face on its rim edges.
+    """
+    mesh = trimesh.Trimesh(
+        vertices=np.asarray(
+            [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, -1.0, -1.0]]
+        ),
+        faces=np.asarray([[0, 1, 3], [0, 2, 3], [1, 2, 3]]),
+        process=False,
+    )
+    assert edge_topology_counts(mesh.faces, len(mesh.vertices)) == {
+        "boundary_edges": 3,
+        "non_manifold_edges": 0,
+    }
+    monkeypatch.setattr(
+        "gs_tiled_depth.meshops._boundary_loops", lambda faces: [[0, 1, 2], [0, 1, 2]]
+    )
+    metrics = {}
+    result = fill_holes(mesh, _SETTINGS, metrics=metrics)
+    assert [record["accepted"] for record in metrics["fills"]] == [True, False]
+    assert metrics["fills"][1]["reason"] == "non_manifold_edges"
+    assert edge_topology_counts(result.faces, len(result.vertices)) == {
+        "boundary_edges": 0,
+        "non_manifold_edges": 0,
+    }
+
+
+def test_apply_pipeline_records_hole_filling_metrics_in_the_source_frame():
+    config = _sample_config()
+    postprocess = config["pipelines"]["mesh_postprocess"]
+    postprocess["cleaning"]["enabled"] = False
+    postprocess["hole_filling"] = {"enabled": True, "max_boundary_edges": 32, "max_diameter": 2.0}
+    postprocess["smoothing"]["enabled"] = False
+    postprocess["simplification"]["enabled"] = False
+    for key in ("floor", "walls", "ceiling", "merge"):
+        postprocess["plane_flattening"][key] = False
+    mesh = _box_without_top()
+    source_origin = np.asarray([10.0, 20.0, 30.0])
+    stage_metrics: dict = {}
+    result = apply_pipeline(
+        mesh,
+        config,
+        stage_metrics=stage_metrics,
+        source_origin=source_origin,
+    )
+    metrics = stage_metrics["hole_filling"]
+    assert metrics["accepted"]["loops"] == 1
+    record = metrics["fills"][0]
+    assert record["center"] == pytest.approx([10.0, 20.0, 30.5])
+    for corner, expected in zip(
+        record["bounds"],
+        ([9.5, 19.5, 30.5], [10.5, 20.5, 30.5]),
+        strict=True,
+    ):
+        assert corner == pytest.approx(expected)
+    assert result.is_watertight
+
+
+def test_boundary_loops_feed_the_fill_pipeline():
+    mesh = _box_without_top()
+    loops = _boundary_loops(mesh.faces)
+    assert len(loops) == 1
+    assert len(loops[0]) == 4
+
+
+def test_cli_fill_holes_applies_source_evidence(tmp_path):
+    config = _sample_config()
+    config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"] = 0.05
+    config["pipelines"]["mesh_postprocess"]["hole_filling"] = {
+        "enabled": True,
+        "max_boundary_edges": 32,
+        "max_diameter": 2.0,
+    }
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    mesh = _box_without_top()
+    source = tmp_path / "box.ply"
+    save_mesh(mesh, source, config)
+    grid = np.linspace(-0.5, 0.5, 12)
+    positions = np.asarray([(x, y, 0.5) for y in grid for x in grid], dtype=np.float32)
+    values = np.zeros((len(positions), 11), dtype=np.float32)
+    values[:, :3] = positions
+    values[:, 3] = 1.0
+    ply_path = tmp_path / "cloud.ply"
+    _write_gaussian_ply(ply_path, values)
+    assert read_gaussian_ply(ply_path).count == len(positions)
+    output = tmp_path / "filled.ply"
+    assert (
+        main(
+            [
+                "fill-holes",
+                str(source),
+                "--config",
+                str(config_path),
+                "--output",
+                str(output),
+                "--source",
+                str(ply_path),
+            ]
+        )
+        == 0
+    )
+    assert load_mesh(output).is_watertight
+
+    far_values = values.copy()
+    far_values[:, 0] += 100.0
+    far_path = tmp_path / "far.ply"
+    _write_gaussian_ply(far_path, far_values)
+    far_output = tmp_path / "far-filled.ply"
+    assert (
+        main(
+            [
+                "fill-holes",
+                str(source),
+                "--config",
+                str(config_path),
+                "--output",
+                str(far_output),
+                "--source",
+                str(far_path),
+            ]
+        )
+        == 0
+    )
+    unfilled = load_mesh(far_output)
+    assert np.array_equal(np.asarray(unfilled.faces), np.asarray(mesh.faces))
+
+
+def test_cli_fill_holes_without_source_still_rejects_duplicates(tmp_path):
+    config = _sample_config()
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    mesh = trimesh.Trimesh(
+        vertices=np.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+        faces=np.asarray([[0, 1, 2]]),
+        process=False,
+    )
+    source = tmp_path / "triangle.ply"
+    save_mesh(mesh, source, config)
+    output = tmp_path / "filled.ply"
+    assert (
+        main(["fill-holes", str(source), "--config", str(config_path), "--output", str(output)])
+        == 0
+    )
+    result = load_mesh(output)
+    assert np.array_equal(np.asarray(result.faces), np.asarray(mesh.faces))

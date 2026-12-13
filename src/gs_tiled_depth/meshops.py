@@ -26,6 +26,7 @@ _FACE_BATCH_SIZE = 250_000
 _UINT32_MAX = np.iinfo(np.uint32).max
 _SMOOTH_MIN_DOUBLE_AREA_SQUARED = (2e-12) ** 2
 _SMOOTH_MAX_RETRIES = 8
+HOLE_EVIDENCE_TOLERANCE_VOXELS = 2.0
 
 
 def _edge_records(faces: np.ndarray, vertex_count: int) -> np.ndarray:
@@ -389,35 +390,309 @@ def _triangulate_simple_loop(points_2d: np.ndarray) -> list[tuple[int, int, int]
     return triangles
 
 
-def fill_holes(mesh: trimesh.Trimesh, settings: dict, log=lambda message: None) -> trimesh.Trimesh:
+def _hole_edge_count_table(faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return sorted unique packed edge keys and their distinct incident face counts.
+
+    Matches the per-edge counting inside edge_topology_counts, including its
+    deduplication of repeated (edge, face) pairs from degenerate faces.
+    """
+    records = _edge_records(faces, len(faces))
+    keys = records["key"]
+    face_ids = records["edge_id"] // 3
+    edge_starts = np.flatnonzero(np.r_[True, keys[1:] != keys[:-1]])
+    face_starts = np.r_[True, (keys[1:] != keys[:-1]) | (face_ids[1:] != face_ids[:-1])]
+    edge_keys = keys[edge_starts]
+    return edge_keys, np.add.reduceat(face_starts, edge_starts)
+
+
+def _hole_edge_count_table_large(faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Edge counts for vertex ids beyond the packed-key range, as in edge_topology_counts."""
+    edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]])).astype(np.int64)
+    edges.sort(axis=1)
+    kept = edges[:, 0] != edges[:, 1]
+    edges = edges[kept]
+    face_ids = np.tile(np.arange(len(faces), dtype=np.int64), 3)[kept]
+    unique_edges, inverse = np.unique(edges, axis=0, return_inverse=True)
+    pairs = np.unique(np.column_stack((inverse, face_ids)), axis=0)
+    return unique_edges, np.bincount(pairs[:, 0], minlength=len(unique_edges))
+
+
+def _hole_face_key_table(faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return (lows, highs) sorted by (low, high) for undirected face-triple lookup.
+
+    A face (a, b, c) with a <= b <= c and vertex ids below 2**32 maps to
+    low = (a << 32) | b and high = c.
+    """
+    sorted_faces = np.sort(np.asarray(faces, dtype=np.uint64), axis=1)
+    lows = (sorted_faces[:, 0] << 32) | sorted_faces[:, 1]
+    highs = sorted_faces[:, 2]
+    order = np.lexsort((highs, lows))
+    return lows[order], highs[order]
+
+
+def _hole_duplicate_in_table(rows: np.ndarray, triangle: np.ndarray) -> bool:
+    """Check whether a sorted vertex triple exists among sorted face rows."""
+    return bool(np.any(np.all(rows == triangle, axis=1)))
+
+
+def _hole_edge_over_limit_large(
+    unique_edges: np.ndarray,
+    edge_counts: np.ndarray,
+    extra_edge_counts: dict,
+    key: tuple[int, int],
+    multiplicity: int,
+) -> bool:
+    """Non-manifold check for a single edge beyond the packed-key range."""
+    edge = np.asarray(key, dtype=unique_edges.dtype)
+    existing = int(edge_counts[np.flatnonzero(np.all(unique_edges == edge, axis=1))].sum())
+    return existing + extra_edge_counts.get(key, 0) + multiplicity > 2
+
+
+def _hole_reject(summary: dict, reason: str) -> None:
+    rejected = summary["rejected"]
+    rejected[reason] = rejected.get(reason, 0) + 1
+
+
+def _shift_hole_fill_locations(metrics: dict, source_origin: np.ndarray | None) -> dict:
+    """Move recorded fill locations from the centered frame into the source frame."""
+    if source_origin is None or not metrics.get("fills"):
+        return metrics
+    shifted = dict(metrics)
+    fills = []
+    for record in metrics["fills"]:
+        record = dict(record)
+        record["center"] = [
+            float(value + origin)
+            for value, origin in zip(record["center"], source_origin, strict=True)
+        ]
+        record["bounds"] = [
+            [float(value + origin) for value, origin in zip(corner, source_origin, strict=True)]
+            for corner in record["bounds"]
+        ]
+        fills.append(record)
+    shifted["fills"] = fills
+    return shifted
+
+
+def fill_holes(
+    mesh: trimesh.Trimesh,
+    settings: dict,
+    log=lambda message: None,
+    evidence: dict | None = None,
+    metrics: dict | None = None,
+) -> trimesh.Trimesh:
+    """Fill small boundary loops whose patches keep the mesh manifold.
+
+    Each boundary loop is accepted or rejected atomically. A patch is rejected
+    when it would create a non-manifold edge, duplicate an existing face, or,
+    when evidence positions are provided, when any fill-triangle centroid has
+    no Gaussian surface within the evidence tolerance. Every loop is recorded
+    in the metrics with its location and rejection reason.
+    """
     result = mesh
     faces_to_add = []
+    vertices = np.asarray(mesh.vertices)
     maximum_edges = int(settings["max_boundary_edges"])
     maximum_diameter = float(settings["max_diameter"])
-    for loop in _boundary_loops(result.faces):
+    loops = _boundary_loops(mesh.faces)
+    summary: dict = {
+        "boundary_loops": len(loops),
+        "accepted": {"loops": 0, "triangles": 0, "area": 0.0},
+        "rejected": {},
+        "fills": [],
+    }
+    if not loops:
+        if metrics is not None:
+            metrics.update(summary)
+        return result
+
+    fits_packing = len(mesh.vertices) <= _UINT32_MAX
+    if fits_packing:
+        edge_keys, edge_counts = _hole_edge_count_table(mesh.faces)
+        face_lows, face_highs = _hole_face_key_table(mesh.faces)
+    else:
+        edge_keys, edge_counts = _hole_edge_count_table_large(mesh.faces)
+        face_rows = np.unique(np.sort(np.asarray(mesh.faces, dtype=np.int64), axis=1), axis=0)
+        face_lows = None
+    extra_edge_counts: dict[int, int] = {}
+    accepted_face_triples: set[tuple[int, int, int]] = set()
+    evidence_tree = None
+    evidence_tolerance = 0.0
+    if evidence is not None:
+        evidence_tree = cKDTree(np.asarray(evidence["positions"], dtype=np.float32))
+        evidence_tolerance = float(evidence["tolerance"])
+    for loop in loops:
+        loop_points = vertices[loop]
+        record: dict = {
+            "accepted": False,
+            "reason": None,
+            "edges": len(loop),
+            "triangles": None,
+            "area": None,
+            "center": [float(value) for value in loop_points.mean(axis=0)],
+            "bounds": [
+                [float(value) for value in loop_points.min(axis=0)],
+                [float(value) for value in loop_points.max(axis=0)],
+            ],
+            "evidence_distance_min": None,
+            "evidence_distance_median": None,
+        }
+        summary["fills"].append(record)
+        if evidence_tree is not None:
+            distances, _ = evidence_tree.query(loop_points, workers=-1)
+            record["evidence_distance_min"] = float(distances.min())
+            record["evidence_distance_median"] = float(np.median(distances))
         if len(loop) > maximum_edges:
             log(
                 f"Hole filling skipped: boundary edge count {len(loop)} "
                 f"exceeds limit {maximum_edges}"
             )
+            record["reason"] = "max_boundary_edges"
+            _hole_reject(summary, record["reason"])
             continue
-        fill_loop = loop[::-1]
-        points = np.asarray(result.vertices)[fill_loop]
-        diameter = float(np.linalg.norm(points.max(axis=0) - points.min(axis=0)))
+        diameter = float(np.linalg.norm(loop_points.max(axis=0) - loop_points.min(axis=0)))
         if diameter > maximum_diameter:
             log(
                 f"Hole filling skipped: diameter {diameter:.6g} "
                 f"exceeds limit {maximum_diameter:.6g}"
             )
+            record["reason"] = "max_diameter"
+            _hole_reject(summary, record["reason"])
             continue
+        fill_loop = loop[::-1]
+        points = vertices[fill_loop]
         triangles = _triangulate_simple_loop(_project_loop(points))
         if triangles is None:
             log("Hole filling skipped: boundary is self-intersecting or degenerate")
+            record["reason"] = "self_intersecting"
+            _hole_reject(summary, record["reason"])
             continue
+        patch_faces = np.asarray(
+            [tuple(fill_loop[index] for index in face) for face in triangles], dtype=np.int64
+        )
+        if any(len(set(face)) != 3 for face in patch_faces):
+            log("Hole filling skipped: triangulation produced degenerate triangles")
+            record["reason"] = "degenerate_triangulation"
+            _hole_reject(summary, record["reason"])
+            continue
+        patch_points = vertices[patch_faces]
+        record["triangles"] = int(len(patch_faces))
+        record["area"] = float(
+            np.linalg.norm(
+                np.cross(
+                    patch_points[:, 1] - patch_points[:, 0],
+                    patch_points[:, 2] - patch_points[:, 0],
+                ),
+                axis=1,
+            ).sum()
+            / 2.0
+        )
+        edges = np.concatenate(
+            (patch_faces[:, [0, 1]], patch_faces[:, [1, 2]], patch_faces[:, [2, 0]])
+        )
+        edges.sort(axis=1)
+        if fits_packing:
+            patch_keys = (edges[:, 0].astype(np.uint64) << 32) | edges[:, 1].astype(np.uint64)
+            patch_keys, patch_multiplicity = np.unique(patch_keys, return_counts=True)
+            positions = np.searchsorted(edge_keys, patch_keys)
+            positions = np.minimum(positions, len(edge_keys) - 1)
+            hits = edge_keys[positions] == patch_keys
+            existing = np.where(hits, edge_counts[positions], 0)
+            extra = np.fromiter(
+                (extra_edge_counts.get(int(key), 0) for key in patch_keys),
+                dtype=np.int64,
+                count=len(patch_keys),
+            )
+            unsafe = existing + extra + patch_multiplicity > 2
+        else:
+            multiplicities: dict[tuple[int, int], int] = {}
+            for edge in edges:
+                key = (int(edge[0]), int(edge[1]))
+                multiplicities[key] = multiplicities.get(key, 0) + 1
+            patch_keys = list(multiplicities)
+            patch_multiplicity = list(multiplicities.values())
+            unsafe = np.array(
+                [
+                    _hole_edge_over_limit_large(
+                        edge_keys, edge_counts, extra_edge_counts, key, multiplicity
+                    )
+                    for key, multiplicity in zip(patch_keys, patch_multiplicity, strict=True)
+                ],
+                dtype=bool,
+            )
+        if np.any(unsafe):
+            log(
+                f"Hole filling rejected: a {len(loop)}-edge boundary loop patch "
+                "would create non-manifold edges"
+            )
+            record["reason"] = "non_manifold_edges"
+            _hole_reject(summary, record["reason"])
+            continue
+        if fits_packing:
+            sorted_patches = np.sort(patch_faces.astype(np.uint64), axis=1)
+            patch_lows = (sorted_patches[:, 0] << 32) | sorted_patches[:, 1]
+            patch_highs = sorted_patches[:, 2]
+        else:
+            patch_lows = None
+            patch_highs = None
+        duplicate = False
+        for position, patch_face in enumerate(patch_faces):
+            triple = tuple(sorted(int(value) for value in patch_face))
+            if triple in accepted_face_triples:
+                duplicate = True
+                break
+            if fits_packing:
+                low = int(patch_lows[position])
+                start = int(np.searchsorted(face_lows, low, side="left"))
+                stop = int(np.searchsorted(face_lows, low, side="right"))
+                if stop > start and np.any(face_highs[start:stop] == int(patch_highs[position])):
+                    duplicate = True
+                    break
+            elif _hole_duplicate_in_table(face_rows, sorted(patch_face)):
+                duplicate = True
+                break
+        if duplicate:
+            log(
+                f"Hole filling rejected: a {len(loop)}-edge boundary loop patch "
+                "would duplicate existing faces"
+            )
+            record["reason"] = "duplicate_faces"
+            _hole_reject(summary, record["reason"])
+            continue
+        if evidence_tree is not None:
+            centroids = patch_points.mean(axis=1)
+            distances, _ = evidence_tree.query(centroids, workers=-1)
+            if np.any(distances > evidence_tolerance):
+                log(
+                    f"Hole filling rejected: a {len(loop)}-edge boundary loop patch "
+                    "lacks surface evidence"
+                )
+                record["reason"] = "no_surface_evidence"
+                _hole_reject(summary, record["reason"])
+                continue
+        for key, multiplicity in zip(patch_keys, patch_multiplicity, strict=True):
+            extra_edge_counts[int(key) if fits_packing else key] = extra_edge_counts.get(
+                int(key) if fits_packing else key, 0
+            ) + int(multiplicity)
+        accepted_face_triples.update(
+            tuple(int(value) for value in face) for face in np.sort(patch_faces, axis=1)
+        )
         faces_to_add.extend(tuple(fill_loop[index] for index in face) for face in triangles)
+        record["accepted"] = True
+        summary["accepted"]["loops"] += 1
+        summary["accepted"]["triangles"] += int(len(patch_faces))
+        summary["accepted"]["area"] += float(record["area"])
     if faces_to_add:
         result = mesh.copy()
         result.faces = np.vstack((result.faces, np.asarray(faces_to_add, dtype=np.int64)))
+    accepted = summary["accepted"]
+    if accepted["loops"]:
+        log(
+            f"Hole filling accepted {accepted['loops']} of {summary['boundary_loops']} "
+            f"boundary loops: {accepted['triangles']} triangles, area {accepted['area']:.6g}"
+        )
+    if metrics is not None:
+        metrics.update(summary)
     return result
 
 
@@ -1576,6 +1851,7 @@ def apply_pipeline(
     topology_elapsed_seconds: dict[str, float] | None = None,
     mesh_source: Callable[[], trimesh.Trimesh] | None = None,
     source_origin: np.ndarray | None = None,
+    evidence: dict | None = None,
     profiler: RunProfiler | None = None,
 ) -> trimesh.Trimesh:
     settings = config["pipelines"]["mesh_postprocess"]
@@ -1612,7 +1888,10 @@ def apply_pipeline(
             connectivity_changed = False
             try:
                 if name == "hole_filling":
-                    result = operation(result, stage, log=log)
+                    metrics = {}
+                    result = operation(result, stage, log=log, evidence=evidence, metrics=metrics)
+                    if stage_metrics is not None:
+                        stage_metrics[name] = _shift_hole_fill_locations(metrics, source_origin)
                 elif name == "smoothing":
                     result = operation(result, stage, source_origin=source_origin)
                 elif name == "plane_flattening":

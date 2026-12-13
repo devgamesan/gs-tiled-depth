@@ -43,6 +43,17 @@ collapse. The report's `postprocess_stage_metrics.simplification` records the
 requested and applied targets and the reason each rejected candidate was
 dropped.
 
+Hole filling accepts or rejects each boundary loop atomically. A patch is
+rejected when it would create a non-manifold edge or duplicate an existing
+face. During reconstruction, every fill-triangle centroid must also have a
+Gaussian surface point within `2 x tsdf.voxel_size`, so patches over regions
+without source evidence (for example ghost geometry or real openings) are
+skipped. `fill-holes` applies the same evidence check when given `--source`
+with the original Gaussian PLY. The report's
+`postprocess_stage_metrics.hole_filling` records every loop with its
+acceptance, rejection reason, edge count, triangle count, area, center and
+bounds in source coordinates, and nearest evidence distance.
+
 If an older YAML reports an unknown setting, start from a current sample and
 copy over the settings you use.
 
