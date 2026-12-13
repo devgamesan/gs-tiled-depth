@@ -26,6 +26,17 @@ FILES = ("stitched.ply", "mesh.usdc")
 VOXEL = 0.05
 LENGTH = 2 * float(np.finfo(np.float32).eps) * 80
 COUNT = 1
+# Muggia annotates one probe per annotated level instead of per region id.
+LEVEL_REGIONS = ("lower_approach", *(f"tread_{i}" for i in range(1, 11)), "upper_landing")
+
+
+def probe_band(ref, scene, region_id):
+    """Frozen probe path Y interval for an occupied region."""
+    name = f"{region_id}-probe"
+    if scene == "muggia":
+        name = f"level_{LEVEL_REGIONS.index(region_id)}_probe"
+    points = np.asarray(next(p["points"] for p in ref["paths"] if p["id"] == name), float)
+    return sorted(point[1] for point in points)
 
 
 def cells(lo, hi):
@@ -90,24 +101,27 @@ def classify(aabb, box):
     return "debris" if inside else "obstacle"
 
 
-def occupied_metrics(y, observed):
+def occupied_metrics(y, observed, low, high):
     if not observed.any():
         return dict(
             hits=None,
             misses=None,
             retention=None,
+            box_hits=None,
             gap_area=None,
             gap_clusters=None,
             max_gap_area=None,
         )
+    hit_mask = observed & np.isfinite(y)
     misses = observed & ~np.isfinite(y)
-    hits = int((observed & np.isfinite(y)).sum())
+    hits = int(hit_mask.sum())
     labels, clusters = ndimage.label(misses)
     areas = np.bincount(labels.ravel())[1:] * STEP**2 if clusters else np.array([])
     return dict(
         hits=hits,
         misses=int(misses.sum()),
         retention=hits / int(observed.sum()),
+        box_hits=int((hit_mask & (y >= low) & (y <= high)).sum()),
         gap_area=float(misses.sum() * STEP**2),
         gap_clusters=int(clusters),
         max_gap_area=float(areas.max()) if clusters else 0.0,
@@ -229,8 +243,20 @@ def measure(root, scene, views_path):
                 probes[region["id"]] = dict(label="unknown")
             elif region["label"] == "occupied":
                 x, z, mask = support(views, box[0], box[1])
+                low_p, high_p = probe_band(ref, scene, region["id"])
+                # A horizontal probe path marks a vertical face that downward
+                # columns cannot see; path rows carry that region instead.
+                columns = bool(high_p > low_p)
                 probes[region["id"]] = dict(
-                    label="occupied", box=box, x=x, z=z, observed=mask, cells=int(mask.sum())
+                    label="occupied",
+                    box=box,
+                    x=x,
+                    z=z,
+                    observed=mask,
+                    cells=int(mask.sum()),
+                    low=min(box[0][1], low_p),
+                    high=max(box[1][1], high_p),
+                    columns=columns,
                 )
             else:
                 x, z = cells(box[0], box[1])
@@ -256,17 +282,26 @@ def measure(root, scene, views_path):
             for file, mesh in zip(FILES, meshes, strict=True):
                 entry = {}
                 for id, probe in probes.items():
-                    if probe["label"] == "unknown":
+                    if probe["label"] == "unknown" or not probe.get("columns", True):
                         continue
-                    low, high = probe["box"][0][1], probe["box"][1][1]
                     if probe["label"] == "occupied":
-                        y, _ = column_probe(mesh, probe["x"], probe["z"], low, high)
-                        entry[f"region:{id}"] = occupied_metrics(y, probe["observed"])
+                        y, _ = column_probe(
+                            mesh, probe["x"], probe["z"], probe["low"], probe["high"]
+                        )
+                        metrics = occupied_metrics(
+                            y, probe["observed"], probe["box"][0][1], probe["box"][1][1]
+                        )
                     else:
-                        y, faces = column_probe(mesh, probe["x"], probe["z"], low, high)
-                        entry[f"region:{id}"] = free_metrics(y, faces, probe["box"], mesh)
+                        y, faces = column_probe(
+                            mesh, probe["x"], probe["z"], probe["box"][0][1], probe["box"][1][1]
+                        )
+                        metrics = free_metrics(y, faces, probe["box"], mesh)
+                    for name, value in metrics.items():
+                        entry[f"region:{id}/{name}"] = value
                 for id, path in paths.items():
-                    entry[f"path:{id}"] = path_metrics(mesh, path["points"], path["expected"])
+                    metrics = path_metrics(mesh, path["points"], path["expected"])
+                    for name, value in metrics.items():
+                        entry[f"path:{id}/{name}"] = value
                 fields[f"{case}/{file}"] = entry
         runs[run.name] = fields
     if not runs:
@@ -276,7 +311,10 @@ def measure(root, scene, views_path):
         configs=configs,
         commits=commits,
         export_error=errors,
-        regions={id: dict(label=p["label"], cells=p["cells"]) for id, p in probes.items()},
+        regions={
+            id: dict(label=p["label"], cells=p.get("cells", 0), columns=p.get("columns", True))
+            for id, p in probes.items()
+        },
         paths={
             id: dict(expected=p["expected"], segments=len(p["points"]) - 1)
             for id, p in paths.items()
@@ -304,7 +342,7 @@ def verdict_cells(item, file, key, precision):
 
 
 def blocked_runs(item, file, key, case):
-    return sum(bool(run[f"{case}/{file}"][key]["blocked"]) for run in item["runs"].values())
+    return sum(bool(run[f"{case}/{file}"][key]) for run in item["runs"].values())
 
 
 def summary(data):
@@ -343,6 +381,11 @@ def summary(data):
                 continue
             kind = "observed" if meta["label"] == "occupied" else "probe"
             denominator = f"{meta['cells']} {kind} cells"
+            if not meta.get("columns", True):
+                lines.append(
+                    f"|—|{id}|{denominator}|column probe not applicable (horizontal probe path)|—|—|—|unknown|"
+                )
+                continue
             for file in FILES:
                 key = f"region:{id}"
                 if meta["label"] == "occupied":
@@ -357,6 +400,10 @@ def summary(data):
                     lines.append(
                         f"|{file}|{id}|{denominator}|misses (retention {retention})|"
                         + verdict_cells(item, file, f"{key}/misses", COUNT)
+                    )
+                    lines.append(
+                        f"|{file}|{id}|{denominator}|box hits|"
+                        + verdict_cells(item, file, f"{key}/box_hits", COUNT)
                     )
                     lines.append(
                         f"|{file}|{id}|{denominator}|gap area u²|"
@@ -405,7 +452,7 @@ def summary(data):
                         for case in ("baseline", "production")
                     )
                     blocks = "/".join(
-                        f"{blocked_runs(item, file, key, case)}/{item['n_runs']}"
+                        f"{blocked_runs(item, file, f'{key}/blocked', case)}/{item['n_runs']}"
                         for case in ("baseline", "production")
                     )
                     lines.append(
@@ -435,6 +482,10 @@ def unknown_lines(item):
         elif not meta["cells"]:
             kind = "observed" if meta["label"] == "occupied" else "probe"
             lines.append(f"Region {id} has no {kind} cells.")
+        elif not meta.get("columns", True):
+            lines.append(
+                f"Region {id} has a horizontal probe path (vertical face); path rows carry its measurement."
+            )
     if item["n_runs"] != 3:
         lines.append(f"Only {item['n_runs']} run(s). No repeatable direction is claimed.")
     return lines

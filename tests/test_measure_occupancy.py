@@ -17,6 +17,7 @@ from tools.measure_occupancy import (  # noqa: E402
     free_metrics,
     occupied_metrics,
     path_metrics,
+    probe_band,
     segment_hit,
     summary,
     validate,
@@ -52,15 +53,23 @@ def test_observed_retention_and_lost_obstacle():
         [x[0, 0] - STEP / 2, 0.4, z[0, 0] - STEP / 2], [x[0, 0] + STEP / 2, 0.5, z[0, 0] + STEP / 2]
     )
     y, _ = column_probe(floor, x, z, lo[1], hi[1])
-    metrics = occupied_metrics(y, mask)
+    metrics = occupied_metrics(y, mask, lo[1], hi[1])
     assert metrics["hits"] == 1 and metrics["misses"] == 0
     assert metrics["retention"] == 1.0
+    assert metrics["box_hits"] == 1
     assert metrics["gap_area"] == 0.0
     assert metrics["gap_clusters"] == 0 and metrics["max_gap_area"] == 0.0
+    # A surface above the annotation box still counts as present within the
+    # wider frozen probe band, but not as a box hit.
+    floor.apply_translation([0, 0.15, 0])
+    y, _ = column_probe(floor, x, z, lo[1], hi[1] + 0.1)
+    metrics = occupied_metrics(y, mask, lo[1], hi[1])
+    assert metrics["hits"] == 1 and metrics["box_hits"] == 0
+    assert metrics["misses"] == 0
     # Lost obstacle control: the surface drops out of the probed band.
     floor.apply_translation([0, -1.0, 0])
-    y, _ = column_probe(floor, x, z, lo[1], hi[1])
-    metrics = occupied_metrics(y, mask)
+    y, _ = column_probe(floor, x, z, lo[1], hi[1] + 0.1)
+    metrics = occupied_metrics(y, mask, lo[1], hi[1])
     assert metrics["misses"] == 1 == int(mask.sum())
     assert metrics["retention"] == 0.0
     assert metrics["gap_area"] == pytest.approx(mask.sum() * STEP**2)
@@ -83,7 +92,7 @@ def test_blocked_opening_control():
     x, z = np.array([[-0.4]]), np.array([[0.0]])
     for wall in (door_wall(), slab([-0.5, 0.0, -0.05], [0.5, 1.0, 0.05])):
         y, _ = column_probe(wall, x, z, 0.2, 1.2)
-        assert occupied_metrics(y, np.array([[True]]))["misses"] == 0
+        assert occupied_metrics(y, np.array([[True]]), 0.2, 1.2)["misses"] == 0
 
 
 def test_free_region_false_hits_debris_and_obstacle():
@@ -120,8 +129,23 @@ def test_free_region_false_hits_debris_and_obstacle():
     assert metrics["debris_components"] == 0
 
 
+def test_probe_band():
+    root = Path(__file__).parents[1]
+    tucson = json.loads((root / "tools/references/tucson.json").read_text())
+    assert probe_band(tucson, "tucson", "seam-surface") == [0.865, 1.07]
+    assert probe_band(tucson, "tucson", "vertical-relief") == [1.405, 1.405]
+    muggia = json.loads((root / "tools/references/muggia.json").read_text())
+    level_1 = sorted(
+        p[1] for p in next(q["points"] for q in muggia["paths"] if q["id"] == "level_1_probe")
+    )
+    assert probe_band(muggia, "muggia", "tread_1") == level_1
+    assert probe_band(muggia, "muggia", "upper_landing") == probe_band(
+        muggia, "muggia", "upper_landing"
+    )
+
+
 def test_unknown_handling():
-    metrics = occupied_metrics(np.array([[np.nan]]), np.zeros((1, 1), bool))
+    metrics = occupied_metrics(np.array([[np.nan]]), np.zeros((1, 1), bool), 0.0, 1.0)
     assert all(value is None for value in metrics.values())
     x, z = cells(np.array([0.0, 0.0, 0.0]), np.array([0.01, 1.0, 0.01]))
     assert x.size == 0
@@ -130,8 +154,19 @@ def test_unknown_handling():
     metrics = free_metrics(y, faces, np.array([[0.0, 0.0, 0.0], [0.01, 1.0, 0.01]]), mesh)
     assert metrics["probes"] == 0 and metrics["false_hit_rate"] is None
     # Unknown regions are excluded and single pairs carry no verdict.
+    path_metrics_fake = {
+        "path:door/false_hits": 0,
+        "path:door/debris_hits": 0,
+        "path:door/obstacle_hits": 0,
+        "path:door/blocked": False,
+        "path:door/min_clearance": None,
+    }
     runs = {
-        f"run-0{i}": {f"{case}/{file}": {} for case in ("baseline", "production") for file in FILES}
+        f"run-0{i}": {
+            f"{case}/{file}": dict(path_metrics_fake)
+            for case in ("baseline", "production")
+            for file in FILES
+        }
         for i in (1, 2, 3)
     }
     item = dict(
@@ -140,11 +175,13 @@ def test_unknown_handling():
         commits={f"run-0{i}/{c}": "a" for i in (1, 2, 3) for c in ("baseline", "production")},
         export_error={f"run-0{i}/{c}": 0.0 for i in (1, 2, 3) for c in ("baseline", "production")},
         regions={"wall": dict(label="unknown", cells=0)},
-        paths={},
+        paths={"door": dict(expected="clear", segments=1)},
         runs=runs,
         limitations="",
     )
-    assert "excluded" in summary({"scene": item})
+    text = summary({"scene": item})
+    assert "excluded" in text
+    assert "—|—|unknown|" in text
     single = dict(
         n_runs=1,
         configs={},
