@@ -270,3 +270,51 @@ baseline range and the precision floor (two float32 epsilons times 80 u
 for these scene bounds, 0.1 degree or one cell). This compares fixed mesh
 samples only. Localization uncertainty of at least 0.05 u limits physical
 interpretation. Inspect coverage and support before interpreting residuals.
+
+## Measure occupancy and clearance
+
+Probe the frozen #120 occupied and free regions and paths on captured
+final meshes. Capture three fresh baseline/production pairs per scene
+with `capture_stages.py` using the tiles and samples from the reference
+inspection section. Use one output directory per pair, for example
+`captures/tucson/run-01`, with both cases below it, and supply the frozen
+Gaussian views at `views/<scene>/views.npz`. Their SHA-256 must match the
+reference JSON. Use the archived arrays from #119 and #120.
+
+```bash
+uv run python tools/measure_occupancy.py captures views
+```
+
+Read `captures/RESULTS.md` for paired medians with denominators,
+`metrics.json` for individual measurements and `reference_overlay.py`
+for annotated views of the reopened exports.
+
+Occupied regions are scored with downward column probes over the whole
+0.0125 u cells that a back-projected frozen view observes inside the
+region box, using the region's own Y interval. Report misses over
+observed cells with retention and the projected gap area in u², plus
+4-connected gap clusters and their largest area. A miss is a
+missing-surface candidate; unobserved space is undetermined because an
+opening and a missing wall surface look the same without source
+evidence. No reference contains a verified wall, so wall gaps stay
+unknown. Free regions are scored with downward column probes over every
+whole cell in the region box regardless of view coverage. Any hit in the
+region Y interval is a false hit. Each false hit is classified through
+its face-connected component: a component fully contained in the region
+box is a debris candidate and one extending outside is an obstacle
+candidate. These are candidate labels from component extent, not
+physical anchoring. Paths are finite segment probes scored per segment
+against the annotated expectation, with segment count as denominator. A
+clear path also reports the minimum swept-sphere clearance at one voxel
+radius. Reported clearance is sampled at half-radius spacing and can
+exceed the true minimum by up to a quarter radius. A path is blocked
+when a segment hits or the clearance drops to zero or below; confirmed
+blockage of a clear annotation fails the #119 gate, while measured
+misses on real meshes are reported as findings because occupied boxes
+only prove a surface, not a solid.
+
+A direction requires three paired differences beyond the larger of the
+baseline range and the precision floor (one count for probes and
+segments, two float32 epsilons times 80 u for clearance). Run counts
+other than three are reported without a verdict. Localization
+uncertainty of at least 0.05 u limits physical interpretation.
