@@ -1409,6 +1409,9 @@ def _reconstruct_stitched(
         generation["up_axis"] = "Z"
     if selected_tiles is not None:
         generation["selected_tiles"] = sorted(selected_tiles)
+    if tsdf_backend != "shared_grid":
+        # Version 3 also changed tile simplification in the experimental branch.
+        generation["seam_algorithm"] = 4
     run_hash = hashlib.sha256(json.dumps(generation, sort_keys=True).encode()).hexdigest()
     cache_root = (
         Path(work_dir).resolve()

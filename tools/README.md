@@ -371,3 +371,16 @@ prove. Scales below the 0.05 u reconstruction voxel describe artifacts the
 pipeline does not produce deliberately. The report also summarizes
 per-capture elapsed time and CPU/GPU peaks from the stored run reports,
 plus the tool's own CPU runtime.
+
+### Inspect an X seam
+
+Run `uv run python tools/measure_seams.py CAPTURE_CASE X` on a case directory
+from `capture_stages.py`. Supply the interface X coordinate in source units.
+The JSON includes the reloaded export. Interface edges are open edges with both
+ends on the plane (within 0.0001 voxel). Before stitching each side is counted
+independently. The band includes open edges with midpoints within one voxel.
+T-junction candidates are boundary vertices inside another interface edge.
+Opposing pairs have negatively aligned incident normals within a quarter voxel.
+Vertex distance is the P95 nearest-vertex distance from the previous stage's
+band boundary, so it also reflects vertex removal. Use the same X for a shifted
+grid to check the original location, then repeat at the moved interface.

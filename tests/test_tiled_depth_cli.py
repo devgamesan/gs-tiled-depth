@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -709,9 +710,9 @@ def test_t_junction_and_off_seam_gaps_keep_distinct_topology_metrics():
         ),
     }
     _, _, t_junction_metrics = join_tiles(t_junction_parts, 1.0)
-    assert t_junction_metrics["seam_boundary_edges"] == 3
-    assert t_junction_metrics["seam_boundary_length"] == 2.0
-    assert t_junction_metrics["mesh_topology"]["stitched"]["boundary_edges"] == 9
+    assert t_junction_metrics["seam_boundary_edges"] == 0
+    assert t_junction_metrics["seam_boundary_length"] == 0.0
+    assert t_junction_metrics["mesh_topology"]["stitched"]["boundary_edges"] == 6
 
     gap_parts = {
         (0, 0): (
@@ -2263,6 +2264,9 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
         assert report["low_opacity_gaussians"] == 0
         assert report["retained_gaussians"] == count
         assert report["reconstruction_settings"]["floater_removal"]["algorithm"] == 6
+        assert report["reconstruction_settings"]["seam_algorithm"] == 4
+        settings = json.dumps(report["reconstruction_settings"], sort_keys=True).encode()
+        assert (checkpoint_dir / hashlib.sha256(settings).hexdigest() / "stitched.npz").is_file()
     assert len(render_calls) > floater_call_count
     assert len(render_calls) > floater_call_count + 1
 
@@ -2536,3 +2540,76 @@ def test_plane_rejects_unsafe_faces(height):
     assert _unsafe_plane_faces(
         np.array([0.5]), np.array([[0.0, 0, 1]]), points, np.array([[0, 1, 2]])
     ).all()
+
+
+@pytest.mark.parametrize("dimension", [2, 3])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_offset_parallel_sheets_stay_separate(dimension, reverse):
+    from gs_tiled_depth.tile_mesh import join_tiles
+
+    left = np.array([[1, 0, 0], [1, 1, 0], [0, 0, 0]], float)
+    right = np.array([[1, 0, 0.02], [1, 1, 0.02], [2, 0, 0.02]], float)
+    faces = np.array([[0, 1, 2]])
+    low = np.full(dimension, -np.inf)
+    high = np.full(dimension, np.inf)
+    parts = {
+        (0,) * dimension: (left, faces, low, np.r_[1, high[1:]]),
+        (1,) + (0,) * (dimension - 1): (
+            right,
+            faces[:, ::-1] if reverse else faces,
+            np.r_[1, low[1:]],
+            high,
+        ),
+    }
+    points, _, stats = join_tiles(parts, 1.0)
+    assert len(points) == 6
+    assert stats["welded_pairs"] == 0
+
+
+@pytest.mark.parametrize("dimension", [2, 3])
+def test_weld_handles_multiple_subdivisions_without_flipping_faces(dimension):
+    from gs_tiled_depth.tile_mesh import join_tiles
+
+    lower = np.full(dimension, -np.inf)
+    upper = np.full(dimension, np.inf)
+    left = np.array([[0, 0, 0], [0, 1, 0], [-1, 0, 0]], float)
+    right = np.array([[0, 0, 0], [0, 0.3, 0.01], [0, 0.7, 0], [0, 1, 0], [1, 0, 0]], float)
+    parts = {
+        (0,) * dimension: (left, np.array([[0, 1, 2]]), lower, np.r_[0, upper[1:]]),
+        (1,) + (0,) * (dimension - 1): (
+            right,
+            np.array([[1, 0, 4], [2, 1, 4], [3, 2, 4]]),
+            np.r_[0, lower[1:]],
+            upper,
+        ),
+    }
+    points, faces, stats = join_tiles(parts, 1.0)
+    assert stats["seam_boundary_edges"] == 0
+    assert stats["mesh_topology"]["stitched"]["non_manifold_edges"] == 0
+    assert len(faces) == 6
+    a, b, c = points[faces].transpose(1, 0, 2)
+    assert np.all(np.cross(b - a, c - a)[:, 2] > 0)
+
+
+def test_ambiguous_boundary_paths_keep_coarse_edge():
+    from gs_tiled_depth.tile_mesh import _split_seams
+
+    # Two monotone paths connect 0 to 1. Neither can safely replace the coarse edge.
+    points = np.array(
+        [[0, 0, 0], [0, 1, 0], [-1, 0, 0], [0, 0.5, 0.01], [0, 0.5, -0.01], [1, 0, 0], [1, 1, 0]],
+        float,
+    )
+    faces = np.array([[0, 1, 2], [3, 0, 5], [1, 3, 5], [4, 0, 6], [1, 4, 6]])
+    owners = {i: {(0, 0), (1, 0)} for i in (0, 1)}
+    result = _split_seams(points, faces.copy(), owners, 1e-4, 0.1)
+    np.testing.assert_array_equal(result, faces)
+
+
+def test_split_rejects_duplicate_face_and_non_manifold_edge():
+    from gs_tiled_depth.tile_mesh import _split_seams
+
+    points = np.array([[0, 0, 0], [0, 1, 0], [-1, 0, 0], [0, 0.5, 0.01], [-1, 1, 0]], float)
+    faces = np.array([[0, 1, 2], [3, 0, 2], [1, 3, 4]])
+    owners = {i: {(0, 0), (1, 0)} for i in (0, 1)}
+    result = _split_seams(points, faces.copy(), owners, 1e-4, 0.1)
+    np.testing.assert_array_equal(result, faces)
