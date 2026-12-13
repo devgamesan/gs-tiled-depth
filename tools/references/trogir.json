@@ -1,0 +1,194 @@
+{
+  "scene": "trogir",
+  "input_sha256": "8f21d2ce5a85f7ee3448001cbda0d1426d4642fe6b89eefa440ecab3279cdd8b",
+  "bounds": [
+    [
+      -58.32124328613281,
+      -3.4854249954223633,
+      -68.73053741455078
+    ],
+    [
+      60.403038024902344,
+      44.74052810668945,
+      31.335386276245117
+    ]
+  ],
+  "up_axis": "Y",
+  "meters_per_unit": 1.0,
+  "units": "Source units (u). Physical scale unverified.",
+  "tiles": [
+    [
+      6,
+      5
+    ]
+  ],
+  "views": {
+    "center": [
+      5.03,
+      -0.46,
+      -13.45
+    ],
+    "radius": 0.48,
+    "source": "#119 run-01 views.npz from compare_stages.py. Back-project finite optical-axis depths at pixel centers in camera order. Counts use strictly interior XYZ. Gaussian center counts require positive opacity logits.",
+    "sha256": "3953cb4d00a26e9c46b22463fe62351226bcae52467b24c4bb58685a1f9800b9"
+  },
+  "limitations": "Occupied boxes contain a surface, not necessarily a solid volume. Free labels apply to local probe samples only. Unobserved space is unknown. No verified wall base in this view set. Single tile has no interior seam. Obstacle base is distinct from a verified wall.",
+  "regions": [
+    {
+      "id": "floor",
+      "label": "occupied",
+      "bounds": [
+        [
+          5.11,
+          -0.85,
+          -13.28
+        ],
+        [
+          5.24,
+          -0.79,
+          -13.17
+        ]
+      ],
+      "evidence": "[716, 843, 487] held-out surface samples by view and 5 Gaussian centers inside.",
+      "uncertainty": "Source proxy only. Allow at least one voxel (0.05 u) for localization. Occlusion and expected-depth blending are unresolved."
+    },
+    {
+      "id": "thin-obstacle",
+      "label": "occupied",
+      "bounds": [
+        [
+          5.3,
+          -0.69,
+          -13.44
+        ],
+        [
+          5.38,
+          -0.36,
+          -13.38
+        ]
+      ],
+      "evidence": "[321, 413, 259] held-out surface samples by view and 17 Gaussian centers inside.",
+      "uncertainty": "Source proxy only. Allow at least one voxel (0.05 u) for localization. Occlusion and expected-depth blending are unresolved."
+    },
+    {
+      "id": "obstacle-base",
+      "label": "occupied",
+      "bounds": [
+        [
+          5.3,
+          -0.82,
+          -13.44
+        ],
+        [
+          5.36,
+          -0.69,
+          -13.38
+        ]
+      ],
+      "evidence": "[155, 157, 69] held-out surface samples by view and 10 Gaussian centers inside.",
+      "uncertainty": "Source proxy only. Allow at least one voxel (0.05 u) for localization. Occlusion and expected-depth blending are unresolved."
+    },
+    {
+      "id": "passage-segment",
+      "label": "free",
+      "bounds": [
+        [
+          5.15,
+          -0.65,
+          -13.25
+        ],
+        [
+          5.23,
+          -0.59,
+          -13.17
+        ]
+      ],
+      "evidence": "[0, 0, 0] held-out surface samples by view and 0 Gaussian centers inside. Projecting a 9x9x9 inclusive grid to containing pixels gives minimum positive depth margins of 0.210, 0.198 and 0.155 u in views 1, 2 and 3.",
+      "uncertainty": "Source proxy only. Allow at least one voxel (0.05 u) for localization. Occlusion and expected-depth blending are unresolved."
+    },
+    {
+      "id": "unobserved",
+      "label": "unknown",
+      "bounds": [
+        [
+          5.39,
+          -0.27,
+          -13.87
+        ],
+        [
+          5.45,
+          -0.21,
+          -13.81
+        ]
+      ],
+      "evidence": "[0, 0, 0] held-out surface samples by view and 0 Gaussian centers inside. No valid projection within the depth slab on the 9x9x9 inclusive grid.",
+      "uncertainty": "No observation. Exclude from scoring."
+    }
+  ],
+  "paths": [
+    {
+      "id": "floor-probe",
+      "points": [
+        [
+          5.175,
+          -0.91,
+          -13.225
+        ],
+        [
+          5.175,
+          -0.73,
+          -13.225
+        ]
+      ],
+      "expected": "hit"
+    },
+    {
+      "id": "thin-obstacle-probe",
+      "points": [
+        [
+          5.24,
+          -0.525,
+          -13.41
+        ],
+        [
+          5.44,
+          -0.525,
+          -13.41
+        ]
+      ],
+      "expected": "hit"
+    },
+    {
+      "id": "obstacle-base-probe",
+      "points": [
+        [
+          5.24,
+          -0.755,
+          -13.41
+        ],
+        [
+          5.42,
+          -0.755,
+          -13.41
+        ]
+      ],
+      "expected": "hit"
+    },
+    {
+      "id": "passage-segment-probe",
+      "points": [
+        [
+          5.15,
+          -0.62,
+          -13.21
+        ],
+        [
+          5.23,
+          -0.62,
+          -13.21
+        ]
+      ],
+      "expected": "clear"
+    }
+  ]
+}
