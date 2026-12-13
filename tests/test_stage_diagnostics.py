@@ -124,3 +124,17 @@ def test_postprocess_change_audit():
     stats = compare_stages.postprocess_changes("smoothing", box, reflected)
     assert stats["flips"] == 8
     assert stats["new_degenerate"] == 0
+
+
+def test_source_seam_band():
+    from tools.measure_seams import measure
+
+    mesh = trimesh.Trimesh(
+        vertices=[[0, 0, 0], [0, 1, 0], [1, 0, 0]], faces=[[0, 1, 2]], process=False
+    )
+    stats, previous = measure(mesh, 0, 0.05)
+    assert stats["band_edges"] == 1
+    assert stats["band_length"] == 1
+    mesh.apply_translation([0.01, 0, 0])
+    stats, _ = measure(mesh, 0, 0.05, previous)
+    assert stats["vertex_distance_p95"] == pytest.approx(0.01)
