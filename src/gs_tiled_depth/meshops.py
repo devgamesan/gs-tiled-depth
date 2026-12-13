@@ -15,6 +15,7 @@ import numpy as np
 import trimesh
 from scipy.sparse import coo_matrix, csr_matrix
 from scipy.sparse.csgraph import connected_components, dijkstra
+from scipy.spatial import cKDTree
 
 from .console import log as log_message
 
@@ -584,8 +585,7 @@ def smooth_mesh(
         del directed
         adjacency.data[:] = 1
         if settings["preserve_boundary"]:
-            for boundary_edges in _boundary_edges(faces):
-                fixed[boundary_edges] = True
+            fixed[_boundary_edges(faces)] = True
         pairs, edges = trimesh.graph.face_adjacency(faces=faces, return_edges=True)
         for start in range(0, len(pairs), _FACE_BATCH_SIZE):
             batch = slice(start, start + _FACE_BATCH_SIZE)
@@ -643,18 +643,101 @@ def smooth_mesh(
     return result
 
 
-def _boundary_edges(faces: np.ndarray) -> list[np.ndarray]:
+def _boundary_edges(faces: np.ndarray, *, return_topology: bool = False):
+    """Return boundary edge vertex pairs and, optionally, topology counts."""
     if len(faces) * 3 > _UINT32_MAX or int(faces.max(initial=0)) > _UINT32_MAX:
         edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
         edges.sort(axis=1)
         unique, counts = np.unique(edges, axis=0, return_counts=True)
-        return [unique[counts == 1]]
+        boundary = unique[counts == 1]
+        if not return_topology:
+            return boundary
+        return boundary, {
+            "boundary_edges": int(np.count_nonzero(counts == 1)),
+            "non_manifold_edges": int(np.count_nonzero(counts >= 3)),
+        }
     sorted_keys = _sorted_edge_keys(faces)
     singleton = _singleton_edges_from_keys(sorted_keys)
     boundary_keys = sorted_keys[singleton]
-    left = (boundary_keys >> 32).astype(np.int64)
-    right = (boundary_keys & _UINT32_MAX).astype(np.int64)
-    return [np.column_stack((left, right))]
+    boundary = np.column_stack(
+        (
+            (boundary_keys >> 32).astype(np.int64),
+            (boundary_keys & _UINT32_MAX).astype(np.int64),
+        )
+    )
+    if not return_topology:
+        return boundary
+    group_ends = np.empty(len(sorted_keys), dtype=bool)
+    group_ends[:-1] = sorted_keys[:-1] != sorted_keys[1:]
+    group_ends[-1] = True
+    non_manifold = (
+        group_ends[2:]
+        & (sorted_keys[2:] == sorted_keys[1:-1])
+        & (sorted_keys[1:-1] == sorted_keys[:-2])
+    )
+    return boundary, {
+        "boundary_edges": int(np.count_nonzero(singleton)),
+        "non_manifold_edges": int(np.count_nonzero(non_manifold)),
+    }
+
+
+def _compact_faces(faces: np.ndarray, referenced: np.ndarray) -> np.ndarray:
+    compact = np.empty(faces.shape, dtype=np.int64)
+    for start in range(0, len(faces), _FACE_BATCH_SIZE):
+        stop = min(start + _FACE_BATCH_SIZE, len(faces))
+        compact[start:stop] = np.searchsorted(referenced, faces[start:stop])
+    return compact
+
+
+def _restore_collapses(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    points: np.ndarray,
+    triangles: np.ndarray,
+    collapses: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Undo contraction groups incident to newly pinched edges.
+
+    Returns the restored points, triangles, and the number of vertices whose
+    original coordinates were reinstated. The candidate passes through
+    unchanged when its compact vertex order cannot be verified.
+    """
+    if not len(collapses):
+        return points, triangles, 0
+    ids = np.arange(len(vertices))
+    roots = ids.copy()
+    roots[collapses[:, 1]] = collapses[:, 0]
+    while not np.array_equal(roots, roots[roots]):
+        roots = roots[roots]
+
+    def remap():
+        mapped = roots[faces]
+        a, b, c = mapped.T
+        return mapped[(a != b) & (b != c) & (c != a)]
+
+    mapped = remap()
+    # Verify compact vertex order before associating output positions with roots.
+    referenced = np.unique(mapped)
+    if len(referenced) != len(points) or not np.array_equal(referenced[triangles], mapped):
+        return points, triangles, 0
+    positions = vertices.copy()
+    positions[referenced] = points
+    restored = 0
+    for _ in range(5):
+        keys = _sorted_edge_keys(mapped)
+        bad = keys[2:][keys[2:] == keys[:-2]]
+        if not len(bad):
+            break
+        restore = np.isin(roots, np.r_[bad >> 32, bad & _UINT32_MAX].astype(np.int64))
+        affected = restore & (roots != ids)
+        if not np.any(affected):
+            break
+        restored += int(np.count_nonzero(affected))
+        roots[restore] = ids[restore]
+        positions[restore] = vertices[restore]
+        mapped = remap()
+    referenced = np.unique(mapped)
+    return positions[referenced], _compact_faces(mapped, referenced), restored
 
 
 def _copy_array_to_memmap(source: np.ndarray, path: Path, dtype: np.dtype) -> np.memmap:
@@ -681,75 +764,219 @@ def _trim_free_heap_pages() -> None:
             malloc_trim(ctypes.c_size_t(0))
 
 
+def _simplify_attempt(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    target_count: int,
+    preserve_border: bool,
+    before_counts: dict[str, int],
+    before_boundary: int,
+    before_points: np.ndarray | None,
+) -> tuple[np.ndarray | None, np.ndarray, int, str | None]:
+    """Run one simplification candidate and validate it against the input topology.
+
+    Returns candidate points (None when rejected), candidate triangles, the
+    number of restored vertices, and the rejection reason when applicable.
+    """
+    import fast_simplification
+
+    points, triangles, collapses = fast_simplification.simplify(
+        vertices,
+        faces,
+        target_count=target_count,
+        preserve_border=preserve_border,
+        return_collapses=True,
+    )
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    triangles = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+    restored = 0
+    pairs, counts = _boundary_edges(triangles, return_topology=True)
+    if counts["non_manifold_edges"] > before_counts["non_manifold_edges"]:
+        points, triangles, restored = _restore_collapses(
+            vertices, faces, points, triangles, collapses
+        )
+        pairs, counts = _boundary_edges(triangles, return_topology=True)
+    del collapses
+    if not len(triangles):
+        return None, triangles, restored, "empty result"
+    if counts["non_manifold_edges"] > before_counts["non_manifold_edges"]:
+        return None, triangles, restored, "non-manifold edges"
+    if preserve_border and len(pairs) != before_boundary:
+        return None, triangles, restored, "boundary edge count"
+    if preserve_border and len(pairs):
+        distance, _ = cKDTree(points[np.unique(pairs)]).query(before_points)
+        if float(distance.max()) > 1e-10:
+            return None, triangles, restored, "boundary vertex positions"
+    return points, triangles, restored, None
+
+
+def _guarded_simplify(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    candidates: tuple[int, ...],
+    preserve_border: bool,
+    requested: int,
+    face_count: int,
+    metrics: dict | None,
+    log=log_message,
+):
+    """Try each candidate target; returns (points, triangles) or None to keep the input."""
+    before, before_counts = _boundary_edges(faces, return_topology=True)
+    before_boundary = len(before)
+    before_points = vertices[np.unique(before)] if preserve_border else None
+    del before
+    attempts: list[dict] = []
+    accepted = None
+    for target_count in candidates:
+        points, triangles, restored, reason = _simplify_attempt(
+            vertices,
+            faces,
+            int(target_count),
+            preserve_border,
+            before_counts,
+            before_boundary,
+            before_points,
+        )
+        attempts.append(
+            {
+                "target_face_count": int(target_count),
+                "result_faces": int(len(triangles)),
+                "restored_vertices": int(restored),
+                "rejected": reason,
+            }
+        )
+        if reason is None:
+            accepted = (points, triangles, int(target_count))
+            break
+        log(f"[simplification] rejected {target_count:,}-face target: {reason}")
+        del points, triangles
+    if metrics is not None:
+        kept_input = accepted is None
+        output_faces = face_count if kept_input else len(accepted[1])
+        metrics.update(
+            input_faces=int(face_count),
+            input_boundary_edges=int(before_boundary),
+            input_non_manifold_edges=int(before_counts["non_manifold_edges"]),
+            preserve_border=bool(preserve_border),
+            requested_target_face_count=int(requested),
+            applied_target_face_count=None if accepted is None else accepted[2],
+            output_faces=int(output_faces),
+            retention=float(output_faces) / face_count,
+            kept_input=kept_input,
+            attempts=attempts,
+        )
+    if accepted is None:
+        return None
+    return accepted[0], accepted[1]
+
+
 def simplify_mesh(
     mesh: trimesh.Trimesh,
     settings: dict,
     *,
     scratch_dir: str | Path | None = None,
     log=log_message,
+    metrics: dict | None = None,
 ) -> trimesh.Trimesh:
-    """Simplify a mesh; ``scratch_dir`` enables file-backed, consuming input mode."""
-    if len(mesh.faces) < 4:
+    """Simplify a mesh; ``scratch_dir`` enables file-backed, consuming input mode.
+
+    Candidates that add non-manifold edges or move protected border vertices
+    are rejected. A milder target is retried once, and the input mesh is kept
+    when no candidate preserves topology.
+    """
+    face_count = len(mesh.faces)
+    if face_count < 4:
         return mesh.copy()
     target = settings.get("target_face_count")
-    target_count = (
+    primary = (
         int(target)
         if target is not None
-        else max(4, int(len(mesh.faces) * float(settings["target_face_ratio"])))
+        else max(4, int(face_count * float(settings["target_face_ratio"])))
     )
-    target_count = max(4, target_count)
-    if target_count >= len(mesh.faces):
+    primary = max(4, primary)
+    if primary >= face_count:
         return mesh
-    import fast_simplification
+    preserve_border = settings.get("preserve_border", True)
+    if target is not None:
+        fallback = (primary + face_count + 1) // 2
+    else:
+        ratio = float(settings["target_face_ratio"])
+        fallback = max(4, int(face_count * (1.0 + ratio) / 2.0))
+    fallback = min(max(fallback, primary), face_count - 1)
+    candidates = (primary,) if fallback <= primary else (primary, fallback)
 
     if scratch_dir is None:
-        vertices, faces = fast_simplification.simplify(
-            np.asarray(mesh.vertices, dtype=np.float64),
-            # Keep Trimesh's int64 face indices; converting to int32 creates a
-            # second face array that remains alive for the native call.
-            np.asarray(mesh.faces, dtype=np.int64),
-            target_count=target_count,
-            preserve_border=settings.get("preserve_border", False),
+        vertices = np.asarray(mesh.vertices, dtype=np.float64)
+        # Keep Trimesh's int64 face indices; converting to int32 creates a
+        # second face array that remains alive for the native call.
+        faces = np.asarray(mesh.faces, dtype=np.int64)
+        outcome = _guarded_simplify(
+            vertices,
+            faces,
+            candidates,
+            preserve_border,
+            primary,
+            face_count,
+            metrics,
+            log=log,
         )
-    else:
-        # File-backed inputs let the kernel reclaim pages while the native
-        # simplifier allocates its mesh. Narrow only the scratch face array.
-        scratch_root = Path(scratch_dir)
-        scratch_root.mkdir(parents=True, exist_ok=True)
-        source_vertices = np.asarray(mesh.vertices, dtype=np.float64)
-        source_faces = np.asarray(mesh.faces, dtype=np.int64)
-        log("[simplification] copying input arrays to temporary files")
-        with tempfile.TemporaryDirectory(
-            prefix=".simplification-input-", dir=scratch_root
-        ) as temporary_directory:
-            scratch = Path(temporary_directory)
-            mapped_vertices = _copy_array_to_memmap(
-                source_vertices,
-                scratch / "vertices.npy",
-                np.dtype(np.float64),
-            )
-            mapped_faces = _copy_array_to_memmap(
-                source_faces,
-                scratch / "faces.npy",
-                _scratch_face_dtype(source_faces),
-            )
-            # The reconstruction pipeline consumes its intermediate mesh.
-            # Detach the in-memory arrays before entering the native call.
-            mesh.vertices = None
-            mesh.faces = None
-            del source_vertices, source_faces
-            gc.collect()
-            _trim_free_heap_pages()
-            log("[simplification] released source arrays; starting simplification")
-            vertices, faces = fast_simplification.simplify(
-                mapped_vertices,
-                mapped_faces,
-                target_count=target_count,
-                preserve_border=settings.get("preserve_border", False),
-            )
-            del mapped_vertices, mapped_faces
-    result = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
-    return result
+        if outcome is None:
+            log("[simplification] kept the input mesh: no candidate preserved topology")
+            return mesh
+        points, triangles = outcome
+        return trimesh.Trimesh(vertices=points, faces=triangles, process=False)
+
+    # File-backed inputs let the kernel reclaim pages while the native
+    # simplifier allocates its mesh. Narrow only the scratch face array.
+    scratch_root = Path(scratch_dir)
+    scratch_root.mkdir(parents=True, exist_ok=True)
+    source_vertices = np.asarray(mesh.vertices, dtype=np.float64)
+    source_faces = np.asarray(mesh.faces, dtype=np.int64)
+    log("[simplification] copying input arrays to temporary files")
+    with tempfile.TemporaryDirectory(
+        prefix=".simplification-input-", dir=scratch_root
+    ) as temporary_directory:
+        scratch = Path(temporary_directory)
+        mapped_vertices = _copy_array_to_memmap(
+            source_vertices,
+            scratch / "vertices.npy",
+            np.dtype(np.float64),
+        )
+        mapped_faces = _copy_array_to_memmap(
+            source_faces,
+            scratch / "faces.npy",
+            _scratch_face_dtype(source_faces),
+        )
+        # The reconstruction pipeline consumes its intermediate mesh.
+        # Detach the in-memory arrays before entering the native call.
+        mesh.vertices = None
+        mesh.faces = None
+        del source_vertices, source_faces
+        gc.collect()
+        _trim_free_heap_pages()
+        log("[simplification] released source arrays; checking input topology")
+        outcome = _guarded_simplify(
+            mapped_vertices,
+            mapped_faces,
+            candidates,
+            preserve_border,
+            primary,
+            face_count,
+            metrics,
+            log=log,
+        )
+        if outcome is None:
+            # The input was consumed, so rebuild it from the temporary files
+            # before they vanish. A mesh over deleted memmaps would break the
+            # caller's in-place coordinate updates.
+            points = np.array(mapped_vertices, dtype=np.float64)
+            triangles = np.array(mapped_faces, dtype=np.int64)
+        else:
+            points, triangles = outcome
+        del mapped_vertices, mapped_faces
+    if outcome is None:
+        log("[simplification] kept the input mesh: no candidate preserved topology")
+    return trimesh.Trimesh(vertices=points, faces=triangles, process=False)
 
 
 def _triangle_crosses(triangles: np.ndarray) -> np.ndarray:
@@ -1407,8 +1634,16 @@ def apply_pipeline(
                         or len(result.vertices) != previous_vertex_count
                     )
                     del previous_faces
-                elif name == "simplification" and scratch_dir is not None:
-                    result = operation(result, stage, scratch_dir=scratch_dir, log=log)
+                elif name == "simplification":
+                    metrics = {}
+                    if scratch_dir is not None:
+                        result = operation(
+                            result, stage, scratch_dir=scratch_dir, log=log, metrics=metrics
+                        )
+                    else:
+                        result = operation(result, stage, metrics=metrics)
+                    if stage_metrics is not None:
+                        stage_metrics[name] = metrics
                 else:
                     result = operation(result, stage)
             finally:

@@ -203,7 +203,9 @@ Use `clean`, `fill-holes`, `smooth`, `flatten-planes`, or `simplify` to process 
 
 Smoothing holds sharp creases in place and limits vertex movements that would
 flip or collapse triangles. Enable `smoothing.preserve_boundary` to pin open
-mesh boundaries.
+mesh boundaries. Simplification keeps open boundary vertices fixed by default
+and keeps the input mesh when no reduction candidate preserves topology and
+border vertices.
 For example:
 
 ```bash
