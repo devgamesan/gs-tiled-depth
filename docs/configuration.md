@@ -30,6 +30,13 @@ Depth. Set `pipelines.reconstruction.virtual_depth.save_maps: true` to save
 per-tile depth, opacity, and validity arrays as compressed NPZ files beside
 the output. For scalable TSDF, see [tile replay](../tools/README.md#replay-a-scalable-tsdf-tile) for camera metadata and offline fusion.
 
+## Clean disconnected components
+
+During reconstruction, cleaning can retain small disconnected mesh components
+when nearby Gaussian centers support most of their surface and the components
+span at least two voxels along an axis. For standalone cleaning, pass
+`--source` with the Gaussian PLY in the same coordinate frame to use this check.
+
 ## Simplify tiles before stitching
 
 The standard samples leave this stage disabled. The 25% samples set

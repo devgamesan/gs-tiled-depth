@@ -1842,17 +1842,21 @@ def _reconstruct_stitched(
         report["raw_vertices"] = int(len(mesh.vertices))
         report["raw_faces"] = int(len(mesh.faces))
         report.update(seam_metrics)
-        hole_evidence = None
-        if config["pipelines"]["mesh_postprocess"]["hole_filling"]["enabled"]:
-            hole_positions = (
+        surface_evidence = None
+        postprocess = config["pipelines"]["mesh_postprocess"]
+        cleaning = postprocess["cleaning"]
+        if postprocess["hole_filling"]["enabled"] or (
+            cleaning["enabled"] and cleaning["min_component_area"] > 0
+        ):
+            evidence_positions = (
                 data.positions if active_indices is None else data.positions_at(active_indices)
             )
             # Postprocessing meshes are stored in centered source units, so the
             # Gaussian surface evidence must use the same frame.
-            hole_evidence = {
-                "positions": np.asarray(hole_positions, dtype=np.float32)
-                - np.asarray(source_origin, dtype=np.float32),
+            surface_evidence = {
+                "positions": (evidence_positions - source_origin).astype(np.float32),
                 "tolerance": HOLE_EVIDENCE_TOLERANCE_VOXELS * voxel_size,
+                "voxel_size": voxel_size,
             }
         del vertices, faces, source_vertices, data
 
@@ -1876,7 +1880,7 @@ def _reconstruct_stitched(
             profiler=profiler,
             mesh_source=mesh_owner.pop,
             source_origin=source_origin,
-            evidence=hole_evidence,
+            evidence=surface_evidence,
             stage_completed=capture_mesh if capture is not None else None,
         )
         if profiler is not None:
