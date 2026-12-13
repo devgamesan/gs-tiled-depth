@@ -80,7 +80,8 @@ pipelines:
       # Remove duplicate faces, zero-area triangles, and unreferenced vertices after extraction.
       # Set area thresholds to remove small components or triangles. The standalone command is clean.
       enabled: true                # true / false. Include this stage in one-shot reconstruction when true.
-      min_component_area: 0.5      # Finite number >= 0, in squared input-coordinate units. Smaller disconnected components require sufficient Gaussian surface support and extent.
+      min_component_area: 0.5      # Finite number >= 0, in squared input-coordinate units. Removes smaller disconnected components unless preserve_supported retains them.
+      preserve_supported: false  # Experimental. Retain small components supported by nearby Gaussian centers.
       min_triangle_area: 0.0       # Finite number >= 0, in squared input-coordinate units. Larger values remove more small triangles.
 
     hole_filling:

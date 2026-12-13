@@ -1911,7 +1911,7 @@ def apply_pipeline(
             previous = result
             connectivity_changed = False
             try:
-                if name == "cleaning" and evidence is not None:
+                if name == "cleaning" and stage.get("preserve_supported", False):
                     result = operation(result, stage, evidence=evidence)
                 elif name == "hole_filling":
                     metrics = {}

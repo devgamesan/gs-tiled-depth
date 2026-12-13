@@ -1846,7 +1846,9 @@ def _reconstruct_stitched(
         postprocess = config["pipelines"]["mesh_postprocess"]
         cleaning = postprocess["cleaning"]
         if postprocess["hole_filling"]["enabled"] or (
-            cleaning["enabled"] and cleaning["min_component_area"] > 0
+            cleaning["enabled"]
+            and cleaning.get("preserve_supported", False)
+            and cleaning["min_component_area"] > 0
         ):
             evidence_positions = (
                 data.positions if active_indices is None else data.positions_at(active_indices)

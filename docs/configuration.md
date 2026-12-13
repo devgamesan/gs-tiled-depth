@@ -32,10 +32,12 @@ the output. For scalable TSDF, see [tile replay](../tools/README.md#replay-a-sca
 
 ## Clean disconnected components
 
-During reconstruction, cleaning can retain small disconnected mesh components
+Set `mesh_postprocess.cleaning.preserve_supported: true` to try retaining small disconnected components
 when nearby Gaussian centers support most of their surface and the components
 span at least two voxels along an axis. For standalone cleaning, pass
 `--source` with the Gaussian PLY in the same coordinate frame to use this check.
+The reconstruction option defaults to false. Retaining additional components
+can change the geometry produced by subsequent smoothing and simplification.
 
 ## Simplify tiles before stitching
 
