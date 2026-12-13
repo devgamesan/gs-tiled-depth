@@ -221,7 +221,9 @@ def _face_geometry(vertices: np.ndarray, faces: np.ndarray):
         yield start, stop, areas, nondegenerate
 
 
-def clean_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
+def clean_mesh(
+    mesh: trimesh.Trimesh, settings: dict, *, evidence: dict | None = None
+) -> trimesh.Trimesh:
     if not len(mesh.faces):
         if not len(mesh.vertices):
             return mesh
@@ -273,7 +275,29 @@ def clean_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
                 component_ids[start:stop], weights=areas, minlength=component_count
             )
             del areas
-        filtered_faces = filtered_faces[component_areas[component_ids] >= minimum_component_area]
+        keep_components = component_areas >= minimum_component_area
+        if evidence is not None and not keep_components.all() and len(evidence["positions"]):
+            voxel_size = evidence["voxel_size"]
+            tree = cKDTree(evidence["positions"])
+            supported_area = np.zeros(component_count)
+            lower = np.full((component_count, 3), np.inf)
+            upper = np.full((component_count, 3), -np.inf)
+            for start, stop, areas, _ in _face_geometry(mesh.vertices, filtered_faces):
+                labels = component_ids[start:stop]
+                small = ~keep_components[labels]
+                if not small.any():
+                    continue
+                labels = labels[small]
+                triangles = mesh.vertices[filtered_faces[start:stop][small]]
+                np.minimum.at(lower, labels, triangles.min(axis=1))
+                np.maximum.at(upper, labels, triangles.max(axis=1))
+                distances, _ = tree.query(triangles.mean(axis=1), distance_upper_bound=voxel_size)
+                supported_area += np.bincount(
+                    labels, weights=areas[small] * np.isfinite(distances), minlength=component_count
+                )
+            span = (upper - lower).max(axis=1)
+            keep_components |= (span >= 2 * voxel_size) & (supported_area >= 0.8 * component_areas)
+        filtered_faces = filtered_faces[keep_components[component_ids]]
         del component_ids, component_areas
 
     referenced = np.zeros(len(mesh.vertices), dtype=bool)
@@ -1887,7 +1911,9 @@ def apply_pipeline(
             previous = result
             connectivity_changed = False
             try:
-                if name == "hole_filling":
+                if name == "cleaning" and stage.get("preserve_supported", False):
+                    result = operation(result, stage, evidence=evidence)
+                elif name == "hole_filling":
                     metrics = {}
                     result = operation(result, stage, log=log, evidence=evidence, metrics=metrics)
                     if stage_metrics is not None:

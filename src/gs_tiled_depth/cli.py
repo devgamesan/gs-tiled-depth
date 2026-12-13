@@ -9,8 +9,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-import numpy as np
-
 from . import __version__
 from .config import load_config
 from .console import log
@@ -87,15 +85,11 @@ def build_parser() -> argparse.ArgumentParser:
         )
         stage_parser.add_argument("input", type=Path, help="input mesh file")
         _common_options(stage_parser)
-        if name == "fill-holes":
+        if name in {"clean", "fill-holes"}:
             stage_parser.add_argument(
                 "--source",
                 type=Path,
-                help=(
-                    "Gaussian PLY that provides surface evidence for hole filling; "
-                    "without it, fills are only guarded against non-manifold edges "
-                    "and duplicate faces"
-                ),
+                help=("Gaussian PLY providing surface evidence for this stage"),
             )
 
     merge_parser = commands.add_parser(
@@ -138,8 +132,7 @@ def _run_stage(args, config: dict) -> None:
     stage_name, operation = STAGE_OPERATIONS[args.command]
     settings = config["pipelines"]["mesh_postprocess"][stage_name]
     _log(f"[{stage_name}] started vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
-    if args.command == "fill-holes":
-        metrics = {}
+    if args.command in {"clean", "fill-holes"}:
         evidence = None
         if getattr(args, "source", None) is not None:
             source_path = args.source.resolve()
@@ -148,16 +141,20 @@ def _run_stage(args, config: dict) -> None:
             source_ply = read_gaussian_ply(source_path)
             voxel_size = float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"])
             evidence = {
-                "positions": np.asarray(source_ply.positions, dtype=np.float32),
+                "positions": source_ply.positions,
                 "tolerance": HOLE_EVIDENCE_TOLERANCE_VOXELS * voxel_size,
+                "voxel_size": voxel_size,
             }
-            _log(
-                f"[hole_filling] evidence source={source_path} tolerance={evidence['tolerance']:.6g}"
-            )
+            tolerance = voxel_size if args.command == "clean" else evidence["tolerance"]
+            _log(f"[{stage_name}] evidence source={source_path} tolerance={tolerance:.6g}")
+        if args.command == "clean":
+            mesh = operation(mesh, settings, evidence=evidence)
         else:
-            _log("[hole_filling] no source PLY given: surface evidence checks are skipped")
-        mesh = operation(mesh, settings, log=_log, evidence=evidence, metrics=metrics)
-        _log(f"[hole_filling] metrics={json.dumps(metrics, sort_keys=True)}")
+            metrics = {}
+            if evidence is None:
+                _log("[hole_filling] no source PLY given: surface evidence checks are skipped")
+            mesh = operation(mesh, settings, log=_log, evidence=evidence, metrics=metrics)
+            _log(f"[hole_filling] metrics={json.dumps(metrics, sort_keys=True)}")
     elif args.command == "flatten-planes":
         metrics = {}
         tsdf_settings = config["pipelines"]["reconstruction"]["tsdf"]

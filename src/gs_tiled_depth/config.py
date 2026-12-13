@@ -334,7 +334,7 @@ def _validate(config: dict[str, Any]) -> None:
         _integer(open3d_tensor["vram_budget_mib"], "tsdf.open3d_tensor.vram_budget_mib", 1)
 
     for key, allowed in {
-        "cleaning": {"enabled", "min_component_area", "min_triangle_area"},
+        "cleaning": {"enabled", "min_component_area", "min_triangle_area", "preserve_supported"},
         "hole_filling": {"enabled", "max_boundary_edges", "max_diameter"},
         "smoothing": {"enabled", "iterations", "lambda", "mu", "preserve_boundary"},
         "plane_flattening": {"floor", "walls", "ceiling", "merge"},
@@ -360,6 +360,7 @@ def _validate(config: dict[str, Any]) -> None:
                 "tsdf.backend shared_grid requires smoothing.preserve_boundary when smoothing"
             )
     cleaning = mesh["cleaning"]
+    _boolean(cleaning.get("preserve_supported", False), "cleaning.preserve_supported")
     _finite_number(cleaning.get("min_component_area"), "cleaning.min_component_area", 0)
     _finite_number(cleaning.get("min_triangle_area"), "cleaning.min_triangle_area", 0)
     holes = mesh["hole_filling"]
