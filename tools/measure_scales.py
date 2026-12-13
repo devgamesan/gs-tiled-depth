@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import json
-import math
 import time
 from collections import Counter
 from pathlib import Path
@@ -78,7 +77,7 @@ def occupied_verdicts(size, observed, hits, max_support_distance, scales=SCALES)
             continue
         if observed == 0 or s < DETECT - EPS:
             row[s] = "U"
-        elif hits == 0 or (max_support_distance is not None and max_support_distance > s / 2 + EPS):
+        elif hits == 0 or max_support_distance is None or max_support_distance > s / 2 + EPS:
             row[s] = "L"
         else:
             row[s] = "R"
@@ -166,13 +165,16 @@ def mode_verdict(letters):
 
 
 def max_support_distance(y, observed):
-    """Largest chessboard distance in u from any observed cell to the nearest hit."""
+    """Largest chessboard distance in u from any observed cell to the nearest hit.
+
+    None when no cell hits (support distance is unbounded).
+    """
     hits = observed & np.isfinite(y)
     misses = observed & ~np.isfinite(y)
     if not misses.any():
         return 0.0
     if not hits.any():
-        return math.inf
+        return None
     distance = ndimage.distance_transform_cdt(~hits, metric="chessboard")
     return float(distance[misses].max()) * STEP
 
@@ -237,6 +239,7 @@ def mesh_measurements(probes, paths, patch, rises, mesh):
     """Probe one mesh once at native resolution and derive every scale verdict."""
     scene3d = _scene_for_mesh(mesh)
     entry = {}
+    columns = {}
     for region_id, probe in probes.items():
         key = f"region:{region_id}"
         if probe["kind"] == "unknown":
@@ -250,6 +253,7 @@ def mesh_measurements(probes, paths, patch, rises, mesh):
                 entry[key] = dict(row={}, note="no observed cells")
                 continue
             y, _ = column_probe(mesh, probe["x"], probe["z"], probe["low"], probe["high"])
+            columns[region_id] = y
             metrics = occupied_metrics(y, probe["observed"], probe["box_low"], probe["box_high"])
             max_dist = max_support_distance(y, probe["observed"])
             row = occupied_verdicts(probe["size"], probe["observed_n"], metrics["hits"], max_dist)
@@ -310,9 +314,11 @@ def mesh_measurements(probes, paths, patch, rises, mesh):
     if rises:
         levels = {}
         for region_id in LEVEL_REGIONS:
-            probe = probes[region_id]
-            y, _ = column_probe(mesh, probe["x"], probe["z"], probe["low"], probe["high"])
-            values = y[np.isfinite(y)]
+            y = columns.get(region_id)
+            if y is None:
+                values = np.array([], float)
+            else:
+                values = y[np.isfinite(y)]
             levels[region_id] = float(np.median(values)) if values.size else None
         for i in range(len(LEVEL_REGIONS) - 1):
             a, b = levels[LEVEL_REGIONS[i]], levels[LEVEL_REGIONS[i + 1]]
@@ -587,6 +593,12 @@ def detail_lines(scene_data):
         label = feature_label(key)
         kind = feature_kind(key, scene_data)
         metrics_base, metrics_prod = base["metrics"], prod["metrics"]
+        if kind == "unknown":
+            continue
+        if not any(value is not None for value in metrics_base.values()):
+            if base.get("note"):
+                lines.append(f"|{label}|note|{base['note']}|—|")
+            continue
         rows = []
         if kind == "occupied":
             rows.append(("retention", "retention"))

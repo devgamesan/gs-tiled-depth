@@ -119,7 +119,7 @@ def test_max_support_distance():
     assert max_support_distance(y, grid) == pytest.approx(2 * STEP)
     assert max_support_distance(y, np.zeros_like(grid, bool)) == 0.0
     all_miss = np.ones_like(grid, bool)
-    assert max_support_distance(np.full(grid.shape, np.nan), all_miss) == np.inf
+    assert max_support_distance(np.full(grid.shape, np.nan), all_miss) is None
 
 
 def test_false_component_extents():
