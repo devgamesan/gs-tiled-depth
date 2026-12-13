@@ -1,0 +1,181 @@
+import numpy as np
+import pytest
+import trimesh
+
+from gs_tiled_depth.meshops import _limit_smoothing_step, smooth_mesh
+
+_SETTINGS = {"iterations": 1, "lambda": 0.5, "mu": -0.53, "preserve_boundary": True}
+
+
+def _fan(boundary, center):
+    vertices = np.column_stack((np.array([*boundary, center]), np.zeros(len(boundary) + 1)))
+    faces = [(len(boundary), index, (index + 1) % len(boundary)) for index in range(len(boundary))]
+    return trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+
+
+def _one_unguarded_fan_iteration(mesh):
+    vertices = mesh.vertices.copy()
+    average = vertices[:-1].mean(axis=0)
+    for coefficient in (_SETTINGS["lambda"], _SETTINGS["mu"]):
+        vertices[-1] += coefficient * (average - vertices[-1])
+    return vertices
+
+
+def _cross(vertices, faces):
+    a, b, c = np.asarray(vertices, dtype=np.float64)[faces].transpose(1, 0, 2)
+    return np.cross(b - a, c - a)
+
+
+def _assert_safe_faces(before, after, faces):
+    start = _cross(before, faces)
+    end = _cross(after, faces)
+    start_area = np.linalg.norm(start, axis=1) / 2
+    end_area = np.linalg.norm(end, axis=1) / 2
+    assert np.all(start_area > 1e-12)
+    assert np.all(end_area > 1e-12)
+    assert np.all(end_area >= 0.15 * start_area)
+    assert np.all(np.einsum("ij,ij->i", start, end) > 0)
+
+
+@pytest.mark.parametrize("failure", ["flip", "collapse"])
+def test_smoothing_protects_skinny_faces_at_a_concave_boundary(failure):
+    boundary = [(-3, -2), (3, -2), (3, 4), (0, 0), (-3, 4)]
+    net = _SETTINGS["lambda"] + _SETTINGS["mu"] * (1 - _SETTINGS["lambda"])
+    height = -0.01 if failure == "flip" else -0.8 * net / (1 - net)
+    mesh = _fan(boundary, (0, height))
+    unguarded = _cross(_one_unguarded_fan_iteration(mesh), mesh.faces)
+    if failure == "flip":
+        assert np.any(unguarded[:, 2] < 0)
+    else:
+        assert np.any(np.linalg.norm(unguarded, axis=1) / 2 <= 1e-12)
+
+    smoothed = smooth_mesh(mesh, _SETTINGS)
+
+    np.testing.assert_array_equal(smoothed.faces, mesh.faces)
+    np.testing.assert_array_equal(smoothed.vertices[:-1], mesh.vertices[:-1])
+    _assert_safe_faces(mesh.vertices, smoothed.vertices, mesh.faces)
+
+
+def test_smoothing_checks_float32_world_coordinates_with_source_origin():
+    mesh = _fan([(0, 0), (4, 2), (0, 4), (0, 3), (0, 2), (0, 1)], (1.01, 2.1))
+    origin = np.array([2**24, 0, 0], dtype=np.float64)
+    unguarded = _one_unguarded_fan_iteration(mesh)
+    _assert_safe_faces(mesh.vertices, unguarded, mesh.faces)
+    rounded = (unguarded + origin).astype(np.float32)
+    assert np.any(np.linalg.norm(_cross(rounded, mesh.faces), axis=1) == 0)
+
+    smoothed = smooth_mesh(mesh, _SETTINGS, source_origin=origin)
+
+    _assert_safe_faces(
+        (mesh.vertices + origin).astype(np.float32),
+        (smoothed.vertices + origin).astype(np.float32),
+        mesh.faces,
+    )
+
+
+def test_smoothing_checks_float32_usd_coordinates_at_the_mesh_midpoint():
+    fan = _fan([(0, 0), (2, 2), (0, 4), (0, 3), (0, 1)], (0.51, 2.1))
+    far_face = [[2**25, 0, 0], [2**25, 4, 0], [2**25, 4, 2]]
+    vertices = np.vstack((fan.vertices, far_face))
+    faces = np.vstack((fan.faces, [len(vertices) - 3, len(vertices) - 2, len(vertices) - 1]))
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+
+    def usd_points(points):
+        midpoint = (points.min(axis=0) + points.max(axis=0)) / 2
+        return (points - midpoint).astype(np.float32)
+
+    unguarded = np.vstack((_one_unguarded_fan_iteration(fan), far_face))
+    _assert_safe_faces(mesh.vertices, unguarded, mesh.faces)
+    assert np.any(np.linalg.norm(_cross(usd_points(unguarded), mesh.faces), axis=1) == 0)
+
+    smoothed = smooth_mesh(mesh, _SETTINGS)
+
+    _assert_safe_faces(usd_points(mesh.vertices), usd_points(smoothed.vertices), mesh.faces)
+
+
+def test_limiting_a_vertex_rescans_other_faces_that_share_it():
+    vertices = np.array([[0, 0, 0], [1, 0, 0], [0.5, 1, 0], [0.5, 2, 0]], dtype=float)
+    faces = np.array([[0, 1, 2], [0, 2, 3]])
+    candidate = vertices.copy()
+    candidate[2:, 1] = [-0.4, 0.1]
+    assert np.all((_cross(candidate, faces)[:, 2] < 0) == [True, False])
+    once = candidate.copy()
+    once[faces[0]] = (once[faces[0]] + vertices[faces[0]]) / 2
+    assert np.all((_cross(once, faces)[:, 2] < 0) == [False, True])
+
+    accepted = _limit_smoothing_step(candidate, vertices, vertices, faces, np.zeros(3), None)
+
+    _assert_safe_faces(vertices, accepted, faces)
+    assert np.any(accepted != vertices)
+
+
+@pytest.mark.parametrize(("previous_angle", "candidate_angle"), [(70, 140), (80, -80)])
+def test_limiting_checks_orientation_against_input_and_previous(previous_angle, candidate_angle):
+    def rotated_triangle(angle):
+        radians = np.deg2rad(angle)
+        return np.array([[0, 0, 0], [1, 0, 0], [0, np.cos(radians), np.sin(radians)]])
+
+    source = rotated_triangle(0)
+    previous = rotated_triangle(previous_angle)
+    candidate = rotated_triangle(candidate_angle)
+    faces = np.array([[0, 1, 2]])
+
+    accepted = _limit_smoothing_step(candidate, previous, source, faces, np.zeros(3), None)
+
+    _assert_safe_faces(source, accepted, faces)
+    _assert_safe_faces(previous, accepted, faces)
+    assert np.any(accepted != previous)
+
+
+def _profile_mesh(profile):
+    profile = np.asarray(profile, dtype=float)
+    width = len(profile)
+    vertices = [(x, y, z) for z in range(5) for x, y in profile]
+    faces = []
+    for row in range(4):
+        for column in range(width - 1):
+            a = row * width + column
+            b, c, d = a + 1, a + width + 1, a + width
+            faces.extend([(a, b, c), (a, c, d)])
+    return trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+
+
+@pytest.mark.parametrize(
+    ("profile", "creases"),
+    [
+        ([(-1, 0), (0, 0), (0, 0.3), (1, 0.3)], [1, 2]),
+        ([(-1, 0), (-0.025, 0), (0, 0.08), (0.025, 0), (1, 0)], [1, 2, 3]),
+        ([(-1, 0), (-0.015, 0), (0, -0.035), (0.015, 0), (1, 0)], [1, 2, 3]),
+        ([(-1, 0), (0, 0), (0, 1)], [1]),
+    ],
+    ids=["step", "narrow-ridge", "narrow-groove", "wall-base"],
+)
+def test_smoothing_holds_sharp_feature_edges(profile, creases):
+    mesh = _profile_mesh(profile)
+    feature = len(profile) * np.arange(1, 4)[:, None] + creases
+    smoothed = smooth_mesh(mesh, {**_SETTINGS, "iterations": 3})
+
+    np.testing.assert_array_equal(smoothed.vertices[feature], mesh.vertices[feature])
+    np.testing.assert_array_equal(smoothed.faces, mesh.faces)
+
+
+def test_smoothing_reduces_roughness_and_preserves_boundary_and_isolate():
+    mesh = _profile_mesh([(x, 0) for x in range(5)])
+    x, _, z = mesh.vertices.T
+    interior = (x > 0) & (x < 4) & (z > 0) & (z < 4)
+    mesh.vertices[interior, 1] = np.where((x[interior] + z[interior]) % 2 == 0, 0.06, -0.06)
+    mesh.vertices = np.vstack((mesh.vertices, [10, 10, 10]))
+    original = mesh.vertices.copy()
+    moved = np.flatnonzero(interior)
+    fixed = np.r_[np.flatnonzero(~interior), len(original) - 1]
+
+    smoothed = smooth_mesh(mesh, {**_SETTINGS, "iterations": 5})
+
+    before_rms = np.sqrt(np.mean(original[moved, 1] ** 2))
+    after_rms = np.sqrt(np.mean(smoothed.vertices[moved, 1] ** 2))
+    assert after_rms < 0.75 * before_rms
+    assert np.linalg.norm(smoothed.vertices - original, axis=1).max() > 0
+    np.testing.assert_array_equal(mesh.vertices, original)
+    np.testing.assert_array_equal(smoothed.vertices[fixed], original[fixed])
+    np.testing.assert_array_equal(smoothed.faces, mesh.faces)
+    _assert_safe_faces(original, smoothed.vertices, mesh.faces)

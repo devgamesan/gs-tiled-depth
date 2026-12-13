@@ -1859,6 +1859,7 @@ def _reconstruct_stitched(
             topology_elapsed_seconds=(stage_topology_elapsed if profiler is not None else None),
             profiler=profiler,
             mesh_source=mesh_owner.pop,
+            source_origin=source_origin,
             stage_completed=capture_mesh if capture is not None else None,
         )
         if profiler is not None:

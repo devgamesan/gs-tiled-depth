@@ -1898,14 +1898,13 @@ def test_smoothing_keeps_duplicate_neighbor_edges_with_compact_sparse_values():
     reference_adjacency.data[:] = 1.0
     degrees = np.asarray(reference_adjacency.sum(axis=1)).ravel()
     reference_vertices = mesh.vertices.copy()
-    for coefficient in (0.5, -0.53):
+    # Keep both Taubin steps above the smoothing guard's minimum area.
+    settings = {"iterations": 1, "lambda": 0.35, "mu": -0.53, "preserve_boundary": False}
+    for coefficient in (settings["lambda"], settings["mu"]):
         average = reference_adjacency @ reference_vertices / np.maximum(degrees[:, None], 1.0)
         reference_vertices += coefficient * (average - reference_vertices)
 
-    result = smooth_mesh(
-        mesh,
-        {"iterations": 1, "lambda": 0.5, "mu": -0.53, "preserve_boundary": False},
-    )
+    result = smooth_mesh(mesh, settings)
 
     np.testing.assert_allclose(result.vertices, reference_vertices)
 

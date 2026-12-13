@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
 _FACE_BATCH_SIZE = 250_000
 _UINT32_MAX = np.iinfo(np.uint32).max
+_SMOOTH_MIN_DOUBLE_AREA_SQUARED = (2e-12) ** 2
+_SMOOTH_MAX_RETRIES = 8
 
 
 def _edge_records(faces: np.ndarray, vertex_count: int) -> np.ndarray:
@@ -418,13 +420,155 @@ def fill_holes(mesh: trimesh.Trimesh, settings: dict, log=lambda message: None) 
     return result
 
 
-def smooth_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
+def _sharp_face_pairs(vertices: np.ndarray, faces: np.ndarray, pairs: np.ndarray) -> np.ndarray:
+    """Return sharp creases formed by two distinct, non-degenerate faces."""
+    left_area, left_normal = _face_geometry_arrays(vertices, faces[pairs[:, 0]])
+    right_area, right_normal = _face_geometry_arrays(vertices, faces[pairs[:, 1]])
+    dot = np.einsum("ij,ij->i", left_normal, right_normal)
+    return (pairs[:, 0] != pairs[:, 1]) & (left_area > 0) & (right_area > 0) & (dot <= np.sqrt(0.5))
+
+
+def _pin_packed_creases(
+    vertices: np.ndarray, faces: np.ndarray, records: np.ndarray, fixed: np.ndarray
+) -> None:
+    keys = records["key"]
+    for start in range(0, len(keys) - 1, _FACE_BATCH_SIZE):
+        stop = min(start + _FACE_BATCH_SIZE, len(keys) - 1)
+        pairs = np.flatnonzero(keys[start:stop] == keys[start + 1 : stop + 1]) + start
+        # An edge is a crease only when exactly two faces share it.
+        pairs = pairs[(pairs == 0) | (keys[pairs] != keys[pairs - 1])]
+        pairs = pairs[
+            (pairs == len(keys) - 2) | (keys[pairs] != keys[np.minimum(pairs + 2, len(keys) - 1)])
+        ]
+        face_pairs = np.column_stack((records["edge_id"][pairs], records["edge_id"][pairs + 1]))
+        face_pairs //= 3
+        sharp_keys = keys[pairs[_sharp_face_pairs(vertices, faces, face_pairs)]]
+        fixed[sharp_keys >> 32] = True
+        fixed[sharp_keys & _UINT32_MAX] = True
+
+
+def _smoothing_usd_origin(
+    vertices: np.ndarray, source_origin: np.ndarray, referenced: np.ndarray | None
+) -> np.ndarray:
+    # Trimesh bounds exclude unreferenced vertices. Find the same extrema
+    # without materializing a second world-space copy of every vertex.
+    if referenced is None:
+        low, high = vertices.min(axis=0), vertices.max(axis=0)
+    else:
+        low = vertices.min(axis=0, where=referenced[:, None], initial=np.inf)
+        high = vertices.max(axis=0, where=referenced[:, None], initial=-np.inf)
+    return ((low + source_origin) + (high + source_origin)) * 0.5
+
+
+def _smoothing_crosses(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    world_origin: np.ndarray | None = None,
+    usd_origin: np.ndarray | None = None,
+) -> np.ndarray:
+    triangles = vertices[faces]
+    if world_origin is not None:
+        triangles += world_origin
+        if usd_origin is not None:
+            triangles -= usd_origin
+        triangles = triangles.astype(np.float32).astype(np.float64)
+        if usd_origin is not None:
+            triangles += usd_origin
+    return _triangle_crosses(triangles)
+
+
+def _smoothing_rejections(
+    candidate_cross: np.ndarray, previous_cross: np.ndarray, source_cross: np.ndarray
+) -> np.ndarray:
+    candidate_area = np.einsum("ij,ij->i", candidate_cross, candidate_cross)
+    previous_area = np.einsum("ij,ij->i", previous_cross, previous_cross)
+    source_area = np.einsum("ij,ij->i", source_cross, source_cross)
+    source_valid = np.isfinite(source_area) & (source_area > _SMOOTH_MIN_DOUBLE_AREA_SQUARED)
+    previous_valid = np.isfinite(previous_area) & (previous_area > _SMOOTH_MIN_DOUBLE_AREA_SQUARED)
+    source_dot = np.einsum("ij,ij->i", candidate_cross, source_cross)
+    previous_dot = np.einsum("ij,ij->i", candidate_cross, previous_cross)
+    return (
+        ~np.isfinite(candidate_area)
+        | ((source_valid | previous_valid) & (candidate_area <= _SMOOTH_MIN_DOUBLE_AREA_SQUARED))
+        | (source_valid & ((candidate_area < 0.15**2 * source_area) | (source_dot <= 0)))
+        | (previous_valid & (previous_dot <= 0))
+    )
+
+
+def _limit_smoothing_step(
+    candidate: np.ndarray,
+    previous: np.ndarray,
+    source: np.ndarray,
+    faces: np.ndarray,
+    source_origin: np.ndarray,
+    referenced: np.ndarray | None,
+) -> np.ndarray:
+    source_usd = _smoothing_usd_origin(source, source_origin, referenced)
+    previous_usd = _smoothing_usd_origin(previous, source_origin, referenced)
+    rejected = np.empty(len(source), dtype=bool)
+    changed = np.empty(len(source), dtype=bool)
+    damped = np.zeros(len(source), dtype=np.uint8)
+    last_candidate_usd = None
+    for attempt in range(_SMOOTH_MAX_RETRIES + 1):
+        rejected.fill(False)
+        candidate_usd = _smoothing_usd_origin(candidate, source_origin, referenced)
+        recentered = not np.array_equal(candidate_usd, last_candidate_usd)
+        representations = (
+            (None, None, None, None),
+            (source_origin, None, None, None),
+            (source_origin, candidate_usd, previous_usd, source_usd),
+        )
+        for start in range(0, len(faces), _FACE_BATCH_SIZE):
+            batch = faces[start : start + _FACE_BATCH_SIZE]
+            # Every rejected face touched a marked vertex. On retry this
+            # includes the old failures as well as any newly affected faces.
+            affected = batch[np.any(changed[batch], axis=1)] if attempt else batch
+            for world, candidate_center, previous_center, source_center in representations:
+                inspected = batch if candidate_center is not None and recentered else affected
+                if not len(inspected):
+                    continue
+                with np.errstate(over="ignore", invalid="ignore"):
+                    source_cross = _smoothing_crosses(source, inspected, world, source_center)
+                    previous_cross = (
+                        source_cross
+                        if previous is source
+                        else _smoothing_crosses(previous, inspected, world, previous_center)
+                    )
+                    candidate_cross = _smoothing_crosses(
+                        candidate, inspected, world, candidate_center
+                    )
+                    unsafe = _smoothing_rejections(candidate_cross, previous_cross, source_cross)
+                rejected[inspected[unsafe]] = True
+        if not rejected.any():
+            return candidate
+        if attempt == _SMOOTH_MAX_RETRIES:
+            break
+        # Persistently unsafe moves are rejected locally. This lets ordinary
+        # smoothing continue around very thin or precision-sensitive faces.
+        damped[rejected] += 1
+        reset = rejected & ((damped > 2) | (attempt == _SMOOTH_MAX_RETRIES - 1))
+        soften = rejected & ~reset
+        candidate[reset] = previous[reset]
+        offsets = candidate[soften] - previous[soften]
+        candidate[soften] = previous[soften] + 0.5 * offsets
+        rejected, changed = changed, rejected
+        last_candidate_usd = candidate_usd
+    return previous
+
+
+def smooth_mesh(
+    mesh: trimesh.Trimesh, settings: dict, *, source_origin: np.ndarray | None = None
+) -> trimesh.Trimesh:
     if int(settings["iterations"]) <= 0 or len(mesh.vertices) == 0:
         return mesh
     result = mesh.copy()
-    vertex_count = len(result.vertices)
-    boundary_vertices = np.empty(0, dtype=np.int64)
-    if vertex_count > _UINT32_MAX or len(result.faces) * 3 > _UINT32_MAX:
+    source = np.asarray(mesh.vertices)
+    faces = np.asarray(mesh.faces)
+    vertex_count = len(source)
+    fixed = np.zeros(vertex_count, dtype=bool)
+    if len(faces) == 0:
+        return result
+    if vertex_count > _UINT32_MAX or len(faces) * 3 > _UINT32_MAX:
         edge_dtype = np.int32 if vertex_count <= np.iinfo(np.int32).max else np.int64
         face_count = len(result.faces)
         directed = np.empty((face_count * 6, 2), dtype=edge_dtype)
@@ -439,27 +583,24 @@ def smooth_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
         ).tocsr()
         del directed
         adjacency.data[:] = 1
-    else:
-        edge_keys = _sorted_edge_keys(result.faces)
-        unique_mask = np.ones(len(edge_keys), dtype=bool)
-        unique_mask[1:] = edge_keys[1:] != edge_keys[:-1]
-        unique_keys = edge_keys[unique_mask]
         if settings["preserve_boundary"]:
-            singleton_mask = np.ones(len(edge_keys), dtype=bool)
-            singleton_mask[1:] &= edge_keys[1:] != edge_keys[:-1]
-            singleton_mask[:-1] &= edge_keys[:-1] != edge_keys[1:]
-            boundary_keys = edge_keys[singleton_mask]
-            boundary_vertices = np.unique(
-                np.concatenate(
-                    (
-                        (boundary_keys >> 32).astype(np.int64),
-                        (boundary_keys & _UINT32_MAX).astype(np.int64),
-                    )
-                )
-            )
-        else:
-            boundary_vertices = np.empty(0, dtype=np.int64)
-        del edge_keys, unique_mask
+            for boundary_edges in _boundary_edges(faces):
+                fixed[boundary_edges] = True
+        pairs, edges = trimesh.graph.face_adjacency(faces=faces, return_edges=True)
+        for start in range(0, len(pairs), _FACE_BATCH_SIZE):
+            batch = slice(start, start + _FACE_BATCH_SIZE)
+            fixed[edges[batch][_sharp_face_pairs(source, faces, pairs[batch])]] = True
+        del pairs, edges
+    else:
+        records = _edge_records(faces, vertex_count)
+        _pin_packed_creases(source, faces, records, fixed)
+        unique_keys = records["key"][_unique_edge_mask(records)]
+        if settings["preserve_boundary"]:
+            boundary_keys = records["key"][_singleton_edges(records)]
+            fixed[boundary_keys >> 32] = True
+            fixed[boundary_keys & _UINT32_MAX] = True
+            del boundary_keys
+        del records
         edge_count = len(unique_keys)
         edge_dtype = np.int32 if vertex_count <= np.iinfo(np.int32).max else np.int64
         left = (unique_keys >> 32).astype(edge_dtype)
@@ -476,15 +617,15 @@ def smooth_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
         ).tocsr()
         del unique_keys, left, right, rows, columns
     degrees = np.asarray(adjacency.sum(axis=1)).ravel()
-    if settings["preserve_boundary"] and (
-        vertex_count > _UINT32_MAX or len(result.faces) * 3 > _UINT32_MAX
-    ):
-        boundary_vertices = np.unique(np.concatenate(_boundary_edges(result.faces)))
-    fixed = np.zeros(vertex_count, dtype=bool)
-    fixed[boundary_vertices] = True
-    vertices = np.asarray(result.vertices)
+    isolated = degrees == 0
+    fixed |= isolated
+    if fixed.all():
+        return result
+    referenced = ~isolated if isolated.any() else None
+    vertices = source
+    if source_origin is None:
+        source_origin = np.zeros(3)
     degree_divisors = np.maximum(degrees[:, None], 1.0)
-    movable = ~fixed[:, None]
     lam = float(settings["lambda"])
     mu = float(settings["mu"])
     for _ in range(int(settings["iterations"])):
@@ -494,7 +635,10 @@ def smooth_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
             np.subtract(updated, vertices, out=updated)
             np.multiply(coefficient, updated, out=updated)
             np.add(vertices, updated, out=updated)
-            np.copyto(vertices, updated, where=movable)
+            np.copyto(updated, vertices, where=fixed[:, None])
+            vertices = _limit_smoothing_step(
+                updated, vertices, source, faces, source_origin, referenced
+            )
     result.vertices = vertices
     return result
 
@@ -608,9 +752,12 @@ def simplify_mesh(
     return result
 
 
+def _triangle_crosses(triangles: np.ndarray) -> np.ndarray:
+    return np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+
+
 def _face_geometry_arrays(vertices: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    triangles = vertices[faces]
-    cross = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    cross = _triangle_crosses(vertices[faces])
     double_area = np.linalg.norm(cross, axis=1)
     normals = cross / np.maximum(double_area[:, None], 1e-30)
     return double_area * 0.5, normals
@@ -1201,6 +1348,7 @@ def apply_pipeline(
     stage_topology: dict[str, dict[str, int]] | None = None,
     topology_elapsed_seconds: dict[str, float] | None = None,
     mesh_source: Callable[[], trimesh.Trimesh] | None = None,
+    source_origin: np.ndarray | None = None,
     profiler: RunProfiler | None = None,
 ) -> trimesh.Trimesh:
     settings = config["pipelines"]["mesh_postprocess"]
@@ -1238,6 +1386,8 @@ def apply_pipeline(
             try:
                 if name == "hole_filling":
                     result = operation(result, stage, log=log)
+                elif name == "smoothing":
+                    result = operation(result, stage, source_origin=source_origin)
                 elif name == "plane_flattening":
                     metrics = {}
                     previous_faces = result.faces
