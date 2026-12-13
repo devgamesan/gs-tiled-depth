@@ -9,11 +9,21 @@ import sys
 import tempfile
 from pathlib import Path
 
+import numpy as np
+
 from . import __version__
 from .config import load_config
 from .console import log
 from .meshio import MESH_EXTENSIONS, load_mesh, save_mesh_atomic, usd_scene_settings
-from .meshops import clean_mesh, fill_holes, flatten_mesh_planes, simplify_mesh, smooth_mesh
+from .meshops import (
+    HOLE_EVIDENCE_TOLERANCE_VOXELS,
+    clean_mesh,
+    fill_holes,
+    flatten_mesh_planes,
+    simplify_mesh,
+    smooth_mesh,
+)
+from .plyio import read_gaussian_ply
 from .stitched import reconstruct_stitched as reconstruct
 from .usdmerge import merge_splat_mesh
 
@@ -77,6 +87,16 @@ def build_parser() -> argparse.ArgumentParser:
         )
         stage_parser.add_argument("input", type=Path, help="input mesh file")
         _common_options(stage_parser)
+        if name == "fill-holes":
+            stage_parser.add_argument(
+                "--source",
+                type=Path,
+                help=(
+                    "Gaussian PLY that provides surface evidence for hole filling; "
+                    "without it, fills are only guarded against non-manifold edges "
+                    "and duplicate faces"
+                ),
+            )
 
     merge_parser = commands.add_parser(
         "merge",
@@ -119,7 +139,25 @@ def _run_stage(args, config: dict) -> None:
     settings = config["pipelines"]["mesh_postprocess"][stage_name]
     _log(f"[{stage_name}] started vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
     if args.command == "fill-holes":
-        mesh = operation(mesh, settings, log=_log)
+        metrics = {}
+        evidence = None
+        if getattr(args, "source", None) is not None:
+            source_path = args.source.resolve()
+            if not source_path.is_file():
+                raise FileNotFoundError(source_path)
+            source_ply = read_gaussian_ply(source_path)
+            voxel_size = float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"])
+            evidence = {
+                "positions": np.asarray(source_ply.positions, dtype=np.float32),
+                "tolerance": HOLE_EVIDENCE_TOLERANCE_VOXELS * voxel_size,
+            }
+            _log(
+                f"[hole_filling] evidence source={source_path} tolerance={evidence['tolerance']:.6g}"
+            )
+        else:
+            _log("[hole_filling] no source PLY given: surface evidence checks are skipped")
+        mesh = operation(mesh, settings, log=_log, evidence=evidence, metrics=metrics)
+        _log(f"[hole_filling] metrics={json.dumps(metrics, sort_keys=True)}")
     elif args.command == "flatten-planes":
         metrics = {}
         tsdf_settings = config["pipelines"]["reconstruction"]["tsdf"]

@@ -19,7 +19,11 @@ import torch
 
 from .console import log as log_message
 from .meshio import MESH_EXTENSIONS, mesh_from_arrays, save_mesh_atomic
-from .meshops import apply_pipeline, edge_topology_counts
+from .meshops import (
+    HOLE_EVIDENCE_TOLERANCE_VOXELS,
+    apply_pipeline,
+    edge_topology_counts,
+)
 from .plyio import read_gaussian_ply
 from .profiling import RunProfiler
 from .tile_mesh import _boundary_edges, clip_tile, join_tiles_from_loader, simplify_tile_mesh
@@ -1838,6 +1842,18 @@ def _reconstruct_stitched(
         report["raw_vertices"] = int(len(mesh.vertices))
         report["raw_faces"] = int(len(mesh.faces))
         report.update(seam_metrics)
+        hole_evidence = None
+        if config["pipelines"]["mesh_postprocess"]["hole_filling"]["enabled"]:
+            hole_positions = (
+                data.positions if active_indices is None else data.positions_at(active_indices)
+            )
+            # Postprocessing meshes are stored in centered source units, so the
+            # Gaussian surface evidence must use the same frame.
+            hole_evidence = {
+                "positions": np.asarray(hole_positions, dtype=np.float32)
+                - np.asarray(source_origin, dtype=np.float32),
+                "tolerance": HOLE_EVIDENCE_TOLERANCE_VOXELS * voxel_size,
+            }
         del vertices, faces, source_vertices, data
 
         stage_elapsed: dict[str, float] = {}
@@ -1860,6 +1876,7 @@ def _reconstruct_stitched(
             profiler=profiler,
             mesh_source=mesh_owner.pop,
             source_origin=source_origin,
+            evidence=hole_evidence,
             stage_completed=capture_mesh if capture is not None else None,
         )
         if profiler is not None:

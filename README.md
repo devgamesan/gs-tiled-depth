@@ -205,7 +205,10 @@ Smoothing holds sharp creases in place and limits vertex movements that would
 flip or collapse triangles. Enable `smoothing.preserve_boundary` to pin open
 mesh boundaries. Simplification keeps open boundary vertices fixed by default
 and keeps the input mesh when no reduction candidate preserves topology and
-border vertices.
+border vertices. Hole filling rejects patches that would create non-manifold
+edges or duplicate faces; pass `fill-holes --source <gaussian.ply>` to also
+skip fills without Gaussian surface evidence, matching the behavior during
+`reconstruct`.
 For example:
 
 ```bash
