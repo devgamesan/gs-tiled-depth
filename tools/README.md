@@ -323,3 +323,51 @@ baseline range and the precision floor (one count for probes and
 segments, two float32 epsilons times 80 u for clearance). Run counts
 other than three are reported without a verdict. Localization
 uncertainty of at least 0.05 u limits physical interpretation.
+
+## Characterize retention across spatial scales
+
+Score the frozen #120 features on captured meshes at nominal 1, 2, 5, 10,
+20, 50 and 100 cm scales with `measure_scales.py`. Inputs are the same
+captures and frozen views as the occupancy section (three runs per scene,
+`baseline` and `production` below each). Unlike the other measurement
+tools, pass a separate output directory so the stored capture results are
+not overwritten. The tool reads meshes and reports only; no GPU is used.
+
+```bash
+uv run python tools/measure_scales.py captures views results
+```
+
+Read `results/RESULTS.md` for the per-scene scale matrix and
+`results/metrics.json` for per-run measurements. Scales are interpreted as
+source units under the working assumption 1 u = 1 m. The evidence is
+circumstantial: the Muggia stair profile measures rises of 0.157-0.211 u
+and runs of 0.25-0.32 u, which match standard stair dimensions only under
+that assumption, and no scene is surveyed. The cm labels inherit that
+uncertainty.
+
+Each feature is evaluated at scales up to its annotated size. Occupied
+regions are retained at scale s when hits are present and every observed
+cell lies within s/2 of a hit; they are lost when hits are absent or
+support sits further away. Free regions are spurious at s when a false
+component of extent at least s exists, and retained otherwise. Hit paths
+must hit every segment. Clear paths take a swept sphere of diameter s
+(radius s/2) per scale: C passes, B blocked, bounded by the largest
+annotated free region because wider spheres exceed the annotated corridor.
+Muggia stair rises compare adjacent level surface medians against the
+frozen profile within max(0.05 u, s/2), and the flight row carries the
+total rise for the 100 cm column. Surface patches are retained at s when
+the residual P95 stays within s/2 and, at the Tucson seam, the jump stays
+below s.
+
+Verdicts pair baseline and production as letter pairs, with ? for split
+runs and an em dash for scales beyond the feature size. Two floor rules produce
+unverified cells: grid probes cannot prove claims below 2 grid cells
+(2.5 cm) because a feature that small can sit between the 1.25 cm ray
+centers, and rise agreement below 10 cm is hidden by the 0.05 u source
+localization floor. This separates sampling resolution from demonstrated
+accuracy: paired measurement precision is about 1.9e-5 u, so reported
+residuals are far more accurate than the smallest scale the grid can
+prove. Scales below the 0.05 u reconstruction voxel describe artifacts the
+pipeline does not produce deliberately. The report also summarizes
+per-capture elapsed time and CPU/GPU peaks from the stored run reports,
+plus the tool's own CPU runtime.
