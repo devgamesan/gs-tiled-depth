@@ -136,10 +136,12 @@ def _run_stage(args, config: dict) -> None:
         _log(f"[plane_flattening] metrics={json.dumps(metrics, sort_keys=True)}")
     elif args.command == "simplify":
         output.parent.mkdir(parents=True, exist_ok=True)
+        metrics = {}
         with tempfile.TemporaryDirectory(
             prefix=f".{output.name}.scratch-", dir=output.parent
         ) as scratch_dir:
-            mesh = operation(mesh, settings, scratch_dir=scratch_dir, log=_log)
+            mesh = operation(mesh, settings, scratch_dir=scratch_dir, log=_log, metrics=metrics)
+        _log(f"[simplification] metrics={json.dumps(metrics, sort_keys=True)}")
     else:
         mesh = operation(mesh, settings)
     _log(f"[{stage_name}] completed vertices={len(mesh.vertices)} faces={len(mesh.faces)}")

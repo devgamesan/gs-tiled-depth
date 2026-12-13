@@ -18,6 +18,9 @@ coordinate units.
   smooth the surface, and simplify the result. The sample enables all four
   stages and aims to keep about 10% of the faces present before simplification.
   Set `simplification.target_face_count` to use a triangle count instead.
+  Final simplification keeps open boundary vertices fixed by default and
+  rejects candidates that add non-manifold edges or move border vertices,
+  retrying once with a milder target before keeping the mesh unchanged.
 
 `pipelines.reconstruction.virtual_depth.method` selects `expected` (the
 default) or `median`. Median depth selects the first front-to-back Gaussian
@@ -34,7 +37,11 @@ The standard samples leave this stage disabled. The 25% samples set
 `pipelines.reconstruction.tile_simplification`. The ratio applies to the
 face count of each clipped tile before stitching. Border preservation can leave
 more faces. Final simplification uses a separate target under
-`pipelines.mesh_postprocess.simplification`.
+`pipelines.mesh_postprocess.simplification` and also preserves open boundaries
+by default; set `simplification.preserve_border: false` to let the borders
+collapse. The report's `postprocess_stage_metrics.simplification` records the
+requested and applied targets and the reason each rejected candidate was
+dropped.
 
 If an older YAML reports an unknown setting, start from a current sample and
 copy over the settings you use.

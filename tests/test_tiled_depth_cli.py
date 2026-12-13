@@ -1589,7 +1589,7 @@ def test_packed_edge_groups_match_trimesh_adjacency_and_boundary_edges():
     undirected = np.sort(directed, axis=1)
     unique, counts = np.unique(undirected, axis=0, return_counts=True)
     expected_boundary = unique[counts == 1]
-    np.testing.assert_array_equal(_boundary_edges(faces)[0], expected_boundary)
+    np.testing.assert_array_equal(_boundary_edges(faces), expected_boundary)
 
     square_faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
     assert _boundary_loops(square_faces) == [[0, 1, 2, 3]]
