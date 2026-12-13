@@ -291,24 +291,29 @@ for annotated views of the reopened exports.
 
 Occupied regions are scored with downward column probes over the whole
 0.0125 u cells that a back-projected frozen view observes inside the
-region box, using the region's own Y interval. Report misses over
-observed cells with retention and the projected gap area in u², plus
-4-connected gap clusters and their largest area. A miss is a
-missing-surface candidate; unobserved space is undetermined because an
-opening and a missing wall surface look the same without source
-evidence. No reference contains a verified wall, so wall gaps stay
-unknown. Free regions are scored with downward column probes over every
-whole cell in the region box regardless of view coverage. Any hit in the
-region Y interval is a false hit. Each false hit is classified through
-its face-connected component: a component fully contained in the region
-box is a debris candidate and one extending outside is an obstacle
-candidate. These are candidate labels from component extent, not
-physical anchoring. Paths are finite segment probes scored per segment
-against the annotated expectation, with segment count as denominator. A
-clear path also reports the minimum swept-sphere clearance at one voxel
-radius. Reported clearance is sampled at half-radius spacing and can
-exceed the true minimum by up to a quarter radius. A path is blocked
-when a segment hits or the clearance drops to zero or below; confirmed
+region box, using the union of the region box Y interval and the frozen
+probe path Y interval. Narrow annotation boxes alone can sit beside the
+surface, so hits within the wider band count as retained and separate
+box hits count hits inside the region box Y only. A region whose probe
+path is horizontal marks a vertical face that downward columns cannot
+see; path rows carry its measurement. Report misses over observed cells
+with retention and the projected gap area in u², plus 4-connected gap
+clusters and their largest area. A miss is a missing-surface candidate;
+unobserved space is undetermined because an opening and a missing wall
+surface look the same without source evidence. No reference contains a
+verified wall, so wall gaps stay unknown. Free regions are scored with
+downward column probes over every whole cell in the region box
+regardless of view coverage. Any hit in the region Y interval is a
+false hit. Each false hit is classified through its face-connected
+component: a component fully contained in the region box is a debris
+candidate and one extending outside is an obstacle candidate. These are
+candidate labels from component extent, not physical anchoring. Paths
+are finite segment probes scored per segment against the annotated
+expectation, with segment count as denominator. A clear path also
+reports the minimum swept-sphere clearance at one voxel radius.
+Reported clearance is sampled at half-radius spacing and can exceed the
+true minimum by up to a quarter radius. A path is blocked when a
+segment hits or the clearance drops to zero or below; confirmed
 blockage of a clear annotation fails the #119 gate, while measured
 misses on real meshes are reported as findings because occupied boxes
 only prove a surface, not a solid.
