@@ -189,3 +189,40 @@ camera-Z depths in view order, using saved poses, intrinsics and normalized
 voxel length. Omit `--truncation` to reuse the captured band in voxels.
 Output is the extracted mesh in input coordinates before clipping or
 simplification. Neighboring tiles overlap. No PLY or GPU is needed for replay.
+
+## Inspect frozen reference regions
+
+Use the original Y-up Gaussian crop matching the reference JSON's
+`input_sha256` (check with `sha256sum`). Capture baseline and production
+with `capture_stages.py` and the tile simplification 25 sample for each scene.
+
+| Reference | Sample | Tile arguments |
+| --- | --- | --- |
+| tucson | indoor | `--tile 2,4,0 --tile 3,4,0` |
+| trogir | outdoor | `--tile 6,5` |
+| muggia | outdoor | `--tile 14,5` |
+
+For example, from the repository root:
+
+```bash
+uv run python tools/capture_stages.py "$PLY" pipeline_config.outdoor.tile_simplification_25.sample.yaml results --tile 14,5 --case baseline --case production
+for variant in baseline production; do
+  uv run python tools/reference_overlay.py tools/references/muggia.json \
+    "results/$variant/mesh.usdc" "results/$variant/overlay.usda"
+done
+```
+
+Keep the USDA beside its referenced USDC. The PNG shows three orthographic
+wireframe projections with identical framing for the same annotations.
+Red boxes indicate expected surface intersections, green indicates expected
+empty space, amber is unknown and blue marks probe paths. Read the evidence
+and uncertainty before using a label. Unannotated space is unknown.
+Coordinates are source XYZ units. The USD scale of 1 does not establish
+surveyed dimensions. Overlay checks verify round trips, not physical accuracy.
+
+These annotations are derived from crops of Paolo Tosolini's
+[Tucson Military Vehicle Museum, Arizona](https://superspl.at/scene/e15bf2d0),
+[Main square in Trogir, Croatia](https://superspl.at/scene/89f82474) and
+[Get lost in the alleys of historical Muggia, Italy](https://superspl.at/scene/44a2f8cc)
+under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+The source scenes are not included.
