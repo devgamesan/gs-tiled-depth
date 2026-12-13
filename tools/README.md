@@ -226,3 +226,47 @@ These annotations are derived from crops of Paolo Tosolini's
 [Get lost in the alleys of historical Muggia, Italy](https://superspl.at/scene/44a2f8cc)
 under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 The source scenes are not included.
+
+## Measure local surface differences
+
+Capture three fresh baseline/production pairs for Tucson and Trogir using
+the tiles and samples above. Use one output directory per pair, for example
+`captures/tucson/run-01`, with both cases below it. Number runs 01 through 03.
+Supply the frozen Gaussian views used to annotate each scene at
+`views/<scene>/run-01/views.npz`. Their SHA-256 must match the reference JSON.
+Use the archived arrays from #119.
+Regenerating views on different hardware may change the hash.
+
+```bash
+uv run python tools/measure_surfaces.py captures views
+```
+
+Read `captures/RESULTS.md` for paired medians, `metrics.json` for individual
+measurements and `comparisons/` for height, signed residual and X-Y profiles.
+Each column uses the same scale. Black marks the Tucson seam. The tool checks
+the reopened export against the last captured mesh before comparing it
+with the stitched stage, which precedes postprocessing.
+
+Only the Tucson seam patch and Trogir floor are scored. Whole 0.0125 u cells
+inside each XZ box require a back-projected Gaussian sample inside the XYZ
+box. Downward rays use the annotated probe's Y interval. A miss contributes
+one cell to the projected missing area in u². This includes partial gaps
+and does not establish a physical hole. Check `box_hits` for first hits
+inside the narrower source box. Unobserved cells and other annotations
+are excluded. Tucson's elevated surface is not a verified floor.
+
+Fit Y against X and Z independently per mesh on cells hit by all stages
+and runs. Report vertical RMS and absolute P95 in u, RMS acute face-normal
+angle to the plane in degrees and P95 absolute height jump in u between
+adjacent seam columns after removing the fitted trend with separate side
+intercepts. Null means insufficient support or no applicable feature.
+Neither patch has a verified ramp or steps. For separately annotated
+profiles, pass one mask per plane to `surface_stats.stats` for slope and
+use `step_dimensions(distance, height, centers)` for median rises and
+interior widths between half-height crossings.
+
+A direction requires three paired differences beyond the larger of the
+baseline range and the precision floor (two float32 epsilons times 80 u
+for these scene bounds, 0.1 degree or one cell). This compares fixed mesh
+samples only. Localization uncertainty of at least 0.05 u limits physical
+interpretation. Inspect coverage and support before interpreting residuals.
