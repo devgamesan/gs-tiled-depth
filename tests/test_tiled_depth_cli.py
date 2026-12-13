@@ -709,9 +709,9 @@ def test_t_junction_and_off_seam_gaps_keep_distinct_topology_metrics():
         ),
     }
     _, _, t_junction_metrics = join_tiles(t_junction_parts, 1.0)
-    assert t_junction_metrics["seam_boundary_edges"] == 3
-    assert t_junction_metrics["seam_boundary_length"] == 2.0
-    assert t_junction_metrics["mesh_topology"]["stitched"]["boundary_edges"] == 9
+    assert t_junction_metrics["seam_boundary_edges"] == 0
+    assert t_junction_metrics["seam_boundary_length"] == 0.0
+    assert t_junction_metrics["mesh_topology"]["stitched"]["boundary_edges"] == 6
 
     gap_parts = {
         (0, 0): (
@@ -2263,6 +2263,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
         assert report["low_opacity_gaussians"] == 0
         assert report["retained_gaussians"] == count
         assert report["reconstruction_settings"]["floater_removal"]["algorithm"] == 6
+        assert report["reconstruction_settings"]["seam_algorithm"] == 3
     assert len(render_calls) > floater_call_count
     assert len(render_calls) > floater_call_count + 1
 
@@ -2536,3 +2537,82 @@ def test_plane_rejects_unsafe_faces(height):
     assert _unsafe_plane_faces(
         np.array([0.5]), np.array([[0.0, 0, 1]]), points, np.array([[0, 1, 2]])
     ).all()
+
+
+@pytest.mark.parametrize("dimension", [2, 3])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_offset_parallel_sheets_stay_separate(dimension, reverse):
+    from gs_tiled_depth.tile_mesh import join_tiles
+
+    left = np.array([[1, 0, 0], [1, 1, 0], [0, 0, 0]], float)
+    right = np.array([[1, 0, 0.02], [1, 1, 0.02], [2, 0, 0.02]], float)
+    faces = np.array([[0, 1, 2]])
+    low = np.full(dimension, -np.inf)
+    high = np.full(dimension, np.inf)
+    parts = {
+        (0,) * dimension: (left, faces, low, np.r_[1, high[1:]]),
+        (1,) + (0,) * (dimension - 1): (
+            right,
+            faces[:, ::-1] if reverse else faces,
+            np.r_[1, low[1:]],
+            high,
+        ),
+    }
+    points, _, stats = join_tiles(parts, 1.0)
+    assert len(points) == 6
+    assert stats["welded_pairs"] == 0
+
+
+def test_tile_reduction_rejects_nonmanifold_result(monkeypatch):
+    import fast_simplification
+
+    from gs_tiled_depth.tile_mesh import simplify_tile_mesh
+
+    points = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [0, -1, 0]], float)
+    faces = np.array([[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]])
+
+    def unsafe(*args, **kwargs):
+        return points, np.array([[0, 1, 2], [0, 1, 3], [0, 1, 4]]), np.empty((0, 2), dtype=int)
+
+    monkeypatch.setattr(fast_simplification, "simplify", unsafe)
+    _, result = simplify_tile_mesh(points, faces, 0.25, preserve_border=False)
+    np.testing.assert_array_equal(result, faces)
+
+
+def test_restore_only_contractions_incident_to_pinched_edge():
+    from gs_tiled_depth.tile_mesh import _restore_collapses
+
+    vertices = np.arange(27, dtype=float).reshape(-1, 3)
+    faces = np.array([[0, 1, 2], [1, 0, 3], [5, 1, 4], [6, 7, 8], [6, 8, 2]])
+    # 5 -> 0 pinches edge (0,1). The unrelated 7 -> 6 should remain.
+    triangles = np.array([[0, 1, 2], [1, 0, 3], [0, 1, 4], [5, 6, 2]])
+    points, result = _restore_collapses(
+        vertices, faces, vertices[[0, 1, 2, 3, 4, 6, 8]], triangles, np.array([[0, 5], [6, 7]])
+    )
+    np.testing.assert_array_equal(points, vertices[[0, 1, 2, 3, 4, 5, 6, 8]])
+    np.testing.assert_array_equal(result, [[0, 1, 2], [1, 0, 3], [5, 1, 4], [6, 7, 2]])
+
+
+@pytest.mark.parametrize("dimension", [2, 3])
+def test_weld_handles_multiple_subdivisions_without_flipping_faces(dimension):
+    from gs_tiled_depth.tile_mesh import join_tiles
+
+    lower = np.full(dimension, -np.inf)
+    upper = np.full(dimension, np.inf)
+    left = np.array([[0, 0, 0], [0, 1, 0], [-1, 0, 0]], float)
+    right = np.array([[0, 0, 0], [0, 0.3, 0.01], [0, 0.7, 0], [0, 1, 0], [1, 0, 0]], float)
+    parts = {
+        (0,) * dimension: (left, np.array([[0, 1, 2]]), lower, np.r_[0, upper[1:]]),
+        (1,) + (0,) * (dimension - 1): (
+            right,
+            np.array([[1, 0, 4], [2, 1, 4], [3, 2, 4]]),
+            np.r_[0, lower[1:]],
+            upper,
+        ),
+    }
+    points, faces, stats = join_tiles(parts, 1.0)
+    assert stats["seam_boundary_edges"] == 0
+    assert stats["mesh_topology"]["stitched"]["non_manifold_edges"] == 0
+    assert len(faces) == 6
+    a, b, c = points[faces].transpose(1, 0, 2)
+    assert np.all(np.cross(b - a, c - a)[:, 2] > 0)

@@ -51,16 +51,140 @@ def simplify_tile_mesh(vertices, faces, target_face_ratio, *, preserve_border=Tr
 
     import fast_simplification
 
-    simplified_vertices, simplified_faces = fast_simplification.simplify(
-        vertices,
-        faces,
-        target_reduction=1.0 - target_face_ratio,
-        preserve_border=preserve_border,
-    )
-    return (
-        np.asarray(simplified_vertices, dtype=np.float64).reshape(-1, 3),
-        np.asarray(simplified_faces, dtype=np.int64).reshape(-1, 3),
-    )
+    before, original = _boundary_edges(faces, return_topology=True)
+    for ratio in (target_face_ratio, (1 + target_face_ratio) / 2):
+        points, triangles, collapses = fast_simplification.simplify(
+            vertices,
+            faces,
+            target_reduction=1.0 - ratio,
+            preserve_border=preserve_border,
+            return_collapses=True,
+        )
+        triangles = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+        edges, topology = _boundary_edges(triangles, return_topology=True)
+        if topology["non_manifold_edges"] > original["non_manifold_edges"]:
+            points, triangles = _restore_collapses(vertices, faces, points, triangles, collapses)
+            edges, topology = _boundary_edges(triangles, return_topology=True)
+        if not len(triangles) or topology["non_manifold_edges"] > original["non_manifold_edges"]:
+            continue
+        if preserve_border:
+            if len(edges) != len(before):
+                continue
+            if len(edges):
+                distance, _ = cKDTree(points[np.unique(edges)]).query(vertices[np.unique(before)])
+                if distance.max() > 1e-10:
+                    continue
+        return np.asarray(points, dtype=np.float64), triangles
+    return vertices, faces
+
+
+def _restore_collapses(vertices, faces, points, triangles, collapses):
+    """Undo groups of contractions incident to newly pinched edges."""
+    if not len(collapses):
+        return points, triangles
+    ids = np.arange(len(vertices))
+    roots = ids.copy()
+    roots[collapses[:, 1]] = collapses[:, 0]
+    while not np.array_equal(roots, roots[roots]):
+        roots = roots[roots]
+
+    def remap():
+        mapped = roots[faces]
+        a, b, c = mapped.T
+        return mapped[(a != b) & (b != c) & (c != a)]
+
+    mapped = remap()
+    # Verify compact vertex order before associating output positions with roots.
+    referenced = np.unique(mapped)
+    if len(referenced) != len(points) or not np.array_equal(referenced[triangles], mapped):
+        return points, triangles
+    positions = vertices.copy()
+    positions[referenced] = points
+    for _ in range(5):
+        keys = _sorted_edge_keys(mapped)
+        bad = keys[2:][keys[2:] == keys[:-2]]
+        if not len(bad):
+            break
+        restore = np.isin(roots, np.r_[bad >> 32, bad & _UINT32_MAX].astype(np.int64))
+        if not np.any(restore & (roots != ids)):
+            break
+        roots[restore] = ids[restore]
+        positions[restore] = vertices[restore]
+        mapped = remap()
+    referenced = np.unique(mapped)
+    return positions[referenced], _compact_faces(mapped, referenced)
+
+
+def _seam_normals(points, faces, ids):
+    """Area-weighted incident normals for interface vertices only."""
+    index = np.full(len(points), -1, dtype=np.int64)
+    index[ids] = np.arange(len(ids))
+    local = index[faces]
+    selected = (local >= 0).any(axis=1)
+    a, b, c = points[faces[selected]].transpose(1, 0, 2)
+    normals = np.zeros((len(ids) + 1, 3))
+    np.add.at(normals, local[selected], np.cross(b - a, c - a)[:, None, :])
+    return normals[:-1] / np.maximum(np.linalg.norm(normals[:-1], axis=1, keepdims=True), 1e-30)
+
+
+def _split_seams(points, faces, owners, epsilon, tolerance):
+    """Split a coarse edge only along a unique in-plane open path between welded endpoints."""
+    if not owners:
+        return faces
+    boundary = _boundary_edges(faces)
+    neighbors = {}
+    for a, b in boundary:
+        neighbors.setdefault(a, []).append(b)
+        neighbors.setdefault(b, []).append(a)
+    splits = {}
+    for a, b in boundary:
+        if a not in owners or b not in owners or len(owners[a] & owners[b]) < 2:
+            continue
+        shared = sorted(owners[a] & owners[b])
+        axes = np.flatnonzero(np.ptp(shared, axis=0))
+        direction = points[b] - points[a]
+        length = np.linalg.norm(direction)
+        if length <= epsilon:
+            continue
+        direction /= length
+        path = [a]
+        along = 0.0
+        while path[-1] != b:
+            options = []
+            for v in neighbors[path[-1]]:
+                if path[-1] == a and v == b:
+                    continue
+                delta = points[v] - points[a]
+                t = delta @ direction
+                if (
+                    along < t <= length + epsilon
+                    and np.all(np.abs(delta[axes]) <= epsilon)
+                    and np.linalg.norm(delta - t * direction) <= min(tolerance, length / 4)
+                ):
+                    options.append((v, t))
+            if len(options) != 1:
+                break
+            v, along = options[0]
+            path.append(v)
+        if path[-1] == b:
+            splits[a, b] = path
+            splits[b, a] = path[::-1]
+    if not splits:
+        return faces
+    affected = np.flatnonzero(np.isin(faces, list(owners)).sum(axis=1) >= 2)
+    extra = []
+    for i in affected:
+        for a, b, c in (np.roll(faces[i], k) for k in range(3)):
+            path = splits.get((a, b))
+            if path and c not in path:
+                rays = points[path] - points[c]
+                normal = np.cross(rays[0], rays[-1])
+                if np.any(np.cross(rays[:-1], rays[1:]) @ normal <= 0):
+                    continue
+                faces[i] = path[0], path[1], c
+                extra.extend((u, v, c) for u, v in zip(path[1:-1], path[2:], strict=True))
+                break
+    return np.vstack((faces, extra)) if extra else faces
 
 
 def _boundary_edges(faces, *, return_topology: bool = False):
@@ -237,6 +361,7 @@ def _join_tiles_from_loader(
 ):
     ordered_tiles = sorted(tile_keys)
     boundary_vertices = {}
+    normals = {}
     bounds = {}
     offsets = {}
     retained_face_masks = {}
@@ -254,6 +379,7 @@ def _join_tiles_from_loader(
         points = np.asarray(points, dtype=np.float64)
         boundary_edges = _boundary_edges(triangles)
         boundary_vertices[tile] = np.unique(boundary_edges)
+        normals[tile] = _seam_normals(points, triangles, boundary_vertices[tile])
         bounds[tile] = (np.asarray(lower), np.asarray(upper))
         offsets[tile] = offset
         offset += len(points)
@@ -311,6 +437,18 @@ def _join_tiles_from_loader(
                 candidates.append(ids[_on_plane(points[ids], axis, plane, epsilon)])
             left, right = candidates
             matches = _mutual_matches(points[left], points[right], match_tolerance)
+            if len(matches):
+                vectors = []
+                for k, key in enumerate((tile, neighbor)):
+                    indices = candidates[k][matches[:, k]] - offsets[key]
+                    vectors.append(normals[key][np.searchsorted(boundary_vertices[key], indices)])
+                delta = points[left[matches[:, 0]]] - points[right[matches[:, 1]]]
+                cosine = np.sum(vectors[0] * vectors[1], axis=1)
+                # Two offset, parallel sheets must not collapse onto one another.
+                offset_normal = np.abs(np.sum(delta * vectors[0], axis=1))
+                matches = matches[
+                    (cosine > -0.99) & ~((cosine > 0.99999) & (offset_normal > epsilon))
+                ]
             for other_axis, low, upper in face_bounds:
                 for crossing in (low, upper):
                     if not np.isfinite(crossing):
@@ -344,6 +482,7 @@ def _join_tiles_from_loader(
     _remap_faces_in_place(triangles, parent)
     triangles = _remove_degenerate_faces_in_place(points, triangles)
     triangles = _unique_faces(triangles)
+    triangles = _split_seams(points, triangles, owners, epsilon, match_tolerance)
     referenced = np.unique(triangles)
     points = points[referenced]
     triangles = _compact_faces(triangles, referenced)

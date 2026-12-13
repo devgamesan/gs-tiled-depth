@@ -35,7 +35,30 @@ the output. For scalable TSDF, see [tile replay](../tools/README.md#replay-a-sca
 The standard samples leave this stage disabled. The 25% samples set
 `target_face_ratio: 0.25` and `preserve_border: true` under
 `pipelines.reconstruction.tile_simplification`. The ratio applies to the
+<<<<<<< HEAD
 face count of each clipped tile before stitching. Border preservation can leave
+more faces. Final simplification uses a separate target under
+`pipelines.mesh_postprocess.simplification` and also preserves open boundaries
+by default; set `simplification.preserve_border: false` to let the borders
+collapse. The report's `postprocess_stage_metrics.simplification` records the
+requested and applied targets and the reason each rejected candidate was
+dropped.
+
+Hole filling accepts or rejects each boundary loop atomically. A patch is
+rejected when it would create a non-manifold edge or duplicate an existing
+face. During reconstruction, every fill-triangle centroid must also have a
+Gaussian surface point within `2 x tsdf.voxel_size`, so patches over regions
+without source evidence (for example ghost geometry or real openings) are
+skipped. `fill-holes` applies the same evidence check when given `--source`
+with the original Gaussian PLY. The report's
+`postprocess_stage_metrics.hole_filling` records every loop with its
+acceptance, rejection reason, edge count, triangle count, area, center and
+bounds in source coordinates, and nearest evidence distance.
+=======
+face count of each clipped tile before stitching. The pipeline tries to undo local
+collapses when the number of non-manifold edges increases. If the count
+still increases or protected boundary vertices move, it retries with half
+the requested reduction and can retain the original tile. Border preservation can leave
 more faces. Final simplification uses a separate target under
 `pipelines.mesh_postprocess.simplification` and also preserves open boundaries
 by default; set `simplification.preserve_border: false` to let the borders
