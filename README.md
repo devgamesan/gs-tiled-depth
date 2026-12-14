@@ -206,10 +206,15 @@ Smoothing holds sharp creases in place and limits vertex movements that would
 flip or collapse triangles. Enable `smoothing.preserve_boundary` to pin open
 mesh boundaries. Simplification keeps open boundary vertices fixed by default
 and keeps the input mesh when no reduction candidate preserves topology and
-border vertices. Hole filling rejects patches that would create non-manifold
-edges or duplicate faces; pass `fill-holes --source <gaussian.ply>` to also
-skip fills without Gaussian surface evidence, matching the behavior during
-`reconstruct`.
+border vertices.
+
+Hole filling skips self-intersecting projected boundaries, caps that face
+back over a flat sheet, and patches that create non-manifold edges or duplicate
+faces. During reconstruction, each new triangle's centroid must have a Gaussian
+center within twice `tsdf.voxel_size` and closer than the nearest segment of
+the hole boundary. This keeps points on the rim alone from justifying a fill.
+Use `fill-holes --source <gaussian.ply>` to apply the same check to an existing mesh.
+
 For example:
 
 ```bash
