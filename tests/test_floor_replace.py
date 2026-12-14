@@ -1,0 +1,260 @@
+import numpy as np
+import pytest
+import trimesh
+
+from gs_tiled_depth.meshops import replace_floor
+
+LEVEL = 1.25
+
+
+def _floor(up_axis="Z", opening=False):
+    axis = np.linspace(-3, 3, 121)
+    x, y = np.meshgrid(axis, axis)
+    height = LEVEL + 0.025 * np.sin(np.pi * x) * np.cos(np.pi * y)
+    vertices = np.column_stack((x.ravel(), y.ravel(), height.ravel()))
+    width = len(axis)
+    cells = np.arange(x.size).reshape(x.shape)[:-1, :-1]
+    if opening:
+        cells = cells[~((np.abs(x[:-1, :-1] + 0.025) < 0.6) & (np.abs(y[:-1, :-1] + 0.025) < 0.6))]
+    faces = cells.reshape(-1, 1, 1) + np.array([[0, 1, width], [1, width + 1, width]])
+    if up_axis == "Y":
+        vertices = vertices[:, [0, 2, 1]]
+        faces = faces[..., ::-1]
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces.reshape(-1, 3), process=False)
+    mesh.remove_unreferenced_vertices()
+    return mesh
+
+
+def _heights(mesh, xy, up_axis="Z"):
+    import open3d as o3d
+
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(
+        o3d.core.Tensor(mesh.vertices.astype(np.float32)),
+        o3d.core.Tensor(mesh.faces.astype(np.uint32)),
+    )
+    rays = np.zeros((len(xy), 6), dtype=np.float32)
+    rays[:, :2] = xy
+    rays[:, 2] = LEVEL + 1
+    rays[:, 5] = -1
+    if up_axis == "Y":
+        rays = rays[:, [0, 2, 1, 3, 5, 4]]
+    return LEVEL + 1 - scene.cast_rays(o3d.core.Tensor(rays))["t_hit"].numpy()
+
+
+@pytest.mark.parametrize("up_axis", ["Y", "Z"])
+def test_replace_noisy_floor_keeps_height_and_coverage(up_axis):
+    mesh = _floor(up_axis)
+    xy = np.indices((40, 40)).reshape(2, -1).T * 0.1 - 1.975
+    before = _heights(mesh, xy, up_axis)
+    metrics = {}
+    result = replace_floor(mesh, up_axis, 0.05, metrics=metrics)
+    assert metrics["detected"]
+    assert metrics["replaced_area"] == pytest.approx(36.0)
+    assert metrics["planes"][0]["offset"] == pytest.approx(-LEVEL, abs=0.005)
+    after = _heights(result, xy, up_axis)
+    assert np.isfinite(after).all()
+    assert np.percentile(abs(after - LEVEL), 95) < 0.25 * np.percentile(abs(before - LEVEL), 95)
+    assert np.all(result.face_normals[:, "XYZ".index(up_axis)] > 0)
+    assert np.all(result.area_faces > 1e-12)
+
+
+def test_replace_floor_preserves_opening_and_obstacle():
+    box = trimesh.creation.box(extents=(0.6, 0.6, 0.4))
+    box.apply_translation((1.5, 0, LEVEL + 0.2))
+    mesh = trimesh.util.concatenate((_floor(opening=True), box))
+    result = replace_floor(mesh, "Z", 0.05)
+    gap, obstacle, floor = _heights(result, [(0.02, 0.01), (1.52, 0.01), (-1.52, 0.01)])
+    assert np.isneginf(gap)
+    assert obstacle == pytest.approx(LEVEL + 0.4)
+    assert floor == pytest.approx(LEVEL, abs=0.005)
+
+
+def test_replace_floor_ignores_downward_ceiling():
+    mesh = _floor()
+    mesh.invert()
+    original = mesh.copy()
+    metrics = {}
+    result = replace_floor(mesh, "Z", 0.05, metrics=metrics)
+    assert not metrics["detected"]
+    np.testing.assert_array_equal(result.vertices, original.vertices)
+    np.testing.assert_array_equal(result.faces, original.faces)
+
+
+def test_replace_floor_preserves_step_between_two_noisy_levels():
+    lower = _floor()
+    upper = _floor()
+    upper.apply_translation((6, 0, 0.2))
+    mesh = trimesh.util.concatenate((lower, upper))
+    left = np.flatnonzero(lower.vertices[:, 0] == 3)
+    right = np.flatnonzero(upper.vertices[:, 0] == 3) + len(lower.vertices)
+    riser = np.vstack(
+        (
+            np.column_stack((left[:-1], right[:-1], left[1:])),
+            np.column_stack((left[1:], right[:-1], right[1:])),
+        )
+    )
+    mesh.faces = np.vstack((mesh.faces, riser))
+    result = replace_floor(mesh, "Z", 0.05)
+    xy = np.indices((40, 40)).reshape(2, -1).T * 0.1 - 1.975
+    low = _heights(result, xy)
+    high = _heights(result, xy + [6, 0])
+    for heights, target in ((low, LEVEL), (high, LEVEL + 0.2)):
+        assert np.isfinite(heights).all()
+        assert np.percentile(abs(heights - target), 95) < 0.005
+    np.testing.assert_allclose(
+        _heights(result, [(2.99, 0.01), (3.01, 0.01)]), [LEVEL, LEVEL + 0.2], atol=0.005
+    )
+
+
+def test_replace_floor_preserves_ramp_grade():
+    mesh = _floor()
+    mesh.vertices[:, 2] += 0.06 * mesh.vertices[:, 0]
+    result = replace_floor(mesh, "Z", 0.05)
+    xy = np.indices((40, 40)).reshape(2, -1).T * 0.1 - 1.975
+    heights = _heights(result, xy)
+    assert np.isfinite(heights).all()
+    assert np.percentile(abs(heights - (LEVEL + 0.06 * xy[:, 0])), 95) < 0.005
+
+
+def test_pipeline_replaces_after_simplification_and_reports_world_plane(tmp_path):
+    import json
+    from pathlib import Path
+
+    import yaml
+
+    from gs_tiled_depth.config import load_config
+    from gs_tiled_depth.meshops import apply_pipeline
+
+    config = load_config(Path(__file__).parents[1] / "pipeline_config.indoor.sample.yaml")
+    stages = config["pipelines"]["mesh_postprocess"]
+    for name in ("cleaning", "hole_filling", "smoothing"):
+        stages[name]["enabled"] = False
+    stages["plane_flattening"].update(floor=True, floor_mode="replace")
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config))
+    metrics = {}
+    order = []
+    result = apply_pipeline(
+        _floor("Y"),
+        load_config(path),
+        stage_changed=order.append,
+        stage_metrics=metrics,
+        source_origin=np.array([0.0, 10.0, 0.0]),
+    )
+    assert order == ["simplification", "floor_replacement"]
+    report = json.loads(json.dumps(metrics))["floor_replacement"]
+    assert report["replaced_area"] > 30
+    assert report["planes"][0]["offset"] == pytest.approx(-10 - LEVEL, abs=0.005)
+    assert np.ptp(result.vertices[:, 1]) < 0.01
+    stages["plane_flattening"]["floor_mode"] = "invalid"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="floor_mode"):
+        load_config(path)
+
+
+def test_replace_connected_landings_and_ramp():
+    mesh = _floor()
+    x = mesh.vertices[:, 0]
+    mesh.vertices[:, 2] = LEVEL + (mesh.vertices[:, 2] - LEVEL) * 0.24 + 0.10 * np.clip(x, -1, 1)
+    result = replace_floor(mesh, "Z", 0.05)
+    xy = np.indices((100, 100)).reshape(2, -1).T * 0.05 - 2.475
+    heights = _heights(result, xy)
+    target = LEVEL + 0.10 * np.clip(xy[:, 0], -1, 1)
+    assert np.isfinite(heights).all()
+    assert np.percentile(abs(heights - target), 95) < 0.005
+
+
+def test_replace_small_gap_with_and_without_lower_surface():
+    mesh = _floor()
+    mesh.vertices[:, :2] *= 0.5
+    mesh.vertices[:, 2] = LEVEL
+    centers = mesh.triangles_center
+    mesh.update_faces(~np.all((centers[:, :2] > 0) & (centers[:, :2] < 0.025), axis=1))
+    metrics = {}
+    closed = replace_floor(mesh, "Z", 0.05, metrics)
+    assert metrics["filled_area"] == pytest.approx(0.025**2)
+    assert _heights(closed, [(0.01, 0.01)])[0] == pytest.approx(LEVEL)
+    lower = trimesh.creation.box(extents=(0.2, 0.2, 0.1))
+    lower.apply_translation((0, 0, LEVEL - 0.3))
+    result = replace_floor(trimesh.util.concatenate((mesh, lower)), "Z", 0.05)
+    assert _heights(result, [(0.01, 0.01)])[0] == pytest.approx(LEVEL - 0.25)
+
+
+def test_noisy_floor_does_not_swallow_low_obstacle():
+    obstacle = trimesh.creation.box(extents=(0.9, 0.9, 0.03))
+    for _ in range(4):
+        obstacle = obstacle.subdivide()
+    obstacle.apply_translation((0, 0, LEVEL + 0.015))
+    result = replace_floor(trimesh.util.concatenate((_floor(), obstacle)), "Z", 0.05)
+    assert _heights(result, [(0.01, 0.01)])[0] == pytest.approx(LEVEL + 0.03)
+
+
+def test_ambiguous_noisy_ramp_does_not_create_terraces():
+    mesh = _floor()
+    mesh.vertices[:, 2] += 0.06 * np.clip(mesh.vertices[:, 0], -1, 1)
+    original = mesh.vertices.copy()
+    result = replace_floor(mesh, "Z", 0.05)
+    np.testing.assert_array_equal(result.vertices, original)
+
+
+def test_replace_floor_leaves_high_overlapping_roof_unchanged():
+    roof = _floor()
+    roof.apply_translation((0, 0, 6))
+    mesh = trimesh.util.concatenate((_floor(), roof))
+    result = replace_floor(mesh, "Z", 0.05)
+    roof_vertices = result.vertices[result.vertices[:, 2] > LEVEL + 5]
+    np.testing.assert_allclose(roof_vertices, roof.vertices, atol=1e-12, rtol=0)
+    floor_vertices = result.vertices[result.vertices[:, 2] < LEVEL + 1]
+    assert np.max(abs(floor_vertices[:, 2] - LEVEL)) < 0.005
+
+
+def test_replace_fragmented_floor_uses_shared_coplanar_support():
+    mesh = _floor()
+    # Leave 35 cm squares separated by 5 cm gaps, each below 64 voxel areas.
+    centers = mesh.triangles_center[:, :2]
+    cells = np.floor((centers + 3) / 0.05).astype(int)
+    mesh.update_faces(np.all(cells % 8 != 7, axis=1))
+    mesh.remove_unreferenced_vertices()
+    mesh.vertices[:, 2] = LEVEL + 0.4 * (mesh.vertices[:, 2] - LEVEL)
+    result = replace_floor(mesh, "Z", 0.05)
+    xy = np.indices((15, 15)).reshape(2, -1).T * 0.4 - 2.825
+    heights = _heights(result, xy)
+    assert np.isfinite(heights).all()
+    assert np.percentile(abs(heights - LEVEL), 95) < 0.003
+    assert np.isneginf(_heights(result, xy + (0.2, 0))).all()
+
+
+def test_boundary_blends_without_moving_shared_vertices():
+    from gs_tiled_depth.floor_geometry import _transition
+
+    mesh = _floor("Y")
+    fixed = mesh.vertices[:, 0] == -3
+    delta = np.full(len(mesh.vertices), 0.04)
+    change, protected = _transition(mesh.vertices, mesh.faces, fixed, delta)
+    np.testing.assert_array_equal(change[fixed], 0)
+    near = (mesh.vertices[:, 0] > -3) & (mesh.vertices[:, 0] < -2.94)
+    assert (change[near] > 0).all()
+    assert (change[near] < 0.04).all()
+    assert protected[near].all()
+    interior = mesh.vertices[:, 0] > -2
+    np.testing.assert_array_equal(change[interior], 0.04)
+    assert not protected[interior].any()
+
+
+def test_bad_triangle_does_not_cancel_floor_replacement():
+    from gs_tiled_depth.floor_geometry import replace_patches
+
+    mesh = _floor("Y")
+    faces = np.vstack([mesh.faces, mesh.faces[0]])
+    points, _, metrics = replace_patches(
+        np.asarray(mesh.vertices),
+        faces,
+        np.ones(len(faces), bool),
+        np.array([0.0, 1.0, 0.0]),
+        -LEVEL,
+        0.05,
+    )
+    assert metrics["excluded_faces"] >= 3
+    np.testing.assert_array_equal(points[faces[0]], mesh.vertices[faces[0]])
+    assert metrics["replaced_area"] > 35

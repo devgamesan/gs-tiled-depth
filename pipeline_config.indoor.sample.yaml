@@ -100,6 +100,7 @@ pipelines:
       # Flatten detected floor, wall, and ceiling regions before final simplification.
       # Set merge to true to remove redundant triangles while preserving region borders.
       floor: false
+      # floor_mode: replace  # With floor: true, replace floors and ramps after simplification. Default: flatten.
       walls: false
       ceiling: false
       merge: false

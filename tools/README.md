@@ -57,15 +57,15 @@ export OPENBLAS_NUM_THREADS=1
 uv run python tools/floor_probes.py
 source_mesh=/path/to/trogir/fixed.usdc
 out=$(mktemp -d)
-for method in fixed plane field report; do
+for method in fixed plane field replace report; do
     uv run python tools/compare_floor.py "$source_mesh" "$out" "$method" || break
 done
 ```
 
-Use a fresh output directory per input. The first three processes print elapsed
+Use a fresh output directory per input. The first four processes print elapsed
 correction time (excluding USD load and disk output) and Linux peak RSS through
 correction, including input loading. Allow space for two float32 point arrays and
-the guide grid. The report prints JSON and writes `comparison.png`. The area
+the guide grid. The report prints JSON and writes `comparison.png`. The replacement run stores its own connectivity and projected-area metrics. The report includes missing-ray fractions and absolute neighboring height differences within each usable square (including real steps and grades). For unchanged connectivity the area
 counts each original triangle touching a displaced vertex once. The face audit
 uses an area threshold of 1e-12 square meters and flags nonpositive normal dot
 products separately from new degeneracies.

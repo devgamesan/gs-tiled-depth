@@ -150,6 +150,38 @@ For each candidate plane, the stage processes at most two connected regions.
 Each must contain at least 50 faces and have an area at least the larger of
 four voxel areas or 20% of the largest region's area for that candidate.
 
+### Replace floors and ramps
+
+Set `floor: true` and `floor_mode: replace` under
+`pipelines.mesh_postprocess.plane_flattening` to rebuild supported planar
+surfaces in the output mesh. The default mode is `flatten`. In replacement mode
+walls and ceilings still run before simplification. Floors run **after**
+simplification. The standalone `flatten-planes` command uses the same mode on
+the supplied mesh. Match the configured voxel size to the reconstruction.
+
+The detector favors the lowest well-supported surface in each neighborhood.
+It fits planes up to 15 degrees from horizontal and can retain separate
+elevations side by side. Where floors overlap vertically, the lower one takes
+priority. Roofs or tabletops can still be selected if the ground below is
+missing. This geometric estimate does not establish robot clearance or safe
+traversability.
+
+Nearby fragments on the same plane can contribute to a common floor estimate
+when sampled vertices are within 1.5 voxels. Grouping does not bridge gaps.
+Small enclosed openings up to one voxel across may be filled separately.
+Vertices shared with other surfaces stay fixed. The correction blends into
+those boundaries, and coplanar interiors can be simplified independently of
+`merge`.
+
+Inspect ramps, low obstacles, step edges and openings before collision
+simulation. Narrow or ambiguous sloping regions may retain noise. If
+simplification removes narrow features, increase `target_face_ratio` or
+disable simplification.
+
+Check `postprocess_stage_metrics.floor_replacement` for plane equations
+(`normal · position + offset = 0`), projected areas in squared scene units
+and rejected patch counts. If no plane is accepted the mesh stays unchanged.
+
 ## Output coordinate precision
 
 USD stores the mesh origin as a double-precision transform and vertex offsets

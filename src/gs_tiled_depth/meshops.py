@@ -1629,6 +1629,62 @@ def _unsafe_plane_faces(source_area, source_normals, points, faces):
     )
 
 
+def replace_floor(
+    mesh: trimesh.Trimesh, up_axis: str, voxel_size: float, metrics: dict | None = None
+) -> trimesh.Trimesh:
+    """Replace supported floor planes in a centered, right-handed Y-up frame."""
+    from .floor_detection import detect_floors
+    from .floor_geometry import replace_patches
+
+    if up_axis not in ("Y", "Z"):
+        raise ValueError("scene.up_axis must be Y or Z")
+    if not np.isfinite(voxel_size) or voxel_size <= 0:
+        raise ValueError("voxel_size must be finite and > 0")
+    if metrics is None:
+        metrics = {}
+    metrics.update(
+        detected=False, planes=[], replaced_area=0.0, filled_area=0.0, replaced_patches=0
+    )
+    if not len(mesh.faces):
+        return mesh
+    order = [1, 2, 0] if up_axis == "Z" else [0, 1, 2]
+    origin = np.asarray(mesh.bounds).mean(axis=0)
+    vertices = (np.asarray(mesh.vertices) - origin)[:, order]
+    faces = np.asarray(mesh.faces)
+    restore = np.argsort(order)
+    retained = np.ones(len(faces), dtype=bool)
+    replacements = []
+    points = vertices
+    for mask, normal, offset in detect_floors(vertices, faces, voxel_size):
+        axis_normal = normal[restore]
+        points, triangles, summary = replace_patches(
+            points, faces, mask, normal, offset, voxel_size
+        )
+        metrics["detected"] = True
+        metrics["planes"].append(
+            dict(
+                normal=axis_normal.tolist(),
+                offset=float(offset - origin @ axis_normal),
+                candidate_faces=int(mask.sum()),
+                **summary,
+            )
+        )
+        for key, value in summary.items():
+            metrics[key] = metrics.get(key, 0) + value
+        if summary["replaced_patches"]:
+            replacements.append(triangles)
+            retained[mask] = False
+    if not replacements:
+        return mesh
+    result = trimesh.Trimesh(
+        vertices=points[:, restore] + origin,
+        faces=np.vstack([faces[retained], *replacements]),
+        process=False,
+    )
+    result.remove_unreferenced_vertices()
+    return result
+
+
 def flatten_mesh_planes(
     mesh: trimesh.Trimesh,
     settings: dict,
@@ -1639,6 +1695,15 @@ def flatten_mesh_planes(
     metrics: dict | None = None,
 ) -> trimesh.Trimesh:
     """Flatten detected plane regions and optionally merge coplanar triangles."""
+    if settings["floor"] and settings.get("floor_mode") == "replace":
+        mesh = flatten_mesh_planes(
+            mesh, dict(settings, floor=False), up_axis, voxel_size, log=log, metrics=metrics
+        )
+        replacement = {}
+        mesh = replace_floor(mesh, up_axis, voxel_size, replacement)
+        if metrics is not None:
+            metrics["floor_replacement"] = replacement
+        return mesh
     enabled = [name for name in ("floor", "walls", "ceiling") if settings[name]]
     merge_enabled = bool(settings.get("merge", False))
     summary = {
@@ -1870,10 +1935,20 @@ def apply_pipeline(
         ("plane_flattening", flatten_mesh_planes),
         ("simplification", simplify_mesh),
     )
+    planes = settings["plane_flattening"]
+    if planes["floor"] and planes.get("floor_mode") == "replace":
+        planes = dict(planes, floor=False)
+        stages += (("floor_replacement", replace_floor),)
     topology = stage_topology.get("stitched") if stage_topology is not None else None
     for name, operation in stages:
-        stage = settings[name]
-        enabled = any(stage.values()) if name == "plane_flattening" else stage["enabled"]
+        if name == "plane_flattening":
+            stage = planes
+            enabled = any(stage[key] for key in ("floor", "walls", "ceiling"))
+        elif name == "floor_replacement":
+            enabled = True
+        else:
+            stage = settings[name]
+            enabled = stage["enabled"]
         if enabled:
             if stage_changed is not None:
                 stage_changed(name)
@@ -1894,6 +1969,22 @@ def apply_pipeline(
                         stage_metrics[name] = _shift_hole_fill_locations(metrics, source_origin)
                 elif name == "smoothing":
                     result = operation(result, stage, source_origin=source_origin)
+                elif name == "floor_replacement":
+                    metrics = {}
+                    result = operation(
+                        result,
+                        config["scene"]["up_axis"],
+                        config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
+                        metrics,
+                    )
+                    if source_origin is not None:
+                        for plane in metrics["planes"]:
+                            plane["offset"] -= float(np.dot(source_origin, plane["normal"]))
+                    if stage_metrics is not None:
+                        stage_metrics[name] = metrics
+                    log(
+                        f"[floor_replacement] detected={metrics['detected']} replaced_area={metrics['replaced_area']:.6g}"
+                    )
                 elif name == "plane_flattening":
                     metrics = {}
                     previous_faces = result.faces

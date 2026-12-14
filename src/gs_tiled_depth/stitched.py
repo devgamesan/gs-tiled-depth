@@ -1890,6 +1890,7 @@ def _reconstruct_stitched(
             (
                 name
                 for name in (
+                    "floor_replacement",
                     "simplification",
                     "plane_flattening",
                     "smoothing",

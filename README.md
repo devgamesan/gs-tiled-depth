@@ -200,6 +200,7 @@ and benchmark usage, see the [tool documentation](tools/README.md).
 ## Run one mesh postprocessing stage
 
 Use `clean`, `fill-holes`, `smooth`, `flatten-planes`, or `simplify` to process an existing mesh. Set the selected surface to `true` under `pipelines.mesh_postprocess.plane_flattening` to use `flatten-planes`.
+For multiple floor levels and ramps, set `floor: true` and `floor_mode: replace` in that section. See [floor replacement](docs/configuration.md#replace-floors-and-ramps) for limitations.
 
 Smoothing holds sharp creases in place and limits vertex movements that would
 flip or collapse triangles. Enable `smoothing.preserve_boundary` to pin open
