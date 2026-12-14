@@ -47,22 +47,24 @@ defects.
 Use the Y-up, meter-scale `fixed.usdc` replays from PR #88 (0.05 m spacing,
 triangles at `/MeshAsset/Mesh`). These research tools run independently of the
 reconstruction CLI. They use the experimental height field from a pinned revision.
+The `sed` step selects the shared horizontal height search through the remaining
+ceiling option. The experiment filters upward-facing samples itself.
 From the repository root, with that commit available locally, run:
 
 ```bash
 trial_dir=$(mktemp -d)
-git show d5cca592e57ec43bdd817508b6cdfbf63bf222498a6d88cf27144969f7eb6d40:tools/trial_floor.py > "$trial_dir/trial_floor.py"
+git show d5cca592e57ec43bdd817508b6cdfbf63bf222498a6d88cf27144969f7eb6d40:tools/trial_floor.py | sed 's/\["floor"\]/["ceiling"]/' > "$trial_dir/trial_floor.py"
 export PYTHONPATH="$trial_dir${PYTHONPATH:+:$PYTHONPATH}"
 export OPENBLAS_NUM_THREADS=1
 uv run python tools/floor_probes.py
 source_mesh=/path/to/trogir/fixed.usdc
 out=$(mktemp -d)
-for method in fixed plane field replace report; do
+for method in fixed field replace report; do
     uv run python tools/compare_floor.py "$source_mesh" "$out" "$method" || break
 done
 ```
 
-Use a fresh output directory per input. The first four processes print elapsed
+Use a fresh output directory per input. The first three processes print elapsed
 correction time (excluding USD load and disk output) and Linux peak RSS through
 correction, including input loading. Allow space for two float32 point arrays and
 the guide grid. The report prints JSON and writes `comparison.png`. The replacement run stores its own connectivity and projected-area metrics. The report includes missing-ray fractions and absolute neighboring height differences within each usable square (including real steps and grades). For unchanged connectivity the area

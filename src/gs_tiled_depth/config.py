@@ -126,10 +126,8 @@ def _validate(config: dict[str, Any]) -> None:
     _expect_mapping(
         plane_flattening,
         "mesh_postprocess.plane_flattening",
-        {"floor", "walls", "ceiling", "merge", "floor_mode"},
+        {"floor", "walls", "ceiling", "merge"},
     )
-    if plane_flattening.get("floor_mode", "flatten") not in ("flatten", "replace"):
-        raise ValueError("plane_flattening.floor_mode must be flatten or replace")
     for key in ("floor", "walls", "ceiling", "merge"):
         plane_flattening.setdefault(key, False)
         _boolean(plane_flattening[key], f"plane_flattening.{key}")
@@ -339,7 +337,7 @@ def _validate(config: dict[str, Any]) -> None:
         "cleaning": {"enabled", "min_component_area", "min_triangle_area"},
         "hole_filling": {"enabled", "max_boundary_edges", "max_diameter"},
         "smoothing": {"enabled", "iterations", "lambda", "mu", "preserve_boundary"},
-        "plane_flattening": {"floor", "walls", "ceiling", "merge", "floor_mode"},
+        "plane_flattening": {"floor", "walls", "ceiling", "merge"},
         "simplification": {
             "enabled",
             "target_face_ratio",

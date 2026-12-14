@@ -130,7 +130,7 @@ def test_pipeline_replaces_after_simplification_and_reports_world_plane(tmp_path
     stages = config["pipelines"]["mesh_postprocess"]
     for name in ("cleaning", "hole_filling", "smoothing"):
         stages[name]["enabled"] = False
-    stages["plane_flattening"].update(floor=True, floor_mode="replace")
+    stages["plane_flattening"]["floor"] = True
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     metrics = {}
@@ -142,12 +142,28 @@ def test_pipeline_replaces_after_simplification_and_reports_world_plane(tmp_path
         stage_metrics=metrics,
         source_origin=np.array([0.0, 10.0, 0.0]),
     )
-    assert order == ["simplification", "floor_replacement"]
-    report = json.loads(json.dumps(metrics))["floor_replacement"]
+    assert order == ["simplification", "plane_flattening"]
+    report = json.loads(json.dumps(metrics))["plane_flattening"]["floor_replacement"]
     assert report["replaced_area"] > 30
     assert report["planes"][0]["offset"] == pytest.approx(-10 - LEVEL, abs=0.005)
     assert np.ptp(result.vertices[:, 1]) < 0.01
-    stages["plane_flattening"]["floor_mode"] = "invalid"
+    stages["plane_flattening"]["floor"] = False
+    order.clear()
+    apply_pipeline(_floor("Y"), config, stage_changed=order.append)
+    assert order == ["simplification"]
+
+
+@pytest.mark.parametrize("mode", ["replace", "flatten"])
+def test_floor_mode_is_not_a_supported_option(tmp_path, mode):
+    from pathlib import Path
+
+    import yaml
+
+    from gs_tiled_depth.config import load_config
+
+    config = load_config(Path(__file__).parents[1] / "pipeline_config.indoor.sample.yaml")
+    config["pipelines"]["mesh_postprocess"]["plane_flattening"]["floor_mode"] = mode
+    path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     with pytest.raises(ValueError, match="floor_mode"):
         load_config(path)
@@ -193,9 +209,36 @@ def test_noisy_floor_does_not_swallow_low_obstacle():
 def test_ambiguous_noisy_ramp_does_not_create_terraces():
     mesh = _floor()
     mesh.vertices[:, 2] += 0.06 * np.clip(mesh.vertices[:, 0], -1, 1)
-    original = mesh.vertices.copy()
+    xy = np.indices((100, 100)).reshape(2, -1).T * 0.05 - 2.475
+    target = LEVEL + 0.06 * np.clip(xy[:, 0], -1, 1)
+    before = _heights(mesh, xy)
     result = replace_floor(mesh, "Z", 0.05)
-    np.testing.assert_array_equal(result.vertices, original)
+    after = _heights(result, xy)
+    assert np.isfinite(after).all()
+    assert np.max(abs(after - target)) <= np.max(abs(before - target)) + 1e-6
+    assert np.percentile(abs(after - target), 95) < 0.6 * np.percentile(abs(before - target), 95)
+    for axis in (0, 1):
+        # A 6% grade plus the original ripple rises at most 7 mm per 5 cm.
+        assert np.max(abs(np.diff(after.reshape(100, 100), axis=axis))) < 0.007
+
+
+def test_replace_undulating_floor_reduces_ripple_and_preserves_grade():
+    mesh = _floor()
+    mesh.vertices[:, 2] += 0.07 * mesh.vertices[:, 0] ** 2 / 9
+    xy = np.indices((100, 100)).reshape(2, -1).T * 0.05 - 2.475
+    target = LEVEL + 0.07 * xy[:, 0] ** 2 / 9
+    before = _heights(mesh, xy)
+    metrics = {}
+    result = replace_floor(mesh, "Z", 0.05, metrics)
+    assert metrics["terrain"]["moved_vertices"] > 0
+    assert not metrics["planes"]
+    assert len(result.faces) == len(mesh.faces)
+    after = _heights(result, xy)
+    assert np.isfinite(after).all()
+    # Average across the width to isolate the long grade from the short ripple.
+    residual = (after - target).reshape(100, 100)
+    assert np.max(abs(residual.mean(axis=1))) < 0.015
+    assert residual.std(axis=1).mean() < (before - target).reshape(100, 100).std(axis=1).mean()
 
 
 def test_replace_floor_leaves_high_overlapping_roof_unchanged():
@@ -226,7 +269,7 @@ def test_replace_fragmented_floor_uses_shared_coplanar_support():
 
 
 def test_boundary_blends_without_moving_shared_vertices():
-    from gs_tiled_depth.floor_geometry import _transition
+    from gs_tiled_depth.surface_geometry import _transition
 
     mesh = _floor("Y")
     fixed = mesh.vertices[:, 0] == -3
@@ -258,3 +301,27 @@ def test_bad_triangle_does_not_cancel_floor_replacement():
     assert metrics["excluded_faces"] >= 3
     np.testing.assert_array_equal(points[faces[0]], mesh.vertices[faces[0]])
     assert metrics["replaced_area"] > 35
+
+
+def test_limit_steps_preserves_fixed_edges_and_reduces_artificial_jump():
+    from gs_tiled_depth.surface_geometry import _limit_steps
+
+    points = np.array([[0, 0, 0], [0.05, 0, 0], [0, 0, 0.05]])
+    faces = np.array([[0, 2, 1]])
+    limited = _limit_steps(points, faces, np.array([0.0, 0.04, 0.0]), 0.05)
+    assert limited[0] == limited[2] == 0
+    assert 0 <= limited[1] < 0.012
+
+
+def test_step_limit_propagates_across_long_dense_strip():
+    from gs_tiled_depth.surface_geometry import _limit_steps, _transition
+
+    x, z = np.meshgrid(np.arange(30) * 0.01, [0.0, 0.01])
+    points = np.column_stack((x.ravel(), np.zeros(x.size), z.ravel()))
+    faces = (np.arange(29)[:, None, None] + [[0, 30, 1], [1, 30, 31]]).reshape(-1, 3)
+    fixed = points[:, 0] == 0
+    delta, _ = _transition(points, faces, fixed, np.full(len(points), 0.04))
+    limited = _limit_steps(points, faces, delta, 0.05)
+    assert np.max(np.abs(np.diff(limited.reshape(2, 30), axis=1))) <= 0.0023 + 1e-10
+    np.testing.assert_array_equal(limited[fixed], 0.0)
+    assert limited[-1] == pytest.approx(0.04)

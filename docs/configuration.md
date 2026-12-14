@@ -118,12 +118,12 @@ tied to their settings and Open3D version.
 
 ## Plane flattening
 
-The optional `pipelines.mesh_postprocess.plane_flattening` stage runs after
-smoothing and before final simplification. It detects large connected regions
-at multiple heights for each enabled surface and moves their interiors toward
-fitted planes. Open boundaries and vertices shared with other regions stay
-fixed. Candidate tolerance, maximum displacement, and the boundary transition
-use the reconstruction TSDF voxel size.
+All enabled surfaces are corrected after final simplification. The standalone
+`flatten-planes` command performs the same corrections on its input mesh.
+Walls and ceilings are processed first, followed by floors. Each surface uses
+its own detection rules. The correction groups nearby fragments, blends
+toward fixed edges, limits new height changes and checks for flipped or
+degenerate triangles, including after rounding to float32.
 
 Enable the surfaces that should be flattened:
 
@@ -137,27 +137,22 @@ pipelines:
       merge: true
 ```
 
-The `merge` option removes redundant triangles inside flattened regions while
-preserving their borders and openings. It defaults to `false`; the floor, wall,
-and ceiling switches also default to `false`.
+All four switches default to `false`. Set `merge: true` to reduce redundant
+triangles in planar interiors of any enabled surface. It preserves borders
+and openings. Curved ground keeps its triangle connectivity.
 
-Floor and ceiling regions are classified by the majority direction of their
-near-horizontal face normals. Upward-facing regions are floors and
-downward-facing regions are ceilings. Regions with mixed or inconsistent face
-orientation are skipped.
-
-For each candidate plane, the stage processes at most two connected regions.
-Each must contain at least 50 faces and have an area at least the larger of
-four voxel areas or 20% of the largest region's area for that candidate.
+Wall detection scores vertical planes and refines the fitted orientation.
+Ceiling detection requires at least 80% of the near-horizontal face area to
+face downward. Wall and ceiling groups need at least 50 faces and 64 voxel
+areas. Nearby fragments can contribute to the same group. Open edges on
+walls and ceilings and vertices shared with other surfaces stay fixed.
+Grouping alone does not fill gaps. Match the configured TSDF voxel size
+to the input reconstruction.
 
 ### Replace floors and ramps
 
-Set `floor: true` and `floor_mode: replace` under
-`pipelines.mesh_postprocess.plane_flattening` to rebuild supported planar
-surfaces in the output mesh. The default mode is `flatten`. In replacement mode
-walls and ceilings still run before simplification. Floors run **after**
-simplification. The standalone `flatten-planes` command uses the same mode on
-the supplied mesh. Match the configured voxel size to the reconstruction.
+Set `floor: true` to rebuild supported ground in the output mesh. This can
+change the vertex and triangle counts.
 
 The detector favors the lowest well-supported surface in each neighborhood.
 It fits planes up to 15 degrees from horizontal and can retain separate
@@ -169,18 +164,29 @@ traversability.
 Nearby fragments on the same plane can contribute to a common floor estimate
 when sampled vertices are within 1.5 voxels. Grouping does not bridge gaps.
 Small enclosed openings up to one voxel across may be filled separately.
-Vertices shared with other surfaces stay fixed. The correction blends into
-those boundaries, and coplanar interiors can be simplified independently of
-`merge`.
+Wall and ceiling openings are never filled by this floor correction.
+
+For broad, connected ground that does not fit a single plane or a set of
+well-defined planes, replacement uses a local height field. It estimates the
+grade from surrounding surface samples on a grid spaced four voxels apart
+and adjusts vertex heights without changing the terrain triangles. The
+correction is limited to one voxel on this terrain. Unsupported areas and
+local grades above 15 degrees retain their original heights. On both planes
+and terrain, corrections near transitions are reduced when they would
+introduce sharp height changes along mesh edges.
 
 Inspect ramps, low obstacles, step edges and openings before collision
 simulation. Narrow or ambiguous sloping regions may retain noise. If
 simplification removes narrow features, increase `target_face_ratio` or
 disable simplification.
 
-Check `postprocess_stage_metrics.floor_replacement` for plane equations
+Check `postprocess_stage_metrics.plane_flattening` for wall and ceiling results.
+Its `floor_replacement` section includes floor plane equations
 (`normal · position + offset = 0`), projected areas in squared scene units
-and rejected patch counts. If no plane is accepted the mesh stays unchanged.
+and rejected patch counts. The optional `terrain` section summarizes the
+height-field regions. The `limited_vertices` count records vertices whose
+correction was reduced to limit new steps. If no region is accepted the mesh
+stays unchanged.
 
 ## Output coordinate precision
 

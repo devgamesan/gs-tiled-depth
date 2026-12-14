@@ -9,7 +9,7 @@ import numpy as np
 import trimesh
 from pxr import Usd, UsdGeom
 
-from gs_tiled_depth.meshops import flatten_mesh_planes, replace_floor
+from gs_tiled_depth.meshops import replace_floor
 
 
 def load(path):
@@ -31,14 +31,6 @@ def run(source, out, method):
         points = np.asarray(result.vertices, dtype=np.float32)
         np.save(out / "replace_faces.npy", result.faces)
         (out / "replace.json").write_text(json.dumps(metrics))
-    elif method == "plane":
-        mesh = trimesh.Trimesh(v, f, process=False)
-        result = flatten_mesh_planes(
-            mesh, dict(floor=True, walls=False, ceiling=False, merge=False), "Y", 0.05
-        )
-        if not np.array_equal(result.faces, f):
-            raise ValueError("Face indices changed")
-        points = np.asarray(result.vertices, dtype=np.float32)
     elif method == "field":
         from trial_floor import flatten, floor_grid
 
@@ -213,9 +205,7 @@ def report(source, out):
     v, f = load(source)
     offset, squares, patch = samples(np.load(out / "grid.npz"))
     rays = np.vstack([squares.reshape(-1, 6), patch.reshape(-1, 6)])
-    names = ["fixed", "plane", "field"]
-    if (out / "replace.npy").exists():
-        names.append("replace")
+    names = ["fixed", "field", "replace"]
     stats = {"order": names}
     heights = []
     images = []
@@ -242,7 +232,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("out", type=Path)
-    parser.add_argument("method", choices=["fixed", "plane", "field", "replace", "report"])
+    parser.add_argument("method", choices=["fixed", "field", "replace", "report"])
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     if args.method == "report":

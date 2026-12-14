@@ -1,8 +1,10 @@
-"""Replace supported Y-up floor patches without moving obstacle vertices."""
+"""Shared surface correction in coordinates with local depth along Y."""
 
 import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
+
+from .surface_geometry import correct_surface
 
 
 def _upward(points, faces):
@@ -110,25 +112,43 @@ def _unsafe_faces(vertices, selected):
     return unsafe
 
 
-def _transition(points, faces, fixed, delta):
-    """Blend height residuals near retained edges without smoothing the fitted grade."""
-    if not fixed.any():
-        return delta, fixed
-    edges = np.concatenate([faces[:, [i, (i + 1) % 3]] for i in range(3)])
-    a, b = edges.T
-    length = np.linalg.norm(points[a] - points[b], axis=1)
-    graph = csr_matrix((1.0 / length, (a, b)), shape=(len(points), len(points)))
-    graph = graph + graph.T
-    weight = np.asarray(graph.sum(axis=1)).ravel()
-    # Extend the boundary's signed error over a few rings. The interior
-    # stays exactly planar, so only those faces are eligible for collapse.
-    residual = np.where(fixed, delta, 0.0)
-    for _ in range(5):
-        residual = np.where(fixed, delta, (graph @ residual) / weight)
-    return delta - residual, fixed | (residual != 0)
+def _terrain_delta(points, faces, voxel_size):
+    """Estimate local heights on a projected area-weighted grid for one sheet."""
+    from scipy.ndimage import gaussian_filter, map_coordinates
+
+    # Fit a local linear surface using smoothed moments. This retains grades
+    # at open boundaries where an ordinary weighted mean would flatten them.
+    xz = points[:, [0, 2]]
+    grid = (xz - xz.min(axis=0)) / (4 * voxel_size)
+    shape = np.ceil(grid.max(axis=0)).astype(int) + 1
+    if np.prod(shape) > 2_000_000:
+        return np.zeros(len(points)), np.zeros(len(points), dtype=bool)
+    weights = np.bincount(faces.ravel(), weights=np.repeat(_upward(points, faces), 3))
+    cells = np.ravel_multi_index(np.rint(grid).astype(int).T, shape)
+
+    def smooth(values):
+        sums = np.bincount(cells, weights=weights * values, minlength=np.prod(shape))
+        image = gaussian_filter(sums.reshape(shape), 2.25, mode="constant")
+        return map_coordinates(image, grid.T, order=1, mode="nearest")
+
+    mass = smooth(1.0)
+    x, z = grid.T
+    y = points[:, 1] - points[:, 1].mean()
+    mx, mz, my = [smooth(col) / mass for col in (x, z, y)]
+    xx = smooth(x * x) / mass - mx * mx
+    zz = smooth(z * z) / mass - mz * mz
+    xz = smooth(x * z) / mass - mx * mz
+    xy = smooth(x * y) / mass - mx * my
+    zy = smooth(z * y) / mass - mz * my
+    det = xx * zz - xz * xz
+    dx = (zz * xy - xz * zy) / np.maximum(det, 1e-10)
+    dz = (xx * zy - xz * xy) / np.maximum(det, 1e-10)
+    delta = my + dx * (x - mx) + dz * (z - mz) - y
+    valid = (det > 0.2) & (np.hypot(dx, dz) <= 4 * voxel_size * np.tan(np.deg2rad(15)))
+    return np.where(valid, np.clip(delta, -voxel_size, voxel_size), 0.0), valid
 
 
-def replace_patches(vertices, faces, mask, normal, offset, voxel_size):
+def replace_patches(vertices, faces, mask, normal, offset, voxel_size, *, merge=False, origin=0):
     """Return vertices, selected replacement faces and diagnostics. The caller compacts unused vertices."""
     from .meshops import _boundary_edges
 
@@ -183,14 +203,33 @@ def replace_patches(vertices, faces, mask, normal, offset, voxel_size):
         fixed = shared[ids]
         points = vertices[ids]
         # Vertical displacement preserves horizontal footprints even on a tilted plane.
-        delta = -(points @ normal + offset) / normal[1]
+        if normal is None and not fixed.all():
+            delta, supported = _terrain_delta(points, local, voxel_size)
+            fixed |= ~supported
         if fixed.all():
             metrics["rejected_patches"] += 1
             output.append(patch)
             continue
 
-        delta, fixed = _transition(points, local, fixed, delta)
-        points[:, 1] += delta
+        if normal is not None:
+            delta = -(points @ normal + offset) / normal[1]
+        corrected, fixed, failure = correct_surface(
+            points, local, fixed, np.array([0.0, 1.0, 0.0]), delta, voxel_size, origin, metrics
+        )
+        if failure:
+            metrics["rejected_patches"] += 1
+            output.append(patch)
+            continue
+        delta = corrected[:, 1] - points[:, 1]
+        points = corrected
+        if normal is None:
+            # Preserve the footprint and connectivity on curved terrain.
+            output.append(patch)
+            updated[ids] = points
+            metrics["replaced_patches"] += 1
+            metrics["moved_vertices"] += int(np.count_nonzero(delta))
+            metrics["replaced_area"] += float(_upward(points, local).sum() * 0.5)
+            continue
         gaps = list(_small_gaps(points, local, fixed, voxel_size, obstacles, groups[indices[0]]))
         source = np.vstack([local, *gaps]) if gaps else local
         expected, before = _boundary_edges(source, return_topology=True)
@@ -202,7 +241,7 @@ def replace_patches(vertices, faces, mask, normal, offset, voxel_size):
         # The projected source is already valid. If a collapse creates a sliver
         # or changes the boundary, retain its original planar triangulation.
         candidate = points.copy()
-        result = _remesh(candidate, source, fixed, normal, offset)
+        result = _remesh(candidate, source, fixed, normal, offset) if merge else source
         if result is not source:
             actual, after = _boundary_edges(result, return_topology=True)
             if (

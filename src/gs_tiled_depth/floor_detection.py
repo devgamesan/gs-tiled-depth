@@ -5,6 +5,8 @@ import trimesh
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
+from .surface_geometry import join_fragments
+
 
 def _height_map(centers, areas, voxel_size):
     # Sparse height histogram. Limit each bin's influence to one cell of coverage
@@ -99,27 +101,37 @@ def _ground_band(centers, areas, seed, voxel_size, width=10):
     return (rise >= -3 * voxel_size) & (rise <= 4 * voxel_size)
 
 
-def _join_fragments(faces, vertices, labels, voxel_size):
-    """Group nearby coplanar islands for support tests without filling gaps."""
-    from scipy.spatial import cKDTree
-
-    count = labels.max() + 1
-    if count == 1:
-        return labels
-    ids, first = np.unique(faces.ravel(), return_index=True)
-    components = labels[first // 3]
-    # Limit density before querying adjacent vertices on fine triangulations.
-    points = vertices[ids]
-    _, keep = np.unique(np.floor(points / (0.5 * voxel_size)), axis=0, return_index=True)
-    pairs = cKDTree(points[keep]).query_pairs(1.5 * voxel_size, output_type="ndarray")
-    a, b = components[keep][pairs].T
-    cross = a != b
-    graph = csr_matrix((np.ones(cross.sum(), bool), (a[cross], b[cross])), shape=(count, count))
-    return connected_components(graph, directed=False)[1][labels]
+def _terrain_mask(faces, centers, areas, eligible, owner, best, voxel_size):
+    """Reserve broad continuous sheets that compete for several poor plane fits."""
+    ids = np.flatnonzero(eligible)
+    pairs = trimesh.graph.face_adjacency(faces=faces[ids])
+    graph = csr_matrix(
+        (np.ones(len(pairs), bool), (pairs[:, 0], pairs[:, 1])), shape=(len(ids), len(ids))
+    )
+    _, labels = connected_components(graph, directed=False)
+    support = np.bincount(labels, weights=areas[ids])
+    mask = np.zeros(len(faces), bool)
+    order = np.argsort(labels)
+    bounds = np.searchsorted(labels[order], np.arange(len(support) + 1))
+    for group in np.flatnonzero(support >= 400 * voxel_size**2):
+        region = ids[order[bounds[group] : bounds[group + 1]]]
+        weights = areas[region]
+        votes = np.bincount(owner[region] + 1, weights=weights)
+        # Leave well-resolved planes and sharp ramp junctions to the planar path.
+        if votes[1:].max(initial=0) >= 0.9 * support[group]:
+            continue
+        if weights[best[region] < 0.15 * voxel_size].sum() > 0.9 * support[group]:
+            continue
+        xz = centers[region][:, [0, 2]]
+        delta = xz - np.average(xz, axis=0, weights=weights)
+        covariance = (delta.T * weights) @ delta / weights.sum()
+        if np.linalg.eigvalsh(covariance)[0] >= (4 * voxel_size) ** 2:
+            mask[region] = True
+    return mask
 
 
 def detect_floors(vertices: np.ndarray, faces: np.ndarray, voxel_size: float):
-    """Yield disjoint floor face masks with upward unit normals and signed offsets."""
+    """Yield disjoint floor masks with plane parameters, or None for local terrain."""
     triangles = vertices[faces]
     cross = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
     areas = cross[:, 1] * 0.5
@@ -169,6 +181,19 @@ def detect_floors(vertices: np.ndarray, faces: np.ndarray, voxel_size: float):
         owner[closer] = len(models)
         models.append(plane)
 
+    terrain = _terrain_mask(
+        faces,
+        centers,
+        areas,
+        ground & ((areas > 0.43 * lengths) | ((owner >= 0) & (areas > 0.18 * lengths))),
+        owner,
+        best,
+        voxel_size,
+    )
+    if terrain.any():
+        owner[terrain] = -1
+        yield terrain, None, None
+
     # Adjacent, nearly parallel fits at different heights on a continuous sheet
     # can split noisy ramps into artificial terraces. Keep such regions intact.
     ambiguous = np.zeros(len(faces), dtype=bool)
@@ -201,7 +226,7 @@ def detect_floors(vertices: np.ndarray, faces: np.ndarray, voxel_size: float):
         ids, labels = ids[valid[labels]], labels[valid[labels]]
         if not len(ids):
             continue
-        groups = _join_fragments(faces[ids], vertices, labels, voxel_size)
+        groups = join_fragments(faces[ids], vertices, labels, voxel_size)
         support = np.bincount(groups, weights=areas[ids])
         mask = np.zeros(len(faces), dtype=bool)
         order = np.argsort(groups)
