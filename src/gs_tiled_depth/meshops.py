@@ -1625,6 +1625,7 @@ def flatten_mesh_planes(
     mesh = _flatten_walls_and_ceilings(
         mesh, settings, up_axis, voxel_size, log, metrics, regions, source_origin
     )
+    floor_start = len(regions)
     terrain = []
     if settings["floor"]:
         floor = {}
@@ -1645,12 +1646,23 @@ def flatten_mesh_planes(
     if metrics["intersections"]["moved_vertices"]:
         vertices = aligned + origin
     faces, metrics["gap_filling"] = fill_observed_gaps(
-        vertices, faces, regions, voxel_size, evidence, source_origin=source_origin
+        vertices,
+        faces,
+        regions,
+        voxel_size,
+        evidence,
+        source_origin=source_origin,
+        bridge_regions=regions[floor_start:] + terrain,
     )
     # Local fits guide triangulation only. Adjacent tiles are not physical junctions.
     local.extend((ids, n, float(d + origin @ n)) for ids, n, d in terrain)
     triangles, metrics["remesh"] = rebuild_planes(
-        vertices - origin, faces, local, voxel_size, origin + source_origin
+        vertices - origin,
+        faces,
+        local,
+        voxel_size,
+        origin + source_origin,
+        bridge_faces=metrics["gap_filling"]["bridge_faces"],
     )
     metrics["merged_faces"] = len(faces) - len(triangles)
     metrics["faces_after_merge"] = len(triangles)

@@ -84,7 +84,7 @@ def _triangulate(points, faces, normal, shared, origin):
     return result
 
 
-def rebuild_planes(vertices, faces, regions, voxel_size, origin):
+def rebuild_planes(vertices, faces, regions, voxel_size, origin, *, bridge_faces=0):
     """Combine adjacent coplanar faces, then rebuild each safe component separately."""
     metrics = dict(rebuilt=0, skipped=0, removed_faces=0)
     active = np.zeros(len(faces), bool)
@@ -93,6 +93,9 @@ def rebuild_planes(vertices, faces, regions, voxel_size, origin):
     for ids, normal, offset in regions:
         residual = vertices[faces[ids]] @ normal + offset
         active[ids[np.max(np.abs(residual), axis=1) <= 1e-5 * voxel_size]] = True
+    if bridge_faces:
+        # Include appended links in the same coplanarity and contour checks.
+        active[-bridge_faces:] = True
     ids = np.flatnonzero(active)
     if not len(ids):
         return faces, metrics

@@ -52,6 +52,12 @@ def _candidates(vertices, faces, regions, voxel_size, source_origin):
 def _clearance(centers, ring):
     """Bound evidence searches by the distance to the rim, excluding rim-only hits."""
     edges = np.roll(ring, -1, axis=0) - ring
+    # Bound pairwise temporaries on long contours.
+    batch = max(1, 100_000 // len(ring))
+    if len(centers) > batch:
+        return np.concatenate(
+            [_clearance(centers[i : i + batch], ring) for i in range(0, len(centers), batch)]
+        )
     relative = centers[:, None] - ring
     t = np.sum(relative * edges, axis=2) / np.sum(edges**2, axis=1)
     delta = relative - np.clip(t, 0, 1)[..., None] * edges
@@ -72,9 +78,24 @@ def _blocked(vertices, faces, centers, normals, voxel_size):
     return distances.reshape(2, -1).min(axis=0) <= 8 * voxel_size
 
 
-def fill_observed_gaps(vertices, faces, regions, voxel_size, evidence, *, source_origin=0.0):
+def fill_observed_gaps(
+    vertices, faces, regions, voxel_size, evidence, *, source_origin=0.0, bridge_regions=()
+):
     """Append supported caps, retaining all original face indices and vertex positions."""
-    metrics = dict(candidate_loops=0, filled_loops=0, filled_faces=0, filled_area=0.0)
+    metrics = dict(
+        bridged_contours=0,
+        bridge_faces=0,
+        open_edges=0,
+        contours=0,
+        nearby_contours=0,
+        coplanar_contours=0,
+        supported_contours=0,
+        candidate_bridges=0,
+        candidate_loops=0,
+        filled_loops=0,
+        filled_faces=0,
+        filled_area=0.0,
+    )
     if evidence is None or not len(evidence["positions"]) or not len(faces):
         return faces, metrics
 
@@ -91,6 +112,27 @@ def fill_observed_gaps(vertices, faces, regions, voxel_size, evidence, *, source
             continue
         caps.append(cap)
         normals.append(direction)
+    cap_count = len(caps)
+    from .floor_contours import bridges as contour_bridges
+
+    runs = []
+    for cap, direction, ring, samples, pair in contour_bridges(
+        vertices, faces, bridge_regions, voxel_size, source_origin, metrics
+    ):
+        metrics["candidate_bridges"] += 1
+        if tree is None:
+            tree = cKDTree(evidence["positions"])
+        distances, nearest = tree.query(samples)
+        if np.any(distances >= _clearance(samples, ring)) or np.any(
+            distances > min(evidence["tolerance"], 0.25 * voxel_size)
+        ):
+            continue
+        if np.max(abs((evidence["positions"][nearest] - samples) @ direction)) > 0.1 * voxel_size:
+            continue
+        caps.append(cap)
+        normals.append(direction)
+        runs.append(pair)
+    metrics["supported_contours"] = len(runs)
     if not caps:
         return faces, metrics
 
@@ -102,6 +144,8 @@ def fill_observed_gaps(vertices, faces, regions, voxel_size, evidence, *, source
     # Centroid rays can miss a small obstacle near a corner. Conservatively
     # veto overlapping bounds of unrelated triangles in the swept volume.
     accepted = []
+    bridges = 0
+    taken = set()
     if not rejected.all():
         low = vertices[faces[:, 0]].copy()
         high = low.copy()
@@ -122,6 +166,14 @@ def fill_observed_gaps(vertices, faces, regions, voxel_size, evidence, *, source
             )
             overlap = ((low[ids] < upper) & (high[ids] > lower)).all(axis=1)
             if np.isin(faces[ids][overlap], rim).any(axis=1).all():
+                if i >= cap_count:
+                    links = set(runs[i - cap_count])
+                    if links & taken or _overlaps(
+                        vertices, cap, [faces[ids][overlap], *accepted], normals[i], voxel_size
+                    ):
+                        continue
+                    taken.update(links)
+                    bridges += 1
                 accepted.append(cap)
     if not accepted:
         return faces, metrics
@@ -136,5 +188,32 @@ def fill_observed_gaps(vertices, faces, regions, voxel_size, evidence, *, source
         return faces, metrics
     a, b, c = vertices[added].transpose(1, 0, 2)
     area = np.linalg.norm(np.cross(b - a, c - a), axis=1).sum() / 2
-    metrics.update(filled_loops=len(accepted), filled_faces=len(added), filled_area=float(area))
+    metrics.update(
+        bridged_contours=bridges,
+        bridge_faces=sum(map(len, accepted[-bridges:])) if bridges else 0,
+        filled_loops=len(accepted) - bridges,
+        filled_faces=len(added),
+        filled_area=float(area),
+    )
     return combined, metrics
+
+
+def _overlaps(vertices, cap, accepted, normal, voxel_size):
+    """Separating-axis test for projected triangles, allowing common edges."""
+    if not accepted:
+        return False
+    proposed = vertices[cap]
+    previous = vertices[np.vstack(accepted)]
+    low = previous.min(axis=1)
+    high = previous.max(axis=1)
+    for triangle in proposed:
+        nearby = ((high >= triangle.min(0)) & (low <= triangle.max(0))).all(axis=1)
+        for other in previous[nearby]:
+            sides = np.vstack([np.roll(t, -1, axis=0) - t for t in (triangle, other)])
+            axes = np.cross(normal, sides).T
+            a = (triangle - triangle[0]) @ axes
+            b = (other - triangle[0]) @ axes
+            overlap = np.minimum(a.max(0), b.max(0)) - np.maximum(a.min(0), b.min(0))
+            if (overlap > 1e-10 * voxel_size**2).all():
+                return True
+    return False

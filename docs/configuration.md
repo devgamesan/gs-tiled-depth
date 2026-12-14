@@ -171,7 +171,23 @@ missing. This geometric estimate does not establish robot clearance or safe
 traversability.
 
 Nearby fragments on the same plane can contribute to a common floor estimate
-when sampled vertices are within 1.5 voxels. Grouping does not bridge gaps.
+when sampled vertices are within 1.5 voxels. Grouping alone leaves gaps open.
+
+With source evidence, separate fitted floor components can also be joined
+across narrow missing strips. The stage projects opposing open contours
+onto a common plane. Their vertices may have different counts and spacing.
+Contours must advance in the same projected direction after reversing one
+side, stay within two voxels and agree within one degree and 0.06 voxel.
+The stage samples across the gap along its length, checks for obstructions
+and rejects the entire connection if observations are missing along the run.
+Branches, sharp turns, unmatched endpoints and closed loops can prevent a join.
+
+Inspect `gap_filling` to follow the checks. `open_edges` and `contours` count
+exposed edges and runs. `nearby_contours` and `coplanar_contours` count pairs
+that pass proximity and plane checks. `candidate_bridges`, `supported_contours`
+and `bridged_contours` count pairs after triangulation, source verification
+and final acceptance respectively. `bridge_faces` counts triangles added
+before planar retriangulation.
 
 For broad, connected ground that does not fit a single plane or a set of
 well-defined planes, replacement uses a local height field. It estimates the
