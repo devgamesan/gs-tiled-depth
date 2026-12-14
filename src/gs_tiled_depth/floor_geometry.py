@@ -137,7 +137,13 @@ def replace_patches(
                 abs(corrected[:, 1] - points[:, 1]) > (1 - _TERRAIN_PLANE_TOLERANCE) * voxel_size
             )
             corrected, fitted = fit_terrain_planes(
-                corrected, local, protected | near_limit, voxel_size, origin, original=points
+                corrected,
+                local,
+                protected | near_limit,
+                voxel_size,
+                origin,
+                original=points,
+                metrics=metrics,
             )
             for rows, n, d in fitted:
                 terrain_regions.append((selected_ids[indices[rows]], n, d))
@@ -150,7 +156,7 @@ def replace_patches(
     return updated, faces[original_mask], metrics
 
 
-def fit_terrain_planes(points, faces, fixed, voxel_size, origin, *, original=None):
+def fit_terrain_planes(points, faces, fixed, voxel_size, origin, *, original=None, metrics=None):
     """Fit the largest supported planar subsets of one corrected Y-up sheet."""
     from .floor_detection import _fit
 
@@ -180,7 +186,6 @@ def fit_terrain_planes(points, faces, fixed, voxel_size, origin, *, original=Non
                 )
                 free = (counts == usage[vertices]) & ~fixed[vertices]
                 if free.any():
-                    target[vertices[free]] = delta[free]
                     regions.append((patch, normal, offset))
                 continue
         # Split only where a common plane fails, so large flat areas stay intact.
@@ -190,6 +195,16 @@ def fit_terrain_planes(points, faces, fixed, voxel_size, origin, *, original=Non
         pending.extend((ids[order[:mid]], ids[order[mid:]]))
     if not regions:
         return points, []
+    count = len(regions)
+    regions = merge_terrain_planes(points, faces, regions, voxel_size)
+    if metrics is not None:
+        metrics["merged_local_planes"] = (
+            metrics.get("merged_local_planes", 0) + count - len(regions)
+        )
+    for patch, normal, offset in regions:
+        vertices, counts = np.unique(faces[patch], return_counts=True)
+        ids = vertices[(counts == usage[vertices]) & ~fixed[vertices]]
+        target[ids] = -(points[ids] @ normal + offset) / normal[1]
     if original is not None:
         # Each endpoint can be pinned during geometry checks. Test the full
         # move and both one-sided moves against the original edge budget.
@@ -208,3 +223,82 @@ def fit_terrain_planes(points, faces, fixed, voxel_size, origin, *, original=Non
         points, faces, target == 0, np.array([0.0, 1.0, 0.0]), target, voxel_size, origin, {}
     )
     return (points, []) if failure else (result, regions)
+
+
+def merge_terrain_planes(points, faces, regions, voxel_size):
+    """Refit edge-connected patches, checking both sides of each seam."""
+    import trimesh
+
+    from .floor_detection import _fit
+
+    if len(regions) < 2:
+        return regions
+    owner = np.full(len(faces), -1, dtype=int)
+    for label, (ids, _, _) in enumerate(regions):
+        owner[ids] = label
+    pairs, edges = trimesh.graph.face_adjacency(faces=faces, return_edges=True)
+    labels = np.sort(owner[pairs], axis=1)
+    valid = (labels[:, 0] >= 0) & (labels[:, 0] != labels[:, 1])
+    labels, edges, pairs = labels[valid], edges[valid], pairs[valid]
+    if not len(edges):
+        return regions
+    keys = labels[:, 0] * len(regions) + labels[:, 1]
+    order = np.argsort(keys)
+    seams = np.split(order, np.flatnonzero(np.diff(keys[order])) + 1)
+    joined = np.zeros(len(faces), dtype=bool)
+    planes = list(regions)
+    groups = np.arange(len(planes))
+    usage = np.bincount(faces.ravel(), minlength=len(points))
+    area = _upward(points, faces)
+    centers = points[faces].mean(axis=1)
+    tolerance = _TERRAIN_PLANE_TOLERANCE * voxel_size
+
+    def interior_count(ids):
+        vertices, counts = np.unique(faces[ids], return_counts=True)
+        return np.count_nonzero(counts == usage[vertices])
+
+    # Prefer longer contacts. Always test the current combined fits, so
+    # successive merges cannot follow a bend without checking the full span.
+    for seam in sorted(seams, key=len, reverse=True):
+        i, j = groups[labels[seam[0]]]
+        if i == j:
+            continue
+        left, a, da = planes[i]
+        right, b, db = planes[j]
+        if a @ b < np.cos(np.deg2rad(1)):
+            continue
+        # A previous union may have extended this contact onto another edge.
+        first, second = groups[labels].T
+        contact = ((first == i) & (second == j)) | ((first == j) & (second == i))
+        if (owner[pairs[contact]] < 0).any():
+            continue
+        border = points[np.unique(edges[contact])]
+        gap = (border @ a + da) / a[1] - (border @ b + db) / b[1]
+        if np.max(abs(gap)) > tolerance:
+            continue
+        ids = np.concatenate((left, right))
+        model = _fit(centers[ids], np.sqrt(area[ids]))
+        if model is None:
+            continue
+        n, d = model
+        error = abs(points[faces[ids]] @ n + d) / n[1]
+        inside = error.max(axis=1) <= tolerance
+        if not inside.all():
+            # Leave outlying fringe triangles unchanged. Never trim a shared
+            # seam or trade a large existing interior for smaller fragments.
+            excluded = ids[~inside]
+            if joined[excluded].any() or np.isin(excluded, pairs[contact]).any():
+                continue
+            if any(
+                area[part[keep]].sum() < 0.9 * area[part].sum()
+                for part, keep in ((left, inside[: len(left)]), (right, inside[len(left) :]))
+            ):
+                continue
+            ids = ids[inside]
+            if interior_count(ids) <= interior_count(left) + interior_count(right):
+                continue
+            owner[excluded] = -1
+        joined[pairs[contact]] = True
+        groups[groups == j] = i
+        planes[i] = (ids, n, d)
+    return [planes[i] for i in np.unique(groups)]

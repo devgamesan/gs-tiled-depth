@@ -185,9 +185,14 @@ introduce sharp height changes along mesh edges.
 The corrected terrain is split along its longer horizontal axis until a plane
 fits at least 80% of the projected area or the remaining patch is too small.
 Only triangles with all three heights within 0.06 voxel of the plane qualify.
+Adjacent fits can be combined when they share mesh edges, differ by at most
+one degree and agree within 0.06 voxel in height along the common boundary.
+The combined plane is fitted again using projected area weights. Each side
+must retain at least 90% of its projected area. Outliers keep their triangles.
 Vertices shared with other patches stay fixed. Planar interiors can then be
 retriangulated while curved transitions retain their triangles.
-`terrain.local_planes` counts candidate fits. In `remesh`, `rebuilt_area` and
+`terrain.local_planes` counts candidate fits after merging.
+`terrain.merged_local_planes` counts successful joins before triangulation. In `remesh`, `rebuilt_area` and
 `largest_area` report total and largest successfully retriangulated areas in
 squared scene units across all enabled surfaces when any are rebuilt.
 

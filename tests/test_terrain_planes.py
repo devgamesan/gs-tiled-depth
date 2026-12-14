@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from gs_tiled_depth.floor_geometry import fit_terrain_planes
+from gs_tiled_depth.floor_geometry import fit_terrain_planes, merge_terrain_planes
 from gs_tiled_depth.planar_remesh import rebuild_planes
 
 VOXEL = 0.05
@@ -87,3 +87,76 @@ def test_local_planes_respect_original_grade_limit():
         run = np.hypot(diff[:, 0], diff[:, 2])
         limit = np.maximum(abs(diff[:, 1]), 0.15 * run) + np.minimum(0.08 * run, 0.1 * VOXEL)
         assert np.all(abs(updated[a, 1] - updated[b, 1]) <= limit + 1e-10)
+
+
+def _plane_patch(ids, grade, height):
+    normal = np.array([-grade, 1.0, 0.0])
+    scale = np.linalg.norm(normal)
+    return np.flatnonzero(ids), normal / scale, -height / scale
+
+
+def test_merge_terrain_planes_refits_adjacent_noisy_ramp():
+    points, faces = _terrain()
+    points[:, 1] += 0.06 * points[:, 0]
+    left = points[faces, 0].mean(axis=1) < 0
+    regions = [_plane_patch(left, 0.0598, -0.0005), _plane_patch(~left, 0.0602, 0.0005)]
+    merged = merge_terrain_planes(points, faces, regions, VOXEL)
+    assert len(merged) == 1
+    ids, normal, offset = merged[0]
+    np.testing.assert_array_equal(np.sort(ids), np.arange(len(faces)))
+    assert np.linalg.norm(normal) == pytest.approx(1)
+    assert -normal[0] / normal[1] == pytest.approx(0.06, abs=1e-5)
+    assert abs(offset) < 1e-5
+
+
+@pytest.mark.parametrize("junction", ["gap", "grade_change"])
+def test_merge_terrain_planes_keeps_distinct_patches(junction):
+    points, faces = _terrain()
+    x = points[:, 0]
+    grade = 0.15 if junction == "grade_change" else 0.0
+    points[:, 1] += grade * np.maximum(x, 0)
+    if junction == "gap":
+        faces = faces[abs(x[faces].mean(axis=1)) > 0.2]
+    left = x[faces].mean(axis=1) < 0
+    regions = [_plane_patch(left, 0.0, 0.0), _plane_patch(~left, grade, 0.0)]
+    merged = merge_terrain_planes(points, faces, regions, VOXEL)
+    assert len(merged) == 2
+    for ids, normal, _ in merged:
+        on_left = left[ids[0]]
+        np.testing.assert_array_equal(np.sort(ids), np.flatnonzero(left == on_left))
+        assert -normal[0] / normal[1] == pytest.approx(0.0 if on_left else grade, abs=1e-4)
+
+
+def test_parallel_planes_with_height_disagreement_stay_separate():
+    points, faces = _terrain()
+    left = points[faces, 0].mean(axis=1) < 0
+    regions = [_plane_patch(left, 0, -0.002), _plane_patch(~left, 0, 0.002)]
+    assert len(merge_terrain_planes(points, faces, regions, VOXEL)) == 2
+
+
+def test_merge_keeps_shared_boundary_outliers():
+    points, faces = _terrain()
+    left = points[faces, 0].mean(axis=1) < 0
+    regions = [_plane_patch(left, 0, 0), _plane_patch(~left, 0, 0)]
+    points[(points[:, 0] == 0) & (points[:, 2] == 0), 1] = 0.03
+    assert len(merge_terrain_planes(points, faces, regions, VOXEL)) == 2
+
+
+def test_merge_preserves_outlying_fringe_triangles():
+    points, faces = _terrain()
+    left = points[faces, 0].mean(axis=1) < 0
+    regions = [_plane_patch(left, 0, 0), _plane_patch(~left, 0, 0)]
+    points[0, 1] = 0.01
+    merged = merge_terrain_planes(points, faces, regions, VOXEL)
+    assert len(merged) == 1
+    ids, _, _ = merged[0]
+    np.testing.assert_array_equal(np.sort(ids), np.flatnonzero((faces != 0).all(axis=1)))
+
+
+def test_merge_refits_across_three_adjacent_regions():
+    points, faces = _terrain()
+    x = points[faces, 0].mean(axis=1)
+    regions = [_plane_patch(mask, 0, 0) for mask in (x < -1, (x >= -1) & (x < 1), x >= 1)]
+    merged = merge_terrain_planes(points, faces, regions, VOXEL)
+    assert len(merged) == 1
+    np.testing.assert_array_equal(np.sort(merged[0][0]), np.arange(len(faces)))
