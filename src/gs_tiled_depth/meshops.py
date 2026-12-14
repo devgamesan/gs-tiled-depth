@@ -1539,7 +1539,7 @@ def replace_floor(mesh, up_axis, voxel_size, metrics=None, *, evidence=None):
     return result
 
 
-def _correct_floor(mesh, up_axis, voxel_size, metrics, regions, source_origin):
+def _correct_floor(mesh, up_axis, voxel_size, metrics, regions, source_origin, terrain):
     """Replace supported floor planes in a centered, right-handed Y-up frame."""
     from .floor_detection import detect_floors
     from .floor_geometry import replace_patches
@@ -1562,12 +1562,24 @@ def _correct_floor(mesh, up_axis, voxel_size, metrics, regions, source_origin):
     restore = np.argsort(order)
     points = vertices
     for mask, normal, offset in detect_floors(vertices, faces, voxel_size):
+        fitted = []
         points, _, summary = replace_patches(
-            points, faces, mask, normal, offset, voxel_size, origin=(origin + source_origin)[order]
+            points,
+            faces,
+            mask,
+            normal,
+            offset,
+            voxel_size,
+            origin=(origin + source_origin)[order],
+            terrain_regions=fitted,
         )
         metrics["detected"] = True
         if normal is None:
-            metrics["terrain"] = dict(candidate_faces=int(mask.sum()), **summary)
+            metrics["terrain"] = dict(
+                candidate_faces=int(mask.sum()), local_planes=len(fitted), **summary
+            )
+            for rows, n, d in fitted:
+                terrain.append((rows, n[restore], d - origin @ n[restore]))
         else:
             axis_normal = normal[restore]
             metrics["planes"].append(
@@ -1613,14 +1625,15 @@ def flatten_mesh_planes(
     mesh = _flatten_walls_and_ceilings(
         mesh, settings, up_axis, voxel_size, log, metrics, regions, source_origin
     )
+    terrain = []
     if settings["floor"]:
         floor = {}
-        mesh = _correct_floor(mesh, up_axis, voxel_size, floor, regions, source_origin)
+        mesh = _correct_floor(mesh, up_axis, voxel_size, floor, regions, source_origin, terrain)
         metrics["floor_replacement"] = floor
         log(
             f"[floor_replacement] detected={floor['detected']} replaced_area={floor['replaced_area']:.6g}"
         )
-    if not regions:
+    if not regions and not terrain:
         return mesh
     vertices = np.asarray(mesh.vertices)
     faces = np.asarray(mesh.faces)
@@ -1634,6 +1647,8 @@ def flatten_mesh_planes(
     faces, metrics["gap_filling"] = fill_observed_gaps(
         vertices, faces, regions, voxel_size, evidence, source_origin=source_origin
     )
+    # Local fits guide triangulation only. Adjacent tiles are not physical junctions.
+    local.extend((ids, n, float(d + origin @ n)) for ids, n, d in terrain)
     triangles, metrics["remesh"] = rebuild_planes(
         vertices - origin, faces, local, voxel_size, origin + source_origin
     )

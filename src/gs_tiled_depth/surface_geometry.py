@@ -46,14 +46,19 @@ def _transition(points, faces, fixed, delta):
     return delta - residual, fixed | (residual != 0)
 
 
+def edge_height_limit(diff, voxel_size):
+    """Maximum rise along an original edge in local Y-up coordinates."""
+    run = np.hypot(diff[:, 0], diff[:, 2])
+    return np.maximum(np.abs(diff[:, 1]), 0.15 * run) + np.minimum(0.08 * run, 0.1 * voxel_size)
+
+
 def _limit_steps(points, faces, delta, voxel_size):
     """Reduce excessive new height differences while leaving existing steps intact."""
     edges = np.concatenate([faces[:, [i, (i + 1) % 3]] for i in range(3)])
     a, b = edges.T
     diff = points[a] - points[b]
-    run = np.hypot(diff[:, 0], diff[:, 2])
     rise = diff[:, 1]
-    limit = np.maximum(np.abs(rise), 0.15 * run) + np.minimum(0.08 * run, 0.1 * voxel_size)
+    limit = edge_height_limit(diff, voxel_size)
     if np.all(np.abs(rise + delta[a] - delta[b]) <= limit):
         return delta
 

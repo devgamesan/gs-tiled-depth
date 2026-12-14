@@ -111,6 +111,7 @@ def rebuild_planes(vertices, faces, regions, voxel_size, origin):
     usage = np.bincount(faces.ravel(), minlength=len(vertices))
     keep = np.ones(len(faces), bool)
     additions = []
+    areas = []
     for group in np.flatnonzero(counts >= 4):
         rows = order[bounds[group] : bounds[group + 1]]
         patch = selected[rows]
@@ -125,6 +126,8 @@ def rebuild_planes(vertices, faces, regions, voxel_size, origin):
             metrics["skipped"] += 1
             continue
         additions.append(used[result])
+        a, b, c = points[result].transpose(1, 0, 2)
+        areas.append(float(np.linalg.norm(np.cross(b - a, c - a), axis=1).sum() / 2))
         keep[ids[rows]] = False
     if not additions:
         return faces, metrics
@@ -136,5 +139,10 @@ def rebuild_planes(vertices, faces, regions, voxel_size, origin):
     if any(after[k] > before[k] for k in before):
         metrics["skipped"] += len(additions)
         return faces, metrics
-    metrics.update(rebuilt=len(additions), removed_faces=len(faces) - len(rebuilt))
+    metrics.update(
+        rebuilt_area=sum(areas),
+        largest_area=max(areas),
+        rebuilt=len(additions),
+        removed_faces=len(faces) - len(rebuilt),
+    )
     return rebuilt, metrics

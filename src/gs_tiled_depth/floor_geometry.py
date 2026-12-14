@@ -4,7 +4,9 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
-from .surface_geometry import correct_surface
+from .surface_geometry import correct_surface, edge_height_limit
+
+_TERRAIN_PLANE_TOLERANCE = 0.06  # Fraction of a voxel.
 
 
 def _upward(points, faces):
@@ -62,7 +64,9 @@ def _terrain_delta(points, faces, voxel_size):
     return np.where(valid, np.clip(delta, -voxel_size, voxel_size), 0.0), valid
 
 
-def replace_patches(vertices, faces, mask, normal, offset, voxel_size, *, origin=0):
+def replace_patches(
+    vertices, faces, mask, normal, offset, voxel_size, *, origin=0, terrain_regions=None
+):
     """Return vertices, selected replacement faces and diagnostics. The caller compacts unused vertices."""
 
     metrics = dict(
@@ -121,13 +125,22 @@ def replace_patches(vertices, faces, mask, normal, offset, voxel_size, *, origin
 
         if normal is not None:
             delta = -(points @ normal + offset) / normal[1]
-        corrected, fixed, failure = correct_surface(
+        corrected, protected, failure = correct_surface(
             points, local, fixed, np.array([0.0, 1.0, 0.0]), delta, voxel_size, origin, metrics
         )
         if failure:
             metrics["rejected_patches"] += 1
             mask[selected_ids[indices]] = False
             continue
+        if normal is None and terrain_regions is not None:
+            near_limit = (
+                abs(corrected[:, 1] - points[:, 1]) > (1 - _TERRAIN_PLANE_TOLERANCE) * voxel_size
+            )
+            corrected, fitted = fit_terrain_planes(
+                corrected, local, protected | near_limit, voxel_size, origin, original=points
+            )
+            for rows, n, d in fitted:
+                terrain_regions.append((selected_ids[indices[rows]], n, d))
         delta = corrected[:, 1] - points[:, 1]
         points = corrected
         updated[ids] = points
@@ -135,3 +148,63 @@ def replace_patches(vertices, faces, mask, normal, offset, voxel_size, *, origin
         metrics["moved_vertices"] += int(np.count_nonzero(delta))
         metrics["replaced_area"] += float(_upward(points, local).sum() * 0.5)
     return updated, faces[original_mask], metrics
+
+
+def fit_terrain_planes(points, faces, fixed, voxel_size, origin, *, original=None):
+    """Fit the largest supported planar subsets of one corrected Y-up sheet."""
+    from .floor_detection import _fit
+
+    centers = points[faces].mean(axis=1)
+    weights = _upward(points, faces)
+    usage = np.bincount(faces.ravel(), minlength=len(points))
+    target = np.zeros(len(points))
+    regions = []
+    pending = [np.arange(len(faces))]
+    tolerance = _TERRAIN_PLANE_TOLERANCE * voxel_size
+    while pending:
+        ids = pending.pop()
+        if len(ids) < 24 or weights[ids].sum() < 128 * voxel_size**2:
+            continue
+        samples = centers[ids]
+        plane = _fit(samples, np.sqrt(weights[ids]))
+        if plane is not None:
+            normal, offset = plane
+            vertices, inverse = np.unique(faces[ids], return_inverse=True)
+            delta = -(points[vertices] @ normal + offset) / normal[1]
+            inside = (abs(delta) <= tolerance)[inverse.reshape(-1, 3)].all(axis=1)
+            if weights[ids[inside]].sum() >= 0.8 * weights[ids].sum():
+                patch = ids[inside]
+                # Preserve seams and outliers. No vertex can belong to two fits.
+                counts = np.bincount(
+                    inverse.reshape(-1, 3)[inside].ravel(), minlength=len(vertices)
+                )
+                free = (counts == usage[vertices]) & ~fixed[vertices]
+                if free.any():
+                    target[vertices[free]] = delta[free]
+                    regions.append((patch, normal, offset))
+                continue
+        # Split only where a common plane fails, so large flat areas stay intact.
+        axis = (0, 2)[np.argmax(np.ptp(samples[:, [0, 2]], axis=0))]
+        mid = len(ids) // 2
+        order = np.argpartition(samples[:, axis], mid)
+        pending.extend((ids[order[:mid]], ids[order[mid:]]))
+    if not regions:
+        return points, []
+    if original is not None:
+        # Each endpoint can be pinned during geometry checks. Test the full
+        # move and both one-sided moves against the original edge budget.
+        for i in range(3):
+            a, b = faces[:, i], faces[:, (i + 1) % 3]
+            limit = edge_height_limit(original[a] - original[b], voxel_size)
+            rise = points[a, 1] - points[b, 1]
+            unsafe = (
+                (abs(rise + target[a] - target[b]) > limit)
+                | (abs(rise + target[a]) > limit)
+                | (abs(rise - target[b]) > limit)
+            )
+            target[a[unsafe]] = 0
+            target[b[unsafe]] = 0
+    result, _, failure = correct_surface(
+        points, faces, target == 0, np.array([0.0, 1.0, 0.0]), target, voxel_size, origin, {}
+    )
+    return (points, []) if failure else (result, regions)

@@ -236,7 +236,8 @@ def test_replace_undulating_floor_reduces_ripple_and_preserves_grade():
     result = replace_floor(mesh, "Z", 0.05, metrics)
     assert metrics["terrain"]["moved_vertices"] > 0
     assert not metrics["planes"]
-    assert len(result.faces) == len(mesh.faces)
+    assert metrics["terrain"]["local_planes"] > 0
+    assert len(result.faces) < len(mesh.faces)
     after = _heights(result, xy)
     assert np.isfinite(after).all()
     # Average across the width to isolate the long grade from the short ripple.

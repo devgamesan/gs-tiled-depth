@@ -176,11 +176,20 @@ when sampled vertices are within 1.5 voxels. Grouping does not bridge gaps.
 For broad, connected ground that does not fit a single plane or a set of
 well-defined planes, replacement uses a local height field. It estimates the
 grade from surrounding surface samples on a grid spaced four voxels apart
-and adjusts vertex heights without changing the terrain triangles. The
+and adjusts vertex heights before testing for local planes. The
 correction is limited to one voxel on this terrain. Unsupported areas and
 local grades above 15 degrees retain their original heights. On both planes
 and terrain, corrections near transitions are reduced when they would
 introduce sharp height changes along mesh edges.
+
+The corrected terrain is split along its longer horizontal axis until a plane
+fits at least 80% of the projected area or the remaining patch is too small.
+Only triangles with all three heights within 0.06 voxel of the plane qualify.
+Vertices shared with other patches stay fixed. Planar interiors can then be
+retriangulated while curved transitions retain their triangles.
+`terrain.local_planes` counts candidate fits. In `remesh`, `rebuilt_area` and
+`largest_area` report total and largest successfully retriangulated areas in
+squared scene units across all enabled surfaces when any are rebuilt.
 
 Inspect ramps, low obstacles, step edges and openings before collision
 simulation. Narrow or ambiguous sloping regions may retain noise. If
