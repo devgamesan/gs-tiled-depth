@@ -2,7 +2,8 @@ import numpy as np
 import pytest
 import trimesh
 
-from gs_tiled_depth.meshops import flatten_mesh_planes
+from gs_tiled_depth.meshops import _boundary_loops, flatten_mesh_planes
+from gs_tiled_depth.planar_remesh import rebuild_planes
 
 
 def _panel(offset):
@@ -41,12 +42,17 @@ def test_correct_all_coplanar_panels_preserving_openings_and_shared_edges(surfac
     order = [2, 0, 1] if surface == "walls" else [1, 2, 0] if up_axis == "Y" else [0, 1, 2]
     original = mesh.vertices.copy()
     mesh.vertices = original[:, order]
+    metrics = {}
     result = flatten_mesh_planes(
         mesh,
         dict(floor=False, walls=surface == "walls", ceiling=surface == "ceiling"),
         up_axis,
         0.05,
+        metrics=metrics,
     )
+    # Only Z-up wall detection also owns the perpendicular flange.
+    shared = surface == "walls" and up_axis == "Z"
+    assert bool(metrics["intersections"]["moved_vertices"]) == shared
     points = result.vertices[:, np.argsort(order)]
     scene = o3d.t.geometry.RaycastingScene()
     scene.add_triangles(
@@ -55,7 +61,16 @@ def test_correct_all_coplanar_panels_preserving_openings_and_shared_edges(surfac
     for offset in offsets:
         anchor = np.isclose(original[:, 0], offset - 1)
         retained = np.isclose(points[:, 0], offset - 1)
-        np.testing.assert_allclose(points[retained], original[anchor], atol=1e-10)
+        before = original[anchor]
+        after = points[retained]
+        if shared:
+            seam = before[:, 2] > 2.4
+            displacement = np.linalg.norm(after[seam] - before[seam], axis=1)
+            assert 0 < displacement.max() <= 0.5 * 0.05
+            np.testing.assert_allclose(after[seam, 2], 2.5, atol=0.001)
+            np.testing.assert_allclose(after[~seam], before[~seam], atol=1e-10)
+        else:
+            np.testing.assert_allclose(after, before, atol=1e-10)
         uv = np.indices((24, 24)).reshape(2, -1).T * 0.05 - 0.575
         rays = np.zeros((len(uv), 6), np.float32)
         rays[:, :2] = uv + [offset, 0]
@@ -72,7 +87,7 @@ def test_correct_all_coplanar_panels_preserving_openings_and_shared_edges(surfac
 
 
 @pytest.mark.parametrize("surface", ["floor", "walls", "ceiling"])
-def test_merge_switch_controls_all_planar_interiors(surface):
+def test_automatic_remesh_reduces_all_planar_interiors(surface):
     panel = _panel(0)
     panel.update_faces(panel.triangles[:, :, 2].min(axis=1) > 2.4)
     panel.remove_unreferenced_vertices()
@@ -83,12 +98,48 @@ def test_merge_switch_controls_all_planar_interiors(surface):
         panel.invert()
     settings = dict(floor=False, walls=False, ceiling=False)
     settings[surface] = True
-    intact = flatten_mesh_planes(panel.copy(), dict(settings, merge=False), "Z", 0.05)
-    merged = flatten_mesh_planes(panel.copy(), dict(settings, merge=True), "Z", 0.05)
-    assert len(intact.faces) == len(panel.faces)
+    merged = flatten_mesh_planes(panel.copy(), settings, "Z", 0.05)
     assert len(merged.faces) < len(panel.faces)
     assert merged.area == pytest.approx(panel.area)
     assert merged.euler_number == panel.euler_number
+
+
+def test_remesh_combines_coplanar_region_ids_across_an_opening():
+    panel = _panel(0)
+    panel.update_faces(panel.triangles[:, :, 2].min(axis=1) > 2.4)
+    panel.remove_unreferenced_vertices()
+    panel.vertices[:, 2] = 2.5
+    left = panel.triangles_center[:, 0] < 0
+    regions = [(np.flatnonzero(side), np.array([0.0, 0.0, 1.0]), -2.5) for side in (left, ~left)]
+    faces, metrics = rebuild_planes(panel.vertices, panel.faces, regions, 0.05, np.zeros(3))
+    assert metrics["rebuilt"] == 1
+    # A square with a square opening takes eight triangles and no interior seam.
+    assert len(faces) == 8
+    loops = _boundary_loops(faces)
+    assert len(loops) == 2
+    for ring, radius in zip(
+        sorted(loops, key=lambda r: panel.vertices[r, 0].max()), (0.2, 1.0), strict=True
+    ):
+        np.testing.assert_allclose(abs(panel.vertices[ring, :2]), radius)
+    rebuilt = trimesh.Trimesh(panel.vertices, faces, process=False)
+    assert rebuilt.area == pytest.approx(panel.area)
+    assert np.all(rebuilt.face_normals[:, 2] < 0)
+
+
+def test_remesh_preserves_collinear_seam_vertices_and_external_faces():
+    # The middle point on the bottom edge also belongs to a vertical flange.
+    vertices = np.array(
+        [[0, 0, 0], [1, 0, 0], [2, 0, 0], [2, 2, 0], [0, 2, 0], [1, 1, 0], [1, 0, 1]], float
+    )
+    faces = np.array([[0, 1, 5], [1, 2, 5], [2, 3, 5], [3, 4, 5], [4, 0, 5], [1, 0, 6], [2, 1, 6]])
+    regions = [(np.arange(5), np.array([0.0, 0.0, 1.0]), 0.0)]
+    triangles, metrics = rebuild_planes(vertices, faces, regions, 0.05, np.zeros(3))
+    assert metrics["removed_faces"] == 2
+    assert 5 not in triangles
+    np.testing.assert_array_equal(triangles[(triangles == 6).any(axis=1)], faces[-2:])
+    edges = np.concatenate([triangles[:, [i, (i + 1) % 3]] for i in range(3)])
+    for edge in ([0, 1], [1, 2], [1, 0], [2, 1]):
+        assert np.count_nonzero((edges == edge).all(axis=1)) == 1
 
 
 def test_surface_stage_order_after_simplification():

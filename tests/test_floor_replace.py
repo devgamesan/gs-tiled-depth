@@ -181,19 +181,23 @@ def test_replace_connected_landings_and_ramp():
     assert np.percentile(abs(heights - target), 95) < 0.005
 
 
-def test_replace_small_gap_with_and_without_lower_surface():
+def test_replace_small_gap_requires_evidence_and_clearance():
     mesh = _floor()
     mesh.vertices[:, :2] *= 0.5
     mesh.vertices[:, 2] = LEVEL
     centers = mesh.triangles_center
     mesh.update_faces(~np.all((centers[:, :2] > 0) & (centers[:, :2] < 0.025), axis=1))
     metrics = {}
-    closed = replace_floor(mesh, "Z", 0.05, metrics)
+    unsupported = replace_floor(mesh, "Z", 0.05, metrics)
+    assert metrics["filled_area"] == 0
+    assert np.isneginf(_heights(unsupported, [(0.01, 0.01)])[0])
+    evidence = dict(positions=np.array([[0.0125, 0.0125, LEVEL]]), tolerance=0.1)
+    closed = replace_floor(mesh, "Z", 0.05, metrics, evidence=evidence)
     assert metrics["filled_area"] == pytest.approx(0.025**2)
     assert _heights(closed, [(0.01, 0.01)])[0] == pytest.approx(LEVEL)
     lower = trimesh.creation.box(extents=(0.2, 0.2, 0.1))
     lower.apply_translation((0, 0, LEVEL - 0.3))
-    result = replace_floor(trimesh.util.concatenate((mesh, lower)), "Z", 0.05)
+    result = replace_floor(trimesh.util.concatenate((mesh, lower)), "Z", 0.05, evidence=evidence)
     assert _heights(result, [(0.01, 0.01)])[0] == pytest.approx(LEVEL - 0.25)
 
 

@@ -87,12 +87,14 @@ def build_parser() -> argparse.ArgumentParser:
         )
         stage_parser.add_argument("input", type=Path, help="input mesh file")
         _common_options(stage_parser)
-        if name == "fill-holes":
+        if name in ("fill-holes", "flatten-planes"):
             stage_parser.add_argument(
                 "--source",
                 type=Path,
                 help=(
-                    "Gaussian PLY that provides surface evidence for hole filling; "
+                    "Gaussian PLY required to fill small gaps on fitted planes"
+                    if name == "flatten-planes"
+                    else "Gaussian PLY that provides surface evidence for hole filling; "
                     "without it, fills are only guarded against non-manifold edges "
                     "and duplicate faces"
                 ),
@@ -138,7 +140,7 @@ def _run_stage(args, config: dict) -> None:
     stage_name, operation = STAGE_OPERATIONS[args.command]
     settings = config["pipelines"]["mesh_postprocess"][stage_name]
     _log(f"[{stage_name}] started vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
-    if args.command == "fill-holes":
+    if args.command in ("fill-holes", "flatten-planes"):
         metrics = {}
         evidence = None
         if getattr(args, "source", None) is not None:
@@ -152,14 +154,14 @@ def _run_stage(args, config: dict) -> None:
                 "tolerance": HOLE_EVIDENCE_TOLERANCE_VOXELS * voxel_size,
             }
             _log(
-                f"[hole_filling] evidence source={source_path} tolerance={evidence['tolerance']:.6g}"
+                f"[{stage_name}] evidence source={source_path} tolerance={evidence['tolerance']:.6g}"
             )
-        else:
+        elif args.command == "fill-holes":
             _log("[hole_filling] no source PLY given: surface evidence checks are skipped")
+    if args.command == "fill-holes":
         mesh = operation(mesh, settings, log=_log, evidence=evidence, metrics=metrics)
         _log(f"[hole_filling] metrics={json.dumps(metrics, sort_keys=True)}")
     elif args.command == "flatten-planes":
-        metrics = {}
         tsdf_settings = config["pipelines"]["reconstruction"]["tsdf"]
         mesh = operation(
             mesh,
@@ -168,6 +170,7 @@ def _run_stage(args, config: dict) -> None:
             if source.suffix.lower() in {".usd", ".usda", ".usdc"}
             else config["scene"]["up_axis"],
             tsdf_settings["voxel_size"],
+            evidence=evidence,
             log=_log,
             metrics=metrics,
         )

@@ -200,7 +200,7 @@ and benchmark usage, see the [tool documentation](tools/README.md).
 ## Run one mesh postprocessing stage
 
 Use `clean`, `fill-holes`, `smooth`, `flatten-planes`, or `simplify` to process an existing mesh. Set the selected surface to `true` under `pipelines.mesh_postprocess.plane_flattening` to use `flatten-planes`.
-Corrections run after simplification. Set `floor: true` for floors and ramps, and `merge: true` to reduce coplanar triangles on enabled surfaces. See [surface correction](docs/configuration.md#plane-flattening) for limitations.
+Corrections run after simplification. Set `floor: true` for floors and ramps. Planar interiors are retriangulated automatically. Pass `flatten-planes --source <gaussian.ply>` to allow small gaps supported by source observations to be filled. See [surface correction](docs/configuration.md#plane-flattening) for limitations.
 
 Smoothing holds sharp creases in place and limits vertex movements that would
 flip or collapse triangles. Enable `smoothing.preserve_boundary` to pin open

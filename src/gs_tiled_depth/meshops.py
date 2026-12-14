@@ -1456,62 +1456,6 @@ def _plane_quality_metrics(
     }
 
 
-def _lossless_merge_patch(
-    points: np.ndarray,
-    faces: np.ndarray,
-    vertex_ids: np.ndarray,
-    anchors: np.ndarray,
-    unique_edges: np.ndarray,
-    edge_multiplicity: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray] | None:
-    if np.any(edge_multiplicity > 2) or not np.any(edge_multiplicity == 1):
-        return None
-    anchor_indices = np.flatnonzero(anchors)
-    anchor_keys = {tuple(points[index]) for index in anchor_indices}
-    if len(anchor_keys) != len(anchor_indices):
-        return None
-
-    import fast_simplification
-
-    try:
-        merged_points, merged_faces = fast_simplification.simplify(
-            points,
-            faces,
-            lossless=True,
-            preserve_border=True,
-        )
-    except (RuntimeError, TypeError, ValueError):
-        return None
-    merged_points = np.asarray(merged_points, dtype=np.float64)
-    merged_faces = np.asarray(merged_faces, dtype=np.int64)
-    if len(merged_faces) >= len(faces) or not len(merged_faces):
-        return None
-    if not anchor_keys.issubset({tuple(point) for point in merged_points}):
-        return None
-    merged_areas, _ = _face_geometry_arrays(merged_points, merged_faces)
-    if np.any(merged_areas <= 1e-12):
-        return None
-
-    input_boundary = unique_edges[edge_multiplicity == 1]
-    expected_boundary = {
-        tuple(sorted((tuple(points[first]), tuple(points[second]))))
-        for first, second in input_boundary
-    }
-    output_edges = np.concatenate(
-        (merged_faces[:, [0, 1]], merged_faces[:, [1, 2]], merged_faces[:, [2, 0]])
-    )
-    output_edges.sort(axis=1)
-    output_unique_edges, output_counts = np.unique(output_edges, axis=0, return_counts=True)
-    output_boundary = output_unique_edges[output_counts == 1]
-    actual_boundary = {
-        tuple(sorted((tuple(merged_points[first]), tuple(merged_points[second]))))
-        for first, second in output_boundary
-    }
-    if actual_boundary != expected_boundary:
-        return None
-    return merged_points, merged_faces
-
-
 def _detect_plane_regions(
     vertices: np.ndarray,
     faces: np.ndarray,
@@ -1577,14 +1521,25 @@ def _unsafe_plane_faces(source_area, source_normals, points, faces):
     )
 
 
-def replace_floor(
-    mesh: trimesh.Trimesh,
-    up_axis: str,
-    voxel_size: float,
-    metrics: dict | None = None,
-    *,
-    merge: bool = False,
-) -> trimesh.Trimesh:
+def replace_floor(mesh, up_axis, voxel_size, metrics=None, *, evidence=None):
+    summary = {}
+    result = flatten_mesh_planes(
+        mesh,
+        dict(floor=True, walls=False, ceiling=False),
+        up_axis,
+        voxel_size,
+        metrics=summary,
+        evidence=evidence,
+        log=lambda _: None,
+    )
+    if metrics is not None:
+        metrics.update(summary["floor_replacement"])
+        metrics.update(summary.get("gap_filling", {}))
+        metrics["merged_faces"] = summary["merged_faces"]
+    return result
+
+
+def _correct_floor(mesh, up_axis, voxel_size, metrics, regions, source_origin):
     """Replace supported floor planes in a centered, right-handed Y-up frame."""
     from .floor_detection import detect_floors
     from .floor_geometry import replace_patches
@@ -1605,12 +1560,10 @@ def replace_floor(
     vertices = (np.asarray(mesh.vertices) - origin)[:, order]
     faces = np.asarray(mesh.faces)
     restore = np.argsort(order)
-    retained = np.ones(len(faces), dtype=bool)
-    replacements = []
     points = vertices
     for mask, normal, offset in detect_floors(vertices, faces, voxel_size):
-        points, triangles, summary = replace_patches(
-            points, faces, mask, normal, offset, voxel_size, merge=merge, origin=origin[order]
+        points, _, summary = replace_patches(
+            points, faces, mask, normal, offset, voxel_size, origin=(origin + source_origin)[order]
         )
         metrics["detected"] = True
         if normal is None:
@@ -1627,18 +1580,13 @@ def replace_floor(
             )
         for key, value in summary.items():
             metrics[key] = metrics.get(key, 0) + value
-        if summary["replaced_patches"]:
-            replacements.append(triangles)
-            retained[mask] = False
-    if not replacements:
-        return mesh
-    result = trimesh.Trimesh(
-        vertices=points[:, restore] + origin,
-        faces=np.vstack([faces[retained], *replacements]),
-        process=False,
-    )
-    result.remove_unreferenced_vertices()
-    return result
+        if normal is not None and summary["replaced_patches"]:
+            regions.append(
+                (np.flatnonzero(mask), axis_normal, float(offset - origin @ axis_normal))
+            )
+    if metrics["replaced_patches"]:
+        mesh = trimesh.Trimesh(vertices=points[:, restore] + origin, faces=faces, process=False)
+    return mesh
 
 
 def flatten_mesh_planes(
@@ -1649,32 +1597,74 @@ def flatten_mesh_planes(
     *,
     log=log_message,
     metrics: dict | None = None,
+    evidence: dict | None = None,
+    source_origin: np.ndarray | None = None,
 ) -> trimesh.Trimesh:
-    """Correct all enabled surfaces, resolving walls and ceilings before floors."""
-    mesh = _flatten_walls_and_ceilings(mesh, settings, up_axis, voxel_size, log, metrics)
+    """Correct surfaces, reconcile their junctions and retriangulate planar interiors."""
+    from .intersections import align_intersections
+    from .planar_remesh import rebuild_planes
+    from .surface_gaps import fill_observed_gaps
+
+    if metrics is None:
+        metrics = {}
+    regions = []
+    if source_origin is None:
+        source_origin = np.zeros(3)
+    mesh = _flatten_walls_and_ceilings(
+        mesh, settings, up_axis, voxel_size, log, metrics, regions, source_origin
+    )
     if settings["floor"]:
-        replacement = {}
-        mesh = replace_floor(
-            mesh, up_axis, voxel_size, replacement, merge=settings.get("merge", False)
-        )
+        floor = {}
+        mesh = _correct_floor(mesh, up_axis, voxel_size, floor, regions, source_origin)
+        metrics["floor_replacement"] = floor
         log(
-            f"[floor_replacement] detected={replacement['detected']} replaced_area={replacement['replaced_area']:.6g}"
+            f"[floor_replacement] detected={floor['detected']} replaced_area={floor['replaced_area']:.6g}"
         )
-        if metrics is not None:
-            metrics["floor_replacement"] = replacement
+    if not regions:
+        return mesh
+    vertices = np.asarray(mesh.vertices)
+    faces = np.asarray(mesh.faces)
+    origin = np.asarray(mesh.bounds).mean(axis=0)
+    local = [(ids, n, float(d + origin @ n)) for ids, n, d in regions]
+    aligned, metrics["intersections"] = align_intersections(
+        vertices - origin, faces, local, voxel_size, origin=origin + source_origin
+    )
+    if metrics["intersections"]["moved_vertices"]:
+        vertices = aligned + origin
+    faces, metrics["gap_filling"] = fill_observed_gaps(
+        vertices, faces, regions, voxel_size, evidence, source_origin=source_origin
+    )
+    triangles, metrics["remesh"] = rebuild_planes(
+        vertices - origin, faces, local, voxel_size, origin + source_origin
+    )
+    metrics["merged_faces"] = len(faces) - len(triangles)
+    metrics["faces_after_merge"] = len(triangles)
+    log(
+        f"[plane_flattening] rebuilt={metrics['remesh']['rebuilt']} "
+        f"filled_loops={metrics['gap_filling']['filled_loops']} "
+        f"faces={len(mesh.faces):,}->{len(triangles):,}"
+    )
+    if (
+        metrics["intersections"]["moved_vertices"]
+        or triangles is not faces
+        or len(faces) != len(mesh.faces)
+    ):
+        mesh = trimesh.Trimesh(vertices=vertices, faces=triangles, process=False)
+        if metrics["merged_faces"]:
+            mesh.remove_unreferenced_vertices()
     return mesh
 
 
-def _flatten_walls_and_ceilings(mesh, settings, up_axis, voxel_size, log, metrics):
+def _flatten_walls_and_ceilings(
+    mesh, settings, up_axis, voxel_size, log, metrics, accepted, source_origin
+):
     enabled = [name for name in ("walls", "ceiling") if settings[name]]
-    merge_enabled = bool(settings.get("merge", False))
     summary = {
         "planes": {"walls": 0, "ceiling": 0},
         "moved_vertices": 0,
         "new_degenerate_faces": 0,
         "flipped_faces": 0,
         "rejected_patches": {"geometry": 0, "float32": 0},
-        "merge_enabled": merge_enabled,
         "faces_before_merge": len(mesh.faces),
         "faces_after_merge": len(mesh.faces),
         "merged_faces": 0,
@@ -1697,10 +1687,6 @@ def _flatten_walls_and_ceilings(mesh, settings, up_axis, voxel_size, log, metric
     orientation_sign = -1.0 if up_axis == "Z" else 1.0
     regions = _detect_plane_regions(vertices, faces, up, enabled, voxel_size, orientation_sign)
     updated = vertices.copy()
-    replacement_indices: list[np.ndarray] = []
-    replacement_faces: list[np.ndarray] = []
-    extra_vertex_chunks: list[np.ndarray] = []
-    merge_replaced_mask = np.zeros(len(faces), dtype=bool)
     usage = np.bincount(faces.ravel(), minlength=len(vertices))
     for region_index, (kind, patch, normal, offset, areas) in enumerate(regions):
         summary["planes"][kind] += 1
@@ -1717,7 +1703,14 @@ def _flatten_walls_and_ceilings(mesh, settings, up_axis, voxel_size, log, metric
         points = updated[vertex_ids]
         target = np.clip(-(points @ normal + offset), -2 * voxel_size, 2 * voxel_size)
         corrected, protected, failure = correct_surface(
-            points, local_faces, anchors, normal, target, voxel_size, origin, summary
+            points,
+            local_faces,
+            anchors,
+            normal,
+            target,
+            voxel_size,
+            origin + source_origin[permutation],
+            summary,
         )
         if failure:
             summary["rejected_patches"][failure] += 1
@@ -1744,48 +1737,7 @@ def _flatten_walls_and_ceilings(mesh, settings, up_axis, voxel_size, log, metric
         )
         summary["moved_vertices"] += int(np.count_nonzero(np.linalg.norm(delta, axis=1) > 1e-9))
         quality_after = _plane_quality_metrics(updated, faces, patch, normal, offset, sample_faces)
-        merge_applied = False
-        merged_face_count = len(patch)
-        if merge_enabled:
-            merged = _lossless_merge_patch(
-                corrected, local_faces, vertex_ids, protected, unique_edges, multiplicity
-            )
-            if merged is not None:
-                merged_points, merged_local_faces = merged
-                point_lookup: dict[tuple[float, float, float], int] = {}
-                duplicate_point = False
-                for local_index, global_index in enumerate(vertex_ids):
-                    key = tuple(corrected[local_index])
-                    existing = point_lookup.get(key)
-                    if existing is not None and existing != int(global_index):
-                        duplicate_point = True
-                        break
-                    point_lookup[key] = int(global_index)
-                pending_vertices = []
-                if not duplicate_point:
-                    first_extra_index = len(vertices) + sum(
-                        len(chunk) for chunk in extra_vertex_chunks
-                    )
-                    output_vertex_ids = np.empty(len(merged_points), dtype=np.int64)
-                    for output_index, point in enumerate(merged_points):
-                        key = tuple(point)
-                        global_index = point_lookup.get(key)
-                        if global_index is None:
-                            global_index = first_extra_index + len(pending_vertices)
-                            pending_vertices.append(point)
-                        output_vertex_ids[output_index] = global_index
-                    replacement = output_vertex_ids[merged_local_faces]
-                    if not np.any(merge_replaced_mask[patch]):
-                        merge_replaced_mask[patch] = True
-                        replacement_indices.append(patch)
-                        replacement_faces.append(replacement)
-                        if pending_vertices:
-                            extra_vertex_chunks.append(
-                                np.asarray(pending_vertices, dtype=np.float64).reshape((-1, 3))
-                            )
-                        merged_face_count = len(replacement)
-                        summary["merged_faces"] += len(patch) - merged_face_count
-                        merge_applied = True
+        accepted.append((patch, normal[restore], float(offset - origin @ normal)))
         summary.setdefault("regions", []).append(
             {
                 "surface": kind,
@@ -1794,24 +1746,9 @@ def _flatten_walls_and_ceilings(mesh, settings, up_axis, voxel_size, log, metric
                 "maximum_displacement": float(np.linalg.norm(delta, axis=1).max(initial=0)),
                 "quality_before": quality_before,
                 "quality_after": quality_after,
-                "merge_applied": merge_applied,
-                "faces_after_merge": int(merged_face_count),
             }
         )
-    if replacement_indices:
-        replace_mask = np.zeros(len(faces), dtype=bool)
-        for patch in replacement_indices:
-            replace_mask[patch] = True
-        final_faces = np.concatenate((faces[~replace_mask], *replacement_faces), axis=0)
-        final_vertices = np.concatenate((updated, *extra_vertex_chunks), axis=0)
-        referenced = np.zeros(len(final_vertices), dtype=bool)
-        referenced[final_faces] = True
-        remap = np.full(len(final_vertices), -1, dtype=np.int64)
-        remap[referenced] = np.arange(np.count_nonzero(referenced), dtype=np.int64)
-        mesh.vertices = (final_vertices[referenced] + origin)[:, restore]
-        mesh.faces = remap[final_faces]
-        summary["faces_after_merge"] = int(len(final_faces))
-    elif summary["moved_vertices"]:
+    if summary["moved_vertices"]:
         mesh.vertices = (updated + origin)[:, restore]
     summary["outside_faces_changed"] = 0
     if metrics is not None:
@@ -1819,8 +1756,6 @@ def _flatten_walls_and_ceilings(mesh, settings, up_axis, voxel_size, log, metric
     log(
         "[plane_flattening] "
         f"planes={summary['planes']} moved_vertices={summary['moved_vertices']:,} "
-        f"merged_faces={summary['merged_faces']:,} "
-        f"faces={summary['faces_before_merge']:,}->{summary['faces_after_merge']:,}"
     )
     return mesh
 
@@ -1896,6 +1831,8 @@ def apply_pipeline(
                         config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
                         log=log,
                         metrics=metrics,
+                        evidence=evidence,
+                        source_origin=source_origin,
                     )
                     if source_origin is not None and "floor_replacement" in metrics:
                         for plane in metrics["floor_replacement"]["planes"]:

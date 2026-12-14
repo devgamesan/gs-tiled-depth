@@ -89,6 +89,10 @@ def correct_surface(points, faces, fixed, direction, target, voxel_size, origin,
     frame = np.column_stack((tangent, direction, np.cross(tangent, direction)))
     local = points @ frame
     change, protected = _transition(local, faces, fixed, target)
+    # Snap small blending residuals back to the fitted target before edge limiting.
+    snap = ~fixed & (np.abs(change - target) <= 0.04 * voxel_size)
+    change[snap] = target[snap]
+    protected[snap] = False
     limited = _limit_steps(
         local, faces, np.clip(change, -2 * voxel_size, 2 * voxel_size), voxel_size
     )

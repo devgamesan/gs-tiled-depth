@@ -134,18 +134,27 @@ pipelines:
       floor: true
       walls: true
       ceiling: true
-      merge: true
 ```
 
-All four switches default to `false`. Set `merge: true` to reduce redundant
-triangles in planar interiors of any enabled surface. It preserves borders
-and openings. Curved ground keeps its triangle connectivity.
+All three switches default to `false`. Connected coplanar interiors are
+automatically retriangulated when this reduces the face count and preserves
+the contours, winding and area. Collinear contour vertices can be removed
+where no other surface uses them. If these checks fail, the corrected
+vertices keep their existing triangles. Curved ground retains its connectivity.
+
+Shared edges of fitted planes can move toward their intersection by up to
+half a voxel. Small interior holes (at most 16 edges and a bounding box
+diagonal of four voxels) are eligible for filling only when Gaussian positions
+support the proposed triangles and no nearby layer is detected on either side.
+Reconstruction supplies this evidence automatically. For standalone processing,
+pass `flatten-planes --source <gaussian.ply>` in the mesh coordinate frame.
+Without a source this stage leaves holes open.
 
 Wall detection scores vertical planes and refines the fitted orientation.
 Ceiling detection requires at least 80% of the near-horizontal face area to
 face downward. Wall and ceiling groups need at least 50 faces and 64 voxel
 areas. Nearby fragments can contribute to the same group. Open edges on
-walls and ceilings and vertices shared with other surfaces stay fixed.
+walls and ceilings stay fixed during projection.
 Grouping alone does not fill gaps. Match the configured TSDF voxel size
 to the input reconstruction.
 
@@ -163,8 +172,6 @@ traversability.
 
 Nearby fragments on the same plane can contribute to a common floor estimate
 when sampled vertices are within 1.5 voxels. Grouping does not bridge gaps.
-Small enclosed openings up to one voxel across may be filled separately.
-Wall and ceiling openings are never filled by this floor correction.
 
 For broad, connected ground that does not fit a single plane or a set of
 well-defined planes, replacement uses a local height field. It estimates the
@@ -180,7 +187,9 @@ simulation. Narrow or ambiguous sloping regions may retain noise. If
 simplification removes narrow features, increase `target_face_ratio` or
 disable simplification.
 
-Check `postprocess_stage_metrics.plane_flattening` for wall and ceiling results.
+Check `postprocess_stage_metrics.plane_flattening` for surface results.
+The `intersections`, `gap_filling` and `remesh` sections summarize the shared
+operations when fitted planes are available.
 Its `floor_replacement` section includes floor plane equations
 (`normal · position + offset = 0`), projected areas in squared scene units
 and rejected patch counts. The optional `terrain` section summarizes the

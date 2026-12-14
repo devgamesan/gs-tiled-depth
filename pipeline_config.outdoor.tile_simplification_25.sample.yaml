@@ -105,11 +105,9 @@ pipelines:
 
     plane_flattening:
       # Correct walls, ceilings, then floors and ramps after simplification.
-      # Set merge to true to reduce coplanar triangles on enabled surfaces.
       floor: false
       walls: false
       ceiling: false
-      merge: false
 
     simplification:
       # Collapse edges with low quadric error to reduce triangle count while approximating the original surface.
