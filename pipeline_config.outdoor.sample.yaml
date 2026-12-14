@@ -81,8 +81,8 @@ pipelines:
       # Both edge-count and diameter caps help avoid closing intentional openings. The standalone command is fill-holes.
       # During reconstruction, each patch is also checked against the existing topology (no new non-manifold
       # edges or duplicate faces) and against Gaussian surface evidence: every fill-triangle centroid must
-      # have a Gaussian within 2 x tsdf.voxel_size, so ambiguous fills are skipped. Pass --source to fill-holes
-      # to apply the same evidence check to a standalone mesh.
+      # have a Gaussian within 2 x tsdf.voxel_size and closer than the nearest boundary segment.
+      # Pass --source to fill-holes to apply the same evidence check to a standalone mesh.
       enabled: true                # true / false. Set true to fill eligible holes during reconstruction.
       max_boundary_edges: 32       # Integer >= 3. Higher values allow loops with more edges to be considered.
       max_diameter: 0.1            # Finite number > 0, in input-coordinate units. Higher values allow larger loops.

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +11,7 @@ from gs_tiled_depth.config import load_config
 from gs_tiled_depth.meshio import load_mesh, save_mesh
 from gs_tiled_depth.meshops import (
     _boundary_loops,
+    _hole_edge_count_table,
     apply_pipeline,
     edge_topology_counts,
     fill_holes,
@@ -77,6 +79,21 @@ def _write_gaussian_ply(path, values):
         stream.write(values.astype("<f4").tobytes())
 
 
+@pytest.mark.parametrize("third_face", [[1, 2, 4], [1, 2, 1]])
+def test_hole_edge_counts_include_each_incident_face_once(third_face):
+    faces = np.array([[0, 1, 2], [2, 1, 3], third_face], dtype=np.int64)
+    keys, counts = _hole_edge_count_table(faces)
+    # The degenerate face traverses (1, 2) twice but contributes only one incident face.
+    expected = {(0, 1): 1, (0, 2): 1, (1, 2): 3, (1, 3): 1, (2, 3): 1}
+    if third_face[2] == 4:
+        expected.update({(1, 4): 1, (2, 4): 1})
+    edges = [(int(key) >> 32, int(key) & 0xFFFFFFFF) for key in keys]
+    assert edges == sorted(set(edges))
+    assert {
+        edge: n for edge, n in zip(edges, counts, strict=True) if edge[0] != edge[1]
+    } == expected
+
+
 def test_fill_holes_rejects_a_patch_that_would_create_nonmanifold_edges():
     mesh = _sheet_with_interior_diagonals()
     before = edge_topology_counts(mesh.faces, len(mesh.vertices))
@@ -108,6 +125,35 @@ def test_fill_holes_rejects_a_duplicate_isolated_triangle():
     assert metrics["fills"][0]["reason"] == "duplicate_faces"
 
 
+def test_fill_holes_rejects_self_intersecting_boundary_with_nonzero_signed_area():
+    # The two lobes of this bow tie have unequal areas, so an area check alone passes.
+    mesh = trimesh.Trimesh(
+        vertices=[[0, 0, 0], [1, 1, 0], [0, 1, 0], [0.5, 0, 0], [0.5, 0.5, -1]],
+        faces=[[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]],
+        process=False,
+    )
+    metrics = {}
+    result = fill_holes(mesh, _SETTINGS, metrics=metrics)
+    assert result is mesh
+    assert metrics["rejected"] == {"self_intersecting": 1}
+
+
+def test_fill_holes_does_not_cover_a_flat_fan_with_a_second_sheet():
+    # Neither diagonal is present, so duplicate-face and edge-count checks alone pass.
+    mesh = trimesh.Trimesh(
+        vertices=[[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0.5, 0.5, 0]],
+        faces=[[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]],
+        process=False,
+    )
+    metrics = {}
+    result = fill_holes(mesh, _SETTINGS, metrics=metrics)
+    assert result is mesh
+    assert metrics["boundary_loops"] == 1
+    assert metrics["accepted"]["loops"] == 0
+    assert metrics["rejected"] == {"overlapping_surface": 1}
+    assert len(result.faces) == 4
+
+
 def test_fill_holes_records_cap_rejected_loops_with_locations():
     mesh = _box_without_top()
     settings = {"max_boundary_edges": 32, "max_diameter": 0.1}
@@ -118,6 +164,8 @@ def test_fill_holes_records_cap_rejected_loops_with_locations():
     record = metrics["fills"][0]
     assert record["reason"] == "max_diameter"
     assert record["area"] is None
+    assert record["diameter"] == pytest.approx(np.sqrt(2))
+    assert record["unsupported_centroids"] is None
     assert record["bounds"] == [[-0.5, -0.5, 0.5], [0.5, 0.5, 0.5]]
     settings = {"max_boundary_edges": 3, "max_diameter": 2.0}
     metrics = {}
@@ -128,9 +176,12 @@ def test_fill_holes_records_cap_rejected_loops_with_locations():
 
 def test_fill_holes_evidence_guard_preserves_supported_holes_and_skips_ambiguous_ones():
     mesh = _box_without_top()
-    supported = fill_holes(mesh, _SETTINGS, evidence=_top_evidence(0.6))
+    metrics = {}
+    supported = fill_holes(mesh, _SETTINGS, evidence=_top_evidence(0.6), metrics=metrics)
     assert supported is not mesh
     assert supported.is_watertight
+    assert metrics["fills"][0]["unsupported_centroids"] == 0
+    assert metrics["fills"][0]["centroid_distance_max"] == pytest.approx(np.sqrt(2) / 6)
     far = _top_evidence(0.6)
     far["positions"] = far["positions"] + np.asarray([10.0, 0.0, 0.0])
     metrics = {}
@@ -140,6 +191,37 @@ def test_fill_holes_evidence_guard_preserves_supported_holes_and_skips_ambiguous
     assert metrics["fills"][0]["evidence_distance_min"] > 8.0
 
 
+def test_fill_holes_rejects_evidence_only_at_one_boundary_vertex():
+    mesh = _box_without_top()
+    mesh.apply_scale(0.06)
+    # Both triangle centroids are within tolerance, but the interior has no support.
+    evidence = {"positions": np.array([[0.03, 0.03, 0.03]], dtype=np.float32), "tolerance": 0.1}
+    metrics = {}
+    settings = {"max_boundary_edges": 32, "max_diameter": 0.1}
+    result = fill_holes(mesh, settings, evidence=evidence, metrics=metrics)
+    assert result is mesh
+    assert metrics["rejected"] == {"no_surface_evidence": 1}
+
+
+def test_fill_holes_rejects_float32_rim_point_rounded_towards_centroid():
+    mesh = trimesh.Trimesh(
+        vertices=[[0, 0.05, 0], [0.06, 0.05, 0], [0.03, 0.07, 0], [0.03, 0.06, -0.05]],
+        faces=[[0, 1, 3], [1, 2, 3], [2, 0, 3]],
+        process=False,
+    )
+    positions = np.array([[0.03, 0.05, 0]], dtype=np.float32)
+    assert float(positions[0, 1]) > 0.05
+    metrics = {}
+    evidence = {"positions": positions, "tolerance": 0.1}
+    result = fill_holes(mesh, _SETTINGS, evidence=evidence, metrics=metrics)
+    assert result is mesh
+    assert metrics["rejected"] == {"no_surface_evidence": 1}
+    record = metrics["fills"][0]
+    assert record["evidence_tolerance"] == 0.1
+    assert record["unsupported_centroids"] == 1
+    assert record["centroid_distance_max"] == pytest.approx(0.02 / 3)
+
+
 def test_fill_holes_empty_evidence_rejects_every_loop():
     mesh = _box_without_top()
     evidence = {"positions": np.empty((0, 3), dtype=np.float32), "tolerance": 1.0}
@@ -147,6 +229,9 @@ def test_fill_holes_empty_evidence_rejects_every_loop():
     result = fill_holes(mesh, _SETTINGS, evidence=evidence, metrics=metrics)
     assert result is mesh
     assert metrics["rejected"] == {"no_surface_evidence": 1}
+    assert metrics["fills"][0]["centroid_distance_max"] is None
+    assert metrics["fills"][0]["unsupported_centroids"] == 2
+    json.dumps(metrics, allow_nan=False)
 
 
 def test_fill_holes_without_evidence_keeps_filling():
@@ -179,7 +264,8 @@ def test_fill_holes_rejects_second_patch_through_incremental_edge_counts(monkeyp
         "non_manifold_edges": 0,
     }
     monkeypatch.setattr(
-        "gs_tiled_depth.meshops._boundary_loops", lambda faces: [[0, 1, 2], [0, 1, 2]]
+        "gs_tiled_depth.meshops._boundary_loops",
+        lambda faces, boundary_faces: [[0, 1, 2], [0, 1, 2]],
     )
     metrics = {}
     result = fill_holes(mesh, _SETTINGS, metrics=metrics)

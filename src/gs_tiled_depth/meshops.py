@@ -18,6 +18,7 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 from .console import log as log_message
+from .surface_gaps import _clearance
 from .surface_geometry import correct_surface, join_fragments
 
 if TYPE_CHECKING:
@@ -304,14 +305,16 @@ def clean_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
     return trimesh.Trimesh(vertices=compact_vertices, faces=compact_faces, process=False)
 
 
-def _boundary_loops(faces: np.ndarray) -> list[list[int]]:
+def _boundary_loops(faces: np.ndarray, boundary_faces: np.ndarray | None = None) -> list[list[int]]:
     if len(faces) == 0:
         return []
     if len(faces) * 3 > _UINT32_MAX or int(faces.max(initial=0)) > _UINT32_MAX:
         directed = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
         undirected = np.sort(directed, axis=1)
         _, inverse, counts = np.unique(undirected, axis=0, return_inverse=True, return_counts=True)
-        boundary_edges = directed[counts[inverse] == 1]
+        boundary_ids = np.flatnonzero(counts[inverse] == 1)
+        boundary_edges = directed[boundary_ids]
+        face_ids = boundary_ids % len(faces)
     else:
         sorted_keys, edge_order = _sorted_edge_keys_and_indices(faces)
         singleton = np.ones(len(sorted_keys), dtype=bool)
@@ -326,6 +329,9 @@ def _boundary_loops(faces: np.ndarray) -> list[list[int]]:
         for edge_kind, pair in enumerate(((0, 1), (1, 2), (2, 0))):
             selected = edge_kinds == edge_kind
             boundary_edges[selected] = faces[face_ids[selected]][:, pair]
+    if boundary_faces is not None:
+        # Each valid loop vertex has exactly one outgoing boundary edge.
+        boundary_faces[boundary_edges[:, 0]] = face_ids
     outgoing: dict[int, int] = {}
     incoming: dict[int, int] = {}
     invalid_vertices: set[int] = set()
@@ -376,19 +382,37 @@ def _triangulate_simple_loop(points_2d: np.ndarray) -> list[tuple[int, int, int]
     def cross(a, b, c):
         return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 
+    def same_side(a, b, c, d):
+        x, y = cross(a, b, c), cross(a, b, d)
+        return min(x, y) > 1e-12 or max(x, y) < -1e-12
+
+    # Ear clipping assumes nonadjacent edges never cross, touch or overlap.
+    points = points_2d.tolist()
+    for i in range(len(points) - 2):
+        a, b = points[i - 1], points[i]
+        for j in range(i + 2, len(points) - (i == 0)):
+            c, d = points[j - 1], points[j]
+            if same_side(a, b, c, d) or same_side(c, d, a, b):
+                continue
+            if all(
+                max(min(a[k], b[k]), min(c[k], d[k])) <= min(max(a[k], b[k]), max(c[k], d[k]))
+                for k in (0, 1)
+            ):
+                return None
+
     while len(vertices) > 3:
         clipped = False
         for position, current in enumerate(vertices):
             previous = vertices[position - 1]
             following = vertices[(position + 1) % len(vertices)]
-            a, b, c = points_2d[[previous, current, following]]
+            a, b, c = points[previous], points[current], points[following]
             if cross(a, b, c) * orientation <= 1e-12:
                 continue
             inside = False
             for candidate in vertices:
                 if candidate in {previous, current, following}:
                     continue
-                p = points_2d[candidate]
+                p = points[candidate]
                 crosses = (
                     cross(a, b, p) * orientation >= -1e-10,
                     cross(b, c, p) * orientation >= -1e-10,
@@ -405,6 +429,8 @@ def _triangulate_simple_loop(points_2d: np.ndarray) -> list[tuple[int, int, int]
             break
         if not clipped:
             return None
+    if cross(*(points[index] for index in vertices)) * orientation <= 1e-12:
+        return None
     triangles.append(tuple(vertices))
     return triangles
 
@@ -415,6 +441,14 @@ def _hole_edge_count_table(faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     Matches the per-edge counting inside edge_topology_counts, including its
     deduplication of repeated (edge, face) pairs from degenerate faces.
     """
+    # With three distinct vertices each edge occurs only once per face.
+    if len(faces) and not np.any(
+        (faces[:, 0] == faces[:, 1]) | (faces[:, 1] == faces[:, 2]) | (faces[:, 2] == faces[:, 0])
+    ):
+        keys = _sorted_edge_keys(faces)
+        starts = np.flatnonzero(np.r_[True, keys[1:] != keys[:-1]])
+        return keys[starts], np.diff(starts, append=len(keys))
+
     records = _edge_records(faces, len(faces))
     keys = records["key"]
     face_ids = records["edge_id"] // 3
@@ -505,7 +539,7 @@ def fill_holes(
     Each boundary loop is accepted or rejected atomically. A patch is rejected
     when it would create a non-manifold edge, duplicate an existing face, or,
     when evidence positions are provided, when any fill-triangle centroid has
-    no Gaussian surface within the evidence tolerance. Every loop is recorded
+    no Gaussian within tolerance and strictly closer than the rim. Every loop is recorded
     in the metrics with its location and rejection reason.
     """
     result = mesh
@@ -513,7 +547,8 @@ def fill_holes(
     vertices = np.asarray(mesh.vertices)
     maximum_edges = int(settings["max_boundary_edges"])
     maximum_diameter = float(settings["max_diameter"])
-    loops = _boundary_loops(mesh.faces)
+    boundary_faces = np.zeros(len(vertices), dtype=np.int64)
+    loops = _boundary_loops(mesh.faces, boundary_faces)
     summary: dict = {
         "boundary_loops": len(loops),
         "accepted": {"loops": 0, "triangles": 0, "area": 0.0},
@@ -542,6 +577,8 @@ def fill_holes(
         evidence_tolerance = float(evidence["tolerance"])
     for loop in loops:
         loop_points = vertices[loop]
+        lower, upper = loop_points.min(axis=0), loop_points.max(axis=0)
+        diameter = float(np.linalg.norm(upper - lower))
         record: dict = {
             "accepted": False,
             "reason": None,
@@ -550,17 +587,17 @@ def fill_holes(
             "area": None,
             "center": [float(value) for value in loop_points.mean(axis=0)],
             "bounds": [
-                [float(value) for value in loop_points.min(axis=0)],
-                [float(value) for value in loop_points.max(axis=0)],
+                [float(value) for value in lower],
+                [float(value) for value in upper],
             ],
+            "diameter": diameter,
+            "centroid_distance_max": None,
+            "evidence_tolerance": None,
+            "unsupported_centroids": None,
             "evidence_distance_min": None,
             "evidence_distance_median": None,
         }
         summary["fills"].append(record)
-        if evidence_tree is not None:
-            distances, _ = evidence_tree.query(loop_points, workers=-1)
-            record["evidence_distance_min"] = float(distances.min())
-            record["evidence_distance_median"] = float(np.median(distances))
         if len(loop) > maximum_edges:
             log(
                 f"Hole filling skipped: boundary edge count {len(loop)} "
@@ -569,7 +606,6 @@ def fill_holes(
             record["reason"] = "max_boundary_edges"
             _hole_reject(summary, record["reason"])
             continue
-        diameter = float(np.linalg.norm(loop_points.max(axis=0) - loop_points.min(axis=0)))
         if diameter > maximum_diameter:
             log(
                 f"Hole filling skipped: diameter {diameter:.6g} "
@@ -661,7 +697,8 @@ def fill_holes(
                 duplicate = True
                 break
             if fits_packing:
-                low = int(patch_lows[position])
+                # Keep uint64 to avoid casting the entire lookup table to float64.
+                low = patch_lows[position]
                 start = int(np.searchsorted(face_lows, low, side="left"))
                 stop = int(np.searchsorted(face_lows, low, side="right"))
                 if stop > start and np.any(face_highs[start:stop] == int(patch_highs[position])):
@@ -678,10 +715,30 @@ def fill_holes(
             record["reason"] = "duplicate_faces"
             _hole_reject(summary, record["reason"])
             continue
+        # A planar outer rim would be capped with faces opposite to the sheet.
+        _, rim_normals = _face_geometry_arrays(vertices, mesh.faces[boundary_faces[loop]])
+        patch_normal = _triangle_crosses(patch_points).sum(axis=0)
+        if np.all(rim_normals @ patch_normal < -(1 - 1e-6) * np.linalg.norm(patch_normal)):
+            log("Hole filling rejected: patch overlaps a flat sheet")
+            record["reason"] = "overlapping_surface"
+            _hole_reject(summary, record["reason"])
+            continue
         if evidence_tree is not None:
             centroids = patch_points.mean(axis=1)
-            distances, _ = evidence_tree.query(centroids, workers=-1)
-            if np.any(distances > evidence_tolerance):
+            distances, _ = evidence_tree.query(np.vstack((centroids, loop_points)))
+            distances, rim_distances = np.split(distances, [len(centroids)])
+            if evidence_tree.n:
+                record["evidence_distance_min"] = float(rim_distances.min())
+                record["evidence_distance_median"] = float(np.median(rim_distances))
+                record["centroid_distance_max"] = float(distances.max())
+            # A point on the rim alone cannot establish support inside the hole.
+            clearance = _clearance(centroids, points)
+            # Gaussian coordinates are stored in float32. Treat roundoff at the rim as a tie.
+            margin = np.finfo(np.float32).eps * np.abs(points).max()
+            unsupported = (distances > evidence_tolerance) | (distances + margin >= clearance)
+            record["evidence_tolerance"] = evidence_tolerance
+            record["unsupported_centroids"] = int(unsupported.sum())
+            if np.any(unsupported):
                 log(
                     f"Hole filling rejected: a {len(loop)}-edge boundary loop patch "
                     "lacks surface evidence"
