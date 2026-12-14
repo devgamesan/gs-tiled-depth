@@ -21,6 +21,13 @@ coordinate units.
   Final simplification keeps open boundary vertices fixed by default and
   rejects candidates that add non-manifold edges or move border vertices,
   retrying once with a milder target before keeping the mesh unchanged.
+- Cleaning removes duplicate and zero-area triangles before filtering components.
+  A positive `cleaning.min_triangle_area` also removes triangles below that area.
+  Faces that share an edge belong to the same component, even if three or more
+  faces share it. A shared vertex alone does not connect faces.
+  Set `cleaning.min_component_area` to zero to keep small components. Both
+  thresholds use squared input units. If cleaning removes every face, the run
+  stops before export.
 
 `pipelines.reconstruction.virtual_depth.method` selects `expected` (the
 default) or `median`. Median depth selects the first front-to-back Gaussian

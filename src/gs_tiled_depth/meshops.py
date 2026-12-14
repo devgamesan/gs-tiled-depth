@@ -162,21 +162,33 @@ def _unique_edge_mask(records: np.ndarray) -> np.ndarray:
     return first
 
 
-def _face_adjacency_pairs(faces: np.ndarray, vertex_count: int) -> np.ndarray:
-    """Return face pairs sharing edges, matching Trimesh's exactly-two-edge rule."""
-    if len(faces) == 0:
-        return np.empty((0, 2), dtype=np.int32)
-    if vertex_count > _UINT32_MAX or len(faces) * 3 > _UINT32_MAX:
-        return trimesh.graph.face_adjacency(faces=faces)
-
-    sorted_keys, edge_order = _sorted_edge_keys_and_indices(faces)
-    matching_next = sorted_keys[1:] == sorted_keys[:-1]
-    pair_start = matching_next.copy()
-    pair_start[1:] &= ~matching_next[:-1]
-    pair_start[:-1] &= ~matching_next[1:]
-    starts = np.flatnonzero(pair_start)
+def _face_adjacency_pairs(
+    faces: np.ndarray, vertex_count: int, *, include_nonmanifold: bool = False
+) -> np.ndarray:
+    """Link two-face edges by default, optionally chaining all incident faces."""
     face_count = len(faces)
-    pairs = np.empty((len(starts), 2), dtype=np.int32)
+    if not face_count:
+        return np.empty((0, 2), dtype=np.int32)
+    if vertex_count > _UINT32_MAX:
+        edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
+        edges.sort(axis=1)
+        edge_order = np.lexsort((edges[:, 1], edges[:, 0]))
+        ordered = edges[edge_order]
+        matching_next = (ordered[1:] == ordered[:-1]).all(axis=1)
+    else:
+        sorted_keys, edge_order = _sorted_edge_keys_and_indices(faces)
+        matching_next = sorted_keys[1:] == sorted_keys[:-1]
+
+    # A chain of k - 1 links connects k incident faces without building a clique.
+    if include_nonmanifold:
+        starts = np.flatnonzero(matching_next)
+    else:
+        pair_start = matching_next.copy()
+        pair_start[1:] &= ~matching_next[:-1]
+        pair_start[:-1] &= ~matching_next[1:]
+        starts = np.flatnonzero(pair_start)
+    dtype = np.int32 if face_count <= np.iinfo(np.int32).max else np.int64
+    pairs = np.empty((len(starts), 2), dtype=dtype)
     pairs[:, 0] = edge_order[starts] % face_count
     pairs[:, 1] = edge_order[starts + 1] % face_count
     pairs.sort(axis=1)
@@ -212,14 +224,13 @@ def _unique_face_keep_mask(faces: np.ndarray, vertex_count: int) -> np.ndarray:
     return keep
 
 
-def _face_geometry(vertices: np.ndarray, faces: np.ndarray):
-    """Yield face areas and validity flags without materializing all face coordinates."""
+def _face_areas(vertices: np.ndarray, faces: np.ndarray):
+    """Yield face areas without materializing all face coordinates."""
     for start in range(0, len(faces), _FACE_BATCH_SIZE):
         stop = min(start + _FACE_BATCH_SIZE, len(faces))
         triangles = vertices[faces[start:stop]]
         areas = trimesh.triangles.area(triangles)
-        nondegenerate = trimesh.triangles.nondegenerate(triangles, areas=areas)
-        yield start, stop, areas, nondegenerate
+        yield start, stop, areas
 
 
 def clean_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
@@ -233,11 +244,11 @@ def clean_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
     faces = np.asarray(mesh.faces)
     keep_faces = _unique_face_keep_mask(faces, len(mesh.vertices))
     minimum_area = float(settings["min_triangle_area"])
-    for start, stop, areas, nondegenerate in _face_geometry(mesh.vertices, faces):
-        keep_faces[start:stop] &= nondegenerate
+    for start, stop, areas in _face_areas(mesh.vertices, faces):
+        keep_faces[start:stop] &= areas > 0
         if minimum_area > 0:
             keep_faces[start:stop] &= areas >= minimum_area
-        del areas, nondegenerate
+        del areas
 
     minimum_component_area = float(settings["min_component_area"])
     needs_component_filter = minimum_component_area > 0 and np.any(keep_faces)
@@ -249,7 +260,9 @@ def clean_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
 
     filtered_faces = faces[keep_faces]
     if needs_component_filter and len(filtered_faces):
-        adjacency = _face_adjacency_pairs(filtered_faces, len(mesh.vertices))
+        adjacency = _face_adjacency_pairs(
+            filtered_faces, len(mesh.vertices), include_nonmanifold=True
+        )
         edge_count = len(adjacency)
         index_dtype = np.int32 if len(filtered_faces) <= np.iinfo(np.int32).max else np.int64
         rows = np.empty(edge_count * 2, dtype=index_dtype)
@@ -269,13 +282,18 @@ def clean_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
         component_count, component_ids = connected_components(graph, directed=False)
         del graph
         component_areas = np.zeros(component_count, dtype=np.float64)
-        for start, stop, areas, _ in _face_geometry(mesh.vertices, filtered_faces):
+        for start, stop, areas in _face_areas(mesh.vertices, filtered_faces):
             component_areas += np.bincount(
                 component_ids[start:stop], weights=areas, minlength=component_count
             )
             del areas
         filtered_faces = filtered_faces[component_areas[component_ids] >= minimum_component_area]
         del component_ids, component_areas
+
+    if not len(filtered_faces):
+        raise ValueError(
+            "cleaning removed all faces. Check the input geometry, min_triangle_area and min_component_area."
+        )
 
     referenced = np.zeros(len(mesh.vertices), dtype=bool)
     referenced[filtered_faces] = True
