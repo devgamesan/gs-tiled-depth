@@ -781,8 +781,27 @@ def test_nondegenerate_face_mask_is_identical_across_batch_boundary():
     np.testing.assert_array_equal(valid, expected)
 
 
+def _check_square_boundaries(mesh, up_axis, half_widths):
+    edges = mesh.vertices[_boundary_edges(mesh.faces)]
+    height = "XYZ".index(up_axis)
+    np.testing.assert_allclose(edges[:, :, height], 0, atol=1e-12)
+    edges = np.delete(edges, height, axis=2)
+    lengths = np.linalg.norm(edges[:, 1] - edges[:, 0], axis=1)
+    # Vertex counts can change when collinear edges collapse. Each side must
+    # still lie on the original segment and span its entire length.
+    covered = np.zeros(len(edges), dtype=bool)
+    for radius in half_widths:
+        for axis in (0, 1):
+            for sign in (-1, 1):
+                on_side = np.isclose(edges[:, :, axis], sign * radius, atol=1e-12, rtol=0).all(1)
+                assert (abs(edges[on_side, :, 1 - axis]) <= radius + 1e-12).all()
+                assert lengths[on_side].sum() == pytest.approx(2 * radius)
+                covered |= on_side
+    assert covered.all()
+
+
 @pytest.mark.parametrize("up_axis", ["Y", "Z"])
-def test_plane_flattening_flattens_connected_floor_and_preserves_boundary(up_axis):
+def test_plane_flattening_flattens_connected_ceiling_and_preserves_boundary(up_axis):
     from gs_tiled_depth.meshops import flatten_mesh_planes
 
     axis = np.linspace(-1.0, 1.0, 31)
@@ -800,12 +819,12 @@ def test_plane_flattening_flattens_connected_floor_and_preserves_boundary(up_axi
     if up_axis == "Z":
         vertices = vertices[:, [0, 2, 1]]
         faces = [triangle[::-1] for triangle in faces]
-    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    mesh = trimesh.Trimesh(vertices=vertices, faces=np.asarray(faces)[:, ::-1], process=False)
     original = np.asarray(mesh.vertices).copy()
     metrics = {}
     result = flatten_mesh_planes(
         mesh,
-        {"floor": True, "walls": False, "ceiling": False},
+        {"floor": False, "walls": False, "ceiling": True},
         up_axis,
         0.05,
         metrics=metrics,
@@ -814,7 +833,7 @@ def test_plane_flattening_flattens_connected_floor_and_preserves_boundary(up_axi
     up_index = "XYZ".index(up_axis)
     before = np.abs(original[:, up_index])
     after = np.abs(np.asarray(result.vertices)[:, up_index])
-    assert metrics["planes"]["floor"] == 1
+    assert metrics["planes"]["ceiling"] == 1
     assert (
         metrics["regions"][0]["quality_after"]["distance_p95"]
         < metrics["regions"][0]["quality_before"]["distance_p95"]
@@ -822,17 +841,7 @@ def test_plane_flattening_flattens_connected_floor_and_preserves_boundary(up_axi
     assert metrics["moved_vertices"] > 0
     assert metrics["flipped_faces"] == 0
     assert np.percentile(after, 95) < np.percentile(before, 95)
-    boundary = np.unique(
-        np.concatenate(
-            [
-                np.arange(width),
-                np.arange(width) + width * (width - 1),
-                np.arange(0, width * width, width),
-                np.arange(width - 1, width * width, width),
-            ]
-        )
-    )
-    np.testing.assert_allclose(result.vertices[boundary], original[boundary], atol=1e-12)
+    _check_square_boundaries(result, up_axis, [1.0])
 
 
 def test_plane_flattening_processes_floor_and_ceiling_separately():
@@ -867,7 +876,7 @@ def test_plane_flattening_processes_floor_and_ceiling_separately():
         metrics=metrics,
         log=lambda _: None,
     )
-    assert metrics["planes"]["floor"] == 1
+    assert metrics["floor_replacement"]["replaced_patches"] == 1
     assert metrics["planes"]["ceiling"] == 1
 
 
@@ -901,14 +910,16 @@ def test_floor_only_does_not_flatten_downward_ceiling(up_axis):
     metrics = {}
     result = flatten_mesh_planes(
         mesh,
-        {"floor": True, "walls": False, "ceiling": False, "merge": False},
+        {"floor": True, "walls": False, "ceiling": False},
         up_axis,
         0.05,
         metrics=metrics,
         log=lambda _: None,
     )
-    np.testing.assert_array_equal(result.vertices[441:], original[441:])
-    assert metrics["planes"] == {"floor": 1, "walls": 0, "ceiling": 0}
+    height = result.vertices[:, "XYZ".index(up_axis)]
+    np.testing.assert_allclose(result.vertices[height > 1], original[441:], atol=1e-12)
+    assert metrics["floor_replacement"]["replaced_patches"] == 1
+    assert np.max(abs(height[height < 1])) < 0.005
 
 
 def test_plane_flattening_skips_horizontal_region_with_mixed_winding():
@@ -937,14 +948,14 @@ def test_plane_flattening_skips_horizontal_region_with_mixed_winding():
     metrics = {}
     result = flatten_mesh_planes(
         mesh,
-        {"floor": True, "walls": False, "ceiling": True, "merge": False},
+        {"floor": False, "walls": False, "ceiling": True},
         "Y",
         0.05,
         metrics=metrics,
         log=lambda _: None,
     )
     np.testing.assert_allclose(result.vertices, original, atol=1e-12)
-    assert metrics["planes"] == {"floor": 0, "walls": 0, "ceiling": 0}
+    assert metrics["planes"] == {"walls": 0, "ceiling": 0}
 
 
 def test_plane_flattening_processes_multiple_floor_levels():
@@ -957,7 +968,7 @@ def test_plane_flattening_processes_multiple_floor_levels():
     for height in (0.0, 2.0, 4.0):
         y = height + 0.02 * np.sin(x * np.pi) * np.sin(z * np.pi)
         offset = len(vertices)
-        vertices.extend(np.column_stack((x.ravel(), y.ravel(), z.ravel())))
+        vertices.extend(np.column_stack((x.ravel() + 3 * height, y.ravel(), z.ravel())))
         for row in range(len(axis) - 1):
             for column in range(len(axis) - 1):
                 first = offset + row * len(axis) + column
@@ -970,13 +981,13 @@ def test_plane_flattening_processes_multiple_floor_levels():
     metrics = {}
     flatten_mesh_planes(
         mesh,
-        {"floor": True, "walls": False, "ceiling": False, "merge": False},
+        {"floor": True, "walls": False, "ceiling": False},
         "Y",
         0.05,
         metrics=metrics,
         log=lambda _: None,
     )
-    assert metrics["planes"]["floor"] == 3
+    assert metrics["floor_replacement"]["replaced_patches"] == 3
 
 
 def test_plane_flattening_processes_multiple_ceiling_levels():
@@ -1004,13 +1015,13 @@ def test_plane_flattening_processes_multiple_ceiling_levels():
     metrics = {}
     flatten_mesh_planes(
         mesh,
-        {"floor": True, "walls": False, "ceiling": True, "merge": False},
+        {"floor": False, "walls": False, "ceiling": True},
         "Y",
         0.05,
         metrics=metrics,
         log=lambda _: None,
     )
-    assert metrics["planes"]["floor"] == 2
+    assert "floor_replacement" not in metrics
     assert metrics["planes"]["ceiling"] == 2
 
 
@@ -1033,23 +1044,25 @@ def test_plane_flattening_processes_disconnected_regions_at_same_height():
                         [first + 1, first + size, first + size + 1],
                     )
                 )
-        surfaces.append(trimesh.Trimesh(vertices=vertices, faces=faces, process=False))
+        surfaces.append(
+            trimesh.Trimesh(vertices=vertices, faces=np.asarray(faces)[:, ::-1], process=False)
+        )
     mesh = trimesh.util.concatenate(surfaces)
     original = np.asarray(mesh.vertices).copy()
     metrics = {}
     result = flatten_mesh_planes(
         mesh,
-        {"floor": True, "walls": False, "ceiling": False, "merge": False},
+        {"floor": False, "walls": False, "ceiling": True},
         "Y",
         0.05,
         metrics=metrics,
         log=lambda _: None,
     )
-    assert metrics["planes"]["floor"] == 2
+    assert metrics["planes"]["ceiling"] == 2
     assert metrics["moved_vertices"] > 0
     np.testing.assert_allclose(
-        result.vertices[31 * 31 + 21 * 21 :],
-        original[31 * 31 + 21 * 21 :],
+        result.vertices[result.vertices[:, 0] >= 79],
+        original[original[:, 0] >= 79],
         atol=1e-12,
     )
 
@@ -1077,7 +1090,7 @@ def test_plane_flattening_processes_multiple_wall_planes():
     metrics = {}
     flatten_mesh_planes(
         mesh,
-        {"floor": False, "walls": True, "ceiling": False, "merge": False},
+        {"floor": False, "walls": True, "ceiling": False},
         "Y",
         0.05,
         metrics=metrics,
@@ -1086,7 +1099,7 @@ def test_plane_flattening_processes_multiple_wall_planes():
     assert metrics["planes"]["walls"] == 2
 
 
-def test_plane_flattening_merge_reduces_faces_and_preserves_openings():
+def test_plane_flattening_rebuilds_outer_and_inner_contours():
     from gs_tiled_depth.meshops import edge_topology_counts, flatten_mesh_planes
 
     axis = np.linspace(-1.0, 1.0, 31)
@@ -1104,28 +1117,28 @@ def test_plane_flattening_merge_reduces_faces_and_preserves_openings():
                     [first + 1, first + len(axis), first + len(axis) + 1],
                 )
             )
-    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    mesh = trimesh.Trimesh(vertices=vertices, faces=np.asarray(faces)[:, ::-1], process=False)
     original_faces = len(mesh.faces)
-    original_topology = edge_topology_counts(mesh.faces, len(mesh.vertices))
     metrics = {}
     result = flatten_mesh_planes(
         mesh,
-        {"floor": True, "walls": False, "ceiling": False, "merge": True},
+        {"floor": False, "walls": False, "ceiling": True},
         "Y",
         0.05,
         metrics=metrics,
         log=lambda _: None,
     )
-    assert metrics["merged_faces"] > 0
-    assert len(result.faces) < original_faces * 0.2
-    assert edge_topology_counts(result.faces, len(result.vertices)) == original_topology
-    centers = np.asarray(result.triangles_center)
-    assert not np.any((np.abs(centers[:, 0]) < 0.12) & (np.abs(centers[:, 2]) < 0.12))
+    assert metrics["merged_faces"] == original_faces - 8
+    assert len(result.faces) == 8
+    assert edge_topology_counts(result.faces, len(result.vertices)) == {
+        "boundary_edges": 8,
+        "non_manifold_edges": 0,
+    }
+    _check_square_boundaries(result, "Y", [1.0, 2 / 15])
+    assert result.area == pytest.approx(4 - (4 / 15) ** 2)
 
 
-def test_plane_flattening_merge_with_existing_vertices_only(monkeypatch):
-    import fast_simplification
-
+def test_plane_flattening_rebuild_uses_only_original_corners():
     from gs_tiled_depth.meshops import flatten_mesh_planes
 
     axis = np.linspace(-1.0, 1.0, 21)
@@ -1141,30 +1154,27 @@ def test_plane_flattening_merge_with_existing_vertices_only(monkeypatch):
                     [first + 1, first + len(axis), first + len(axis) + 1],
                 )
             )
-    boundary = [*range(21)]
-    boundary.extend(row * 21 + 20 for row in range(1, 21))
-    boundary.extend(20 * 21 + column for column in range(19, -1, -1))
-    boundary.extend(row * 21 for row in range(19, 0, -1))
-    center = 10 * 21 + 10
-    reduced_faces = np.asarray(
-        [[index, (index + 1) % len(boundary), len(boundary)] for index in range(len(boundary))],
-        dtype=np.int64,
-    )
-    retained = np.asarray([*boundary, center], dtype=np.int64)
-
-    def simplify(points, input_faces, **kwargs):
-        return points[retained], reduced_faces
-
-    monkeypatch.setattr(fast_simplification, "simplify", simplify)
-    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    mesh = trimesh.Trimesh(vertices=vertices, faces=np.asarray(faces)[:, ::-1], process=False)
     result = flatten_mesh_planes(
         mesh,
-        {"floor": True, "walls": False, "ceiling": False, "merge": True},
+        {"floor": False, "walls": False, "ceiling": True},
         "Y",
         0.05,
         log=lambda _: None,
     )
-    assert len(result.faces) == len(boundary)
+    assert len(result.faces) == 2
+    assert len(result.vertices) == 4
+    _check_square_boundaries(result, "Y", [1.0])
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_plane_flattening_rejects_obsolete_merge(tmp_path, value):
+    config = sample_config()
+    config["pipelines"]["mesh_postprocess"]["plane_flattening"]["merge"] = value
+    path = tmp_path / "obsolete-merge.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="merge"):
+        load_config(path)
 
 
 def test_old_config_defaults_plane_flattening_to_disabled(tmp_path):
@@ -1177,7 +1187,6 @@ def test_old_config_defaults_plane_flattening_to_disabled(tmp_path):
         "floor": False,
         "walls": False,
         "ceiling": False,
-        "merge": False,
     }
 
 
@@ -1202,7 +1211,6 @@ def test_environment_sample_configs(filename, mode, tile_simplification):
         "floor": False,
         "walls": False,
         "ceiling": False,
-        "merge": False,
     }
     assert (
         reconstruction.get("tile_simplification", {}).get("enabled", False) is tile_simplification
@@ -1687,7 +1695,7 @@ def test_pipeline_reuses_topology_until_flattening_changes_connectivity(monkeypa
     for name in ("cleaning", "hole_filling", "simplification"):
         stages[name]["enabled"] = False
     stages["smoothing"].update(enabled=True, iterations=1)
-    stages["plane_flattening"]["floor"] = True
+    stages["plane_flattening"]["ceiling"] = True
     topology = {"stitched": edge_topology_counts(mesh.faces, len(mesh.vertices))}
     counted = []
 
@@ -2513,6 +2521,7 @@ def test_plane_rejection_is_atomic(monkeypatch, reason):
     vertices = np.column_stack((x.ravel(), 0.02 * np.sin(x.ravel() * 3), z.ravel()))
     ids = np.arange(x.size).reshape(x.shape)[:-1, :-1].ravel()
     faces = np.vstack([ids[:, None] + [0, 21, 1], ids[:, None] + [1, 21, 22]])
+    faces = faces[:, ::-1]
     mesh = trimesh.Trimesh(vertices.copy(), faces.copy(), process=False)
     checks = []
 
@@ -2523,7 +2532,7 @@ def test_plane_rejection_is_atomic(monkeypatch, reason):
     monkeypatch.setattr(meshops, "_unsafe_plane_faces", unsafe)
     metrics = {}
     meshops.flatten_mesh_planes(
-        mesh, dict(floor=True, walls=False, ceiling=False, merge=True), "Y", 0.05, metrics=metrics
+        mesh, dict(floor=False, walls=False, ceiling=True), "Y", 0.05, metrics=metrics
     )
     assert len(checks) == (16 if reason == "geometry" else 2)
     assert metrics["rejected_patches"][reason] == 1

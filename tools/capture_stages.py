@@ -39,8 +39,8 @@ def settings(sample, case):
             post[name]["enabled"] = case == name
         post["simplification"]["enabled"] = case in ("final", "both")
         post["plane_flattening"] = {
-            name: case == "plane_flattening" and name != "merge"
-            for name in ("floor", "walls", "ceiling", "merge")
+            name: case == "plane_flattening"
+            for name in ("floor", "walls", "ceiling")
         }
     return config
 

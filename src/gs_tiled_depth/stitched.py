@@ -1846,7 +1846,8 @@ def _reconstruct_stitched(
         report["raw_faces"] = int(len(mesh.faces))
         report.update(seam_metrics)
         hole_evidence = None
-        if config["pipelines"]["mesh_postprocess"]["hole_filling"]["enabled"]:
+        post = config["pipelines"]["mesh_postprocess"]
+        if post["hole_filling"]["enabled"] or any(post["plane_flattening"].values()):
             hole_positions = (
                 data.positions if active_indices is None else data.positions_at(active_indices)
             )
@@ -1890,8 +1891,8 @@ def _reconstruct_stitched(
             (
                 name
                 for name in (
-                    "simplification",
                     "plane_flattening",
+                    "simplification",
                     "smoothing",
                     "hole_filling",
                     "cleaning",

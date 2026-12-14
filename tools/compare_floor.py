@@ -9,7 +9,7 @@ import numpy as np
 import trimesh
 from pxr import Usd, UsdGeom
 
-from gs_tiled_depth.meshops import flatten_mesh_planes
+from gs_tiled_depth.meshops import replace_floor
 
 
 def load(path):
@@ -25,14 +25,12 @@ def load(path):
 def run(source, out, method):
     v, f = load(source)
     start = time.perf_counter()
-    if method == "plane":
-        mesh = trimesh.Trimesh(v, f, process=False)
-        result = flatten_mesh_planes(
-            mesh, dict(floor=True, walls=False, ceiling=False, merge=False), "Y", 0.05
-        )
-        if not np.array_equal(result.faces, f):
-            raise ValueError("Face indices changed")
+    if method == "replace":
+        metrics = {}
+        result = replace_floor(trimesh.Trimesh(v, f, process=False), "Y", 0.05, metrics)
         points = np.asarray(result.vertices, dtype=np.float32)
+        np.save(out / "replace_faces.npy", result.faces)
+        (out / "replace.json").write_text(json.dumps(metrics))
     elif method == "field":
         from trial_floor import flatten, floor_grid
 
@@ -150,7 +148,14 @@ def residuals(offset, height):
     def p95(errors):
         return np.percentile(abs(np.hstack(errors)), 95, axis=1).tolist()
 
+    grid = height[:, usable].reshape(len(height), -1, 20, 20)
+    steps = np.concatenate(
+        [np.abs(np.diff(grid, axis=i)).reshape(len(height), -1) for i in (2, 3)], axis=1
+    )
     return dict(
+        missing_fraction=np.isnan(height).mean(axis=(1, 2)).tolist(),
+        adjacent_p95_m=np.nanpercentile(steps, 95, axis=1).tolist(),
+        adjacent_max_m=np.nanmax(steps, axis=1).tolist(),
         squares=int(usable.sum()),
         attempted=len(usable),
         rays=int(common[usable].sum()),
@@ -162,7 +167,7 @@ def residuals(offset, height):
 def visual(out, patch, images, names):
     from PIL import Image, ImageDraw, ImageFont
 
-    canvas = Image.new("RGB", (1324, 546), "#101926")
+    canvas = Image.new("RGB", (16 + 436 * len(names), 546), "#101926")
     draw = ImageDraw.Draw(canvas)
 
     def label(x, y, t, size):
@@ -200,15 +205,19 @@ def report(source, out):
     v, f = load(source)
     offset, squares, patch = samples(np.load(out / "grid.npz"))
     rays = np.vstack([squares.reshape(-1, 6), patch.reshape(-1, 6)])
-    names = ["fixed", "plane", "field"]
+    names = ["fixed", "field", "replace"]
     stats = {"order": names}
     heights = []
     images = []
     for name in names:
         w = v if name == "fixed" else np.load(out / f"{name}.npy", mmap_mode="r")
-        if name != "fixed":
+        faces = f
+        if name == "replace":
+            faces = np.load(out / "replace_faces.npy", mmap_mode="r")
+            stats[name] = json.loads((out / "replace.json").read_text())
+        elif name != "fixed":
             stats[name] = audit(v, w, f)
-        hit = cast(w, f, rays)
+        hit = cast(w, faces, rays)
         n = squares.shape[0] * squares.shape[1]
         heights.append(hit[:n].reshape(squares.shape[:2]))
         images.append(hit[n:].reshape(patch.shape[:2]))
@@ -223,7 +232,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("out", type=Path)
-    parser.add_argument("method", choices=["fixed", "plane", "field", "report"])
+    parser.add_argument("method", choices=["fixed", "field", "replace", "report"])
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     if args.method == "report":

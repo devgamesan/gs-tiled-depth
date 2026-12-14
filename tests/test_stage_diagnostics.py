@@ -25,7 +25,7 @@ def test_diagnostic_matrix():
         for stage in ("cleaning", "hole_filling", "smoothing"):
             assert post[stage]["enabled"] == (case in {stage, "production"})
         assert any(post["plane_flattening"].values()) == (case == "plane_flattening")
-        assert not post["plane_flattening"]["merge"]
+        assert "merge" not in post["plane_flattening"]
     assert config == sample
 
 

@@ -34,17 +34,30 @@ def probe():
         mesh = surface(height, name == "opening")
         v, f = mesh.vertices, mesh.faces
         before = v.copy()
-        plane = flatten_mesh_planes(
-            mesh.copy(), dict(floor=True, walls=False, ceiling=False, merge=False), "Z", 0.05
+        replaced = flatten_mesh_planes(
+            mesh.copy(), dict(floor=True, walls=False, ceiling=False), "Z", 0.05
         )
+        # Floor replacement can change connectivity. Sample at the original XY positions.
+        import open3d as o3d
+
+        scene = o3d.t.geometry.RaycastingScene()
+        scene.add_triangles(
+            o3d.core.Tensor(replaced.vertices.astype(np.float32)),
+            o3d.core.Tensor(replaced.faces.astype(np.uint32)),
+        )
+        rays = np.zeros((len(v), 6), dtype=np.float32)
+        rays[:, :2] = v[:, :2]
+        rays[:, 2] = 4
+        rays[:, 5] = -1
+        heights = 4 - scene.cast_rays(o3d.core.Tensor(rays))["t_hit"].numpy()
         flatten(v, f, floor_grid(v, f))
         interior = (abs(v[:, 1]) < 1) & (abs(v[:, 0]) < 2)
         used = np.intersect1d(np.flatnonzero(interior), np.unique(f))
         print(
             name,
-            "height range fixed/plane/field, max field displacement (m)",
+            "height range fixed/replace/field, max field displacement (m)",
             np.ptp(before[used, 2]),
-            np.ptp(plane.vertices[used, 2]),
+            np.ptp(heights[used][np.isfinite(heights[used])]),
             np.ptp(v[used, 2]),
             abs(v[used, 2] - before[used, 2]).max(),
         )
@@ -70,37 +83,34 @@ def combinations():
         abs(mesh.vertices[start:end] - before[start:end]).max(),
         abs(mesh.vertices[end:] - before[end:]).max(),
     )
-    for merge in [False, True]:
-        result = flatten_mesh_planes(
-            mesh.copy(), dict(floor=False, walls=True, ceiling=True, merge=merge), "Z", 0.05
+    result = flatten_mesh_planes(
+        mesh.copy(), dict(floor=False, walls=True, ceiling=True), "Z", 0.05
+    )
+    for simplified in (False, True):
+        if simplified:
+            result = simplify_mesh(result, dict(target_face_ratio=0.5))
+        vertices = result.vertices
+        threshold = (abs(vertices[:, 0]) < 0.1) & (vertices[:, 2] < 0.1)
+        floor_faces = result.triangles[result.triangles[:, :, 2].max(1) < 0.1]
+        print(
+            "simplified",
+            simplified,
+            "faces",
+            len(result.faces),
+            "degenerate",
+            int((result.area_faces == 0).sum()),
+            "threshold height (m)",
+            vertices[threshold, 2].max(),
+            "opening center covered",
+            bool(
+                trimesh.triangles.points_to_barycentric(
+                    floor_faces * [1, 1, 0], np.zeros((len(floor_faces), 3))
+                )
+                .min(axis=1)
+                .max()
+                >= 0
+            ),
         )
-        for simplified in (False, True):
-            if simplified:
-                result = simplify_mesh(result, dict(target_face_ratio=0.5))
-            vertices = result.vertices
-            threshold = (abs(vertices[:, 0]) < 0.1) & (vertices[:, 2] < 0.1)
-            floor_faces = result.triangles[result.triangles[:, :, 2].max(1) < 0.1]
-            print(
-                "merge",
-                merge,
-                "simplified",
-                simplified,
-                "faces",
-                len(result.faces),
-                "degenerate",
-                int((result.area_faces == 0).sum()),
-                "threshold height (m)",
-                vertices[threshold, 2].max(),
-                "opening center covered",
-                bool(
-                    trimesh.triangles.points_to_barycentric(
-                        floor_faces * [1, 1, 0], np.zeros((len(floor_faces), 3))
-                    )
-                    .min(axis=1)
-                    .max()
-                    >= 0
-                ),
-            )
 
 
 if __name__ == "__main__":

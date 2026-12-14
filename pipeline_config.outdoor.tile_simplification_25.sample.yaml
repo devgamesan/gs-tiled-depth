@@ -6,7 +6,7 @@
 # -> fuse each tile into its own TSDF -> clip tile meshes to their cores
 # -> simplify each tile to about 25% -> weld seams
 # -> restore the input coordinate frame -> clean -> fill holes
-# -> smooth -> simplify -> set appearance and export
+# -> smooth -> simplify -> correct enabled surfaces -> set appearance and export
 # All numbers must be finite. Distances use input-coordinate units; areas use squared units.
 # Values measured in voxels are relative to tsdf.voxel_size.
 # Input path, output path, and output format are command-line arguments, not YAML settings.
@@ -104,12 +104,10 @@ pipelines:
       preserve_boundary: true      # true / false. When true, keep vertices along open mesh boundaries fixed.
 
     plane_flattening:
-      # Flatten detected floor, wall, and ceiling regions before final simplification.
-      # Set merge to true to remove redundant triangles while preserving region borders.
+      # Correct walls, ceilings, then floors and ramps after simplification.
       floor: false
       walls: false
       ceiling: false
-      merge: false
 
     simplification:
       # Collapse edges with low quadric error to reduce triangle count while approximating the original surface.
