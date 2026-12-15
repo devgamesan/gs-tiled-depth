@@ -46,9 +46,14 @@ face count of each clipped tile before stitching. Border preservation can leave
 more faces. Final simplification uses a separate target under
 `pipelines.mesh_postprocess.simplification` and also preserves open boundaries
 by default; set `simplification.preserve_border: false` to let the borders
-collapse. The report's `postprocess_stage_metrics.simplification` records the
-requested and applied targets and the reason each rejected candidate was
-dropped.
+collapse.
+
+Both stages try to undo collapses that create duplicate
+faces or increase the number of non-manifold edges. If a candidate remains
+unsafe or is empty, the pipeline tries a milder target and keeps the input
+if both attempts fail. For final simplification, the report's
+`postprocess_stage_metrics.simplification` records the requested and applied
+targets and the reason each rejected candidate was dropped.
 
 Hole filling accepts or rejects each boundary loop atomically. A patch is
 rejected when it would create a non-manifold edge or duplicate an existing

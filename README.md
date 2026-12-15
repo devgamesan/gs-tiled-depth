@@ -144,8 +144,9 @@ Use `pipeline_config.indoor.sample.yaml` for indoor scenes and
 These configurations simplify each clipped tile before stitching, aiming to
 keep about 25% of its faces (roughly 75% fewer). This reduces the mesh size
 handled during stitching and postprocessing, which can lower RAM use and
-processing time. Border preservation can leave more than 25%, and simplification
-can remove geometric details, so inspect the mesh before adopting this setting.
+processing time. Tiles use the same [safety checks as final simplification](docs/configuration.md#simplify-tiles-before-stitching).
+These checks can leave more than 25% of the faces or keep a tile unchanged.
+Inspect the result for loss of geometric detail.
 
 Use `pipeline_config.indoor.tile_simplification_25.sample.yaml` for indoor
 scenes and `pipeline_config.outdoor.tile_simplification_25.sample.yaml` for

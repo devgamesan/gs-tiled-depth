@@ -8,6 +8,7 @@ from gs_tiled_depth.meshops import (
     edge_topology_counts,
     simplify_mesh,
 )
+from gs_tiled_depth.tile_mesh import simplify_tile_mesh
 
 PINCHED_TRIANGLES = np.array([[0, 1, 2], [0, 1, 3], [0, 1, 4]])
 NO_COLLAPSES = np.empty((0, 2), dtype=int)
@@ -115,7 +116,82 @@ def test_restore_only_contractions_incident_to_pinched_edge():
     assert restored == 1
 
 
-def test_final_simplification_falls_back_to_a_milder_target(monkeypatch):
+@pytest.mark.parametrize("tile", [False, True])
+def test_simplification_keeps_closed_components_free_of_duplicate_faces(tile):
+    mesh = trimesh.util.concatenate(
+        [
+            trimesh.creation.icosphere(subdivisions=0).apply_translation([4 * i, 0, 0])
+            for i in range(2)
+        ]
+    )
+
+    if tile:
+        vertices, faces = simplify_tile_mesh(mesh.vertices, mesh.faces, 0.1)
+        simplified = trimesh.Trimesh(vertices, faces, process=False)
+    else:
+        simplified = simplify_mesh(mesh, {"target_face_count": 4})
+
+    assert 0 < len(simplified.faces) < len(mesh.faces)
+    assert simplified.unique_faces().all()
+    assert simplified.is_watertight
+    assert simplified.volume > 0
+    assert len(simplified.split()) == 2
+
+
+def test_tile_simplification_preserves_seam_and_hole_edges():
+    mesh = _grid_with_hole()
+
+    def boundary_segments(surface):
+        return {frozenset(map(tuple, segment)) for segment in surface.vertices[edge_pairs(surface)]}
+
+    before = boundary_segments(mesh)
+    vertices, faces = simplify_tile_mesh(mesh.vertices, mesh.faces, 0.5)
+
+    assert len(faces) < len(mesh.faces)
+    assert boundary_segments(trimesh.Trimesh(vertices, faces, process=False)) == before
+
+
+def test_tile_simplification_discards_collapsed_faces_before_reduction():
+    mesh = _grid_with_hole()
+    collapsed = [[0, 0, 1], [1, 2, 2], [3, 4, 3], [5, 5, 5]]
+    expected = simplify_tile_mesh(mesh.vertices, mesh.faces, 0.5)
+
+    actual = simplify_tile_mesh(mesh.vertices, np.vstack((mesh.faces, collapsed)), 0.5)
+
+    np.testing.assert_array_equal(actual[0], expected[0])
+    np.testing.assert_array_equal(actual[1], expected[1])
+
+
+@pytest.mark.parametrize("count", [1, 4])
+def test_tile_simplification_returns_empty_tile_when_all_faces_collapsed(count):
+    vertices = np.eye(3)
+    faces = [[0, 0, 1], [1, 2, 2], [0, 1, 0], [2, 2, 2]][:count]
+
+    points, triangles = simplify_tile_mesh(vertices, faces, 0.5)
+
+    assert points.shape == triangles.shape == (0, 3)
+
+
+def test_tile_simplification_rejects_pinches_even_without_border_protection(monkeypatch):
+    import fast_simplification
+
+    vertices, faces = _tetrahedron_with_fins()
+    monkeypatch.setattr(fast_simplification, "simplify", _pinching_simplify(vertices, faces))
+
+    points, triangles = simplify_tile_mesh(vertices, faces, 0.5, preserve_border=False)
+
+    np.testing.assert_array_equal(points, vertices)
+    np.testing.assert_array_equal(triangles, faces)
+
+
+@pytest.mark.parametrize(
+    ("rejected_faces", "reason"),
+    [
+        (PINCHED_TRIANGLES, "non-manifold edges"),
+        (np.empty((0, 3), dtype=int), "empty result"),
+    ],
+)
+def test_final_simplification_falls_back_to_a_milder_target(monkeypatch, rejected_faces, reason):
     import fast_simplification
 
     boundary = [(np.cos(2 * np.pi * i / 16), np.sin(2 * np.pi * i / 16)) for i in range(16)]
@@ -126,7 +202,7 @@ def test_final_simplification_falls_back_to_a_milder_target(monkeypatch):
 
     def fake(*_args, target_count=None, **_kwargs):
         if target_count == 6:
-            return vertices.copy(), PINCHED_TRIANGLES.copy(), NO_COLLAPSES.copy()
+            return vertices.copy(), rejected_faces.copy(), NO_COLLAPSES.copy()
         return vertices.copy(), valid.copy(), NO_COLLAPSES.copy()
 
     monkeypatch.setattr(fast_simplification, "simplify", fake)
@@ -138,7 +214,7 @@ def test_final_simplification_falls_back_to_a_milder_target(monkeypatch):
     np.testing.assert_array_equal(result.faces, valid)
     assert metrics["applied_target_face_count"] == 11
     assert metrics["kept_input"] is False
-    assert metrics["attempts"][0]["rejected"] == "non-manifold edges"
+    assert metrics["attempts"][0]["rejected"] == reason
     assert metrics["attempts"][1]["rejected"] is None
     assert metrics["attempts"][1]["target_face_count"] == 11
 

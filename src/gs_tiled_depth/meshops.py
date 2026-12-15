@@ -1020,7 +1020,7 @@ def _boundary_edges(faces: np.ndarray, *, return_topology: bool = False):
         return boundary
     group_ends = np.empty(len(sorted_keys), dtype=bool)
     group_ends[:-1] = sorted_keys[:-1] != sorted_keys[1:]
-    group_ends[-1] = True
+    group_ends[-1:] = True
     non_manifold = (
         group_ends[2:]
         & (sorted_keys[2:] == sorted_keys[1:-1])
@@ -1047,7 +1047,7 @@ def _restore_collapses(
     triangles: np.ndarray,
     collapses: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, int]:
-    """Undo contraction groups incident to newly pinched edges.
+    """Undo contraction groups incident to pinched edges or duplicate faces.
 
     Returns the restored points, triangles, and the number of vertices whose
     original coordinates were reinstated. The candidate passes through
@@ -1077,9 +1077,12 @@ def _restore_collapses(
     for _ in range(5):
         keys = _sorted_edge_keys(mapped)
         bad = keys[2:][keys[2:] == keys[:-2]]
-        if not len(bad):
+        # Oppositely wound copies of one triangle can pass every edge count check.
+        duplicates = mapped[~_unique_face_keep_mask(mapped, len(vertices))]
+        if not len(bad) and not len(duplicates):
             break
-        restore = np.isin(roots, np.r_[bad >> 32, bad & _UINT32_MAX].astype(np.int64))
+        endpoints = np.r_[bad >> 32, bad & _UINT32_MAX].astype(np.int64)
+        restore = np.isin(roots, np.concatenate((endpoints, duplicates.ravel())))
         affected = restore & (roots != ids)
         if not np.any(affected):
             break
@@ -1142,16 +1145,23 @@ def _simplify_attempt(
     triangles = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
     restored = 0
     pairs, counts = _boundary_edges(triangles, return_topology=True)
-    if counts["non_manifold_edges"] > before_counts["non_manifold_edges"]:
+    if (
+        counts["non_manifold_edges"] > before_counts["non_manifold_edges"]
+        or not _unique_face_keep_mask(triangles, len(points)).all()
+    ):
         points, triangles, restored = _restore_collapses(
             vertices, faces, points, triangles, collapses
         )
         pairs, counts = _boundary_edges(triangles, return_topology=True)
+        if not _unique_face_keep_mask(triangles, len(points)).all():
+            return None, triangles, restored, "duplicate faces"
     del collapses
     if not len(triangles):
         return None, triangles, restored, "empty result"
     if counts["non_manifold_edges"] > before_counts["non_manifold_edges"]:
         return None, triangles, restored, "non-manifold edges"
+    if restored and len(triangles) >= len(faces):
+        return None, triangles, restored, "no reduction after restoration"
     if preserve_border and len(pairs) != before_boundary:
         return None, triangles, restored, "boundary edge count"
     if preserve_border and len(pairs):
@@ -1231,8 +1241,8 @@ def simplify_mesh(
 ) -> trimesh.Trimesh:
     """Simplify a mesh; ``scratch_dir`` enables file-backed, consuming input mode.
 
-    Candidates that add non-manifold edges or move protected border vertices
-    are rejected. A milder target is retried once, and the input mesh is kept
+    Candidates with duplicate faces, more non-manifold edges, or displaced
+    protected border vertices are rejected. A milder target is retried once, and the input mesh is kept
     when no candidate preserves topology.
     """
     face_count = len(mesh.faces)
