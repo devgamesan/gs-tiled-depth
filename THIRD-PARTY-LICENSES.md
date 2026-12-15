@@ -10,6 +10,8 @@ The project source code is MIT licensed. The runtime dependencies are independen
 | OpenUSD (`usd-core`) | Tomorrow Open Source Technology License 1.0 | https://github.com/PixarAnimationStudios/OpenUSD/blob/v26.11/LICENSE.txt |
 | usd-convert-gsplat 0.2.1 | Apache-2.0 AND CC-BY-4.0 | https://docs.omniverse.nvidia.com/kit/docs/gsplat-converter |
 | NumPy | BSD-3-Clause | https://github.com/numpy/numpy/blob/main/LICENSE.txt |
+| Numba | BSD-2-Clause | https://github.com/numba/numba/blob/main/LICENSE |
+| llvmlite | BSD-2-Clause AND Apache-2.0 WITH LLVM-exception | https://github.com/numba/llvmlite/blob/main/LICENSE |
 | SciPy | BSD-3-Clause | https://github.com/scipy/scipy/blob/main/LICENSE.txt |
 | trimesh | MIT | https://github.com/mikedh/trimesh/blob/main/LICENSE.md |
 | mapbox-earcut | ISC | https://github.com/skogler/mapbox_earcut_python/blob/main/LICENSE.md |

@@ -1,3 +1,5 @@
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 import trimesh
@@ -56,6 +58,49 @@ def test_smoothing_protects_skinny_faces_at_a_concave_boundary(failure):
     _assert_safe_faces(mesh.vertices, smoothed.vertices, mesh.faces)
 
 
+def test_smoothing_stops_when_a_complete_taubin_pair_restores_the_vertices(monkeypatch):
+    mesh = _fan([(-1, -1), (1, -1), (1, 1), (-1, 1)], (0.75, 0))
+    # The center contracts to 0.5, then expands back to exactly 0.75.
+    settings = {**_SETTINGS, "iterations": 8, "lambda": 1 / 3, "mu": -0.5}
+    limit = Mock(wraps=_limit_smoothing_step)
+    monkeypatch.setattr("gs_tiled_depth.meshops._limit_smoothing_step", limit)
+
+    smoothed = smooth_mesh(mesh, settings)
+
+    np.testing.assert_array_equal(smoothed.vertices, mesh.vertices)
+    assert limit.call_count == 2
+
+
+def test_smoothing_continues_for_small_nonzero_displacements():
+    mesh = _fan([(-1, -1), (1, -1), (1, 1), (-1, 1)], (1e-9, 0))
+    iterations = 4
+    smoothed = smooth_mesh(mesh, {**_SETTINGS, "iterations": iterations})
+
+    factor = (1 - _SETTINGS["lambda"]) * (1 - _SETTINGS["mu"])
+    assert smoothed.vertices[-1, 0] == pytest.approx(1e-9 * factor**iterations, abs=1e-20)
+
+
+def test_smoothing_scales_expansion_by_each_vertex_accepted_contraction():
+    boundary = [(-3, -2), (3, -2), (3, 4), (0, 0), (-3, 4)]
+    # The concave tip limits the first three centers to zero, quarter and
+    # half steps. The fourth center can take the full contraction.
+    heights = np.array([-0.01, -0.2, -0.4, -1.2])
+    scales = np.array([0.0, 0.25, 0.5, 1.0])
+    fans = [_fan(boundary, (0, height)) for height in heights]
+    for index, fan in enumerate(fans):
+        fan.apply_translation([10 * index, 0, 0])
+    mesh = trimesh.util.concatenate(fans)
+
+    smoothed = smooth_mesh(mesh, _SETTINGS)
+
+    average = np.mean(np.asarray(boundary)[:, 1])
+    contracted = heights + scales * _SETTINGS["lambda"] * (average - heights)
+    expected = contracted + scales * _SETTINGS["mu"] * (average - contracted)
+    centers = np.arange(len(boundary), len(mesh.vertices), len(boundary) + 1)
+    np.testing.assert_allclose(smoothed.vertices[centers, 1], expected)
+    _assert_safe_faces(mesh.vertices, smoothed.vertices, mesh.faces)
+
+
 def test_smoothing_checks_float32_world_coordinates_with_source_origin():
     mesh = _fan([(0, 0), (4, 2), (0, 4), (0, 3), (0, 2), (0, 1)], (1.01, 2.1))
     origin = np.array([2**24, 0, 0], dtype=np.float64)
@@ -73,6 +118,11 @@ def test_smoothing_checks_float32_world_coordinates_with_source_origin():
     )
 
 
+def _usd_points(points):
+    midpoint = (points.min(axis=0) + points.max(axis=0)) / 2
+    return (points - midpoint).astype(np.float32)
+
+
 def test_smoothing_checks_float32_usd_coordinates_at_the_mesh_midpoint():
     fan = _fan([(0, 0), (2, 2), (0, 4), (0, 3), (0, 1)], (0.51, 2.1))
     far_face = [[2**25, 0, 0], [2**25, 4, 0], [2**25, 4, 2]]
@@ -80,17 +130,43 @@ def test_smoothing_checks_float32_usd_coordinates_at_the_mesh_midpoint():
     faces = np.vstack((fan.faces, [len(vertices) - 3, len(vertices) - 2, len(vertices) - 1]))
     mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
 
-    def usd_points(points):
-        midpoint = (points.min(axis=0) + points.max(axis=0)) / 2
-        return (points - midpoint).astype(np.float32)
-
     unguarded = np.vstack((_one_unguarded_fan_iteration(fan), far_face))
     _assert_safe_faces(mesh.vertices, unguarded, mesh.faces)
-    assert np.any(np.linalg.norm(_cross(usd_points(unguarded), mesh.faces), axis=1) == 0)
+    assert np.any(np.linalg.norm(_cross(_usd_points(unguarded), mesh.faces), axis=1) == 0)
 
     smoothed = smooth_mesh(mesh, _SETTINGS)
 
-    _assert_safe_faces(usd_points(mesh.vertices), usd_points(smoothed.vertices), mesh.faces)
+    _assert_safe_faces(_usd_points(mesh.vertices), _usd_points(smoothed.vertices), mesh.faces)
+
+
+def test_usd_recentering_keeps_unrelated_safe_moves():
+    far = 2**25 + 8
+    vertices = np.array(
+        [
+            [0, 0, 0],
+            [1.25, 0, 0],
+            [0, 8, 0],
+            [far, 0, 0],
+            [far - 16, 0, 0],
+            [far - 16, 8, 0],
+            [100, 0, 0],
+            [120, 0, 0],
+            [100, 6, 0],
+        ],
+        dtype=float,
+    )
+    faces = np.arange(9).reshape(3, 3)
+    candidate = vertices.copy()
+    candidate[3, 0] += 1
+    candidate[8, 1] += 1
+
+    # Moving the farthest vertex rounds two stationary USD points together.
+    np.testing.assert_array_equal(_usd_points(candidate)[0], _usd_points(candidate)[1])
+    accepted = _limit_smoothing_step(candidate, vertices, vertices, faces, np.zeros(3), None)
+
+    assert accepted[8, 1] == 7
+    np.testing.assert_array_equal(accepted[:3], vertices[:3])
+    _assert_safe_faces(_usd_points(vertices), _usd_points(accepted), faces)
 
 
 def test_limiting_a_vertex_rescans_other_faces_that_share_it():
