@@ -1,0 +1,88 @@
+"""Linear topology checks for simplification candidates."""
+
+import numpy as np
+from numba import njit
+
+
+@njit(cache=True)
+def topology(faces, vertex_count):
+    """Return the boundary mask, boundary and non-manifold counts, and duplicate flag."""
+    if max(len(faces), vertex_count) <= 2**31 - 1:
+        return _topology(faces, vertex_count, np.int32)
+    return _topology(faces, vertex_count, np.int64)
+
+
+@njit
+def _topology(faces, n, dtype):
+    # For each canonical triangle a <= b <= c, bucket (a,b) and (a,c)
+    # together under a, and (b,c) under b. Each face links into both lists.
+    first = np.full(n, -1, dtype=dtype)
+    second = np.full(n, -1, dtype=dtype)
+    records = np.empty((len(faces), 4), dtype=dtype)
+    for i in range(len(faces)):
+        a, b, c = faces[i]
+        if a > b:
+            a, b = b, a
+        if b > c:
+            b, c = c, b
+        if a > b:
+            a, b = b, a
+        if a < 0 or c >= n:
+            raise IndexError("Face vertex index out of range")
+        records[i, 0] = b
+        records[i, 1] = c
+        records[i, 2] = first[a]
+        records[i, 3] = second[b]
+        first[a] = second[b] = i
+
+    boundary = np.zeros(n, dtype=np.bool_)
+    boundary_count = non_manifold = 0
+    duplicate = False
+    counts = np.zeros(n, dtype=np.int64)
+    neighbors = np.empty(n, dtype=dtype)
+    groups = np.full(n, -1, dtype=dtype)
+    seen = np.full(n, -1, dtype=dtype)
+    for low in range(n):
+        size = 0
+        i = second[low]
+        while i >= 0:
+            c = records[i, 1]
+            if counts[c] == 0:
+                neighbors[size] = c
+                size += 1
+            counts[c] += 1
+            i = records[i, 3]
+        i = first[low]
+        while i >= 0:
+            b, c = records[i, 0], records[i, 1]
+            for high in (b, c):
+                if counts[high] == 0:
+                    neighbors[size] = high
+                    size += 1
+                counts[high] += 1
+            # Reuse the first link to group faces sharing their two smallest IDs.
+            following = records[i, 2]
+            records[i, 2] = groups[b]
+            groups[b] = i
+            i = following
+
+        for j in range(size):
+            high = neighbors[j]
+            if counts[high] == 1:
+                boundary[low] = boundary[high] = True
+                boundary_count += 1
+            elif counts[high] >= 3:
+                non_manifold += 1
+            counts[high] = 0
+
+            # The head face is a unique stamp for this (low, high) group.
+            head = groups[high]
+            i = head
+            while i >= 0:
+                c = records[i, 1]
+                if seen[c] == head:
+                    duplicate = True
+                seen[c] = head
+                i = records[i, 2]
+            groups[high] = -1
+    return boundary, boundary_count, non_manifold, duplicate

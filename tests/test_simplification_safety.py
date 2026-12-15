@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 import trimesh
 
+from gs_tiled_depth._simplification import topology
 from gs_tiled_depth.meshops import (
     _restore_collapses,
     apply_pipeline,
@@ -71,6 +72,35 @@ def edge_pairs(mesh):
     return _boundary_edges(np.asarray(mesh.faces, dtype=np.int64))
 
 
+@pytest.mark.parametrize("dtype", [np.int32, np.int64])
+def test_topology_distinguishes_shared_edges_from_reversed_duplicates(dtype):
+    faces = np.array([[0, 1, 2], [1, 0, 3], [2, 1, 0]], dtype=dtype)
+    boundary, edges, non_manifold, duplicate = topology(faces[:2], 5)
+    np.testing.assert_array_equal(boundary, [True, True, True, True, False])
+    assert (edges, non_manifold, duplicate) == (4, 0, False)
+
+    boundary, edges, non_manifold, duplicate = topology(faces, 5)
+    np.testing.assert_array_equal(boundary, [True, True, False, True, False])
+    assert (edges, non_manifold, duplicate) == (2, 1, True)
+
+
+@pytest.mark.parametrize("face_count", [0, 60, 500])
+def test_topology_matches_sorted_edge_and_face_counts(face_count):
+    rng = np.random.default_rng(194)
+    faces = np.array([rng.choice(30, 3, replace=False) for _ in range(face_count)], dtype=np.int64)
+    faces = faces.reshape(-1, 3)
+    pairs = faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+    unique, counts = np.unique(np.sort(pairs, axis=1), axis=0, return_counts=True)
+    expected = np.zeros(31, dtype=bool)
+    expected[unique[counts == 1]] = True
+
+    boundary, edges, non_manifold, duplicate = topology(faces, 31)
+    np.testing.assert_array_equal(boundary, expected)
+    assert edges == np.count_nonzero(counts == 1)
+    assert non_manifold == np.count_nonzero(counts >= 3)
+    assert duplicate == (len(np.unique(np.sort(faces, axis=1), axis=0)) < face_count)
+
+
 def test_final_simplification_rejects_nonmanifold_result(monkeypatch):
     import fast_simplification
 
@@ -129,7 +159,10 @@ def test_simplification_keeps_closed_components_free_of_duplicate_faces(tile):
         vertices, faces = simplify_tile_mesh(mesh.vertices, mesh.faces, 0.1)
         simplified = trimesh.Trimesh(vertices, faces, process=False)
     else:
-        simplified = simplify_mesh(mesh, {"target_face_count": 4})
+        metrics = {}
+        simplified = simplify_mesh(mesh, {"target_face_count": 4}, metrics=metrics)
+        assert len(metrics["attempts"]) == 1
+        assert metrics["attempts"][0]["rejected"] is None
 
     assert 0 < len(simplified.faces) < len(mesh.faces)
     assert simplified.unique_faces().all()
@@ -322,3 +355,37 @@ def apply_pipeline_config():
         stages[name]["enabled"] = False
     stages["simplification"].update({"enabled": True, "target_face_ratio": 0.5})
     return config
+
+
+def test_unreachable_target_skips_protected_faces():
+    mesh = _grid_with_hole(side=16)
+    metrics = {}
+    result = simplify_mesh(mesh, {"target_face_count": 4}, metrics=metrics)
+    assert metrics["requested_target_face_count"] == 4
+    assert metrics["attempts"][0]["target_face_count"] > 4
+    assert len(metrics["attempts"]) == 1
+    assert len(result.faces) < len(mesh.faces)
+    np.testing.assert_array_equal(_boundary_coordinates(result), _boundary_coordinates(mesh))
+
+
+@pytest.mark.parametrize("subdivisions, seed", [(0, 1), (1, 0)])
+def test_restoration_preserves_each_closed_component(subdivisions, seed):
+    sphere = trimesh.creation.icosphere(subdivisions=subdivisions)
+    mesh = trimesh.util.concatenate([sphere, sphere.copy().apply_translation([4, 0, 0])])
+    mesh.faces = np.random.default_rng(seed).permutation(mesh.faces)
+    result = simplify_mesh(mesh, {"target_face_count": 4})
+    parts = result.split(only_watertight=False)
+    assert len(parts) == 2
+    assert all(part.is_watertight and part.volume > 0 for part in parts)
+
+
+def test_fully_protected_mesh_avoids_native_simplification(monkeypatch):
+    import fast_simplification
+
+    mesh = _grid_with_hole(side=2)
+    monkeypatch.setattr(fast_simplification, "simplify", lambda *a, **kw: pytest.fail())
+    metrics = {}
+    result = simplify_mesh(mesh, {"target_face_count": 4}, metrics=metrics)
+    assert result is mesh
+    assert metrics["attempts"] == []
+    assert metrics["kept_input"]
