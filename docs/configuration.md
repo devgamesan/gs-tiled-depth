@@ -48,6 +48,11 @@ more faces. Final simplification uses a separate target under
 by default; set `simplification.preserve_border: false` to let the borders
 collapse.
 
+With border preservation, a triangle with at least two fixed vertices
+cannot be removed by an edge collapse. If these triangles already exceed the
+requested count, simplification starts with a more conservative target
+(at least 54% of the input faces) and smaller error increments.
+
 Both stages try to undo collapses that create duplicate
 faces or increase the number of non-manifold edges. If a candidate remains
 unsafe or is empty, the pipeline tries a milder target and keeps the input

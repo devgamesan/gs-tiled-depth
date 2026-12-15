@@ -1011,66 +1011,30 @@ def _boundary_edges(faces: np.ndarray, *, return_topology: bool = False):
     }
 
 
-def _compact_faces(faces: np.ndarray, referenced: np.ndarray) -> np.ndarray:
-    compact = np.empty(faces.shape, dtype=np.int64)
-    for start in range(0, len(faces), _FACE_BATCH_SIZE):
-        stop = min(start + _FACE_BATCH_SIZE, len(faces))
-        compact[start:stop] = np.searchsorted(referenced, faces[start:stop])
-    return compact
-
-
 def _restore_collapses(
     vertices: np.ndarray,
     faces: np.ndarray,
     points: np.ndarray,
     triangles: np.ndarray,
     collapses: np.ndarray,
+    protected: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, int]:
-    """Undo contraction groups incident to pinched edges or duplicate faces.
+    """Replay safe contractions while retaining verified native positions."""
+    from ._replay import compact, native_roots, replay
 
-    Returns the restored points, triangles, and the number of vertices whose
-    original coordinates were reinstated. The candidate passes through
-    unchanged when its compact vertex order cannot be verified.
-    """
     if not len(collapses):
         return points, triangles, 0
-    ids = np.arange(len(vertices))
-    roots = ids.copy()
-    roots[collapses[:, 1]] = collapses[:, 0]
-    while not np.array_equal(roots, roots[roots]):
-        roots = roots[roots]
-
-    def remap():
-        mapped = roots[faces]
-        a, b, c = mapped.T
-        return mapped[(a != b) & (b != c) & (c != a)]
-
-    mapped = remap()
-    # Verify compact vertex order before associating output positions with roots.
-    referenced = np.unique(mapped)
-    if len(referenced) != len(points) or not np.array_equal(referenced[triangles], mapped):
+    order = native_roots(faces, len(vertices), triangles, collapses)
+    if order is None or len(order) != len(points):
         return points, triangles, 0
+    if protected is None:
+        protected = np.zeros(len(vertices), dtype=bool)
     positions = vertices.copy()
-    positions[referenced] = points
-    restored = 0
-    for _ in range(5):
-        keys = _sorted_edge_keys(mapped)
-        bad = keys[2:][keys[2:] == keys[:-2]]
-        # Oppositely wound copies of one triangle can pass every edge count check.
-        duplicates = mapped[~_unique_face_keep_mask(mapped, len(vertices))]
-        if not len(bad) and not len(duplicates):
-            break
-        endpoints = np.r_[bad >> 32, bad & _UINT32_MAX].astype(np.int64)
-        restore = np.isin(roots, np.concatenate((endpoints, duplicates.ravel())))
-        affected = restore & (roots != ids)
-        if not np.any(affected):
-            break
-        restored += int(np.count_nonzero(affected))
-        roots[restore] = ids[restore]
-        positions[restore] = vertices[restore]
-        mapped = remap()
-    referenced = np.unique(mapped)
-    return positions[referenced], _compact_faces(mapped, referenced), restored
+    mapped, restored = replay(faces, positions, collapses, protected, order, points)
+    if not restored:
+        return points, triangles, 0
+    referenced, result = compact(mapped, len(vertices))
+    return positions[referenced], result, restored
 
 
 def _copy_array_to_memmap(source: np.ndarray, path: Path, dtype: np.dtype) -> np.memmap:
@@ -1103,8 +1067,9 @@ def _simplify_attempt(
     target_count: int,
     preserve_border: bool,
     before_counts: dict[str, int],
-    before_boundary: int,
+    before_boundary: np.ndarray,
     before_points: np.ndarray | None,
+    aggressiveness: int,
 ) -> tuple[np.ndarray | None, np.ndarray, int, str | None]:
     """Run one simplification candidate and validate it against the input topology.
 
@@ -1113,40 +1078,53 @@ def _simplify_attempt(
     """
     import fast_simplification
 
+    from ._simplification import topology
+
     points, triangles, collapses = fast_simplification.simplify(
         vertices,
         faces,
         target_count=target_count,
         preserve_border=preserve_border,
         return_collapses=True,
+        agg=aggressiveness,
     )
     points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
     triangles = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
     restored = 0
-    pairs, counts = _boundary_edges(triangles, return_topology=True)
+
+    boundary, edges, non_manifold, duplicate = topology(triangles, len(points))
     if (
-        counts["non_manifold_edges"] > before_counts["non_manifold_edges"]
-        or not _unique_face_keep_mask(triangles, len(points)).all()
+        non_manifold > before_counts["non_manifold_edges"]
+        or duplicate
+        or (preserve_border and edges != before_counts["boundary_edges"])
     ):
         points, triangles, restored = _restore_collapses(
-            vertices, faces, points, triangles, collapses
+            vertices,
+            faces,
+            points,
+            triangles,
+            collapses,
+            before_boundary if preserve_border else None,
         )
-        pairs, counts = _boundary_edges(triangles, return_topology=True)
-        if not _unique_face_keep_mask(triangles, len(points)).all():
-            return None, triangles, restored, "duplicate faces"
+        if restored:
+            boundary, edges, non_manifold, duplicate = topology(triangles, len(points))
     del collapses
+    if duplicate:
+        return None, triangles, restored, "duplicate faces"
     if not len(triangles):
         return None, triangles, restored, "empty result"
-    if counts["non_manifold_edges"] > before_counts["non_manifold_edges"]:
+    if non_manifold > before_counts["non_manifold_edges"]:
         return None, triangles, restored, "non-manifold edges"
     if restored and len(triangles) >= len(faces):
         return None, triangles, restored, "no reduction after restoration"
-    if preserve_border and len(pairs) != before_boundary:
+    if preserve_border and edges != before_counts["boundary_edges"]:
         return None, triangles, restored, "boundary edge count"
-    if preserve_border and len(pairs):
-        distance, _ = cKDTree(points[np.unique(pairs)]).query(before_points)
-        if float(distance.max()) > 1e-10:
-            return None, triangles, restored, "boundary vertex positions"
+    if preserve_border and edges:
+        after_points = points[boundary]
+        if not np.array_equal(after_points, before_points):
+            distance, _ = cKDTree(after_points).query(before_points)
+            if float(distance.max()) > 1e-10:
+                return None, triangles, restored, "boundary vertex positions"
     return points, triangles, restored, None
 
 
@@ -1161,10 +1139,25 @@ def _guarded_simplify(
     log=log_message,
 ):
     """Try each candidate target; returns (points, triangles) or None to keep the input."""
-    before, before_counts = _boundary_edges(faces, return_topology=True)
-    before_boundary = len(before)
-    before_points = vertices[np.unique(before)] if preserve_border else None
-    del before
+    from ._simplification import topology
+
+    before, before_boundary, non_manifold, _ = topology(faces, len(vertices))
+    before_counts = {"boundary_edges": before_boundary, "non_manifold_edges": non_manifold}
+    before_points = vertices[before] if preserve_border else None
+    aggressiveness = 7
+    if preserve_border and before_boundary:
+        from ._replay import protected_face_count
+
+        minimum = protected_face_count(faces, before)
+        if minimum == face_count:
+            candidates = ()
+        elif minimum > requested:
+            # An unreachable target drives QEM through its full iteration budget.
+            # Use smaller error increments and a conservative first pass near
+            # the usual half-reduction fallback to retain surface detail.
+            primary = max(minimum, round(face_count * 0.54))
+            candidates = (primary,) + tuple(t for t in candidates[1:] if t > primary)
+            aggressiveness = 4
     attempts: list[dict] = []
     accepted = None
     for target_count in candidates:
@@ -1174,8 +1167,9 @@ def _guarded_simplify(
             int(target_count),
             preserve_border,
             before_counts,
-            before_boundary,
+            before,
             before_points,
+            aggressiveness,
         )
         attempts.append(
             {
