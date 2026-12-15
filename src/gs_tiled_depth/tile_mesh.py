@@ -11,7 +11,7 @@ from scipy.spatial import cKDTree
 from trimesh import Trimesh
 from trimesh.intersections import slice_faces_plane
 
-from .meshops import _UINT32_MAX, _singleton_edges_from_keys, _sorted_edge_keys
+from .meshops import _UINT32_MAX, _singleton_edges_from_keys, _sorted_edge_keys, simplify_mesh
 
 _FACE_VALIDATION_BATCH_SIZE = 250_000
 _FACE_REMAP_BATCH_SIZE = 250_000
@@ -46,21 +46,23 @@ def simplify_tile_mesh(vertices, faces, target_face_ratio, *, preserve_border=Tr
     """Simplify a clipped tile while optionally retaining its open boundary."""
     vertices = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
     faces = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
-    if len(faces) < 4 or target_face_ratio >= 1.0:
+    if target_face_ratio >= 1.0 or not len(faces):
         return vertices, faces
 
-    import fast_simplification
+    # Clipping and welding can collapse a triangle onto a point or an edge.
+    # Remove these faces before counting boundary and non-manifold edges.
+    a, b, c = faces.T
+    valid = (a != b) & (b != c) & (c != a)
+    if not valid.all():
+        faces = faces[valid]
+        if not len(faces):
+            return vertices[:0], faces
 
-    simplified_vertices, simplified_faces = fast_simplification.simplify(
-        vertices,
-        faces,
-        target_reduction=1.0 - target_face_ratio,
-        preserve_border=preserve_border,
+    simplified = simplify_mesh(
+        Trimesh(vertices=vertices, faces=faces, process=False),
+        {"target_face_ratio": target_face_ratio, "preserve_border": preserve_border},
     )
-    return (
-        np.asarray(simplified_vertices, dtype=np.float64).reshape(-1, 3),
-        np.asarray(simplified_faces, dtype=np.int64).reshape(-1, 3),
-    )
+    return np.asarray(simplified.vertices), np.asarray(simplified.faces)
 
 
 def _seam_normals(points, faces, ids):

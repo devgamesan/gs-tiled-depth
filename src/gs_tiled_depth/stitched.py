@@ -1401,7 +1401,7 @@ def _reconstruct_stitched(
         }
     if tile_simplification_enabled:
         generation["tile_simplification"] = {
-            "algorithm": 1,
+            "algorithm": 2,
             "target_face_ratio": tile_simplification_ratio,
             "preserve_border": tile_simplification_preserve_border,
         }
