@@ -203,7 +203,8 @@ Use `clean`, `fill-holes`, `smooth`, `flatten-planes`, or `simplify` to process 
 Corrections run after simplification. Set `floor: true` for floors and ramps. Planar interiors are retriangulated automatically. Pass `flatten-planes --source <gaussian.ply>` to allow small gaps supported by source observations to be filled. See [surface correction](docs/configuration.md#plane-flattening) for limitations.
 
 Smoothing holds sharp creases in place and limits vertex movements that would
-flip or collapse triangles. Enable `smoothing.preserve_boundary` to pin open
+flip or collapse triangles. When a contraction is reduced or blocked, the
+corresponding expansion is reduced by the same fraction or blocked. Enable `smoothing.preserve_boundary` to pin open
 mesh boundaries. Simplification keeps open boundary vertices fixed by default
 and keeps the input mesh when no reduction candidate preserves topology and
 border vertices.

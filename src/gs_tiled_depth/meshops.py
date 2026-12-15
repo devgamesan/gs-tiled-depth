@@ -854,17 +854,21 @@ def _limit_smoothing_step(
     faces: np.ndarray,
     source_origin: np.ndarray,
     referenced: np.ndarray | None,
+    step_scale: np.ndarray | None = None,
 ) -> np.ndarray:
     source_usd = _smoothing_usd_origin(source, source_origin, referenced)
     previous_usd = _smoothing_usd_origin(previous, source_origin, referenced)
     rejected = np.empty(len(source), dtype=bool)
     changed = np.empty(len(source), dtype=bool)
-    damped = np.zeros(len(source), dtype=np.uint8)
+    if step_scale is None:
+        step_scale = np.empty(len(source), dtype=np.float32)
+    step_scale.fill(1.0)
     last_candidate_usd = None
     for attempt in range(_SMOOTH_MAX_RETRIES + 1):
         rejected.fill(False)
         candidate_usd = _smoothing_usd_origin(candidate, source_origin, referenced)
         recentered = not np.array_equal(candidate_usd, last_candidate_usd)
+        restore_bounds = False
         representations = (
             (None, None, None, None),
             (source_origin, None, None, None),
@@ -890,21 +894,38 @@ def _limit_smoothing_step(
                         candidate, inspected, world, candidate_center
                     )
                     unsafe = _smoothing_rejections(candidate_cross, previous_cross, source_cross)
-                rejected[inspected[unsafe]] = True
+                failed = inspected[unsafe]
+                rejected[failed] = True
+                if candidate_center is not None and len(failed) and not restore_bounds:
+                    stationary = np.all(candidate[failed] == previous[failed], axis=(1, 2))
+                    restore_bounds = stationary.any()
         if not rejected.any():
             return candidate
         if attempt == _SMOOTH_MAX_RETRIES:
             break
         # Persistently unsafe moves are rejected locally. This lets ordinary
         # smoothing continue around very thin or precision-sensitive faces.
-        damped[rejected] += 1
-        reset = rejected & ((damped > 2) | (attempt == _SMOOTH_MAX_RETRIES - 1))
+        # Even stationary faces can collapse after USD recenters float32 points.
+        # Restore only the bounds on axes that changed the USD origin.
+        if restore_bounds:
+            for axis in np.flatnonzero(candidate_usd != previous_usd):
+                old = previous[:, axis]
+                new = candidate[:, axis]
+                used = old if referenced is None else old[referenced]
+                low, high = used.min(), used.max()
+                restore = ((old == low) | (old == high) | (new < low) | (new > high)) & (new != old)
+                rejected |= restore
+                step_scale[restore] = 0.0
+        reset = rejected & ((step_scale <= 0.25) | (attempt == _SMOOTH_MAX_RETRIES - 1))
         soften = rejected & ~reset
+        step_scale[reset] = 0.0
+        step_scale[soften] *= 0.5
         candidate[reset] = previous[reset]
         offsets = candidate[soften] - previous[soften]
         candidate[soften] = previous[soften] + 0.5 * offsets
         rejected, changed = changed, rejected
         last_candidate_usd = candidate_usd
+    step_scale.fill(0.0)
     return previous
 
 
@@ -979,17 +1000,25 @@ def smooth_mesh(
     degree_divisors = np.maximum(degrees[:, None], 1.0)
     lam = float(settings["lambda"])
     mu = float(settings["mu"])
+    step_scale = np.empty(vertex_count, dtype=np.float32)
     for _ in range(int(settings["iterations"])):
         for coefficient in (lam, mu):
             updated = adjacency @ vertices
             np.divide(updated, degree_divisors, out=updated)
             np.subtract(updated, vertices, out=updated)
             np.multiply(coefficient, updated, out=updated)
+            if coefficient == mu:
+                # Match the accepted forward step so rejected moves cannot expand alone.
+                np.multiply(updated, step_scale[:, None], out=updated)
             np.add(vertices, updated, out=updated)
             np.copyto(updated, vertices, where=fixed[:, None])
             vertices = _limit_smoothing_step(
-                updated, vertices, source, faces, source_origin, referenced
+                updated, vertices, source, faces, source_origin, referenced, step_scale
             )
+            if coefficient == lam and vertices is not updated:
+                # A globally rejected forward pass would repeat from the same vertices.
+                result.vertices = vertices
+                return result
     result.vertices = vertices
     return result
 
