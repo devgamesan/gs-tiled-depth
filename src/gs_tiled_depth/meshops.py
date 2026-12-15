@@ -26,7 +26,6 @@ if TYPE_CHECKING:
 
 _FACE_BATCH_SIZE = 250_000
 _UINT32_MAX = np.iinfo(np.uint32).max
-_SMOOTH_MIN_DOUBLE_AREA_SQUARED = (2e-12) ** 2
 _SMOOTH_MAX_RETRIES = 8
 HOLE_EVIDENCE_TOLERANCE_VOXELS = 2.0
 
@@ -781,9 +780,8 @@ def _sharp_face_pairs(vertices: np.ndarray, faces: np.ndarray, pairs: np.ndarray
 
 
 def _pin_packed_creases(
-    vertices: np.ndarray, faces: np.ndarray, records: np.ndarray, fixed: np.ndarray
+    vertices: np.ndarray, faces: np.ndarray, keys: np.ndarray, order: np.ndarray, fixed: np.ndarray
 ) -> None:
-    keys = records["key"]
     for start in range(0, len(keys) - 1, _FACE_BATCH_SIZE):
         stop = min(start + _FACE_BATCH_SIZE, len(keys) - 1)
         pairs = np.flatnonzero(keys[start:stop] == keys[start + 1 : stop + 1]) + start
@@ -792,59 +790,12 @@ def _pin_packed_creases(
         pairs = pairs[
             (pairs == len(keys) - 2) | (keys[pairs] != keys[np.minimum(pairs + 2, len(keys) - 1)])
         ]
-        face_pairs = np.column_stack((records["edge_id"][pairs], records["edge_id"][pairs + 1]))
-        face_pairs //= 3
+        face_pairs = np.column_stack((order[pairs], order[pairs + 1]))
+        # Each edge column occupies a consecutive block of len(faces) entries.
+        face_pairs %= len(faces)
         sharp_keys = keys[pairs[_sharp_face_pairs(vertices, faces, face_pairs)]]
         fixed[sharp_keys >> 32] = True
         fixed[sharp_keys & _UINT32_MAX] = True
-
-
-def _smoothing_usd_origin(
-    vertices: np.ndarray, source_origin: np.ndarray, referenced: np.ndarray | None
-) -> np.ndarray:
-    # Trimesh bounds exclude unreferenced vertices. Find the same extrema
-    # without materializing a second world-space copy of every vertex.
-    if referenced is None:
-        low, high = vertices.min(axis=0), vertices.max(axis=0)
-    else:
-        low = vertices.min(axis=0, where=referenced[:, None], initial=np.inf)
-        high = vertices.max(axis=0, where=referenced[:, None], initial=-np.inf)
-    return ((low + source_origin) + (high + source_origin)) * 0.5
-
-
-def _smoothing_crosses(
-    vertices: np.ndarray,
-    faces: np.ndarray,
-    world_origin: np.ndarray | None = None,
-    usd_origin: np.ndarray | None = None,
-) -> np.ndarray:
-    triangles = vertices[faces]
-    if world_origin is not None:
-        triangles += world_origin
-        if usd_origin is not None:
-            triangles -= usd_origin
-        triangles = triangles.astype(np.float32).astype(np.float64)
-        if usd_origin is not None:
-            triangles += usd_origin
-    return _triangle_crosses(triangles)
-
-
-def _smoothing_rejections(
-    candidate_cross: np.ndarray, previous_cross: np.ndarray, source_cross: np.ndarray
-) -> np.ndarray:
-    candidate_area = np.einsum("ij,ij->i", candidate_cross, candidate_cross)
-    previous_area = np.einsum("ij,ij->i", previous_cross, previous_cross)
-    source_area = np.einsum("ij,ij->i", source_cross, source_cross)
-    source_valid = np.isfinite(source_area) & (source_area > _SMOOTH_MIN_DOUBLE_AREA_SQUARED)
-    previous_valid = np.isfinite(previous_area) & (previous_area > _SMOOTH_MIN_DOUBLE_AREA_SQUARED)
-    source_dot = np.einsum("ij,ij->i", candidate_cross, source_cross)
-    previous_dot = np.einsum("ij,ij->i", candidate_cross, previous_cross)
-    return (
-        ~np.isfinite(candidate_area)
-        | ((source_valid | previous_valid) & (candidate_area <= _SMOOTH_MIN_DOUBLE_AREA_SQUARED))
-        | (source_valid & ((candidate_area < 0.15**2 * source_area) | (source_dot <= 0)))
-        | (previous_valid & (previous_dot <= 0))
-    )
 
 
 def _limit_smoothing_step(
@@ -854,57 +805,70 @@ def _limit_smoothing_step(
     faces: np.ndarray,
     source_origin: np.ndarray,
     referenced: np.ndarray | None,
+    step_scale: np.ndarray | None = None,
 ) -> np.ndarray:
-    source_usd = _smoothing_usd_origin(source, source_origin, referenced)
-    previous_usd = _smoothing_usd_origin(previous, source_origin, referenced)
+    from ._smoothing import check_faces, usd_origin
+
+    source_usd = usd_origin(source, source_origin, referenced)
+    previous_usd = usd_origin(previous, source_origin, referenced)
     rejected = np.empty(len(source), dtype=bool)
     changed = np.empty(len(source), dtype=bool)
-    damped = np.zeros(len(source), dtype=np.uint8)
+    if step_scale is None:
+        step_scale = np.empty(len(source), dtype=np.float32)
+    step_scale.fill(1.0)
     last_candidate_usd = None
     for attempt in range(_SMOOTH_MAX_RETRIES + 1):
         rejected.fill(False)
-        candidate_usd = _smoothing_usd_origin(candidate, source_origin, referenced)
+        candidate_usd = usd_origin(candidate, source_origin, referenced)
         recentered = not np.array_equal(candidate_usd, last_candidate_usd)
-        representations = (
-            (None, None, None, None),
-            (source_origin, None, None, None),
-            (source_origin, candidate_usd, previous_usd, source_usd),
+        restore_bounds = False
+        failures = check_faces(
+            faces,
+            candidate,
+            previous,
+            source,
+            source_origin,
+            (candidate_usd, previous_usd, source_usd),
+            changed,
+            attempt > 0,
+            recentered,
         )
         for start in range(0, len(faces), _FACE_BATCH_SIZE):
-            batch = faces[start : start + _FACE_BATCH_SIZE]
-            # Every rejected face touched a marked vertex. On retry this
-            # includes the old failures as well as any newly affected faces.
-            affected = batch[np.any(changed[batch], axis=1)] if attempt else batch
-            for world, candidate_center, previous_center, source_center in representations:
-                inspected = batch if candidate_center is not None and recentered else affected
-                if not len(inspected):
-                    continue
-                with np.errstate(over="ignore", invalid="ignore"):
-                    source_cross = _smoothing_crosses(source, inspected, world, source_center)
-                    previous_cross = (
-                        source_cross
-                        if previous is source
-                        else _smoothing_crosses(previous, inspected, world, previous_center)
-                    )
-                    candidate_cross = _smoothing_crosses(
-                        candidate, inspected, world, candidate_center
-                    )
-                    unsafe = _smoothing_rejections(candidate_cross, previous_cross, source_cross)
-                rejected[inspected[unsafe]] = True
+            batch = slice(start, start + _FACE_BATCH_SIZE)
+            flags = failures[batch]
+            if not flags.any():
+                continue
+            rejected[faces[batch][flags != 0]] = True
+            if not restore_bounds:
+                failed = faces[batch][flags == 2]
+                restore_bounds = np.all(candidate[failed] == previous[failed], axis=(1, 2)).any()
         if not rejected.any():
             return candidate
         if attempt == _SMOOTH_MAX_RETRIES:
             break
         # Persistently unsafe moves are rejected locally. This lets ordinary
         # smoothing continue around very thin or precision-sensitive faces.
-        damped[rejected] += 1
-        reset = rejected & ((damped > 2) | (attempt == _SMOOTH_MAX_RETRIES - 1))
+        # Even stationary faces can collapse after USD recenters float32 points.
+        # Restore only the bounds on axes that changed the USD origin.
+        if restore_bounds:
+            for axis in np.flatnonzero(candidate_usd != previous_usd):
+                old = previous[:, axis]
+                new = candidate[:, axis]
+                used = old if referenced is None else old[referenced]
+                low, high = used.min(), used.max()
+                restore = ((old == low) | (old == high) | (new < low) | (new > high)) & (new != old)
+                rejected |= restore
+                step_scale[restore] = 0.0
+        reset = rejected & ((step_scale <= 0.25) | (attempt == _SMOOTH_MAX_RETRIES - 1))
         soften = rejected & ~reset
+        step_scale[reset] = 0.0
+        step_scale[soften] *= 0.5
         candidate[reset] = previous[reset]
         offsets = candidate[soften] - previous[soften]
         candidate[soften] = previous[soften] + 0.5 * offsets
         rejected, changed = changed, rejected
         last_candidate_usd = candidate_usd
+    step_scale.fill(0.0)
     return previous
 
 
@@ -943,15 +907,18 @@ def smooth_mesh(
             fixed[edges[batch][_sharp_face_pairs(source, faces, pairs[batch])]] = True
         del pairs, edges
     else:
-        records = _edge_records(faces, vertex_count)
-        _pin_packed_creases(source, faces, records, fixed)
-        unique_keys = records["key"][_unique_edge_mask(records)]
+        keys, order = _sorted_edge_keys_and_indices(faces)
+        _pin_packed_creases(source, faces, keys, order, fixed)
+        del order
+        first = np.ones(len(keys), dtype=bool)
+        first[1:] = keys[1:] != keys[:-1]
+        unique_keys = keys[first]
         if settings["preserve_boundary"]:
-            boundary_keys = records["key"][_singleton_edges(records)]
+            boundary_keys = keys[_singleton_edges_from_keys(keys)]
             fixed[boundary_keys >> 32] = True
             fixed[boundary_keys & _UINT32_MAX] = True
             del boundary_keys
-        del records
+        del keys, first
         edge_count = len(unique_keys)
         edge_dtype = np.int32 if vertex_count <= np.iinfo(np.int32).max else np.int64
         left = (unique_keys >> 32).astype(edge_dtype)
@@ -976,20 +943,32 @@ def smooth_mesh(
     vertices = source
     if source_origin is None:
         source_origin = np.zeros(3)
-    degree_divisors = np.maximum(degrees[:, None], 1.0)
+    from ._smoothing import propose
+
     lam = float(settings["lambda"])
     mu = float(settings["mu"])
+    step_scale = np.empty(vertex_count, dtype=np.float32)
     for _ in range(int(settings["iterations"])):
+        before = vertices
         for coefficient in (lam, mu):
-            updated = adjacency @ vertices
-            np.divide(updated, degree_divisors, out=updated)
-            np.subtract(updated, vertices, out=updated)
-            np.multiply(coefficient, updated, out=updated)
-            np.add(vertices, updated, out=updated)
-            np.copyto(updated, vertices, where=fixed[:, None])
-            vertices = _limit_smoothing_step(
-                updated, vertices, source, faces, source_origin, referenced
+            updated = propose(
+                vertices,
+                adjacency.indptr,
+                adjacency.indices,
+                fixed,
+                coefficient,
+                step_scale,
+                coefficient == mu,
             )
+            vertices = _limit_smoothing_step(
+                updated, vertices, source, faces, source_origin, referenced, step_scale
+            )
+            if coefficient == lam and vertices is not updated:
+                # A globally rejected forward pass would repeat from the same vertices.
+                result.vertices = vertices
+                return result
+        if np.array_equal(before, vertices):
+            break
     result.vertices = vertices
     return result
 
