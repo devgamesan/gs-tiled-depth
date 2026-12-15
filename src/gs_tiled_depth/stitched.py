@@ -1167,6 +1167,9 @@ def _reconstruct_stitched(
     tiling = reconstruction["tiling"]
     tile_simplification = reconstruction.get("tile_simplification", {})
     tile_simplification_enabled = tile_simplification.get("enabled", False)
+    feature_options = (
+        {"preserve_features": True} if tile_simplification.get("preserve_features") else {}
+    )
     tile_simplification_ratio = float(tile_simplification.get("target_face_ratio", 1.0))
     tile_simplification_preserve_border = tile_simplification.get("preserve_border", True)
     use_3d_tiling = tiling.get("mode", "2d") == "3d"
@@ -1219,6 +1222,7 @@ def _reconstruct_stitched(
             "enabled": tile_simplification_enabled,
             "target_face_ratio": tile_simplification_ratio,
             "preserve_border": tile_simplification_preserve_border,
+            **feature_options,
         },
         "mesh_postprocess_settings": config["pipelines"]["mesh_postprocess"],
     }
@@ -1404,6 +1408,7 @@ def _reconstruct_stitched(
             "algorithm": 3,
             "target_face_ratio": tile_simplification_ratio,
             "preserve_border": tile_simplification_preserve_border,
+            **feature_options,
         }
     if up_axis == "Z":
         generation["up_axis"] = "Z"
@@ -1637,6 +1642,7 @@ def _reconstruct_stitched(
                         faces,
                         tile_simplification_ratio,
                         preserve_border=tile_simplification_preserve_border,
+                        **feature_options,
                     )
                     tile_simplification_seconds = time.perf_counter() - simplify_started_at
                     if profiler is not None:

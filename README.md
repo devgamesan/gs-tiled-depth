@@ -200,6 +200,8 @@ and benchmark usage, see the [tool documentation](tools/README.md).
 
 ## Run one mesh postprocessing stage
 
+For stairs and floor-wall corners, enable [feature protection](docs/configuration.md#preserve-stair-edges) before smoothing or simplifying the mesh.
+
 Use `clean`, `fill-holes`, `smooth`, `flatten-planes`, or `simplify` to process an existing mesh. Set the selected surface to `true` under `pipelines.mesh_postprocess.plane_flattening` to use `flatten-planes`.
 Corrections run after simplification. Set `floor: true` for floors and ramps. Planar interiors are retriangulated automatically. Pass `flatten-planes --source <gaussian.ply>` to allow small gaps supported by source observations to be filled. See [surface correction](docs/configuration.md#plane-flattening) for limitations.
 

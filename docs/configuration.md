@@ -306,3 +306,28 @@ To measure profiling overhead, run the same input and configuration with
 and without `--profile` in separate fresh checkpoint directories, using
 the same GPU and a prepared gsplat extension. Compare elapsed time and
 process peak RSS, and confirm that the resulting meshes agree.
+
+## Preserve stair edges
+
+Set `preserve_features: true` in both `pipelines.mesh_postprocess.smoothing`
+and `pipelines.mesh_postprocess.simplification`. When simplifying individual
+tiles, also enable it in `pipelines.reconstruction.tile_simplification`.
+Changing the tile setting invalidates simplified tile checkpoints.
+
+Each stage detects edges shared by two triangles whose normals differ by
+at least 30 degrees. It fixes the endpoints so that simplification can
+reduce flat interiors while retaining stair nosings, riser bases and
+floor-wall corners. Open borders have separate controls. Feature protection
+defaults to false. Noisy surfaces may retain more faces than requested.
+
+Inspect cross-sections before and after processing. If a riser already
+looks like a ramp before smoothing, reduce the TSDF voxel size and check
+depth coverage. Edge protection cannot recover missing observations.
+Leave plane flattening disabled when evaluating stairs, as subsequent
+surface correction can change the protected geometry.
+
+For steps about 0.16 input units high, a starting point is
+`tsdf.voxel_size: 0.025`, `tsdf.truncation_voxels: 2.0` and
+`smoothing.iterations: 3`. Scale the voxel size to the actual input.
+A narrower fusion band can leave holes. Smaller voxels increase memory
+and processing costs, so check a representative stair section first.
