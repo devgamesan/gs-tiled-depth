@@ -168,7 +168,7 @@ def _validate(config: dict[str, Any]) -> None:
         tile_simplification = _expect_mapping(
             tile_simplification,
             "tile_simplification",
-            {"enabled", "target_face_ratio", "preserve_border"},
+            {"enabled", "target_face_ratio", "preserve_border", "preserve_features"},
         )
         _boolean(tile_simplification.get("enabled"), "tile_simplification.enabled")
         _finite_number(
@@ -181,6 +181,10 @@ def _validate(config: dict[str, Any]) -> None:
         _boolean(
             tile_simplification.get("preserve_border", True),
             "tile_simplification.preserve_border",
+        )
+        _boolean(
+            tile_simplification.get("preserve_features", False),
+            "tile_simplification.preserve_features",
         )
     depth = _expect_mapping(
         reconstruction.get("virtual_depth"),
@@ -336,17 +340,29 @@ def _validate(config: dict[str, Any]) -> None:
     for key, allowed in {
         "cleaning": {"enabled", "min_component_area", "min_triangle_area"},
         "hole_filling": {"enabled", "max_boundary_edges", "max_diameter"},
-        "smoothing": {"enabled", "iterations", "lambda", "mu", "preserve_boundary"},
+        "smoothing": {
+            "enabled",
+            "iterations",
+            "lambda",
+            "mu",
+            "preserve_boundary",
+            "preserve_features",
+        },
         "plane_flattening": {"floor", "walls", "ceiling"},
         "simplification": {
             "enabled",
             "target_face_ratio",
             "target_face_count",
             "preserve_border",
+            "preserve_features",
         },
         "appearance": {"color_srgb"},
     }.items():
         _expect_mapping(mesh.get(key), f"mesh_postprocess.{key}", allowed)
+    for key in ("smoothing", "simplification"):
+        _boolean(
+            mesh[key].get("preserve_features", False), f"mesh_postprocess.{key}.preserve_features"
+        )
     for key in ("cleaning", "hole_filling", "smoothing", "simplification"):
         _boolean(mesh[key].get("enabled"), f"mesh_postprocess.{key}.enabled")
     if backend == "shared_grid":

@@ -771,16 +771,26 @@ def fill_holes(
     return result
 
 
-def _sharp_face_pairs(vertices: np.ndarray, faces: np.ndarray, pairs: np.ndarray) -> np.ndarray:
+_FEATURE_COSINE = np.cos(np.deg2rad(30.0))
+
+
+def _sharp_face_pairs(
+    vertices: np.ndarray, faces: np.ndarray, pairs: np.ndarray, cosine: float
+) -> np.ndarray:
     """Return sharp creases formed by two distinct, non-degenerate faces."""
     left_area, left_normal = _face_geometry_arrays(vertices, faces[pairs[:, 0]])
     right_area, right_normal = _face_geometry_arrays(vertices, faces[pairs[:, 1]])
     dot = np.einsum("ij,ij->i", left_normal, right_normal)
-    return (pairs[:, 0] != pairs[:, 1]) & (left_area > 0) & (right_area > 0) & (dot <= np.sqrt(0.5))
+    return (pairs[:, 0] != pairs[:, 1]) & (left_area > 0) & (right_area > 0) & (dot <= cosine)
 
 
 def _pin_packed_creases(
-    vertices: np.ndarray, faces: np.ndarray, keys: np.ndarray, order: np.ndarray, fixed: np.ndarray
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    keys: np.ndarray,
+    order: np.ndarray,
+    fixed: np.ndarray,
+    cosine: float,
 ) -> None:
     for start in range(0, len(keys) - 1, _FACE_BATCH_SIZE):
         stop = min(start + _FACE_BATCH_SIZE, len(keys) - 1)
@@ -793,7 +803,7 @@ def _pin_packed_creases(
         face_pairs = np.column_stack((order[pairs], order[pairs + 1]))
         # Each edge column occupies a consecutive block of len(faces) entries.
         face_pairs %= len(faces)
-        sharp_keys = keys[pairs[_sharp_face_pairs(vertices, faces, face_pairs)]]
+        sharp_keys = keys[pairs[_sharp_face_pairs(vertices, faces, face_pairs, cosine)]]
         fixed[sharp_keys >> 32] = True
         fixed[sharp_keys & _UINT32_MAX] = True
 
@@ -880,6 +890,7 @@ def smooth_mesh(
     result = mesh.copy()
     source = np.asarray(mesh.vertices)
     faces = np.asarray(mesh.faces)
+    cosine = _FEATURE_COSINE if settings.get("preserve_features", False) else np.sqrt(0.5)
     vertex_count = len(source)
     fixed = np.zeros(vertex_count, dtype=bool)
     if len(faces) == 0:
@@ -904,11 +915,11 @@ def smooth_mesh(
         pairs, edges = trimesh.graph.face_adjacency(faces=faces, return_edges=True)
         for start in range(0, len(pairs), _FACE_BATCH_SIZE):
             batch = slice(start, start + _FACE_BATCH_SIZE)
-            fixed[edges[batch][_sharp_face_pairs(source, faces, pairs[batch])]] = True
+            fixed[edges[batch][_sharp_face_pairs(source, faces, pairs[batch], cosine)]] = True
         del pairs, edges
     else:
         keys, order = _sorted_edge_keys_and_indices(faces)
-        _pin_packed_creases(source, faces, keys, order, fixed)
+        _pin_packed_creases(source, faces, keys, order, fixed, cosine)
         del order
         first = np.ones(len(keys), dtype=bool)
         first[1:] = keys[1:] != keys[:-1]
@@ -1018,20 +1029,19 @@ def _restore_collapses(
     triangles: np.ndarray,
     collapses: np.ndarray,
     protected: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, int]:
+    require_replay: bool = False,
+) -> tuple[np.ndarray | None, np.ndarray, int]:
     """Replay safe contractions while retaining verified native positions."""
     from ._replay import compact, native_roots, replay
 
-    if not len(collapses):
-        return points, triangles, 0
-    order = native_roots(faces, len(vertices), triangles, collapses)
+    order = native_roots(faces, len(vertices), triangles, collapses) if len(collapses) else None
     if order is None or len(order) != len(points):
-        return points, triangles, 0
+        return None if require_replay else points, triangles, 0
     if protected is None:
         protected = np.zeros(len(vertices), dtype=bool)
     positions = vertices.copy()
     mapped, restored = replay(faces, positions, collapses, protected, order, points)
-    if not restored:
+    if not restored and not require_replay:
         return points, triangles, 0
     referenced, result = compact(mapped, len(vertices))
     return positions[referenced], result, restored
@@ -1067,9 +1077,10 @@ def _simplify_attempt(
     target_count: int,
     preserve_border: bool,
     before_counts: dict[str, int],
-    before_boundary: np.ndarray,
+    protected: np.ndarray,
     before_points: np.ndarray | None,
     aggressiveness: int,
+    preserve_features: bool,
 ) -> tuple[np.ndarray | None, np.ndarray, int, str | None]:
     """Run one simplification candidate and validate it against the input topology.
 
@@ -1092,9 +1103,11 @@ def _simplify_attempt(
     triangles = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
     restored = 0
 
-    boundary, edges, non_manifold, duplicate = topology(triangles, len(points))
+    if not preserve_features:
+        boundary, edges, non_manifold, duplicate = topology(triangles, len(points))
     if (
-        non_manifold > before_counts["non_manifold_edges"]
+        preserve_features
+        or non_manifold > before_counts["non_manifold_edges"]
         or duplicate
         or (preserve_border and edges != before_counts["boundary_edges"])
     ):
@@ -1104,9 +1117,12 @@ def _simplify_attempt(
             points,
             triangles,
             collapses,
-            before_boundary if preserve_border else None,
+            protected,
+            require_replay=preserve_features,
         )
-        if restored:
+        if points is None:
+            return None, triangles, 0, "unverified collapse mapping"
+        if restored or preserve_features:
             boundary, edges, non_manifold, duplicate = topology(triangles, len(points))
     del collapses
     if duplicate:
@@ -1137,6 +1153,7 @@ def _guarded_simplify(
     face_count: int,
     metrics: dict | None,
     log=log_message,
+    preserve_features: bool = False,
 ):
     """Try each candidate target; returns (points, triangles) or None to keep the input."""
     from ._simplification import topology
@@ -1144,14 +1161,32 @@ def _guarded_simplify(
     before, before_boundary, non_manifold, _ = topology(faces, len(vertices))
     before_counts = {"boundary_edges": before_boundary, "non_manifold_edges": non_manifold}
     before_points = vertices[before] if preserve_border else None
+    if not preserve_border:
+        before.fill(False)
+    if preserve_features:
+        # Protect both endpoints of each crease while allowing contractions in planar interiors.
+        if len(vertices) > _UINT32_MAX or len(faces) * 3 > _UINT32_MAX:
+            pairs, edges = trimesh.graph.face_adjacency(faces=faces, return_edges=True)
+            for start in range(0, len(pairs), _FACE_BATCH_SIZE):
+                batch = slice(start, start + _FACE_BATCH_SIZE)
+                before[
+                    edges[batch][_sharp_face_pairs(vertices, faces, pairs[batch], _FEATURE_COSINE)]
+                ] = True
+            del pairs, edges
+        else:
+            keys, order = _sorted_edge_keys_and_indices(faces)
+            _pin_packed_creases(vertices, faces, keys, order, before, _FEATURE_COSINE)
+            del keys, order
+        if metrics is not None:
+            metrics["protected_vertices"] = int(before.sum())
     aggressiveness = 7
-    if preserve_border and before_boundary:
+    if before.any():
         from ._replay import protected_face_count
 
         minimum = protected_face_count(faces, before)
         if minimum == face_count:
             candidates = ()
-        elif minimum > requested:
+        elif minimum > requested and not preserve_features:
             # An unreachable target drives QEM through its full iteration budget.
             # Use smaller error increments and a conservative first pass near
             # the usual half-reduction fallback to retain surface detail.
@@ -1170,6 +1205,7 @@ def _guarded_simplify(
             before,
             before_points,
             aggressiveness,
+            preserve_features,
         )
         attempts.append(
             {
@@ -1253,6 +1289,7 @@ def simplify_mesh(
             face_count,
             metrics,
             log=log,
+            preserve_features=settings.get("preserve_features", False),
         )
         if outcome is None:
             log("[simplification] kept the input mesh: no candidate preserved topology")
@@ -1298,6 +1335,7 @@ def simplify_mesh(
             face_count,
             metrics,
             log=log,
+            preserve_features=settings.get("preserve_features", False),
         )
         if outcome is None:
             # The input was consumed, so rebuild it from the temporary files
