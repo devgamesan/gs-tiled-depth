@@ -279,6 +279,22 @@ def test_tensor_tsdf_backend_settings_are_loaded(tmp_path):
     }
 
 
+def test_partitioned_simplification_is_optional_and_boolean(tmp_path):
+    config = sample_config()
+    settings = config["pipelines"]["mesh_postprocess"]["simplification"]
+    assert settings.pop("partitioned") is False
+    path = tmp_path / "partition.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    load_config(path)
+    settings["partitioned"] = True
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert load_config(path)["pipelines"]["mesh_postprocess"]["simplification"]["partitioned"]
+    settings["partitioned"] = "false"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="simplification.partitioned"):
+        load_config(path)
+
+
 def test_shared_grid_backend_requires_open_boundaries(tmp_path):
     config = sample_config()
     reconstruction = config["pipelines"]["reconstruction"]
@@ -583,9 +599,23 @@ def test_sparse_weld_remapping_and_face_compaction_are_chunked(monkeypatch):
     faces = tile_mesh._remove_degenerate_faces_in_place(points, faces)
     np.testing.assert_array_equal(faces, [[1, 4, 5]])
 
-    unique_vertices = np.unique(faces)
-    compact_faces = tile_mesh._compact_faces(faces, unique_vertices)
-    np.testing.assert_array_equal(unique_vertices[compact_faces], faces)
+    compact = tile_mesh._compact_vertices_in_place(points, faces)
+    np.testing.assert_array_equal(compact, points[[1, 4, 5]])
+    np.testing.assert_array_equal(faces, [[0, 1, 2]])
+
+
+def test_vertex_compaction_preserves_order_across_batches(monkeypatch):
+    from gs_tiled_depth import tile_mesh
+
+    monkeypatch.setattr(tile_mesh, "_FACE_REMAP_BATCH_SIZE", 1)
+    points = np.arange(24).reshape(8, 3)
+    faces = np.array([[6, 3, 0], [3, 4, 6], [0, 6, 4]], dtype=np.int64)
+    original = points[faces]
+    compact = tile_mesh._compact_vertices_in_place(points, faces)
+    np.testing.assert_array_equal(compact, points[[0, 3, 4, 6]])
+    np.testing.assert_array_equal(compact[faces], original)
+    assert tile_mesh._compact_vertices_in_place(compact, faces) is compact
+    assert tile_mesh._compact_vertices_in_place(points, faces[:0]).shape == (0, 3)
 
 
 def test_tile_join_welds_on_tolerance_endpoint_and_rejects_just_outside():

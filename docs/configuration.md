@@ -60,6 +60,28 @@ if both attempts fail. For final simplification, the report's
 `postprocess_stage_metrics.simplification` records the requested and applied
 targets and the reason each rejected candidate was dropped.
 
+### Final simplification
+
+Both `reconstruct` and `simplify` process the whole mesh by default.
+Set `pipelines.mesh_postprocess.simplification.partitioned: true` to reduce
+peak memory by processing two spatial regions in sequence. This option only
+applies to meshes with at least 5 million triangles and `preserve_border: true`.
+Smaller meshes and meshes with unprotected borders use the whole mesh.
+
+The split follows the longest sampled axis and assigns whole
+triangles by their centers. The conservative target rule above considers
+the full mesh before splitting, so a region with fewer protected faces
+does not lose detail simply because the global target is unreachable.
+
+The two regions share fixed vertices along the cut. If the rejoined mesh
+fails the topology or boundary checks, simplification retries the whole mesh
+and may need more memory. This option does not change per-tile simplification.
+A successful boundary check does not bound the surface error inside each
+region. For collision geometry, compare steps, narrow features, and ground
+clearance with the original mesh before using the partitioned result.
+
+### Hole filling checks
+
 Hole filling accepts or rejects each boundary loop atomically. A patch is
 rejected when it would create a non-manifold edge or duplicate an existing
 face. During reconstruction, every fill-triangle centroid must also have a

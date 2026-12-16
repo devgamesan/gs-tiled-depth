@@ -255,3 +255,23 @@ def test_smoothing_reduces_roughness_and_preserves_boundary_and_isolate():
     np.testing.assert_array_equal(smoothed.vertices[fixed], original[fixed])
     np.testing.assert_array_equal(smoothed.faces, mesh.faces)
     _assert_safe_faces(original, smoothed.vertices, mesh.faces)
+
+
+def test_packed_neighbors_preserves_sorted_rows_and_boundary():
+    from gs_tiled_depth._smoothing import packed_neighbors
+
+    edges = np.array(
+        [[0, 1], [0, 2], [0, 2], [1, 2], [1, 2], [2, 2], [2, 3], [2, 3]], dtype=np.uint64
+    )
+    fixed = np.zeros(5, dtype=bool)
+    offsets, neighbors = packed_neighbors((edges[:, 0] << 32) | edges[:, 1], 5, fixed, True)
+    np.testing.assert_array_equal(offsets, [0, 2, 4, 8, 9, 9])
+    np.testing.assert_array_equal(neighbors, [1, 2, 0, 2, 0, 1, 2, 3, 2])
+    np.testing.assert_array_equal(fixed, [True, True, True, False, False])
+
+
+def test_packed_neighbors_checks_both_endpoints():
+    from gs_tiled_depth._smoothing import packed_neighbors
+
+    with pytest.raises(IndexError):
+        packed_neighbors(np.array([5 << 32], dtype=np.uint64), 3, np.zeros(3, dtype=bool), True)
