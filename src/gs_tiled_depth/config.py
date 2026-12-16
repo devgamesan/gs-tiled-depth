@@ -343,6 +343,7 @@ def _validate(config: dict[str, Any]) -> None:
             "target_face_ratio",
             "target_face_count",
             "preserve_border",
+            "partitioned",
         },
         "appearance": {"color_srgb"},
     }.items():
@@ -380,6 +381,7 @@ def _validate(config: dict[str, Any]) -> None:
     _finite_number(smoothing.get("mu"), "smoothing.mu", -1, maximum=-lam, maximum_inclusive=False)
     _boolean(smoothing.get("preserve_boundary"), "smoothing.preserve_boundary")
     simplification = mesh["simplification"]
+    _boolean(simplification.get("partitioned", False), "simplification.partitioned")
     if "preserve_border" in simplification:
         _boolean(simplification["preserve_border"], "simplification.preserve_border")
     if backend == "shared_grid" and simplification["enabled"]:

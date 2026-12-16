@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from .profiling import RunProfiler
 
 _FACE_BATCH_SIZE = 250_000
+_PARTITION_MIN_FACES = 5_000_000
 _UINT32_MAX = np.iinfo(np.uint32).max
 _SMOOTH_MAX_RETRIES = 8
 HOLE_EVIDENCE_TOLERANCE_VOXELS = 2.0
@@ -877,22 +878,21 @@ def smooth_mesh(
 ) -> trimesh.Trimesh:
     if int(settings["iterations"]) <= 0 or len(mesh.vertices) == 0:
         return mesh
-    result = mesh.copy()
     source = np.asarray(mesh.vertices)
     faces = np.asarray(mesh.faces)
     vertex_count = len(source)
     fixed = np.zeros(vertex_count, dtype=bool)
     if len(faces) == 0:
-        return result
+        return mesh.copy()
     if vertex_count > _UINT32_MAX or len(faces) * 3 > _UINT32_MAX:
         edge_dtype = np.int32 if vertex_count <= np.iinfo(np.int32).max else np.int64
-        face_count = len(result.faces)
+        face_count = len(faces)
         directed = np.empty((face_count * 6, 2), dtype=edge_dtype)
         for edge_index, (start, end) in enumerate(((0, 1), (1, 2), (2, 0))):
             forward = slice(edge_index * face_count, (edge_index + 1) * face_count)
             reverse = slice((edge_index + 3) * face_count, (edge_index + 4) * face_count)
-            directed[forward] = result.faces[:, [start, end]]
-            directed[reverse] = result.faces[:, [end, start]]
+            directed[forward] = faces[:, [start, end]]
+            directed[reverse] = faces[:, [end, start]]
         adjacency = coo_matrix(
             (np.ones(len(directed), dtype=np.uint8), (directed[:, 0], directed[:, 1])),
             shape=(vertex_count, vertex_count),
@@ -906,39 +906,19 @@ def smooth_mesh(
             batch = slice(start, start + _FACE_BATCH_SIZE)
             fixed[edges[batch][_sharp_face_pairs(source, faces, pairs[batch])]] = True
         del pairs, edges
+        indptr, indices = adjacency.indptr, adjacency.indices
     else:
         keys, order = _sorted_edge_keys_and_indices(faces)
         _pin_packed_creases(source, faces, keys, order, fixed)
         del order
-        first = np.ones(len(keys), dtype=bool)
-        first[1:] = keys[1:] != keys[:-1]
-        unique_keys = keys[first]
-        if settings["preserve_boundary"]:
-            boundary_keys = keys[_singleton_edges_from_keys(keys)]
-            fixed[boundary_keys >> 32] = True
-            fixed[boundary_keys & _UINT32_MAX] = True
-            del boundary_keys
-        del keys, first
-        edge_count = len(unique_keys)
-        edge_dtype = np.int32 if vertex_count <= np.iinfo(np.int32).max else np.int64
-        left = (unique_keys >> 32).astype(edge_dtype)
-        right = (unique_keys & _UINT32_MAX).astype(edge_dtype)
-        rows = np.empty(edge_count * 2, dtype=edge_dtype)
-        columns = np.empty(edge_count * 2, dtype=edge_dtype)
-        rows[:edge_count] = left
-        rows[edge_count:] = right
-        columns[:edge_count] = right
-        columns[edge_count:] = left
-        adjacency = coo_matrix(
-            (np.ones(edge_count * 2, dtype=np.uint8), (rows, columns)),
-            shape=(vertex_count, vertex_count),
-        ).tocsr()
-        del unique_keys, left, right, rows, columns
-    degrees = np.asarray(adjacency.sum(axis=1)).ravel()
-    isolated = degrees == 0
+        from ._smoothing import packed_neighbors
+
+        indptr, indices = packed_neighbors(keys, vertex_count, fixed, settings["preserve_boundary"])
+        del keys
+    isolated = indptr[1:] == indptr[:-1]
     fixed |= isolated
     if fixed.all():
-        return result
+        return mesh.copy()
     referenced = ~isolated if isolated.any() else None
     vertices = source
     if source_origin is None:
@@ -953,8 +933,8 @@ def smooth_mesh(
         for coefficient in (lam, mu):
             updated = propose(
                 vertices,
-                adjacency.indptr,
-                adjacency.indices,
+                indptr,
+                indices,
                 fixed,
                 coefficient,
                 step_scale,
@@ -965,10 +945,11 @@ def smooth_mesh(
             )
             if coefficient == lam and vertices is not updated:
                 # A globally rejected forward pass would repeat from the same vertices.
-                result.vertices = vertices
-                return result
+                break
         if np.array_equal(before, vertices):
             break
+    del indptr, indices
+    result = mesh.copy()
     result.vertices = vertices
     return result
 
@@ -1289,16 +1270,30 @@ def simplify_mesh(
         gc.collect()
         _trim_free_heap_pages()
         log("[simplification] released source arrays; checking input topology")
-        outcome = _guarded_simplify(
-            mapped_vertices,
-            mapped_faces,
-            candidates,
-            preserve_border,
-            primary,
-            face_count,
-            metrics,
-            log=log,
-        )
+        outcome = None
+        if (
+            settings.get("partitioned", False)
+            and preserve_border
+            and face_count >= _PARTITION_MIN_FACES
+        ):
+            from ._partition import simplify_partitioned
+
+            log("[simplification] simplifying two spatial partitions")
+            outcome = simplify_partitioned(mapped_vertices, mapped_faces, primary, metrics, log)
+            if outcome is None:
+                log("[simplification] retrying with the full mesh")
+                _trim_free_heap_pages()
+        if outcome is None:
+            outcome = _guarded_simplify(
+                mapped_vertices,
+                mapped_faces,
+                candidates,
+                preserve_border,
+                primary,
+                face_count,
+                metrics,
+                log=log,
+            )
         if outcome is None:
             # The input was consumed, so rebuild it from the temporary files
             # before they vanish. A mesh over deleted memmaps would break the

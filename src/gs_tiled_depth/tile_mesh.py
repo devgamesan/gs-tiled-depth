@@ -11,7 +11,13 @@ from scipy.spatial import cKDTree
 from trimesh import Trimesh
 from trimesh.intersections import slice_faces_plane
 
-from .meshops import _UINT32_MAX, _singleton_edges_from_keys, _sorted_edge_keys, simplify_mesh
+from .meshops import (
+    _UINT32_MAX,
+    _singleton_edges_from_keys,
+    _sorted_edge_keys,
+    _unique_face_keep_mask,
+    simplify_mesh,
+)
 
 _FACE_VALIDATION_BATCH_SIZE = 250_000
 _FACE_REMAP_BATCH_SIZE = 250_000
@@ -193,7 +199,8 @@ def _unique_face_indices(faces):
 
 
 def _unique_faces(faces):
-    return faces[_unique_face_indices(faces)]
+    keep = _unique_face_keep_mask(faces, int(faces.max(initial=0)) + 1)
+    return faces if keep.all() else faces[keep]
 
 
 def _nondegenerate_face_mask(points, faces):
@@ -268,12 +275,19 @@ def _remove_degenerate_faces_in_place(points, faces):
     return faces[:write]
 
 
-def _compact_faces(faces, referenced):
-    compact = np.empty(faces.shape, dtype=np.int64)
+def _compact_vertices_in_place(points, faces):
+    """Keep referenced points in source order and renumber the owned face buffer."""
+    referenced = np.zeros(len(points), dtype=bool)
+    referenced[faces] = True
+    if referenced.all():
+        return points
+    dtype = np.uint32 if len(points) <= _UINT32_MAX else np.uint64
+    mapping = np.cumsum(referenced, dtype=dtype)
     for start in range(0, len(faces), _FACE_REMAP_BATCH_SIZE):
-        stop = min(start + _FACE_REMAP_BATCH_SIZE, len(faces))
-        compact[start:stop] = np.searchsorted(referenced, faces[start:stop])
-    return compact
+        batch = faces[start : start + _FACE_REMAP_BATCH_SIZE]
+        batch[:] = mapping[batch] - 1
+    del mapping
+    return points[referenced]
 
 
 def join_tiles(
@@ -337,11 +351,14 @@ def _join_tiles_from_loader(
         points, source_faces, lower, upper = load_part(tile)
         source_faces = np.asarray(source_faces, dtype=np.int64)
         face_indices = _unique_face_indices(source_faces)
-        triangles = source_faces[face_indices]
+        triangles = source_faces
         if len(face_indices) < len(source_faces):
+            triangles = source_faces[face_indices]
             keep_mask = np.zeros(len(source_faces), dtype=bool)
             keep_mask[face_indices] = True
             retained_face_masks[tile] = np.packbits(keep_mask)
+            del keep_mask
+        del face_indices
         points = np.asarray(points, dtype=np.float64)
         boundary_edges = _boundary_edges(triangles)
         boundary_vertices[tile] = np.unique(boundary_edges)
@@ -350,6 +367,7 @@ def _join_tiles_from_loader(
         offsets[tile] = offset
         offset += len(points)
         face_count += len(triangles)
+        del points, source_faces, triangles, boundary_edges
 
     points = np.empty((offset, 3), dtype=np.float64)
     triangles = np.empty((face_count, 3), dtype=np.int64)
@@ -365,6 +383,7 @@ def _join_tiles_from_loader(
         else:
             face_indices = np.flatnonzero(np.unpackbits(packed_keep_mask, count=len(source_faces)))
             tile_faces = source_faces[face_indices]
+            del face_indices
         vertex_offset = offsets[tile]
         points[vertex_offset : vertex_offset + len(source_points)] = source_points
         next_face_offset = face_offset + len(tile_faces)
@@ -374,6 +393,8 @@ def _join_tiles_from_loader(
             out=triangles[face_offset:next_face_offset],
         )
         face_offset = next_face_offset
+        del source_points, source_faces, tile_faces
+    del retained_face_masks
 
     epsilon = voxel_width * plane_tolerance_voxels
     match_tolerance = voxel_width * match_tolerance_voxels
@@ -445,13 +466,14 @@ def _join_tiles_from_loader(
             weld_parent_entries=len(parent),
             remapped_face_array=triangles.nbytes,
         )
+    del boundary_vertices, normals, offsets, bounds
     _remap_faces_in_place(triangles, parent)
+    del parent
     triangles = _remove_degenerate_faces_in_place(points, triangles)
     triangles = _unique_faces(triangles)
     triangles = _split_seams(points, triangles, owners, epsilon, match_tolerance)
-    referenced = np.unique(triangles)
-    points = points[referenced]
-    triangles = _compact_faces(triangles, referenced)
+    del owners
+    points = _compact_vertices_in_place(points, triangles)
     if profiler is not None:
         profiler.set_stage("topology_aggregation")
         profiler.buffers(stitched_vertices=points.nbytes, stitched_faces=triangles.nbytes)

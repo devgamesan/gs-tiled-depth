@@ -12,8 +12,26 @@ def topology(faces, vertex_count):
     return _topology(faces, vertex_count, np.int64)
 
 
+@njit(cache=True)
+def topology_with_boundary(faces, vertex_count):
+    """Also return undirected boundary edges indexed by boundary vertex rank."""
+    edges = [(np.int32(0), np.int32(0)) for _ in range(0)]
+    mask, _, non_manifold, duplicate = _topology(faces, vertex_count, np.int32, edges)
+    rank = np.empty(vertex_count, np.int32)
+    count = 0
+    for i in range(vertex_count):
+        if mask[i]:
+            rank[i] = count
+            count += 1
+    keys = np.empty(len(edges), np.int64)
+    for i, (low, high) in enumerate(edges):
+        keys[i] = (rank[low] << 32) | rank[high]
+    keys.sort()
+    return mask, keys, non_manifold, duplicate
+
+
 @njit
-def _topology(faces, n, dtype):
+def _topology(faces, n, dtype, edges=None):
     # For each canonical triangle a <= b <= c, bucket (a,b) and (a,c)
     # together under a, and (b,c) under b. Each face links into both lists.
     first = np.full(n, -1, dtype=dtype)
@@ -71,6 +89,8 @@ def _topology(faces, n, dtype):
             if counts[high] == 1:
                 boundary[low] = boundary[high] = True
                 boundary_count += 1
+                if edges is not None:
+                    edges.append((np.int32(low), np.int32(high)))
             elif counts[high] >= 3:
                 non_manifold += 1
             counts[high] = 0

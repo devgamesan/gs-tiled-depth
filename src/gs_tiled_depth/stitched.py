@@ -85,14 +85,17 @@ def _render_opacity_median(meta, final_alpha):
         x = pixel_ids.remainder(width).to(means2d.dtype) + 0.5
         y = torch.div(pixel_ids, width, rounding_mode="floor").to(means2d.dtype) + 0.5
         delta = means2d[gaussian_ids] - torch.stack((x, y), dim=-1)
+        del x, y
         conic = conics[gaussian_ids]
         sigma = (
             0.5 * (conic[:, 0] * delta[:, 0].square() + conic[:, 2] * delta[:, 1].square())
             + conic[:, 1] * delta[:, 0] * delta[:, 1]
         )
+        del delta, conic
         alpha = torch.clamp(opacities[gaussian_ids] * torch.exp(-sigma), max=0.999)
         alpha = torch.where((sigma >= 0) & (alpha >= 1.0 / 255.0), alpha, 0.0)
 
+        del sigma
         counts = torch.bincount(pixel_ids, minlength=height * width)
         starts = counts.cumsum(0) - counts
         log_transmittance = torch.log1p(-alpha).to(torch.float64)
@@ -101,24 +104,30 @@ def _render_opacity_median(meta, final_alpha):
         prior_log_transmittance = prefixes[starts[pixel_ids]]
         local_log_transmittance = prefixes[1:] - prior_log_transmittance
         local_before_transmittance = torch.exp(local_log_transmittance - log_transmittance)
+        del local_log_transmittance, prior_log_transmittance, log_transmittance
         batch_start_transmittance = precise_transmittance.reshape(-1)[pixel_ids]
         before_transmittance = batch_start_transmittance * local_before_transmittance
+        del batch_start_transmittance, local_before_transmittance
         after_transmittance = before_transmittance * (1.0 - alpha.to(torch.float64))
+        del before_transmittance, alpha
         cumulative_opacity = 1.0 - after_transmittance
         crossed = cumulative_opacity >= target_opacity[pixel_ids]
+        del cumulative_opacity, after_transmittance
         candidates = torch.where(crossed, depths[gaussian_ids], torch.inf)
         median.reshape(-1).scatter_reduce_(
             0, pixel_ids, candidates, reduce="amin", include_self=True
         )
 
+        del candidates, crossed, pixel_ids, gaussian_ids
         segment_log_transmittance = torch.zeros(
-            height * width, dtype=torch.float64, device=pixel_ids.device
+            height * width, dtype=torch.float64, device=prefixes.device
         )
         segment_log_transmittance[nonempty] = (
             prefixes[starts[nonempty] + counts[nonempty]] - prefixes[starts[nonempty]]
         )
         precise_transmittance.mul_(torch.exp(segment_log_transmittance).reshape(height, width))
         transmittance.copy_(precise_transmittance.to(transmittance.dtype))
+        del segment_log_transmittance, prefixes, starts, counts, nonempty
 
     median[~torch.isfinite(median)] = 0
     return median
@@ -1848,17 +1857,21 @@ def _reconstruct_stitched(
         hole_evidence = None
         post = config["pipelines"]["mesh_postprocess"]
         if post["hole_filling"]["enabled"] or any(post["plane_flattening"].values()):
-            hole_positions = (
-                data.positions if active_indices is None else data.positions_at(active_indices)
-            )
-            # Postprocessing meshes are stored in centered source units, so the
-            # Gaussian surface evidence must use the same frame.
+            # Fill the centered evidence in batches without retaining a second
+            # full copy of the Gaussian positions through postprocessing.
+            count = data.count if active_indices is None else len(active_indices)
+            hole_positions = np.empty((count, 3), dtype=np.float32)
+            for start in range(0, count, 250_000):
+                batch = slice(start, start + 250_000)
+                rows = batch if active_indices is None else active_indices[batch]
+                hole_positions[batch] = data.positions_at(rows)
+            hole_positions -= np.asarray(source_origin, dtype=np.float32)
             hole_evidence = {
-                "positions": np.asarray(hole_positions, dtype=np.float32)
-                - np.asarray(source_origin, dtype=np.float32),
+                "positions": hole_positions,
                 "tolerance": HOLE_EVIDENCE_TOLERANCE_VOXELS * voxel_size,
             }
-        del vertices, faces, source_vertices, data
+            del hole_positions
+        del vertices, faces, source_vertices, data, active_indices
 
         stage_elapsed: dict[str, float] = {}
         stage_metrics: dict[str, dict] = {}

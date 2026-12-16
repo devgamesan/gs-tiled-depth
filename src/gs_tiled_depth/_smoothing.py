@@ -110,3 +110,42 @@ def propose(vertices, indptr, indices, fixed, coefficient, scale, expand):
                 delta *= scale[i]
             updated[i, axis] = vertices[i, axis] + delta
     return updated
+
+
+@njit(cache=True)
+def packed_neighbors(keys, vertex_count, fixed, preserve_boundary):
+    """Build sorted CSR rows directly from sorted, packed undirected edges."""
+    offsets = np.zeros(vertex_count + 1, dtype=np.int64)
+    for i in range(len(keys)):
+        key = keys[i]
+        if i and key == keys[i - 1]:
+            continue
+        a = np.int64(key >> 32)
+        b = np.int64(key & 0xFFFFFFFF)
+        if a >= vertex_count or b >= vertex_count:
+            raise IndexError("Face vertex index out of range")
+        offsets[a + 1] += 1
+        if a != b:
+            offsets[b + 1] += 1
+        if preserve_boundary and (i + 1 == len(keys) or keys[i + 1] != key):
+            fixed[a] = fixed[b] = True
+    for i in range(vertex_count):
+        offsets[i + 1] += offsets[i]
+    neighbors = np.empty(offsets[-1], dtype=np.uint32)
+    # Walk backwards using row ends as cursors. Smaller neighbors precede
+    # larger ones in each row, preserving the previous CSR summation order.
+    for i in range(len(keys) - 1, -1, -1):
+        key = keys[i]
+        if i and key == keys[i - 1]:
+            continue
+        a = np.int64(key >> 32)
+        b = np.int64(key & 0xFFFFFFFF)
+        offsets[a + 1] -= 1
+        neighbors[offsets[a + 1]] = b
+        if a != b:
+            offsets[b + 1] -= 1
+            neighbors[offsets[b + 1]] = a
+    for i in range(vertex_count):
+        offsets[i] = offsets[i + 1]
+    offsets[-1] = len(neighbors)
+    return offsets, neighbors

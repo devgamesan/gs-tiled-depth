@@ -214,7 +214,10 @@ vertices unchanged.
 
 Simplification keeps open boundary vertices fixed by default
 and keeps the input mesh when no reduction candidate preserves topology and
-border vertices.
+border vertices. By default, final simplification processes the whole mesh.
+To reduce peak memory on large meshes, set
+[`pipelines.mesh_postprocess.simplification.partitioned`](docs/configuration.md#final-simplification)
+to `true`. This can change local surface detail.
 
 Hole filling skips self-intersecting projected boundaries, caps that face
 back over a flat sheet, and patches that create non-manifold edges or duplicate
