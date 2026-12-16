@@ -56,7 +56,9 @@ def _topology(faces, n, dtype, edges=None):
     boundary = np.zeros(n, dtype=np.bool_)
     boundary_count = non_manifold = 0
     duplicate = False
-    counts = np.zeros(n, dtype=np.int64)
+    # Only 0, 1, 2 and 3+ are distinct for topology. Saturate even on
+    # pathological inputs with hundreds of faces incident on one edge.
+    counts = np.zeros(n, dtype=np.uint8)
     neighbors = np.empty(n, dtype=dtype)
     groups = np.full(n, -1, dtype=dtype)
     seen = np.full(n, -1, dtype=dtype)
@@ -68,7 +70,8 @@ def _topology(faces, n, dtype, edges=None):
             if counts[c] == 0:
                 neighbors[size] = c
                 size += 1
-            counts[c] += 1
+            if counts[c] < 3:
+                counts[c] += 1
             i = records[i, 3]
         i = first[low]
         while i >= 0:
@@ -77,7 +80,8 @@ def _topology(faces, n, dtype, edges=None):
                 if counts[high] == 0:
                     neighbors[size] = high
                     size += 1
-                counts[high] += 1
+                if counts[high] < 3:
+                    counts[high] += 1
             # Reuse the first link to group faces sharing their two smallest IDs.
             following = records[i, 2]
             records[i, 2] = groups[b]

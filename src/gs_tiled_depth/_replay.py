@@ -88,25 +88,36 @@ def _preserves_surface(faces, head, links, positions, vertex, other, point):
     return True
 
 
-@njit(cache=True)
+def _index_dtype(vertex_count, slot_count, collapse_count, order_count=0):
+    """Adjacency slots, vertex IDs, native indices and replay stamps share -1 as a sentinel."""
+    largest = max(vertex_count, slot_count, collapse_count, order_count)
+    return np.int32 if largest <= np.iinfo(np.int32).max else np.int64
+
+
 def replay(original, positions, collapses, protected, order, points):
     """Keep independent contractions, freezing endpoints of skipped operations."""
+    dtype = _index_dtype(len(positions), original.size, len(collapses), len(order))
+    return _replay(original, positions, collapses, protected, order, points, dtype)
+
+
+@njit(cache=True)
+def _replay(original, positions, collapses, protected, order, points, dtype):
     vertex_count = len(positions)
-    last = np.full(vertex_count, -1, np.int64)
+    last = np.full(vertex_count, -1, dtype)
     for i in range(len(collapses)):
         last[collapses[i, 0]] = i
-    native = np.full(vertex_count, -1, np.int64)
+    native = np.full(vertex_count, -1, dtype)
     for i, v in enumerate(order):
         native[v] = i
     faces = original.copy()
-    head = np.full(vertex_count, -1, np.int64)
-    links = np.empty(faces.size, np.int64)
+    head = np.full(vertex_count, -1, dtype)
+    links = np.empty(faces.size, dtype)
     for slot in range(faces.size):
         vertex = faces[slot // 3, slot % 3]
         links[slot] = head[vertex]
         head[vertex] = slot
     frozen = protected.copy()
-    marks = np.full(vertex_count, -1, np.int64)
+    marks = np.full(vertex_count, -1, dtype)
     restored = 0
     for stamp in range(len(collapses)):
         keep, drop = collapses[stamp]
@@ -140,9 +151,26 @@ def replay(original, positions, collapses, protected, order, points):
 
 
 @njit(cache=True)
+def _used_indices(used, dtype):
+    # Avoid allocating a full intp flatnonzero result before narrowing.
+    order = np.empty(np.count_nonzero(used), dtype)
+    index = 0
+    for vertex in range(len(used)):
+        if used[vertex]:
+            order[index] = vertex
+            index += 1
+    return order
+
+
 def native_roots(faces, vertex_count, triangles, collapses):
     """Verify native compact ordering before using the QEM positions."""
-    roots = np.arange(vertex_count)
+    dtype = _index_dtype(vertex_count, faces.size, len(collapses))
+    return _native_roots(faces, vertex_count, triangles, collapses, dtype)
+
+
+@njit(cache=True)
+def _native_roots(faces, vertex_count, triangles, collapses, dtype):
+    roots = np.arange(vertex_count, dtype=dtype)
     for i in range(len(collapses) - 1, -1, -1):
         keep, drop = collapses[i]
         if not (0 <= keep < vertex_count and 0 <= drop < vertex_count):
@@ -153,7 +181,7 @@ def native_roots(faces, vertex_count, triangles, collapses):
         a, b, c = roots[face[0]], roots[face[1]], roots[face[2]]
         if a != b and b != c and c != a:
             used[a] = used[b] = used[c] = True
-    order = np.flatnonzero(used)
+    order = _used_indices(used, dtype)
     count = 0
     for face in faces:
         a, b, c = roots[face[0]], roots[face[1]], roots[face[2]]
@@ -170,9 +198,13 @@ def native_roots(faces, vertex_count, triangles, collapses):
     return order
 
 
-@njit(cache=True)
 def compact(faces, vertex_count):
     """Remove collapsed triangles and renumber referenced vertices in place."""
+    return _compact(faces, vertex_count, _index_dtype(vertex_count, faces.size, 0))
+
+
+@njit(cache=True)
+def _compact(faces, vertex_count, dtype):
     used = np.zeros(vertex_count, np.bool_)
     count = 0
     for i in range(len(faces)):
@@ -181,8 +213,8 @@ def compact(faces, vertex_count):
             used[a] = used[b] = used[c] = True
             faces[count, 0], faces[count, 1], faces[count, 2] = a, b, c
             count += 1
-    order = np.flatnonzero(used)
-    index = np.empty(vertex_count, np.int64)
+    order = _used_indices(used, dtype)
+    index = np.empty(vertex_count, dtype)
     for i, v in enumerate(order):
         index[v] = i
     for i in range(count):

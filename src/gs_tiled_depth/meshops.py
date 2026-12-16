@@ -1070,7 +1070,8 @@ def _simplify_attempt(
         agg=aggressiveness,
     )
     points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
-    triangles = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+    # Keep the native signed index width through validation and replay.
+    triangles = np.asarray(triangles).reshape(-1, 3)
     restored = 0
 
     boundary, edges, non_manifold, duplicate = topology(triangles, len(points))
@@ -1118,11 +1119,28 @@ def _guarded_simplify(
     face_count: int,
     metrics: dict | None,
     log=log_message,
+    *,
+    partitioned: bool = False,
 ):
     """Try each candidate target; returns (points, triangles) or None to keep the input."""
     from ._simplification import topology
 
-    before, before_boundary, non_manifold, _ = topology(faces, len(vertices))
+    if partitioned and max(len(vertices), face_count) <= np.iinfo(np.int32).max:
+        from ._partition import simplify_partitioned
+        from ._simplification import topology_with_boundary
+
+        log("[simplification] simplifying two spatial partitions")
+        original = topology_with_boundary(faces, len(vertices))
+        outcome = simplify_partitioned(vertices, faces, requested, metrics, log, original)
+        if outcome is not None:
+            return outcome
+        # Reuse the full input analysis on fallback, discarding the edge keys.
+        before, before_boundary, non_manifold = original[0], len(original[1]), original[2]
+        del original
+        log("[simplification] retrying with the full mesh")
+        _trim_free_heap_pages()
+    else:
+        before, before_boundary, non_manifold, _ = topology(faces, len(vertices))
     before_counts = {"boundary_edges": before_boundary, "non_manifold_edges": non_manifold}
     before_points = vertices[before] if preserve_border else None
     aggressiveness = 7
@@ -1270,30 +1288,21 @@ def simplify_mesh(
         gc.collect()
         _trim_free_heap_pages()
         log("[simplification] released source arrays; checking input topology")
-        outcome = None
-        if (
-            settings.get("partitioned", False)
-            and preserve_border
-            and face_count >= _PARTITION_MIN_FACES
-        ):
-            from ._partition import simplify_partitioned
-
-            log("[simplification] simplifying two spatial partitions")
-            outcome = simplify_partitioned(mapped_vertices, mapped_faces, primary, metrics, log)
-            if outcome is None:
-                log("[simplification] retrying with the full mesh")
-                _trim_free_heap_pages()
-        if outcome is None:
-            outcome = _guarded_simplify(
-                mapped_vertices,
-                mapped_faces,
-                candidates,
-                preserve_border,
-                primary,
-                face_count,
-                metrics,
-                log=log,
-            )
+        outcome = _guarded_simplify(
+            mapped_vertices,
+            mapped_faces,
+            candidates,
+            preserve_border,
+            primary,
+            face_count,
+            metrics,
+            log=log,
+            partitioned=(
+                settings.get("partitioned", False)
+                and preserve_border
+                and face_count >= _PARTITION_MIN_FACES
+            ),
+        )
         if outcome is None:
             # The input was consumed, so rebuild it from the temporary files
             # before they vanish. A mesh over deleted memmaps would break the
