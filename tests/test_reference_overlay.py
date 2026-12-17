@@ -17,7 +17,7 @@ from tools.reference_overlay import annotations, overlay  # noqa: E402
 
 def test_overlay_preserves_world_frame(tmp_path):
     source, target = tmp_path / "mesh.usdc", tmp_path / "overlay.usda"
-    config = load_config(ROOT / "pipeline_config.indoor.tile_simplification_25.sample.yaml")
+    config = load_config(ROOT / "pipeline_config.indoor.sample.yaml")
     mesh = trimesh.creation.box().apply_translation([13, 7, -9])
     save_mesh(mesh, source, config)
     data = {

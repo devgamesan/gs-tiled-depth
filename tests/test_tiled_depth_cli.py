@@ -1207,29 +1207,27 @@ def test_plane_flattening_rejects_obsolete_merge(tmp_path, value):
         load_config(path)
 
 
-def test_old_config_defaults_plane_flattening_to_disabled(tmp_path):
+def test_old_config_enables_floor_flattening_by_default(tmp_path):
     config = sample_config()
     config["pipelines"]["mesh_postprocess"].pop("plane_flattening", None)
     path = tmp_path / "old-config.yaml"
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
     loaded = load_config(path)
     assert loaded["pipelines"]["mesh_postprocess"]["plane_flattening"] == {
-        "floor": False,
+        "floor": True,
         "walls": False,
         "ceiling": False,
     }
 
 
 @pytest.mark.parametrize(
-    ("filename", "mode", "tile_simplification"),
+    ("filename", "mode"),
     [
-        ("pipeline_config.indoor.sample.yaml", "3d", False),
-        ("pipeline_config.outdoor.sample.yaml", "2d", False),
-        ("pipeline_config.indoor.tile_simplification_25.sample.yaml", "3d", True),
-        ("pipeline_config.outdoor.tile_simplification_25.sample.yaml", "2d", True),
+        ("pipeline_config.indoor.sample.yaml", "3d"),
+        ("pipeline_config.outdoor.sample.yaml", "2d"),
     ],
 )
-def test_environment_sample_configs(filename, mode, tile_simplification):
+def test_environment_sample_configs(filename, mode):
     config = load_config(PROJECT_ROOT / filename)
     reconstruction = config["pipelines"]["reconstruction"]
     assert config["scene"]["up_axis"] == "Y"
@@ -1238,16 +1236,11 @@ def test_environment_sample_configs(filename, mode, tile_simplification):
     assert reconstruction["tsdf"]["voxel_size"] == 0.05
     assert config["pipelines"]["mesh_postprocess"]["smoothing"]["iterations"] == 15
     assert config["pipelines"]["mesh_postprocess"]["plane_flattening"] == {
-        "floor": False,
+        "floor": True,
         "walls": False,
         "ceiling": False,
     }
-    assert (
-        reconstruction.get("tile_simplification", {}).get("enabled", False) is tile_simplification
-    )
-    assert reconstruction.get("tile_simplification", {}).get("target_face_ratio") == (
-        0.25 if tile_simplification else None
-    )
+    assert not reconstruction.get("tile_simplification", {}).get("enabled", False)
 
 
 @pytest.mark.parametrize("binary", [True, False])
@@ -2208,7 +2201,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     assert report["input_gaussians"] == count
     assert report["low_opacity_gaussians"] is None
     assert report["mesh_postprocess_settings"] == config["pipelines"]["mesh_postprocess"]
-    assert set(report["mesh_topology"]) == {"stitched", "final"}
+    assert set(report["mesh_topology"]) == {"stitched", "plane_flattening", "final"}
     assert report["mesh_topology"]["stitched"] == report["mesh_topology"]["final"]
     assert len(report["tiles"][0]["tile"]) == (3 if tiling_mode == "3d" else 2)
     assert report["gpu_peak_memory_bytes"] == 0

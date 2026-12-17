@@ -28,6 +28,10 @@ coordinate units.
   Set `cleaning.min_component_area` to zero to keep small components. Both
   thresholds use squared input units. If cleaning removes every face, the run
   stops before export.
+- Set `smoothing.preserve_boundary: true` to pin open boundaries. Smoothing
+  preserves sharp creases and limits vertex movement to avoid flipped or
+  collapsed faces. It stops early if a full pair of passes leaves the mesh
+  unchanged.
 
 `pipelines.reconstruction.virtual_depth.method` selects `expected` (the
 default) or `median`. Median depth selects the first front-to-back Gaussian
@@ -39,8 +43,8 @@ the output. For scalable TSDF, see [tile replay](../tools/README.md#replay-a-sca
 
 ## Simplify tiles before stitching
 
-The standard samples leave this stage disabled. The 25% samples set
-`target_face_ratio: 0.25` and `preserve_border: true` under
+The standard samples leave this stage disabled. To target 25% of the faces,
+set `enabled: true`, `target_face_ratio: 0.25`, and `preserve_border: true` under
 `pipelines.reconstruction.tile_simplification`. The ratio applies to the
 face count of each clipped tile before stitching. Border preservation can leave
 more faces. Final simplification uses a separate target under
@@ -164,7 +168,8 @@ its own detection rules. The correction groups nearby fragments, blends
 toward fixed edges, limits new height changes and checks for flipped or
 degenerate triangles, including after rounding to float32.
 
-Enable the surfaces that should be flattened:
+Floor and ramp correction is enabled by default. Wall and ceiling correction
+are disabled by default. To enable all three surfaces, use the following settings.
 
 ```yaml
 pipelines:
@@ -175,7 +180,7 @@ pipelines:
       ceiling: true
 ```
 
-All three switches default to `false`. Connected coplanar interiors are
+Connected coplanar interiors are
 automatically retriangulated when this reduces the face count and preserves
 the contours, winding and area. Collinear contour vertices can be removed
 where no other surface uses them. If these checks fail, the corrected
@@ -199,8 +204,8 @@ to the input reconstruction.
 
 ### Replace floors and ramps
 
-Set `floor: true` to rebuild supported ground in the output mesh. This can
-change the vertex and triangle counts.
+Floor correction rebuilds supported ground in the output mesh and can change
+the vertex and triangle counts. Set `floor: false` to disable it.
 
 The detector favors the lowest well-supported surface in each neighborhood.
 It fits planes up to 15 degrees from horizontal and can retain separate

@@ -82,13 +82,15 @@ of the replay measurements.
 ## Diagnose reconstruction stages
 
 Run from the repository root on a CUDA host. Use a real Y-up PLY, a
-`tile_simplification_25` sample and tile indices from the `tiles` list in a
-full reconstruction report. Choose adjacent tiles for a seam or one tile for
-an interior feature. Use a new output directory per selection.
+`scene-config.yaml` based on the indoor or outdoor sample with the
+[25% tile simplification settings](../README.md#reducing-peak-ram-use), and tile
+indices from the `tiles` list in a full reconstruction report. Choose adjacent
+tiles for a seam or one tile for an interior feature. Use a new output
+directory per selection.
 
 ```bash
 uv run python tools/capture_stages.py scene.ply \
-  pipeline_config.outdoor.tile_simplification_25.sample.yaml diagnostics \
+  scene-config.yaml diagnostics \
   --tile 2,3 --tile 3,3
 uv run python tools/compare_stages.py diagnostics --center 0 1 0 --radius 0.5
 ```
@@ -196,7 +198,8 @@ simplification. Neighboring tiles overlap. No PLY or GPU is needed for replay.
 
 Use the original Y-up Gaussian crop matching the reference JSON's
 `input_sha256` (check with `sha256sum`). Capture baseline and production
-with `capture_stages.py` and the tile simplification 25 sample for each scene.
+with `capture_stages.py` and a `scene-config.yaml` prepared as described in
+[Diagnose reconstruction stages](#diagnose-reconstruction-stages).
 
 | Reference | Sample | Tile arguments |
 | --- | --- | --- |
@@ -207,7 +210,7 @@ with `capture_stages.py` and the tile simplification 25 sample for each scene.
 For example, from the repository root:
 
 ```bash
-uv run python tools/capture_stages.py "$PLY" pipeline_config.outdoor.tile_simplification_25.sample.yaml results --tile 14,5 --case baseline --case production
+uv run python tools/capture_stages.py "$PLY" scene-config.yaml results --tile 14,5 --case baseline --case production
 for variant in baseline production; do
   uv run python tools/reference_overlay.py tools/references/muggia.json \
     "results/$variant/mesh.usdc" "results/$variant/overlay.usda"
