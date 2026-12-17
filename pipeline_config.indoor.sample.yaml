@@ -98,7 +98,7 @@ pipelines:
 
     plane_flattening:
       # Correct walls, ceilings, then floors and ramps after simplification.
-      floor: false
+      floor: true
       walls: false
       ceiling: false
 

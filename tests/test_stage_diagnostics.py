@@ -14,7 +14,12 @@ from tools import capture_stages, compare_stages  # noqa: E402
 
 
 def test_diagnostic_matrix():
-    sample = load_config(ROOT / "pipeline_config.indoor.tile_simplification_25.sample.yaml")
+    sample = load_config(ROOT / "pipeline_config.indoor.sample.yaml")
+    sample["pipelines"]["reconstruction"]["tile_simplification"] = {
+        "enabled": True,
+        "target_face_ratio": 0.25,
+        "preserve_border": True,
+    }
     for case in capture_stages.CASES:
         config = capture_stages.settings(sample, case)
         pipeline = config["pipelines"]
@@ -24,13 +29,20 @@ def test_diagnostic_matrix():
         assert post["simplification"]["enabled"] == (case in {"final", "both", "production"})
         for stage in ("cleaning", "hole_filling", "smoothing"):
             assert post[stage]["enabled"] == (case in {stage, "production"})
-        assert any(post["plane_flattening"].values()) == (case == "plane_flattening")
+        assert any(post["plane_flattening"].values()) == (
+            case in {"plane_flattening", "production"}
+        )
         assert "merge" not in post["plane_flattening"]
     assert config == sample
 
 
 def test_capture_completed_stages_only():
-    sample = load_config(ROOT / "pipeline_config.indoor.tile_simplification_25.sample.yaml")
+    sample = load_config(ROOT / "pipeline_config.indoor.sample.yaml")
+    sample["pipelines"]["reconstruction"]["tile_simplification"] = {
+        "enabled": False,
+        "target_face_ratio": 0.25,
+        "preserve_border": True,
+    }
     config = capture_stages.settings(sample, "hole_filling")
     config["pipelines"]["mesh_postprocess"]["cleaning"]["enabled"] = True
     mesh = trimesh.creation.box()

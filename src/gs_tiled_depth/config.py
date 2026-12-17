@@ -119,17 +119,14 @@ def _validate(config: dict[str, Any]) -> None:
         },
     )
 
-    plane_flattening = mesh.setdefault(
-        "plane_flattening",
-        {"floor": False, "walls": False, "ceiling": False},
-    )
+    plane_flattening = mesh.setdefault("plane_flattening", {})
     _expect_mapping(
         plane_flattening,
         "mesh_postprocess.plane_flattening",
         {"floor", "walls", "ceiling"},
     )
     for key in ("floor", "walls", "ceiling"):
-        plane_flattening.setdefault(key, False)
+        plane_flattening.setdefault(key, key == "floor")
         _boolean(plane_flattening[key], f"plane_flattening.{key}")
 
     floater = _expect_mapping(
