@@ -12,11 +12,10 @@ import torch
 import trimesh
 import yaml
 
-from gs_tiled_depth import stitched
+from gs_tiled_depth import stitched, tile_render, virtual_depth
 from gs_tiled_depth.cli import main
 from gs_tiled_depth.config import load_config
-from gs_tiled_depth.meshio import load_mesh, save_mesh, save_mesh_atomic, usd_scene_settings
-from gs_tiled_depth.meshops import (
+from gs_tiled_depth.mesh_topology import (
     _boundary_edges,
     _boundary_loops,
     _edge_records,
@@ -26,6 +25,9 @@ from gs_tiled_depth.meshops import (
     _sorted_edge_keys_and_indices,
     _unique_edge_mask,
     _unique_face_keep_mask,
+)
+from gs_tiled_depth.meshio import load_mesh, save_mesh, save_mesh_atomic, usd_scene_settings
+from gs_tiled_depth.meshops import (
     apply_pipeline,
     clean_mesh,
     edge_topology_counts,
@@ -412,19 +414,19 @@ def test_tensor_tsdf_renders_multiple_views(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, "open3d", fake_open3d)
     monkeypatch.setitem(sys.modules, "gsplat", SimpleNamespace(rasterization=object()))
-    monkeypatch.setattr(stitched, "_open3d_cuda_device", lambda *args: "CPU:0")
-    monkeypatch.setattr(stitched, "_open3d_depth_image", lambda depth, device: object())
-    monkeypatch.setattr(stitched, "_check_tensor_vram_budget", lambda *args: None)
+    monkeypatch.setattr(tile_render, "_open3d_cuda_device", lambda *args: "CPU:0")
+    monkeypatch.setattr(tile_render, "_open3d_depth_image", lambda depth, device: object())
+    monkeypatch.setattr(tile_render, "_check_tensor_vram_budget", lambda *args: None)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (2**30, 2**30))
-    monkeypatch.setattr(stitched, "_fibonacci_directions", lambda count: np.zeros((count, 3)))
+    monkeypatch.setattr(virtual_depth, "_fibonacci_directions", lambda count: np.zeros((count, 3)))
     monkeypatch.setattr(
-        stitched,
+        virtual_depth,
         "_camera_matrices",
         lambda eye, target: (np.eye(4), np.eye(4)),
     )
-    monkeypatch.setattr(stitched, "_transformed_quaternions", lambda *args: np.ones((1, 4)))
+    monkeypatch.setattr(tile_render, "_transformed_quaternions", lambda *args: np.ones((1, 4)))
     monkeypatch.setattr(
-        stitched,
+        tile_render,
         "_render_depth_view",
         lambda *args: (torch.full((2, 2), 2e-5), torch.ones((2, 2))),
     )
@@ -1828,18 +1830,18 @@ def test_disk_backed_simplification_matches_in_memory_output(tmp_path):
 
 
 def test_disk_backed_simplification_cleans_up_partial_scratch(tmp_path, monkeypatch):
-    from gs_tiled_depth import meshops
+    from gs_tiled_depth import mesh_simplification
 
     mesh = trimesh.creation.icosphere(subdivisions=2)
     settings = {"target_face_ratio": 0.5, "target_face_count": None}
-    copy_array = meshops._copy_array_to_memmap
+    copy_array = mesh_simplification._copy_array_to_memmap
 
     def write_array(source, path, dtype):
         if path.name == "faces.npy":
             raise OSError("scratch write failed")
         return copy_array(source, path, dtype)
 
-    monkeypatch.setattr(meshops, "_copy_array_to_memmap", write_array)
+    monkeypatch.setattr(mesh_simplification, "_copy_array_to_memmap", write_array)
     with pytest.raises(OSError, match="scratch write failed"):
         simplify_mesh(mesh, settings, scratch_dir=tmp_path, log=lambda _: None)
 
@@ -1856,7 +1858,7 @@ def test_disk_backed_simplification_cleans_up_partial_scratch(tmp_path, monkeypa
     ],
 )
 def test_simplification_scratch_face_dtype_guards_narrowing(indices, dtype):
-    from gs_tiled_depth.meshops import _scratch_face_dtype
+    from gs_tiled_depth.mesh_simplification import _scratch_face_dtype
 
     assert _scratch_face_dtype(np.array(indices, dtype=np.int64)) == np.dtype(dtype)
 
@@ -2537,7 +2539,7 @@ def test_merge_rejects_mesh_usd_without_stage_metadata(tmp_path):
 
 @pytest.mark.parametrize("reason", ["geometry", "float32"])
 def test_plane_rejection_is_atomic(monkeypatch, reason):
-    from gs_tiled_depth import meshops
+    from gs_tiled_depth import mesh_geometry, meshops
 
     axis = np.linspace(-1, 1, 21)
     x, z = np.meshgrid(axis, axis)
@@ -2552,7 +2554,7 @@ def test_plane_rejection_is_atomic(monkeypatch, reason):
         checks.append(len(candidate))
         return np.full(len(area), reason == "geometry" or len(checks) > 1)
 
-    monkeypatch.setattr(meshops, "_unsafe_plane_faces", unsafe)
+    monkeypatch.setattr(mesh_geometry, "_unsafe_plane_faces", unsafe)
     metrics = {}
     meshops.flatten_mesh_planes(
         mesh, dict(floor=False, walls=False, ceiling=True), "Y", 0.05, metrics=metrics
@@ -2566,7 +2568,7 @@ def test_plane_rejection_is_atomic(monkeypatch, reason):
 
 @pytest.mark.parametrize("height", [-1, 0, 0.1, np.nan])
 def test_plane_rejects_unsafe_faces(height):
-    from gs_tiled_depth.meshops import _unsafe_plane_faces
+    from gs_tiled_depth.mesh_geometry import _unsafe_plane_faces
 
     points = np.array([[0.0, 0, 0], [1, 0, 0], [0, height, 0]])
     assert _unsafe_plane_faces(

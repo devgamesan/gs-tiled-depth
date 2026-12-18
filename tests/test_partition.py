@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 import trimesh
 
-from gs_tiled_depth import meshops
+from gs_tiled_depth import mesh_simplification
 from gs_tiled_depth._simplification import topology, topology_with_boundary
 
 
@@ -24,17 +24,17 @@ def test_partition_preserves_external_edges_and_closes_cut(monkeypatch, tmp_path
     mesh = _grid()
     border = _border(mesh)
     count = len(mesh.faces)
-    monkeypatch.setattr(meshops, "_PARTITION_MIN_FACES", count)
-    attempt = meshops._simplify_attempt
+    monkeypatch.setattr(mesh_simplification, "_PARTITION_MIN_FACES", count)
+    attempt = mesh_simplification._simplify_attempt
     sizes = []
 
     def capture(vertices, faces, *args, **kwargs):
         sizes.append(len(faces))
         return attempt(vertices, faces, *args, **kwargs)
 
-    monkeypatch.setattr(meshops, "_simplify_attempt", capture)
+    monkeypatch.setattr(mesh_simplification, "_simplify_attempt", capture)
     metrics = {}
-    result = meshops.simplify_mesh(
+    result = mesh_simplification.simplify_mesh(
         mesh,
         {"target_face_ratio": 0.25, "partitioned": True},
         scratch_dir=tmp_path,
@@ -56,9 +56,11 @@ def test_partition_preserves_external_edges_and_closes_cut(monkeypatch, tmp_path
 def test_global_simplification_paths(reason, monkeypatch, tmp_path):
     mesh = _grid()
     count = len(mesh.faces)
-    monkeypatch.setattr(meshops, "_PARTITION_MIN_FACES", count + int(reason == "below_threshold"))
+    monkeypatch.setattr(
+        mesh_simplification, "_PARTITION_MIN_FACES", count + int(reason == "below_threshold")
+    )
     sizes = []
-    attempt = meshops._simplify_attempt
+    attempt = mesh_simplification._simplify_attempt
 
     def reject_partition(vertices, faces, *args, **kwargs):
         sizes.append(len(faces))
@@ -66,11 +68,11 @@ def test_global_simplification_paths(reason, monkeypatch, tmp_path):
             return None, faces, 0, "boundary vertex positions"
         return attempt(vertices, faces, *args, **kwargs)
 
-    monkeypatch.setattr(meshops, "_simplify_attempt", reject_partition)
+    monkeypatch.setattr(mesh_simplification, "_simplify_attempt", reject_partition)
     settings = {"target_face_ratio": 0.25, "preserve_border": reason != "unprotected"}
     if reason != "omitted":
         settings["partitioned"] = reason != "disabled"
-    result = meshops.simplify_mesh(
+    result = mesh_simplification.simplify_mesh(
         mesh,
         settings,
         scratch_dir=None if reason == "no_scratch" else tmp_path,
@@ -123,7 +125,7 @@ def test_conservative_partition_respects_higher_target(monkeypatch):
         requested.append(target)
         return None, faces, 0, "test rejection"
 
-    monkeypatch.setattr(meshops, "_simplify_attempt", capture)
+    monkeypatch.setattr(mesh_simplification, "_simplify_attempt", capture)
     _partition._part(
         np.asarray(mesh.vertices),
         np.asarray(mesh.faces),
@@ -144,7 +146,7 @@ def test_unreachable_global_target_is_conservative_in_both_halves(monkeypatch):
     mesh = _grid()
     count = len(mesh.faces)
     calls = []
-    native = meshops._simplify_attempt
+    native = mesh_simplification._simplify_attempt
 
     def observe(vertices, faces, target, *args):
         calls.append((len(faces), target, args[-1]))
@@ -155,7 +157,7 @@ def test_unreachable_global_target_is_conservative_in_both_halves(monkeypatch):
     monkeypatch.setattr(
         _partition, "protected_face_count", lambda f, b: len(f) // 2 if len(f) == count else 0
     )
-    monkeypatch.setattr(meshops, "_simplify_attempt", observe)
+    monkeypatch.setattr(mesh_simplification, "_simplify_attempt", observe)
     result = _partition.simplify_partitioned(
         np.asarray(mesh.vertices),
         np.asarray(mesh.faces),
@@ -176,7 +178,7 @@ def test_rejected_partition_reuses_full_input_topology(monkeypatch, tmp_path):
 
     mesh = _grid()
     count = len(mesh.faces)
-    monkeypatch.setattr(meshops, "_PARTITION_MIN_FACES", count)
+    monkeypatch.setattr(mesh_simplification, "_PARTITION_MIN_FACES", count)
     calls = []
 
     def reject(vertices, faces, requested, metrics, log, before):
@@ -191,7 +193,7 @@ def test_rejected_partition_reuses_full_input_topology(monkeypatch, tmp_path):
     monkeypatch.setattr(_partition, "simplify_partitioned", reject)
     monkeypatch.setattr(_simplification, "topology", record)
     metrics = {}
-    result = meshops.simplify_mesh(
+    result = mesh_simplification.simplify_mesh(
         mesh,
         {"target_face_ratio": 0.25, "partitioned": True},
         scratch_dir=tmp_path,

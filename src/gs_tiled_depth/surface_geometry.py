@@ -86,7 +86,7 @@ def _limit_steps(points, faces, delta, voxel_size):
 
 def correct_surface(points, faces, fixed, direction, target, voxel_size, origin, metrics):
     """Correct along a unit direction, checking the result in mesh coordinates."""
-    from .meshops import _face_geometry_arrays, _unsafe_plane_faces
+    from .mesh_geometry import _face_geometry_arrays, _unsafe_plane_faces
 
     # Work in a local frame so edge limits apply equally to any orientation.
     tangent = np.cross(direction, np.eye(3)[np.argmin(abs(direction))])

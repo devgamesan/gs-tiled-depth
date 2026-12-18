@@ -12,7 +12,7 @@ def _cross(a, b):
 
 
 def _triangulate(points, faces, normal, shared, origin):
-    from .meshops import _boundary_edges, _boundary_loops
+    from .mesh_topology import _boundary_edges, _boundary_loops
 
     boundary, topology = _boundary_edges(faces, return_topology=True)
     if not len(boundary) or topology["non_manifold_edges"]:
@@ -135,7 +135,7 @@ def rebuild_planes(vertices, faces, regions, voxel_size, origin, *, bridge_faces
     if not additions:
         return faces, metrics
     rebuilt = np.vstack([faces[keep], *additions])
-    from .meshops import edge_topology_counts
+    from .mesh_topology import edge_topology_counts
 
     before = edge_topology_counts(faces, len(vertices))
     after = edge_topology_counts(rebuilt, len(vertices))

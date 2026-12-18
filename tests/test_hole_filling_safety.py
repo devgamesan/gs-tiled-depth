@@ -8,10 +8,10 @@ import yaml
 
 from gs_tiled_depth.cli import main
 from gs_tiled_depth.config import load_config
+from gs_tiled_depth.mesh_hole_filling import _hole_edge_count_table
+from gs_tiled_depth.mesh_topology import _boundary_loops
 from gs_tiled_depth.meshio import load_mesh, save_mesh
 from gs_tiled_depth.meshops import (
-    _boundary_loops,
-    _hole_edge_count_table,
     apply_pipeline,
     edge_topology_counts,
     fill_holes,
@@ -264,7 +264,7 @@ def test_fill_holes_rejects_second_patch_through_incremental_edge_counts(monkeyp
         "non_manifold_edges": 0,
     }
     monkeypatch.setattr(
-        "gs_tiled_depth.meshops._boundary_loops",
+        "gs_tiled_depth.mesh_hole_filling._boundary_loops",
         lambda faces, boundary_faces: [[0, 1, 2], [0, 1, 2]],
     )
     metrics = {}

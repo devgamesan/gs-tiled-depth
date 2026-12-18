@@ -4,7 +4,8 @@ import numpy as np
 import pytest
 import trimesh
 
-from gs_tiled_depth.meshops import _limit_smoothing_step, smooth_mesh
+from gs_tiled_depth.mesh_smoothing import _limit_smoothing_step
+from gs_tiled_depth.meshops import smooth_mesh
 
 _SETTINGS = {"iterations": 1, "lambda": 0.5, "mu": -0.53, "preserve_boundary": True}
 
@@ -63,7 +64,7 @@ def test_smoothing_stops_when_a_complete_taubin_pair_restores_the_vertices(monke
     # The center contracts to 0.5, then expands back to exactly 0.75.
     settings = {**_SETTINGS, "iterations": 8, "lambda": 1 / 3, "mu": -0.5}
     limit = Mock(wraps=_limit_smoothing_step)
-    monkeypatch.setattr("gs_tiled_depth.meshops._limit_smoothing_step", limit)
+    monkeypatch.setattr("gs_tiled_depth.mesh_smoothing._limit_smoothing_step", limit)
 
     smoothed = smooth_mesh(mesh, settings)
 

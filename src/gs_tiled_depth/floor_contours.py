@@ -88,7 +88,7 @@ def _strip(vertices, left, right, normal, voxel, origin):
 
 
 def bridges(vertices, faces, regions, voxel, origin, metrics):
-    from .meshops import _boundary_edges
+    from .mesh_topology import _boundary_edges
 
     if not regions:
         return

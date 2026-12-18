@@ -3,8 +3,8 @@ import pytest
 import trimesh
 
 from gs_tiled_depth._simplification import topology
+from gs_tiled_depth.mesh_simplification import _restore_collapses
 from gs_tiled_depth.meshops import (
-    _restore_collapses,
     apply_pipeline,
     edge_topology_counts,
     simplify_mesh,
@@ -67,7 +67,7 @@ def _boundary_coordinates(mesh):
 
 
 def edge_pairs(mesh):
-    from gs_tiled_depth.meshops import _boundary_edges
+    from gs_tiled_depth.mesh_topology import _boundary_edges
 
     return _boundary_edges(np.asarray(mesh.faces, dtype=np.int64))
 

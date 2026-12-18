@@ -1,0 +1,201 @@
+"""Mesh smoothing and geometry safeguards."""
+
+from __future__ import annotations
+
+import numpy as np
+import trimesh
+from scipy.sparse import coo_matrix
+
+from .mesh_geometry import _face_geometry_arrays
+from .mesh_topology import (
+    _FACE_BATCH_SIZE,
+    _UINT32_MAX,
+    _boundary_edges,
+    _sorted_edge_keys_and_indices,
+)
+
+_SMOOTH_MAX_RETRIES = 8
+
+
+def _sharp_face_pairs(vertices: np.ndarray, faces: np.ndarray, pairs: np.ndarray) -> np.ndarray:
+    """Return sharp creases formed by two distinct, non-degenerate faces."""
+    left_area, left_normal = _face_geometry_arrays(vertices, faces[pairs[:, 0]])
+    right_area, right_normal = _face_geometry_arrays(vertices, faces[pairs[:, 1]])
+    dot = np.einsum("ij,ij->i", left_normal, right_normal)
+    return (pairs[:, 0] != pairs[:, 1]) & (left_area > 0) & (right_area > 0) & (dot <= np.sqrt(0.5))
+
+
+def _pin_packed_creases(
+    vertices: np.ndarray, faces: np.ndarray, keys: np.ndarray, order: np.ndarray, fixed: np.ndarray
+) -> None:
+    for start in range(0, len(keys) - 1, _FACE_BATCH_SIZE):
+        stop = min(start + _FACE_BATCH_SIZE, len(keys) - 1)
+        pairs = np.flatnonzero(keys[start:stop] == keys[start + 1 : stop + 1]) + start
+        # An edge is a crease only when exactly two faces share it.
+        pairs = pairs[(pairs == 0) | (keys[pairs] != keys[pairs - 1])]
+        pairs = pairs[
+            (pairs == len(keys) - 2) | (keys[pairs] != keys[np.minimum(pairs + 2, len(keys) - 1)])
+        ]
+        face_pairs = np.column_stack((order[pairs], order[pairs + 1]))
+        # Each edge column occupies a consecutive block of len(faces) entries.
+        face_pairs %= len(faces)
+        sharp_keys = keys[pairs[_sharp_face_pairs(vertices, faces, face_pairs)]]
+        fixed[sharp_keys >> 32] = True
+        fixed[sharp_keys & _UINT32_MAX] = True
+
+
+def _limit_smoothing_step(
+    candidate: np.ndarray,
+    previous: np.ndarray,
+    source: np.ndarray,
+    faces: np.ndarray,
+    source_origin: np.ndarray,
+    referenced: np.ndarray | None,
+    step_scale: np.ndarray | None = None,
+) -> np.ndarray:
+    from ._smoothing import check_faces, usd_origin
+
+    source_usd = usd_origin(source, source_origin, referenced)
+    previous_usd = usd_origin(previous, source_origin, referenced)
+    rejected = np.empty(len(source), dtype=bool)
+    changed = np.empty(len(source), dtype=bool)
+    if step_scale is None:
+        step_scale = np.empty(len(source), dtype=np.float32)
+    step_scale.fill(1.0)
+    last_candidate_usd = None
+    for attempt in range(_SMOOTH_MAX_RETRIES + 1):
+        rejected.fill(False)
+        candidate_usd = usd_origin(candidate, source_origin, referenced)
+        recentered = last_candidate_usd is None or not np.array_equal(
+            candidate_usd, last_candidate_usd
+        )
+        restore_bounds = False
+        failures = check_faces(
+            faces,
+            candidate,
+            previous,
+            source,
+            source_origin,
+            (candidate_usd, previous_usd, source_usd),
+            changed,
+            attempt > 0,
+            recentered,
+        )
+        for start in range(0, len(faces), _FACE_BATCH_SIZE):
+            batch = slice(start, start + _FACE_BATCH_SIZE)
+            flags = failures[batch]
+            if not flags.any():
+                continue
+            rejected[faces[batch][flags != 0]] = True
+            if not restore_bounds:
+                failed = faces[batch][flags == 2]
+                restore_bounds = np.all(candidate[failed] == previous[failed], axis=(1, 2)).any()
+        if not rejected.any():
+            return candidate
+        if attempt == _SMOOTH_MAX_RETRIES:
+            break
+        # Persistently unsafe moves are rejected locally. This lets ordinary
+        # smoothing continue around very thin or precision-sensitive faces.
+        # Even stationary faces can collapse after USD recenters float32 points.
+        # Restore only the bounds on axes that changed the USD origin.
+        if restore_bounds:
+            for axis in np.flatnonzero(candidate_usd != previous_usd):
+                old = previous[:, axis]
+                new = candidate[:, axis]
+                used = old if referenced is None else old[referenced]
+                low, high = used.min(), used.max()
+                restore = ((old == low) | (old == high) | (new < low) | (new > high)) & (new != old)
+                rejected |= restore
+                step_scale[restore] = 0.0
+        reset = rejected & ((step_scale <= 0.25) | (attempt == _SMOOTH_MAX_RETRIES - 1))
+        soften = rejected & ~reset
+        step_scale[reset] = 0.0
+        step_scale[soften] *= 0.5
+        candidate[reset] = previous[reset]
+        offsets = candidate[soften] - previous[soften]
+        candidate[soften] = previous[soften] + 0.5 * offsets
+        rejected, changed = changed, rejected
+        last_candidate_usd = candidate_usd
+    step_scale.fill(0.0)
+    return previous
+
+
+def smooth_mesh(
+    mesh: trimesh.Trimesh, settings: dict, *, source_origin: np.ndarray | None = None
+) -> trimesh.Trimesh:
+    if int(settings["iterations"]) <= 0 or len(mesh.vertices) == 0:
+        return mesh
+    source = np.asarray(mesh.vertices)
+    faces = np.asarray(mesh.faces)
+    vertex_count = len(source)
+    fixed = np.zeros(vertex_count, dtype=bool)
+    if len(faces) == 0:
+        return mesh.copy()
+    if vertex_count > _UINT32_MAX or len(faces) * 3 > _UINT32_MAX:
+        edge_dtype = np.int32 if vertex_count <= np.iinfo(np.int32).max else np.int64
+        face_count = len(faces)
+        directed = np.empty((face_count * 6, 2), dtype=edge_dtype)
+        for edge_index, (start, end) in enumerate(((0, 1), (1, 2), (2, 0))):
+            forward = slice(edge_index * face_count, (edge_index + 1) * face_count)
+            reverse = slice((edge_index + 3) * face_count, (edge_index + 4) * face_count)
+            directed[forward] = faces[:, [start, end]]
+            directed[reverse] = faces[:, [end, start]]
+        adjacency = coo_matrix(
+            (np.ones(len(directed), dtype=np.uint8), (directed[:, 0], directed[:, 1])),
+            shape=(vertex_count, vertex_count),
+        ).tocsr()
+        del directed
+        adjacency.data[:] = 1
+        if settings["preserve_boundary"]:
+            fixed[_boundary_edges(faces)] = True
+        pairs, edges = trimesh.graph.face_adjacency(faces=faces, return_edges=True)
+        for start in range(0, len(pairs), _FACE_BATCH_SIZE):
+            batch = slice(start, start + _FACE_BATCH_SIZE)
+            fixed[edges[batch][_sharp_face_pairs(source, faces, pairs[batch])]] = True
+        del pairs, edges
+        indptr, indices = adjacency.indptr, adjacency.indices
+    else:
+        keys, order = _sorted_edge_keys_and_indices(faces)
+        _pin_packed_creases(source, faces, keys, order, fixed)
+        del order
+        from ._smoothing import packed_neighbors
+
+        indptr, indices = packed_neighbors(keys, vertex_count, fixed, settings["preserve_boundary"])
+        del keys
+    isolated = indptr[1:] == indptr[:-1]
+    fixed |= isolated
+    if fixed.all():
+        return mesh.copy()
+    referenced = ~isolated if isolated.any() else None
+    vertices = source
+    if source_origin is None:
+        source_origin = np.zeros(3)
+    from ._smoothing import propose
+
+    lam = float(settings["lambda"])
+    mu = float(settings["mu"])
+    step_scale = np.empty(vertex_count, dtype=np.float32)
+    for _ in range(int(settings["iterations"])):
+        before = vertices
+        for coefficient in (lam, mu):
+            updated = propose(
+                vertices,
+                indptr,
+                indices,
+                fixed,
+                coefficient,
+                step_scale,
+                coefficient == mu,
+            )
+            vertices = _limit_smoothing_step(
+                updated, vertices, source, faces, source_origin, referenced, step_scale
+            )
+            if coefficient == lam and vertices is not updated:
+                # A globally rejected forward pass would repeat from the same vertices.
+                break
+        if np.array_equal(before, vertices):
+            break
+    del indptr, indices
+    result = mesh.copy()
+    result.vertices = vertices
+    return result

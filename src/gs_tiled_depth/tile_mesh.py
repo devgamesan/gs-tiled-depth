@@ -11,12 +11,12 @@ from scipy.spatial import cKDTree
 from trimesh import Trimesh
 from trimesh.intersections import slice_faces_plane
 
-from .meshops import (
+from .mesh_simplification import simplify_mesh
+from .mesh_topology import (
     _UINT32_MAX,
     _singleton_edges_from_keys,
     _sorted_edge_keys,
     _unique_face_keep_mask,
-    simplify_mesh,
 )
 
 _FACE_VALIDATION_BATCH_SIZE = 250_000
