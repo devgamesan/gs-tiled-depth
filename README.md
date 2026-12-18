@@ -83,22 +83,24 @@ sample uses 3D tiles, and the outdoor sample uses 2D tiles.
 
 Measurements were taken on Ubuntu 24.04.5 with an AMD Ryzen 5 7600,
 64 GiB RAM, and a GeForce RTX 3060 (12 GiB). The runs used the standard
-samples with floor correction enabled, fresh checkpoints, and a prebuilt
-CUDA extension. The mesh images illustrate the scenes.
+samples with floor correction enabled and fresh checkpoints. Recorded times
+include CUDA extension compilation when triggered (Council Chamber and Trogir).
+The updated 3DGS and mesh images use matching camera poses.
 
 **Indoor scenes**
 
 | Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
-| [Tucson Military Vehicle Museum, Arizona](https://superspl.at/scene/e15bf2d0) | <img src="docs/images/tucson-capture.png"> | <img src="docs/images/tucson-mesh-standard.png"> | 7.19 | 10.97 | 0.297 |
-| [Council Chamber, Trieste, Italy](https://superspl.at/scene/b1143d5c) | <img src="docs/images/council-chamber-capture.png"> | <img src="docs/images/council-chamber-mesh-standard.png"> | 1.65 | 3.53 | 0.345 |
+| [Tucson Military Vehicle Museum, Arizona](https://superspl.at/scene/e15bf2d0) | <img src="docs/images/tucson-capture.png"> | <img src="docs/images/tucson-mesh-standard.png"> | 7.15 | 11.11 | 0.297 |
+| [Council Chamber, Trieste, Italy](https://superspl.at/scene/b1143d5c) | <img src="docs/images/council-chamber-capture.png"> | <img src="docs/images/council-chamber-mesh-standard.png"> | 3.71 | 3.82 | 0.345 |
 
 **Outdoor scenes**
 
 | Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
 | [Gold King Mine, Arizona](https://superspl.at/scene/bb5062d1) | <img src="docs/images/gold-king-mine-capture.png"> | <img src="docs/images/gold-king-mine-mesh-standard.png"> | 6.75 | 11.85 | 0.669 |
-| [Main Square, Trogir, Croatia](https://superspl.at/scene/89f82474) | <img src="docs/images/main-square-trogir-capture.png"> | <img src="docs/images/main-square-trogir-mesh-standard.png"> | 7.48 | 13.08 | 0.105 |
+| [Main Square, Trogir, Croatia](https://superspl.at/scene/89f82474) | <img src="docs/images/main-square-trogir-capture.png"> | <img src="docs/images/main-square-trogir-mesh-standard.png"> | 9.07 | 13.28 | 0.105 |
+| [Historical Alleys, Muggia, Italy](https://superspl.at/scene/44a2f8cc) | <img src="docs/images/muggia-capture.png"> | <img src="docs/images/muggia-mesh-standard.png"> | 19.09 | 31.31 | 0.294 |
 
 ## Reducing peak RAM use
 
@@ -124,6 +126,9 @@ CUDA extension. The mesh images illustrate the scenes.
   [configuration guide](docs/configuration.md#final-simplification) for details.
 
 ## Reconstruction pipeline
+
+The diagram shows the standard `open3d_scalable` reconstruction path. See the
+[configuration guide](docs/configuration.md#tsdf-backends) for other TSDF backends.
 
 ![Reconstruction pipeline showing tile clipping, optional tile simplification, seam welding, and mesh postprocessing](docs/images/gs-tiled-depth-pipeline-vertical.svg)
 
