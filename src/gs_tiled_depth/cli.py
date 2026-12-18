@@ -6,16 +6,31 @@ import argparse
 import copy
 import json
 import sys
+import tempfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
+
+import numpy as np
 
 from . import __version__
 from .config import load_config
 from .console import log
 from .meshio import MESH_EXTENSIONS, load_mesh, save_mesh_atomic, usd_scene_settings
-from .meshops import clean_mesh, fill_holes, flatten_mesh_planes, simplify_mesh, smooth_mesh
+from .meshops import (
+    HOLE_EVIDENCE_TOLERANCE_VOXELS,
+    clean_mesh,
+    fill_holes,
+    flatten_mesh_planes,
+    simplify_mesh,
+    smooth_mesh,
+)
+from .plyio import read_gaussian_ply
 from .stitched import reconstruct_stitched as reconstruct
+from .usdmerge import merge_splat_mesh
 
-STAGE_OPERATIONS = {
+# シグネチャはステージごとに異なるため、呼び出し側で選択される。
+STAGE_OPERATIONS: dict[str, tuple[str, Callable[..., Any]]] = {
     "clean": ("cleaning", clean_mesh),
     "fill-holes": ("hole_filling", fill_holes),
     "smooth": ("smoothing", smooth_mesh),
@@ -75,6 +90,40 @@ def build_parser() -> argparse.ArgumentParser:
         )
         stage_parser.add_argument("input", type=Path, help="input mesh file")
         _common_options(stage_parser)
+        if name in ("fill-holes", "flatten-planes"):
+            stage_parser.add_argument(
+                "--source",
+                type=Path,
+                help=(
+                    "Gaussian PLY required to fill small gaps on fitted planes"
+                    if name == "flatten-planes"
+                    else "Gaussian PLY that provides surface evidence for hole filling; "
+                    "without it, fills are only guarded against non-manifold edges "
+                    "and duplicate faces"
+                ),
+            )
+
+    merge_parser = commands.add_parser(
+        "merge",
+        help="combine a Gaussian PLY and a mesh USD file into one self-contained USDC",
+    )
+    merge_parser.add_argument("input", type=Path, help="Graphdeco Gaussian PLY")
+    merge_parser.add_argument("mesh_usd", type=Path, help="mesh .usd, .usda, or .usdc file")
+    merge_parser.add_argument(
+        "--output",
+        required=True,
+        type=_output_path,
+        help="output .usdc file",
+    )
+    merge_parser.add_argument(
+        "--overwrite", action="store_true", help="replace an existing output file"
+    )
+    merge_parser.add_argument(
+        "--output-up-axis",
+        choices=("Y", "Z"),
+        default="Z",
+        help="up-axis of the merged stage (default: Z, the Isaac Sim convention)",
+    )
     return parser
 
 
@@ -94,10 +143,28 @@ def _run_stage(args, config: dict) -> None:
     stage_name, operation = STAGE_OPERATIONS[args.command]
     settings = config["pipelines"]["mesh_postprocess"][stage_name]
     _log(f"[{stage_name}] started vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
-    if args.command == "fill-holes":
-        mesh = operation(mesh, settings, log=_log)
-    elif args.command == "flatten-planes":
+    if args.command in ("fill-holes", "flatten-planes"):
         metrics = {}
+        evidence = None
+        if getattr(args, "source", None) is not None:
+            source_path = args.source.resolve()
+            if not source_path.is_file():
+                raise FileNotFoundError(source_path)
+            source_ply = read_gaussian_ply(source_path)
+            voxel_size = float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"])
+            evidence = {
+                "positions": np.asarray(source_ply.positions, dtype=np.float32),
+                "tolerance": HOLE_EVIDENCE_TOLERANCE_VOXELS * voxel_size,
+            }
+            _log(
+                f"[{stage_name}] evidence source={source_path} tolerance={evidence['tolerance']:.6g}"
+            )
+        elif args.command == "fill-holes":
+            _log("[hole_filling] no source PLY given: surface evidence checks are skipped")
+    if args.command == "fill-holes":
+        mesh = operation(mesh, settings, log=_log, evidence=evidence, metrics=metrics)
+        _log(f"[hole_filling] metrics={json.dumps(metrics, sort_keys=True)}")
+    elif args.command == "flatten-planes":
         tsdf_settings = config["pipelines"]["reconstruction"]["tsdf"]
         mesh = operation(
             mesh,
@@ -106,15 +173,19 @@ def _run_stage(args, config: dict) -> None:
             if source.suffix.lower() in {".usd", ".usda", ".usdc"}
             else config["scene"]["up_axis"],
             tsdf_settings["voxel_size"],
+            evidence=evidence,
             log=_log,
             metrics=metrics,
         )
         _log(f"[plane_flattening] metrics={json.dumps(metrics, sort_keys=True)}")
     elif args.command == "simplify":
-        scratch_dir = output.parent / f".{output.name}.scratch"
-        mesh = operation(mesh, settings, scratch_dir=scratch_dir, log=_log)
-        if scratch_dir.exists() and not any(scratch_dir.iterdir()):
-            scratch_dir.rmdir()
+        output.parent.mkdir(parents=True, exist_ok=True)
+        metrics = {}
+        with tempfile.TemporaryDirectory(
+            prefix=f".{output.name}.scratch-", dir=output.parent
+        ) as scratch_dir:
+            mesh = operation(mesh, settings, scratch_dir=scratch_dir, log=_log, metrics=metrics)
+        _log(f"[simplification] metrics={json.dumps(metrics, sort_keys=True)}")
     else:
         mesh = operation(mesh, settings)
     _log(f"[{stage_name}] completed vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
@@ -138,6 +209,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.command == "merge":
+            _log(f"[input] splat={args.input} mesh={args.mesh_usd}")
+            output = merge_splat_mesh(
+                args.input,
+                args.mesh_usd,
+                args.output,
+                output_up_axis=args.output_up_axis,
+                overwrite=args.overwrite,
+            )
+            _log(f"[done] {output}")
+            return 0
         config = load_config(args.config)
         if args.command == "reconstruct":
             result = reconstruct(

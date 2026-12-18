@@ -1,0 +1,166 @@
+{
+  "scene": "tucson",
+  "input_sha256": "f0b0c5001bb049a63a486f07d4d901985339abb8531578abfa499eae0ca95edc",
+  "bounds": [
+    [
+      -20.70127296447754,
+      -6.3849077224731445,
+      -78.67998504638672
+    ],
+    [
+      32.480438232421875,
+      8.593732833862305,
+      6.7196526527404785
+    ]
+  ],
+  "up_axis": "Y",
+  "meters_per_unit": 1.0,
+  "units": "Source units (u). Physical scale unverified.",
+  "tiles": [
+    [
+      2,
+      4,
+      0
+    ],
+    [
+      3,
+      4,
+      0
+    ]
+  ],
+  "views": {
+    "center": [
+      5.88958,
+      1.22,
+      -33.45
+    ],
+    "radius": 0.84,
+    "source": "#119 run-01 views.npz from compare_stages.py. Back-project finite optical-axis depths at pixel centers in camera order. Counts use strictly interior XYZ. Gaussian center counts require positive opacity logits.",
+    "sha256": "f21f4b731007c530183271779e5aff7ab08e7aa7e4326d3ede597433e92c356a"
+  },
+  "limitations": "Occupied boxes contain a surface, not necessarily a solid volume. Free labels apply to local probe samples only. Unobserved space is unknown. No verified wall base in this view set. Seam at x=5.88958. Elevated ledge is not a floor. Thin obstacle identity unresolved.",
+  "regions": [
+    {
+      "id": "seam-surface",
+      "label": "occupied",
+      "bounds": [
+        [
+          5.8,
+          0.925,
+          -32.98
+        ],
+        [
+          5.98,
+          1.01,
+          -32.81
+        ]
+      ],
+      "evidence": "[391, 827, 0] held-out surface samples by view and 59 Gaussian centers inside.",
+      "uncertainty": "Source proxy only. Allow at least one voxel (0.05 u) for localization. Occlusion and expected-depth blending are unresolved."
+    },
+    {
+      "id": "vertical-relief",
+      "label": "occupied",
+      "bounds": [
+        [
+          6.04,
+          1.19,
+          -34.19
+        ],
+        [
+          6.11,
+          1.62,
+          -34.13
+        ]
+      ],
+      "evidence": "[517, 0, 223] held-out surface samples by view and 56 Gaussian centers inside.",
+      "uncertainty": "Source proxy only. Allow at least one voxel (0.05 u) for localization. Occlusion and expected-depth blending are unresolved."
+    },
+    {
+      "id": "passage-segment",
+      "label": "free",
+      "bounds": [
+        [
+          6.15,
+          1.55,
+          -33.86
+        ],
+        [
+          6.19,
+          1.59,
+          -33.81
+        ]
+      ],
+      "evidence": "[0, 0, 0] held-out surface samples by view and 0 Gaussian centers inside. Projecting a 9x9x9 inclusive grid to containing pixels gives minimum positive depth margins of 0.272 and 0.551 u in views 1 and 3.",
+      "uncertainty": "Source proxy only. Allow at least one voxel (0.05 u) for localization. Occlusion and expected-depth blending are unresolved."
+    },
+    {
+      "id": "unobserved",
+      "label": "unknown",
+      "bounds": [
+        [
+          6.49,
+          0.47,
+          -32.9
+        ],
+        [
+          6.56,
+          0.55,
+          -32.8
+        ]
+      ],
+      "evidence": "[0, 0, 0] held-out surface samples by view and 0 Gaussian centers inside. No valid projection within the depth slab on the 9x9x9 inclusive grid.",
+      "uncertainty": "No observation. Exclude from scoring."
+    }
+  ],
+  "paths": [
+    {
+      "id": "seam-surface-probe",
+      "points": [
+        [
+          5.89,
+          0.865,
+          -32.895
+        ],
+        [
+          5.89,
+          1.07,
+          -32.895
+        ]
+      ],
+      "expected": "hit"
+    },
+    {
+      "id": "vertical-relief-probe",
+      "points": [
+        [
+          5.98,
+          1.405,
+          -34.16
+        ],
+        [
+          6.17,
+          1.405,
+          -34.16
+        ]
+      ],
+      "expected": "hit"
+    },
+    {
+      "id": "passage-segment-probe",
+      "points": [
+        [
+          6.15,
+          1.57,
+          -33.835
+        ],
+        [
+          6.19,
+          1.57,
+          -33.835
+        ]
+      ],
+      "expected": "clear"
+    }
+  ]
+}

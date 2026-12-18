@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,11 +12,10 @@ import torch
 import trimesh
 import yaml
 
-from gs_tiled_depth import stitched
+from gs_tiled_depth import stitched, tile_render, virtual_depth
 from gs_tiled_depth.cli import main
 from gs_tiled_depth.config import load_config
-from gs_tiled_depth.meshio import load_mesh, save_mesh, save_mesh_atomic, usd_scene_settings
-from gs_tiled_depth.meshops import (
+from gs_tiled_depth.mesh_topology import (
     _boundary_edges,
     _boundary_loops,
     _edge_records,
@@ -25,6 +25,9 @@ from gs_tiled_depth.meshops import (
     _sorted_edge_keys_and_indices,
     _unique_edge_mask,
     _unique_face_keep_mask,
+)
+from gs_tiled_depth.meshio import load_mesh, save_mesh, save_mesh_atomic, usd_scene_settings
+from gs_tiled_depth.meshops import (
     apply_pipeline,
     clean_mesh,
     edge_topology_counts,
@@ -33,6 +36,7 @@ from gs_tiled_depth.meshops import (
     smooth_mesh,
 )
 from gs_tiled_depth.plyio import read_gaussian_ply
+from gs_tiled_depth.usdmerge import merge_splat_mesh
 
 PROJECT_ROOT = Path(__file__).parents[1]
 
@@ -77,11 +81,142 @@ def write_gaussian_ply(path: Path, *, binary: bool = True, values=None, value_dt
 def test_sample_config_and_range_validation(tmp_path):
     config = sample_config()
     assert config["scene"]["up_axis"] == "Y"
+    assert config["pipelines"]["reconstruction"]["virtual_depth"]["method"] == "expected"
     invalid = tmp_path / "invalid.yaml"
     config["pipelines"]["reconstruction"]["virtual_depth"]["min_alpha"] = 1.1
     invalid.write_text(yaml.safe_dump(config), encoding="utf-8")
     with pytest.raises(ValueError, match=r"virtual_depth\.min_alpha must be ≥ 0 and ≤ 1"):
         load_config(invalid)
+
+
+@pytest.mark.parametrize("method", ["expected", "median"])
+def test_virtual_depth_method_is_validated(tmp_path, method):
+    config = sample_config()
+    config["pipelines"]["reconstruction"]["virtual_depth"]["method"] = method
+    path = tmp_path / f"{method}.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert load_config(path)["pipelines"]["reconstruction"]["virtual_depth"]["method"] == method
+
+
+@pytest.mark.parametrize("method", ["median_multiview", ["median"]])
+def test_invalid_virtual_depth_method_is_rejected(tmp_path, method):
+    config = sample_config()
+    config["pipelines"]["reconstruction"]["virtual_depth"]["method"] = method
+    path = tmp_path / "invalid-method.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="virtual_depth.method must be expected or median"):
+        load_config(path)
+
+
+def test_removed_multiview_settings_are_rejected(tmp_path):
+    config = sample_config()
+    config["pipelines"]["reconstruction"]["virtual_depth"]["support_views"] = 4
+    path = tmp_path / "removed-multiview-setting.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="unknown setting virtual_depth.support_views"):
+        load_config(path)
+
+
+def _median_meta(opacities, depths, tile_size):
+    count = len(opacities)
+    return {
+        "means2d": torch.full((count, 2), 0.5),
+        "conics": torch.zeros((count, 3)),
+        "opacities": torch.tensor(opacities),
+        "depths": torch.tensor(depths),
+        "isect_offsets": torch.tensor([[0]], dtype=torch.int64),
+        "flatten_ids": torch.arange(count, dtype=torch.int64),
+        "width": 1,
+        "height": 1,
+        "tile_size": tile_size,
+    }
+
+
+def _patch_median_rasterizer(monkeypatch, ids_by_batch, pixels_by_batch=None):
+    from gsplat.cuda import _wrapper
+
+    def fake_rasterize_to_indices(
+        range_start,
+        range_end,
+        transmittance,
+        means2d,
+        conics,
+        opacities,
+        width,
+        height,
+        tile_size,
+        offsets,
+        flatten_ids,
+    ):
+        gaussian_ids = torch.tensor(ids_by_batch[range_start], dtype=torch.int64)
+        if pixels_by_batch is None:
+            pixel_ids = torch.zeros_like(gaussian_ids)
+        else:
+            pixel_ids = torch.tensor(pixels_by_batch[range_start], dtype=torch.int64)
+        return gaussian_ids, pixel_ids, None
+
+    monkeypatch.setattr(_wrapper, "rasterize_to_indices_in_range", fake_rasterize_to_indices)
+
+
+@pytest.mark.parametrize("tile_size", [1, 2])
+def test_median_depth_carries_cumulative_opacity_across_batches(monkeypatch, tile_size):
+    batches = [[0], [1]] if tile_size == 1 else [[0, 1]]
+    _patch_median_rasterizer(monkeypatch, batches)
+    meta = _median_meta([0.2, 0.4], [2.0, 8.0], tile_size)
+    final_alpha = torch.tensor([[[[0.52]]]])
+
+    result = stitched._render_opacity_median(meta, final_alpha)
+
+    torch.testing.assert_close(result, torch.tensor([[8.0]]))
+
+
+def test_median_depth_selects_single_high_opacity_gaussian(monkeypatch):
+    _patch_median_rasterizer(monkeypatch, [[0]])
+    meta = _median_meta([0.8], [3.0], tile_size=1)
+
+    result = stitched._render_opacity_median(meta, torch.tensor([[[[0.8]]]]))
+
+    torch.testing.assert_close(result, torch.tensor([[3.0]]))
+
+
+def test_median_depth_matches_sequential_reference_across_pixels_and_batches(monkeypatch):
+    batches = [[0, 1, 2, 3], [4, 5]]
+    pixel_batches = [[0, 0, 0, 1], [1, 1]]
+    _patch_median_rasterizer(monkeypatch, batches, pixel_batches)
+    meta = _median_meta([0.25, 0.6, 0.3, 0.4, 0.2, 0.6], [1, 2, 3, 4, 5, 6], 2)
+    meta.update(width=2, height=1)
+
+    result = stitched._render_opacity_median(
+        meta, torch.tensor([[[[0.79], [0.808]]]], dtype=torch.float64)
+    )
+
+    # Sequential alpha compositing crosses 50% at depths 2 and 5.
+    torch.testing.assert_close(result, torch.tensor([[2.0, 5.0]]))
+
+
+def test_median_depth_includes_contributor_at_exactly_half_opacity(monkeypatch):
+    _patch_median_rasterizer(monkeypatch, [[0]])
+    meta = _median_meta([0.5], [7.0], tile_size=1)
+
+    result = stitched._render_opacity_median(meta, torch.tensor([[[[0.5]]]]))
+
+    torch.testing.assert_close(result, torch.tensor([[7.0]]))
+
+
+def test_median_depth_uses_final_opacity_for_low_alpha_and_empty_pixels(monkeypatch):
+    _patch_median_rasterizer(monkeypatch, [[0]])
+    meta = _median_meta([0.1], [5.0], tile_size=1)
+
+    result = stitched._render_opacity_median(meta, torch.tensor([[[[0.1]]]]))
+
+    torch.testing.assert_close(result, torch.tensor([[5.0]]))
+
+    _patch_median_rasterizer(monkeypatch, [])
+    empty_meta = _median_meta([], [], tile_size=1)
+    empty_meta["flatten_ids"] = torch.empty(0, dtype=torch.int64)
+    empty = stitched._render_opacity_median(empty_meta, torch.zeros((1, 1, 1, 1)))
+    torch.testing.assert_close(empty, torch.zeros((1, 1)))
 
 
 @pytest.mark.parametrize(
@@ -146,6 +281,22 @@ def test_tensor_tsdf_backend_settings_are_loaded(tmp_path):
     }
 
 
+def test_partitioned_simplification_is_optional_and_boolean(tmp_path):
+    config = sample_config()
+    settings = config["pipelines"]["mesh_postprocess"]["simplification"]
+    assert settings.pop("partitioned") is False
+    path = tmp_path / "partition.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    load_config(path)
+    settings["partitioned"] = True
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert load_config(path)["pipelines"]["mesh_postprocess"]["simplification"]["partitioned"]
+    settings["partitioned"] = "false"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="simplification.partitioned"):
+        load_config(path)
+
+
 def test_shared_grid_backend_requires_open_boundaries(tmp_path):
     config = sample_config()
     reconstruction = config["pipelines"]["reconstruction"]
@@ -206,6 +357,111 @@ def test_tensor_tsdf_rejects_block_capacity_over_vram_budget():
     with pytest.raises(RuntimeError, match="available GPU memory"):
         stitched._check_tensor_vram_budget(512 * 1024**2, 1024 * 1024**2, 256 * 1024**2)
     stitched._check_tensor_vram_budget(128 * 1024**2, 256 * 1024**2, 1024 * 1024**2)
+
+
+def test_tensor_tsdf_renders_multiple_views(monkeypatch):
+    import sys
+
+    class FakeTensor:
+        def __init__(self, value, dtype=None):
+            self.value = np.asarray(value)
+
+        def to(self, device):
+            return self
+
+        def numpy(self):
+            return self.value
+
+    class FakeVolume:
+        def __init__(self, **kwargs):
+            self.integrated_views = 0
+
+        def compute_unique_block_coordinates(self, *args):
+            return SimpleNamespace(shape=(0,))
+
+        def extract_triangle_mesh(self, weight_threshold):
+            return SimpleNamespace(
+                vertex=SimpleNamespace(positions=FakeTensor(np.empty((0, 3)))),
+                triangle=SimpleNamespace(indices=FakeTensor(np.empty((0, 3), dtype=np.int32))),
+            )
+
+    class FakeTensorVolumeGrid:
+        def __new__(cls, **kwargs):
+            nonlocal volume
+            volume = FakeVolume(**kwargs)
+            return volume
+
+    volume = None
+    fake_open3d = SimpleNamespace(
+        core=SimpleNamespace(
+            float32=object(),
+            float64=object(),
+            int32=object(),
+            Tensor=FakeTensor,
+            Device=lambda name: name,
+            cuda=SimpleNamespace(synchronize=lambda: None),
+        ),
+        camera=SimpleNamespace(
+            PinholeCameraIntrinsic=lambda *args: object(),
+        ),
+        geometry=SimpleNamespace(Image=lambda value: object()),
+        t=SimpleNamespace(
+            geometry=SimpleNamespace(
+                VoxelBlockGrid=FakeTensorVolumeGrid,
+                TriangleMesh=object,
+            )
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "open3d", fake_open3d)
+    monkeypatch.setitem(sys.modules, "gsplat", SimpleNamespace(rasterization=object()))
+    monkeypatch.setattr(tile_render, "_open3d_cuda_device", lambda *args: "CPU:0")
+    monkeypatch.setattr(tile_render, "_open3d_depth_image", lambda depth, device: object())
+    monkeypatch.setattr(tile_render, "_check_tensor_vram_budget", lambda *args: None)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (2**30, 2**30))
+    monkeypatch.setattr(virtual_depth, "_fibonacci_directions", lambda count: np.zeros((count, 3)))
+    monkeypatch.setattr(
+        virtual_depth,
+        "_camera_matrices",
+        lambda eye, target: (np.eye(4), np.eye(4)),
+    )
+    monkeypatch.setattr(tile_render, "_transformed_quaternions", lambda *args: np.ones((1, 4)))
+    monkeypatch.setattr(
+        tile_render,
+        "_render_depth_view",
+        lambda *args: (torch.full((2, 2), 2e-5), torch.ones((2, 2))),
+    )
+
+    class GaussianData:
+        columns = {
+            "scale_0": np.zeros(1),
+            "scale_1": np.zeros(1),
+            "scale_2": np.zeros(1),
+            "opacity": np.ones(1),
+        }
+
+        @staticmethod
+        def positions_at(indices):
+            return np.zeros((1, 3))
+
+    result = stitched._render_tile_mesh(
+        GaussianData(),
+        np.array([0]),
+        np.zeros(3),
+        1.0,
+        0.1,
+        3.0,
+        2,
+        (2, 2),
+        60.0,
+        0.0,
+        1.2,
+        3.0,
+        "cpu",
+        "Z",
+        tsdf_settings={"backend": "open3d_tensor", "open3d_tensor": {"block_count": 1}},
+    )
+
+    assert result[2] == 8
 
 
 @pytest.mark.parametrize("mode", ["2d", "3d"])
@@ -328,6 +584,85 @@ def test_3d_tile_join_welds_vertical_seam_and_corner():
     assert metrics["welded_pairs"] > 0
 
 
+def test_sparse_weld_remapping_and_face_compaction_are_chunked(monkeypatch):
+    from gs_tiled_depth import tile_mesh
+
+    monkeypatch.setattr(tile_mesh, "_FACE_REMAP_BATCH_SIZE", 2)
+    monkeypatch.setattr(tile_mesh, "_FACE_VALIDATION_BATCH_SIZE", 2)
+    points = np.asarray(
+        [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0], [2, 0, 0], [0, 0, 1]], dtype=float
+    )
+    faces = np.asarray([[0, 1, 2], [1, 3, 4], [0, 2, 3], [1, 4, 5]], dtype=np.int64)
+    parent = {0: 0, 2: 0, 3: 1, 1: 1}
+
+    tile_mesh._remap_faces_in_place(faces, parent)
+    np.testing.assert_array_equal(faces, [[0, 1, 0], [1, 1, 4], [0, 0, 1], [1, 4, 5]])
+
+    faces = tile_mesh._remove_degenerate_faces_in_place(points, faces)
+    np.testing.assert_array_equal(faces, [[1, 4, 5]])
+
+    compact = tile_mesh._compact_vertices_in_place(points, faces)
+    np.testing.assert_array_equal(compact, points[[1, 4, 5]])
+    np.testing.assert_array_equal(faces, [[0, 1, 2]])
+
+
+def test_vertex_compaction_preserves_order_across_batches(monkeypatch):
+    from gs_tiled_depth import tile_mesh
+
+    monkeypatch.setattr(tile_mesh, "_FACE_REMAP_BATCH_SIZE", 1)
+    points = np.arange(24).reshape(8, 3)
+    faces = np.array([[6, 3, 0], [3, 4, 6], [0, 6, 4]], dtype=np.int64)
+    original = points[faces]
+    compact = tile_mesh._compact_vertices_in_place(points, faces)
+    np.testing.assert_array_equal(compact, points[[0, 3, 4, 6]])
+    np.testing.assert_array_equal(compact[faces], original)
+    assert tile_mesh._compact_vertices_in_place(compact, faces) is compact
+    assert tile_mesh._compact_vertices_in_place(points, faces[:0]).shape == (0, 3)
+
+
+def test_tile_join_welds_on_tolerance_endpoint_and_rejects_just_outside():
+    from gs_tiled_depth.tile_mesh import join_tiles
+
+    left_lower = np.asarray((-np.inf, -np.inf))
+    left_upper = np.asarray((1.0, np.inf))
+    right_lower = np.asarray((1.0, -np.inf))
+    right_upper = np.asarray((np.inf, np.inf))
+    left_vertices = np.asarray([[1, 0, 0], [0.5, -1, 0], [0.5, 0, 1]], dtype=float)
+    right_vertices = np.asarray([[1, 0, 0], [1.5, 1, 0], [1.5, 0, 1]], dtype=float)
+    faces = np.asarray([[0, 1, 2]], dtype=np.int64)
+
+    def join_with_offset(offset):
+        moved_right = right_vertices.copy()
+        moved_right[0, 1] = offset
+        return join_tiles(
+            {
+                (0, 0): (left_vertices, faces, left_lower, left_upper),
+                (1, 0): (moved_right, faces, right_lower, right_upper),
+            },
+            1.0,
+            match_tolerance_voxels=0.25,
+        )
+
+    _, _, endpoint_metrics = join_with_offset(0.25)
+    _, _, outside_metrics = join_with_offset(0.250001)
+    assert endpoint_metrics["welded_pairs"] == 1
+    assert outside_metrics["welded_pairs"] == 0
+
+
+def test_tile_join_removes_duplicate_and_degenerate_source_faces():
+    from gs_tiled_depth.tile_mesh import join_tiles
+
+    vertices = np.asarray([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=float)
+    faces = np.asarray([[0, 1, 2], [2, 1, 0], [0, 1, 1]], dtype=np.int64)
+    lower = np.asarray((-np.inf, -np.inf))
+    upper = np.asarray((np.inf, np.inf))
+
+    joined_vertices, joined_faces, _ = join_tiles({(0, 0): (vertices, faces, lower, upper)}, 1.0)
+
+    np.testing.assert_array_equal(joined_vertices, vertices)
+    np.testing.assert_array_equal(joined_faces, [[0, 1, 2]])
+
+
 def test_shared_grid_reports_open_edges_on_tile_planes():
     from gs_tiled_depth.stitched import _mask_depth_to_tile_core, _shared_grid_seam_metrics
 
@@ -407,9 +742,9 @@ def test_t_junction_and_off_seam_gaps_keep_distinct_topology_metrics():
         ),
     }
     _, _, t_junction_metrics = join_tiles(t_junction_parts, 1.0)
-    assert t_junction_metrics["seam_boundary_edges"] == 3
-    assert t_junction_metrics["seam_boundary_length"] == 2.0
-    assert t_junction_metrics["mesh_topology"]["stitched"]["boundary_edges"] == 9
+    assert t_junction_metrics["seam_boundary_edges"] == 0
+    assert t_junction_metrics["seam_boundary_length"] == 0.0
+    assert t_junction_metrics["mesh_topology"]["stitched"]["boundary_edges"] == 6
 
     gap_parts = {
         (0, 0): (
@@ -478,8 +813,27 @@ def test_nondegenerate_face_mask_is_identical_across_batch_boundary():
     np.testing.assert_array_equal(valid, expected)
 
 
+def _check_square_boundaries(mesh, up_axis, half_widths):
+    edges = mesh.vertices[_boundary_edges(mesh.faces)]
+    height = "XYZ".index(up_axis)
+    np.testing.assert_allclose(edges[:, :, height], 0, atol=1e-12)
+    edges = np.delete(edges, height, axis=2)
+    lengths = np.linalg.norm(edges[:, 1] - edges[:, 0], axis=1)
+    # Vertex counts can change when collinear edges collapse. Each side must
+    # still lie on the original segment and span its entire length.
+    covered = np.zeros(len(edges), dtype=bool)
+    for radius in half_widths:
+        for axis in (0, 1):
+            for sign in (-1, 1):
+                on_side = np.isclose(edges[:, :, axis], sign * radius, atol=1e-12, rtol=0).all(1)
+                assert (abs(edges[on_side, :, 1 - axis]) <= radius + 1e-12).all()
+                assert lengths[on_side].sum() == pytest.approx(2 * radius)
+                covered |= on_side
+    assert covered.all()
+
+
 @pytest.mark.parametrize("up_axis", ["Y", "Z"])
-def test_plane_flattening_flattens_connected_floor_and_preserves_boundary(up_axis):
+def test_plane_flattening_flattens_connected_ceiling_and_preserves_boundary(up_axis):
     from gs_tiled_depth.meshops import flatten_mesh_planes
 
     axis = np.linspace(-1.0, 1.0, 31)
@@ -497,12 +851,12 @@ def test_plane_flattening_flattens_connected_floor_and_preserves_boundary(up_axi
     if up_axis == "Z":
         vertices = vertices[:, [0, 2, 1]]
         faces = [triangle[::-1] for triangle in faces]
-    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    mesh = trimesh.Trimesh(vertices=vertices, faces=np.asarray(faces)[:, ::-1], process=False)
     original = np.asarray(mesh.vertices).copy()
     metrics = {}
     result = flatten_mesh_planes(
         mesh,
-        {"floor": True, "walls": False, "ceiling": False},
+        {"floor": False, "walls": False, "ceiling": True},
         up_axis,
         0.05,
         metrics=metrics,
@@ -511,7 +865,7 @@ def test_plane_flattening_flattens_connected_floor_and_preserves_boundary(up_axi
     up_index = "XYZ".index(up_axis)
     before = np.abs(original[:, up_index])
     after = np.abs(np.asarray(result.vertices)[:, up_index])
-    assert metrics["planes"]["floor"] == 1
+    assert metrics["planes"]["ceiling"] == 1
     assert (
         metrics["regions"][0]["quality_after"]["distance_p95"]
         < metrics["regions"][0]["quality_before"]["distance_p95"]
@@ -519,17 +873,7 @@ def test_plane_flattening_flattens_connected_floor_and_preserves_boundary(up_axi
     assert metrics["moved_vertices"] > 0
     assert metrics["flipped_faces"] == 0
     assert np.percentile(after, 95) < np.percentile(before, 95)
-    boundary = np.unique(
-        np.concatenate(
-            [
-                np.arange(width),
-                np.arange(width) + width * (width - 1),
-                np.arange(0, width * width, width),
-                np.arange(width - 1, width * width, width),
-            ]
-        )
-    )
-    np.testing.assert_allclose(result.vertices[boundary], original[boundary], atol=1e-12)
+    _check_square_boundaries(result, up_axis, [1.0])
 
 
 def test_plane_flattening_processes_floor_and_ceiling_separately():
@@ -564,7 +908,7 @@ def test_plane_flattening_processes_floor_and_ceiling_separately():
         metrics=metrics,
         log=lambda _: None,
     )
-    assert metrics["planes"]["floor"] == 1
+    assert metrics["floor_replacement"]["replaced_patches"] == 1
     assert metrics["planes"]["ceiling"] == 1
 
 
@@ -598,14 +942,16 @@ def test_floor_only_does_not_flatten_downward_ceiling(up_axis):
     metrics = {}
     result = flatten_mesh_planes(
         mesh,
-        {"floor": True, "walls": False, "ceiling": False, "merge": False},
+        {"floor": True, "walls": False, "ceiling": False},
         up_axis,
         0.05,
         metrics=metrics,
         log=lambda _: None,
     )
-    np.testing.assert_array_equal(result.vertices[441:], original[441:])
-    assert metrics["planes"] == {"floor": 1, "walls": 0, "ceiling": 0}
+    height = result.vertices[:, "XYZ".index(up_axis)]
+    np.testing.assert_allclose(result.vertices[height > 1], original[441:], atol=1e-12)
+    assert metrics["floor_replacement"]["replaced_patches"] == 1
+    assert np.max(abs(height[height < 1])) < 0.005
 
 
 def test_plane_flattening_skips_horizontal_region_with_mixed_winding():
@@ -634,14 +980,14 @@ def test_plane_flattening_skips_horizontal_region_with_mixed_winding():
     metrics = {}
     result = flatten_mesh_planes(
         mesh,
-        {"floor": True, "walls": False, "ceiling": True, "merge": False},
+        {"floor": False, "walls": False, "ceiling": True},
         "Y",
         0.05,
         metrics=metrics,
         log=lambda _: None,
     )
     np.testing.assert_allclose(result.vertices, original, atol=1e-12)
-    assert metrics["planes"] == {"floor": 0, "walls": 0, "ceiling": 0}
+    assert metrics["planes"] == {"walls": 0, "ceiling": 0}
 
 
 def test_plane_flattening_processes_multiple_floor_levels():
@@ -654,7 +1000,7 @@ def test_plane_flattening_processes_multiple_floor_levels():
     for height in (0.0, 2.0, 4.0):
         y = height + 0.02 * np.sin(x * np.pi) * np.sin(z * np.pi)
         offset = len(vertices)
-        vertices.extend(np.column_stack((x.ravel(), y.ravel(), z.ravel())))
+        vertices.extend(np.column_stack((x.ravel() + 3 * height, y.ravel(), z.ravel())))
         for row in range(len(axis) - 1):
             for column in range(len(axis) - 1):
                 first = offset + row * len(axis) + column
@@ -667,13 +1013,13 @@ def test_plane_flattening_processes_multiple_floor_levels():
     metrics = {}
     flatten_mesh_planes(
         mesh,
-        {"floor": True, "walls": False, "ceiling": False, "merge": False},
+        {"floor": True, "walls": False, "ceiling": False},
         "Y",
         0.05,
         metrics=metrics,
         log=lambda _: None,
     )
-    assert metrics["planes"]["floor"] == 3
+    assert metrics["floor_replacement"]["replaced_patches"] == 3
 
 
 def test_plane_flattening_processes_multiple_ceiling_levels():
@@ -701,13 +1047,13 @@ def test_plane_flattening_processes_multiple_ceiling_levels():
     metrics = {}
     flatten_mesh_planes(
         mesh,
-        {"floor": True, "walls": False, "ceiling": True, "merge": False},
+        {"floor": False, "walls": False, "ceiling": True},
         "Y",
         0.05,
         metrics=metrics,
         log=lambda _: None,
     )
-    assert metrics["planes"]["floor"] == 2
+    assert "floor_replacement" not in metrics
     assert metrics["planes"]["ceiling"] == 2
 
 
@@ -730,23 +1076,25 @@ def test_plane_flattening_processes_disconnected_regions_at_same_height():
                         [first + 1, first + size, first + size + 1],
                     )
                 )
-        surfaces.append(trimesh.Trimesh(vertices=vertices, faces=faces, process=False))
+        surfaces.append(
+            trimesh.Trimesh(vertices=vertices, faces=np.asarray(faces)[:, ::-1], process=False)
+        )
     mesh = trimesh.util.concatenate(surfaces)
     original = np.asarray(mesh.vertices).copy()
     metrics = {}
     result = flatten_mesh_planes(
         mesh,
-        {"floor": True, "walls": False, "ceiling": False, "merge": False},
+        {"floor": False, "walls": False, "ceiling": True},
         "Y",
         0.05,
         metrics=metrics,
         log=lambda _: None,
     )
-    assert metrics["planes"]["floor"] == 2
+    assert metrics["planes"]["ceiling"] == 2
     assert metrics["moved_vertices"] > 0
     np.testing.assert_allclose(
-        result.vertices[31 * 31 + 21 * 21 :],
-        original[31 * 31 + 21 * 21 :],
+        result.vertices[result.vertices[:, 0] >= 79],
+        original[original[:, 0] >= 79],
         atol=1e-12,
     )
 
@@ -774,7 +1122,7 @@ def test_plane_flattening_processes_multiple_wall_planes():
     metrics = {}
     flatten_mesh_planes(
         mesh,
-        {"floor": False, "walls": True, "ceiling": False, "merge": False},
+        {"floor": False, "walls": True, "ceiling": False},
         "Y",
         0.05,
         metrics=metrics,
@@ -783,7 +1131,7 @@ def test_plane_flattening_processes_multiple_wall_planes():
     assert metrics["planes"]["walls"] == 2
 
 
-def test_plane_flattening_merge_reduces_faces_and_preserves_openings():
+def test_plane_flattening_rebuilds_outer_and_inner_contours():
     from gs_tiled_depth.meshops import edge_topology_counts, flatten_mesh_planes
 
     axis = np.linspace(-1.0, 1.0, 31)
@@ -801,28 +1149,28 @@ def test_plane_flattening_merge_reduces_faces_and_preserves_openings():
                     [first + 1, first + len(axis), first + len(axis) + 1],
                 )
             )
-    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    mesh = trimesh.Trimesh(vertices=vertices, faces=np.asarray(faces)[:, ::-1], process=False)
     original_faces = len(mesh.faces)
-    original_topology = edge_topology_counts(mesh.faces, len(mesh.vertices))
     metrics = {}
     result = flatten_mesh_planes(
         mesh,
-        {"floor": True, "walls": False, "ceiling": False, "merge": True},
+        {"floor": False, "walls": False, "ceiling": True},
         "Y",
         0.05,
         metrics=metrics,
         log=lambda _: None,
     )
-    assert metrics["merged_faces"] > 0
-    assert len(result.faces) < original_faces * 0.2
-    assert edge_topology_counts(result.faces, len(result.vertices)) == original_topology
-    centers = np.asarray(result.triangles_center)
-    assert not np.any((np.abs(centers[:, 0]) < 0.12) & (np.abs(centers[:, 2]) < 0.12))
+    assert metrics["merged_faces"] == original_faces - 8
+    assert len(result.faces) == 8
+    assert edge_topology_counts(result.faces, len(result.vertices)) == {
+        "boundary_edges": 8,
+        "non_manifold_edges": 0,
+    }
+    _check_square_boundaries(result, "Y", [1.0, 2 / 15])
+    assert result.area == pytest.approx(4 - (4 / 15) ** 2)
 
 
-def test_plane_flattening_merge_with_existing_vertices_only(monkeypatch):
-    import fast_simplification
-
+def test_plane_flattening_rebuild_uses_only_original_corners():
     from gs_tiled_depth.meshops import flatten_mesh_planes
 
     axis = np.linspace(-1.0, 1.0, 21)
@@ -838,56 +1186,50 @@ def test_plane_flattening_merge_with_existing_vertices_only(monkeypatch):
                     [first + 1, first + len(axis), first + len(axis) + 1],
                 )
             )
-    boundary = [*range(21)]
-    boundary.extend(row * 21 + 20 for row in range(1, 21))
-    boundary.extend(20 * 21 + column for column in range(19, -1, -1))
-    boundary.extend(row * 21 for row in range(19, 0, -1))
-    center = 10 * 21 + 10
-    reduced_faces = np.asarray(
-        [[index, (index + 1) % len(boundary), len(boundary)] for index in range(len(boundary))],
-        dtype=np.int64,
-    )
-    retained = np.asarray([*boundary, center], dtype=np.int64)
-
-    def simplify(points, input_faces, **kwargs):
-        return points[retained], reduced_faces
-
-    monkeypatch.setattr(fast_simplification, "simplify", simplify)
-    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    mesh = trimesh.Trimesh(vertices=vertices, faces=np.asarray(faces)[:, ::-1], process=False)
     result = flatten_mesh_planes(
         mesh,
-        {"floor": True, "walls": False, "ceiling": False, "merge": True},
+        {"floor": False, "walls": False, "ceiling": True},
         "Y",
         0.05,
         log=lambda _: None,
     )
-    assert len(result.faces) == len(boundary)
+    assert len(result.faces) == 2
+    assert len(result.vertices) == 4
+    _check_square_boundaries(result, "Y", [1.0])
 
 
-def test_old_config_defaults_plane_flattening_to_disabled(tmp_path):
+@pytest.mark.parametrize("value", [True, False])
+def test_plane_flattening_rejects_obsolete_merge(tmp_path, value):
+    config = sample_config()
+    config["pipelines"]["mesh_postprocess"]["plane_flattening"]["merge"] = value
+    path = tmp_path / "obsolete-merge.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="merge"):
+        load_config(path)
+
+
+def test_old_config_enables_floor_flattening_by_default(tmp_path):
     config = sample_config()
     config["pipelines"]["mesh_postprocess"].pop("plane_flattening", None)
     path = tmp_path / "old-config.yaml"
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
     loaded = load_config(path)
     assert loaded["pipelines"]["mesh_postprocess"]["plane_flattening"] == {
-        "floor": False,
+        "floor": True,
         "walls": False,
         "ceiling": False,
-        "merge": False,
     }
 
 
 @pytest.mark.parametrize(
-    ("filename", "mode", "tile_simplification"),
+    ("filename", "mode"),
     [
-        ("pipeline_config.indoor.sample.yaml", "3d", False),
-        ("pipeline_config.outdoor.sample.yaml", "2d", False),
-        ("pipeline_config.indoor.tile_simplification_25.sample.yaml", "3d", True),
-        ("pipeline_config.outdoor.tile_simplification_25.sample.yaml", "2d", True),
+        ("pipeline_config.indoor.sample.yaml", "3d"),
+        ("pipeline_config.outdoor.sample.yaml", "2d"),
     ],
 )
-def test_environment_sample_configs(filename, mode, tile_simplification):
+def test_environment_sample_configs(filename, mode):
     config = load_config(PROJECT_ROOT / filename)
     reconstruction = config["pipelines"]["reconstruction"]
     assert config["scene"]["up_axis"] == "Y"
@@ -896,17 +1238,11 @@ def test_environment_sample_configs(filename, mode, tile_simplification):
     assert reconstruction["tsdf"]["voxel_size"] == 0.05
     assert config["pipelines"]["mesh_postprocess"]["smoothing"]["iterations"] == 15
     assert config["pipelines"]["mesh_postprocess"]["plane_flattening"] == {
-        "floor": False,
+        "floor": True,
         "walls": False,
         "ceiling": False,
-        "merge": False,
     }
-    assert (
-        reconstruction.get("tile_simplification", {}).get("enabled", False) is tile_simplification
-    )
-    assert reconstruction.get("tile_simplification", {}).get("target_face_ratio") == (
-        0.25 if tile_simplification else None
-    )
+    assert not reconstruction.get("tile_simplification", {}).get("enabled", False)
 
 
 @pytest.mark.parametrize("binary", [True, False])
@@ -1168,6 +1504,57 @@ def test_two_dimensional_buckets_match_per_tile_selection():
             )
 
 
+def test_gaussian_support_assigns_boundary_crossing_and_empty_core_tiles():
+    positions = np.asarray([[0.95, 0.5, 0.5], [2.1, 0.5, 0.5]], dtype=np.float32)
+    support = np.asarray([[0.1, 0.1, 0.1], [0.0, 0.0, 0.0]], dtype=np.float32)
+    core_counts, candidates = stitched._tile_gaussian_buckets_2d(
+        positions[:, 0],
+        positions[:, 1],
+        np.asarray([0.0, 0.0]),
+        1.0,
+        0.0,
+        support_half_extents=support,
+    )
+
+    assert core_counts[(0, 0)] == 1
+    assert (1, 0) not in core_counts
+    np.testing.assert_array_equal(candidates[(1, 0)], [0])
+    tiles = stitched._tile_grid(
+        np.asarray([0.95, 0.5, 0.5]),
+        np.asarray([2.1, 0.5, 0.5]),
+        1.0,
+        0.1,
+        None,
+        None,
+    )
+    assert (1, 0) in tiles.keys() & candidates.keys()
+
+    core_counts, candidates = stitched._tile_gaussian_buckets_3d(
+        positions,
+        np.asarray([0.0, 0.0, 0.0]),
+        np.asarray([1.0, 1.0, 1.0]),
+        np.zeros(3),
+        support_half_extents=support,
+    )
+    assert (1, 0, 0) not in core_counts
+    np.testing.assert_array_equal(candidates[(1, 0, 0)], [0])
+
+
+def test_rotated_anisotropic_support_and_opacity_culling():
+    quaternion = np.asarray([[np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)]])
+    extents, eligible = stitched._covariance_support_half_extents(
+        np.asarray([[2.0, 1.0, 0.5]]), quaternion, np.asarray([1.0])
+    )
+
+    np.testing.assert_allclose(extents[0], [3.33, 6.66, 1.665], atol=0.002, rtol=1e-6)
+    assert eligible.tolist() == [True]
+    culled_extents, eligible = stitched._covariance_support_half_extents(
+        np.asarray([[2.0, 1.0, 0.5]]), quaternion, np.asarray([1.0 / 510.0])
+    )
+    np.testing.assert_array_equal(culled_extents, np.zeros((1, 3)))
+    assert eligible.tolist() == [False]
+
+
 def test_duplicate_triangle_cleanup_and_hole_fill():
     vertices = np.array([[10, 20, 30], [11, 20, 30], [10, 21, 30], [10, 20, 31]], dtype=float)
     mesh = trimesh.Trimesh(
@@ -1236,7 +1623,7 @@ def test_packed_edge_groups_match_trimesh_adjacency_and_boundary_edges():
     undirected = np.sort(directed, axis=1)
     unique, counts = np.unique(undirected, axis=0, return_counts=True)
     expected_boundary = unique[counts == 1]
-    np.testing.assert_array_equal(_boundary_edges(faces)[0], expected_boundary)
+    np.testing.assert_array_equal(_boundary_edges(faces), expected_boundary)
 
     square_faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
     assert _boundary_loops(square_faces) == [[0, 1, 2, 3]]
@@ -1323,6 +1710,41 @@ def test_pipeline_records_topology_after_stages_and_reuses_noop_counts():
     assert edge_topology_counts(result.faces, len(result.vertices)) == topology["hole_filling"]
 
 
+@pytest.mark.parametrize("replace_faces", [False, True])
+def test_pipeline_reuses_topology_until_flattening_changes_connectivity(monkeypatch, replace_faces):
+    from gs_tiled_depth import meshops
+
+    mesh = trimesh.creation.icosphere(subdivisions=1)
+    config = sample_config()
+    stages = config["pipelines"]["mesh_postprocess"]
+    for name in ("cleaning", "hole_filling", "simplification"):
+        stages[name]["enabled"] = False
+    stages["smoothing"].update(enabled=True, iterations=1)
+    stages["plane_flattening"]["ceiling"] = True
+    topology = {"stitched": edge_topology_counts(mesh.faces, len(mesh.vertices))}
+    counted = []
+
+    def flatten(result, *_args, **_kwargs):
+        result.vertices = result.vertices + [0, 1, 0]
+        if replace_faces:
+            faces = result.faces.copy()
+            faces[0] = faces[1]
+            result.faces = faces
+        return result
+
+    def count(faces, vertex_count):
+        counted.append(len(faces))
+        return edge_topology_counts(faces, vertex_count)
+
+    monkeypatch.setattr(meshops, "flatten_mesh_planes", flatten)
+    monkeypatch.setattr(meshops, "edge_topology_counts", count)
+    result = apply_pipeline(mesh, config, stage_topology=topology, log=lambda _: None)
+
+    assert topology["smoothing"] is topology["stitched"]
+    assert topology["plane_flattening"] == edge_topology_counts(result.faces, len(result.vertices))
+    assert counted == ([len(result.faces)] if replace_faces else [])
+
+
 def test_packed_face_deduplication_keeps_first_occurrence():
     faces = np.array([[2, 0, 1], [3, 4, 5], [1, 2, 0], [0, 1, 2]], dtype=np.int64)
     keep = _unique_face_keep_mask(faces, 6)
@@ -1407,6 +1829,40 @@ def test_disk_backed_simplification_matches_in_memory_output(tmp_path):
     assert not list(tmp_path.glob(".simplification-input-*"))
 
 
+def test_disk_backed_simplification_cleans_up_partial_scratch(tmp_path, monkeypatch):
+    from gs_tiled_depth import mesh_simplification
+
+    mesh = trimesh.creation.icosphere(subdivisions=2)
+    settings = {"target_face_ratio": 0.5, "target_face_count": None}
+    copy_array = mesh_simplification._copy_array_to_memmap
+
+    def write_array(source, path, dtype):
+        if path.name == "faces.npy":
+            raise OSError("scratch write failed")
+        return copy_array(source, path, dtype)
+
+    monkeypatch.setattr(mesh_simplification, "_copy_array_to_memmap", write_array)
+    with pytest.raises(OSError, match="scratch write failed"):
+        simplify_mesh(mesh, settings, scratch_dir=tmp_path, log=lambda _: None)
+
+    assert len(mesh.faces) > 0
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("indices", "dtype"),
+    [
+        ([-(2**31), 2**31 - 1], np.int32),
+        ([-(2**31) - 1, 0], np.int64),
+        ([0, 2**31], np.int64),
+    ],
+)
+def test_simplification_scratch_face_dtype_guards_narrowing(indices, dtype):
+    from gs_tiled_depth.mesh_simplification import _scratch_face_dtype
+
+    assert _scratch_face_dtype(np.array(indices, dtype=np.int64)) == np.dtype(dtype)
+
+
 def test_apply_pipeline_releases_owned_mesh_after_stage_replaces_it(monkeypatch):
     import weakref
 
@@ -1453,7 +1909,7 @@ def test_simplify_cli_uses_and_cleans_file_backed_scratch(tmp_path):
         main(["simplify", str(source), "--config", str(config_path), "--output", str(output)]) == 0
     )
     assert output.is_file()
-    assert not (tmp_path / ".simplified.ply.scratch").exists()
+    assert not list(tmp_path.glob(".simplified.ply.scratch-*"))
 
 
 def test_smoothing_keeps_duplicate_neighbor_edges_with_compact_sparse_values():
@@ -1476,14 +1932,13 @@ def test_smoothing_keeps_duplicate_neighbor_edges_with_compact_sparse_values():
     reference_adjacency.data[:] = 1.0
     degrees = np.asarray(reference_adjacency.sum(axis=1)).ravel()
     reference_vertices = mesh.vertices.copy()
-    for coefficient in (0.5, -0.53):
+    # Keep both Taubin steps above the smoothing guard's minimum area.
+    settings = {"iterations": 1, "lambda": 0.35, "mu": -0.53, "preserve_boundary": False}
+    for coefficient in (settings["lambda"], settings["mu"]):
         average = reference_adjacency @ reference_vertices / np.maximum(degrees[:, None], 1.0)
         reference_vertices += coefficient * (average - reference_vertices)
 
-    result = smooth_mesh(
-        mesh,
-        {"iterations": 1, "lambda": 0.5, "mu": -0.53, "preserve_boundary": False},
-    )
+    result = smooth_mesh(mesh, settings)
 
     np.testing.assert_allclose(result.vertices, reference_vertices)
 
@@ -1655,10 +2110,11 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda device=None: None)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device=None: 0)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     render_calls = []
 
-    def fake_render(data, indices, *args):
+    def fake_render(data, indices, *args, **kwargs):
         render_calls.append(args[-3])
         vertices = np.asarray(
             [[-0.5, -0.5, -0.5], [0.5, -0.5, 0.5], [-0.5, 0.5, 0.5]],
@@ -1747,7 +2203,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     assert report["input_gaussians"] == count
     assert report["low_opacity_gaussians"] is None
     assert report["mesh_postprocess_settings"] == config["pipelines"]["mesh_postprocess"]
-    assert set(report["mesh_topology"]) == {"stitched", "final"}
+    assert set(report["mesh_topology"]) == {"stitched", "plane_flattening", "final"}
     assert report["mesh_topology"]["stitched"] == report["mesh_topology"]["final"]
     assert len(report["tiles"][0]["tile"]) == (3 if tiling_mode == "3d" else 2)
     assert report["gpu_peak_memory_bytes"] == 0
@@ -1756,6 +2212,8 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     assert report["tiles"][0]["historical_gpu_peak_memory_bytes"] is None
     assert report["profile"]["enabled"] is True
     assert "tile_depth_generation" in report["profile"]["stage_metrics"]
+    assert report["profile"]["checkpoint_reuse"] == {"tiles": 0, "stitched_mesh": False}
+    assert Path(report["profile"]["timeline_path"]).is_file()
 
     stitched_checkpoint = next(checkpoint_dir.rglob("stitched.npz"))
     with np.load(stitched_checkpoint, allow_pickle=False) as archive:
@@ -1788,6 +2246,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
                 str(checkpoint_dir),
                 "--report",
                 str(cached_report_path),
+                "--profile",
             ]
         )
         == 0
@@ -1795,6 +2254,10 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     cached_report = yaml.safe_load(cached_report_path.read_text(encoding="utf-8"))
     assert cached_report["checkpoint_reused_tiles"] == cached_report["tile_count"]
     assert cached_report["stitched_checkpoint_reused"] is True
+    assert cached_report["profile"]["checkpoint_reuse"] == {
+        "tiles": cached_report["tile_count"],
+        "stitched_mesh": True,
+    }
     assert cached_report["mesh_topology"] == report["mesh_topology"]
     assert cached_report["gpu_peak_memory_bytes"] == 0
     assert cached_report["tiles"][0]["gpu_peak_memory_bytes"] is None
@@ -1834,6 +2297,9 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
         assert report["low_opacity_gaussians"] == 0
         assert report["retained_gaussians"] == count
         assert report["reconstruction_settings"]["floater_removal"]["algorithm"] == 6
+        assert report["reconstruction_settings"]["seam_algorithm"] == 4
+        settings = json.dumps(report["reconstruction_settings"], sort_keys=True).encode()
+        assert (checkpoint_dir / hashlib.sha256(settings).hexdigest() / "stitched.npz").is_file()
     assert len(render_calls) > floater_call_count
     assert len(render_calls) > floater_call_count + 1
 
@@ -1865,7 +2331,10 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA is required for virtual-depth rendering"
 )
-def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(tmp_path):
+@pytest.mark.parametrize("depth_method", ["expected", "median"])
+def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(
+    tmp_path, depth_method
+):
     count = 256
     index = np.arange(count)
     z = 1 - 2 * (index + 0.5) / count
@@ -1898,6 +2367,7 @@ def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(tm
     reconstruction_config["tiling"].update({"tile_size": 4.0, "overlap": 0.5})
     reconstruction_config["virtual_depth"].update(
         {
+            "method": depth_method,
             "views": 4,
             "resolution": [32, 32],
         }
@@ -1938,3 +2408,242 @@ def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(tm
     for axis in (0, 1):
         on_tile_plane = np.all(np.abs(boundary_vertices[:, :, axis]) < 1e-5, axis=1)
         assert not on_tile_plane.any()
+
+
+def test_merge_cli_combines_splats_and_mesh_into_self_contained_usdc(tmp_path):
+    pytest.importorskip("pxr")
+    pytest.importorskip("usd_convert_gsplat")
+    from pxr import Usd, UsdGeom
+
+    config = sample_config()
+    ply_path = tmp_path / "scene.ply"
+    write_gaussian_ply(ply_path)
+    mesh_path = tmp_path / "scene.usdc"
+    save_mesh(trimesh.creation.box(), mesh_path, config)
+
+    argv = ["merge", str(ply_path), str(mesh_path), "--output", str(tmp_path / "merged")]
+    assert main(argv) == 0
+    output = tmp_path / "merged.usdc"
+    assert output.is_file()
+
+    stage = Usd.Stage.Open(str(output))
+    assert stage.GetDefaultPrim().GetPath() == "/World"
+    assert UsdGeom.GetStageUpAxis(stage) == "Z"
+    assert UsdGeom.GetStageMetersPerUnit(stage) == config["scene"]["meters_per_unit"]
+    ops = UsdGeom.Xform(stage.GetPrimAtPath("/World")).GetOrderedXformOps()
+    assert [op.Get() for op in ops if op.GetOpName().endswith("rotateX")] == [90.0]
+    splat_prim = stage.GetPrimAtPath("/World/GaussianSplats")
+    assert splat_prim.GetTypeName() == "ParticleField3DGaussianSplat"
+    assert len(splat_prim.GetAttribute("positions").Get()) == 4
+    assert stage.GetPrimAtPath("/World/Mesh/Mesh").IsA(UsdGeom.Mesh)
+
+    ply_path.unlink()
+    mesh_path.unlink()
+    reopened = Usd.Stage.Open(str(output))
+    assert reopened.GetPrimAtPath("/World/GaussianSplats").IsValid()
+
+
+def test_merge_cli_preserves_up_axis_and_skips_rotation_when_axes_match(tmp_path):
+    pytest.importorskip("pxr")
+    pytest.importorskip("usd_convert_gsplat")
+    from pxr import Usd, UsdGeom
+
+    config = sample_config()
+    ply_path = tmp_path / "scene.ply"
+    write_gaussian_ply(ply_path)
+    mesh_path = tmp_path / "scene.usdc"
+    save_mesh(trimesh.creation.box(), mesh_path, config)
+    output = tmp_path / "merged.usdc"
+
+    argv = [
+        "merge",
+        str(ply_path),
+        str(mesh_path),
+        "--output",
+        str(output),
+        "--output-up-axis",
+        "Y",
+    ]
+    assert main(argv) == 0
+
+    stage = Usd.Stage.Open(str(output))
+    assert UsdGeom.GetStageUpAxis(stage) == "Y"
+    ops = UsdGeom.Xform(stage.GetPrimAtPath("/World")).GetOrderedXformOps()
+    assert not ops
+    assert stage.GetPrimAtPath("/World/GaussianSplats").IsValid()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["output-usdz", "output-equals-mesh", "missing-ply", "mesh-ply-extension"],
+)
+def test_merge_cli_rejects_invalid_arguments(tmp_path, case):
+    pytest.importorskip("pxr")
+    pytest.importorskip("usd_convert_gsplat")
+    config = sample_config()
+    ply_path = tmp_path / "scene.ply"
+    write_gaussian_ply(ply_path)
+    mesh_path = tmp_path / "scene.usdc"
+    save_mesh(trimesh.creation.box(), mesh_path, config)
+    output = tmp_path / "merged.usdc"
+
+    argv = ["merge", str(ply_path), str(mesh_path), "--output", str(output)]
+    if case == "output-usdz":
+        argv[-1] = str(tmp_path / "merged.usdz")
+    elif case == "output-equals-mesh":
+        argv[-1] = str(mesh_path)
+    elif case == "missing-ply":
+        argv[1] = str(tmp_path / "missing.ply")
+    elif case == "mesh-ply-extension":
+        argv[2] = str(ply_path)
+
+    assert main(argv) == 2
+    assert not output.exists()
+    if case == "output-usdz":
+        assert not (tmp_path / "merged.usdz").exists()
+
+
+def test_merge_cli_refuses_existing_output_and_overwrites_with_flag(tmp_path):
+    pytest.importorskip("pxr")
+    pytest.importorskip("usd_convert_gsplat")
+    config = sample_config()
+    ply_path = tmp_path / "scene.ply"
+    write_gaussian_ply(ply_path)
+    mesh_path = tmp_path / "scene.usdc"
+    save_mesh(trimesh.creation.box(), mesh_path, config)
+    output = tmp_path / "merged.usdc"
+    argv = ["merge", str(ply_path), str(mesh_path), "--output", str(output)]
+
+    assert main(argv) == 0
+    original = output.read_bytes()
+    assert main(argv) == 2
+    assert output.read_bytes() == original
+    assert main([*argv, "--overwrite"]) == 0
+
+
+def test_merge_rejects_mesh_usd_without_stage_metadata(tmp_path):
+    pytest.importorskip("pxr")
+    from pxr import Usd, UsdGeom
+
+    ply_path = tmp_path / "scene.ply"
+    write_gaussian_ply(ply_path)
+    mesh_path = tmp_path / "bare.usdc"
+    stage = Usd.Stage.CreateNew(str(mesh_path))
+    UsdGeom.Xform.Define(stage, "/Root")
+    stage.SetDefaultPrim(stage.GetPrimAtPath("/Root"))
+    stage.GetRootLayer().Save()
+
+    with pytest.raises(ValueError, match="metadata is missing upAxis"):
+        merge_splat_mesh(ply_path, mesh_path, tmp_path / "merged.usdc")
+
+
+@pytest.mark.parametrize("reason", ["geometry", "float32"])
+def test_plane_rejection_is_atomic(monkeypatch, reason):
+    from gs_tiled_depth import mesh_geometry, meshops
+
+    axis = np.linspace(-1, 1, 21)
+    x, z = np.meshgrid(axis, axis)
+    vertices = np.column_stack((x.ravel(), 0.02 * np.sin(x.ravel() * 3), z.ravel()))
+    ids = np.arange(x.size).reshape(x.shape)[:-1, :-1].ravel()
+    faces = np.vstack([ids[:, None] + [0, 21, 1], ids[:, None] + [1, 21, 22]])
+    faces = faces[:, ::-1]
+    mesh = trimesh.Trimesh(vertices.copy(), faces.copy(), process=False)
+    checks = []
+
+    def unsafe(area, normals, candidate, triangles):
+        checks.append(len(candidate))
+        return np.full(len(area), reason == "geometry" or len(checks) > 1)
+
+    monkeypatch.setattr(mesh_geometry, "_unsafe_plane_faces", unsafe)
+    metrics = {}
+    meshops.flatten_mesh_planes(
+        mesh, dict(floor=False, walls=False, ceiling=True), "Y", 0.05, metrics=metrics
+    )
+    assert len(checks) == (16 if reason == "geometry" else 2)
+    assert metrics["rejected_patches"][reason] == 1
+    assert metrics["moved_vertices"] == metrics["merged_faces"] == 0
+    np.testing.assert_array_equal(mesh.vertices, vertices)
+    np.testing.assert_array_equal(mesh.faces, faces)
+
+
+@pytest.mark.parametrize("height", [-1, 0, 0.1, np.nan])
+def test_plane_rejects_unsafe_faces(height):
+    from gs_tiled_depth.mesh_geometry import _unsafe_plane_faces
+
+    points = np.array([[0.0, 0, 0], [1, 0, 0], [0, height, 0]])
+    assert _unsafe_plane_faces(
+        np.array([0.5]), np.array([[0.0, 0, 1]]), points, np.array([[0, 1, 2]])
+    ).all()
+
+
+@pytest.mark.parametrize("dimension", [2, 3])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_offset_parallel_sheets_stay_separate(dimension, reverse):
+    from gs_tiled_depth.tile_mesh import join_tiles
+
+    left = np.array([[1, 0, 0], [1, 1, 0], [0, 0, 0]], float)
+    right = np.array([[1, 0, 0.02], [1, 1, 0.02], [2, 0, 0.02]], float)
+    faces = np.array([[0, 1, 2]])
+    low = np.full(dimension, -np.inf)
+    high = np.full(dimension, np.inf)
+    parts = {
+        (0,) * dimension: (left, faces, low, np.r_[1, high[1:]]),
+        (1,) + (0,) * (dimension - 1): (
+            right,
+            faces[:, ::-1] if reverse else faces,
+            np.r_[1, low[1:]],
+            high,
+        ),
+    }
+    points, _, stats = join_tiles(parts, 1.0)
+    assert len(points) == 6
+    assert stats["welded_pairs"] == 0
+
+
+@pytest.mark.parametrize("dimension", [2, 3])
+def test_weld_handles_multiple_subdivisions_without_flipping_faces(dimension):
+    from gs_tiled_depth.tile_mesh import join_tiles
+
+    lower = np.full(dimension, -np.inf)
+    upper = np.full(dimension, np.inf)
+    left = np.array([[0, 0, 0], [0, 1, 0], [-1, 0, 0]], float)
+    right = np.array([[0, 0, 0], [0, 0.3, 0.01], [0, 0.7, 0], [0, 1, 0], [1, 0, 0]], float)
+    parts = {
+        (0,) * dimension: (left, np.array([[0, 1, 2]]), lower, np.r_[0, upper[1:]]),
+        (1,) + (0,) * (dimension - 1): (
+            right,
+            np.array([[1, 0, 4], [2, 1, 4], [3, 2, 4]]),
+            np.r_[0, lower[1:]],
+            upper,
+        ),
+    }
+    points, faces, stats = join_tiles(parts, 1.0)
+    assert stats["seam_boundary_edges"] == 0
+    assert stats["mesh_topology"]["stitched"]["non_manifold_edges"] == 0
+    assert len(faces) == 6
+    a, b, c = points[faces].transpose(1, 0, 2)
+    assert np.all(np.cross(b - a, c - a)[:, 2] > 0)
+
+
+def test_ambiguous_boundary_paths_keep_coarse_edge():
+    from gs_tiled_depth.tile_mesh import _split_seams
+
+    # Two monotone paths connect 0 to 1. Neither can safely replace the coarse edge.
+    points = np.array(
+        [[0, 0, 0], [0, 1, 0], [-1, 0, 0], [0, 0.5, 0.01], [0, 0.5, -0.01], [1, 0, 0], [1, 1, 0]],
+        float,
+    )
+    faces = np.array([[0, 1, 2], [3, 0, 5], [1, 3, 5], [4, 0, 6], [1, 4, 6]])
+    owners = {i: {(0, 0), (1, 0)} for i in (0, 1)}
+    result = _split_seams(points, faces.copy(), owners, 1e-4, 0.1)
+    np.testing.assert_array_equal(result, faces)
+
+
+def test_split_rejects_duplicate_face_and_non_manifold_edge():
+    from gs_tiled_depth.tile_mesh import _split_seams
+
+    points = np.array([[0, 0, 0], [0, 1, 0], [-1, 0, 0], [0, 0.5, 0.01], [-1, 1, 0]], float)
+    faces = np.array([[0, 1, 2], [3, 0, 2], [1, 3, 4]])
+    owners = {i: {(0, 0), (1, 0)} for i in (0, 1)}
+    result = _split_seams(points, faces.copy(), owners, 1e-4, 0.1)
+    np.testing.assert_array_equal(result, faces)

@@ -18,15 +18,84 @@ coordinate units.
   smooth the surface, and simplify the result. The sample enables all four
   stages and aims to keep about 10% of the faces present before simplification.
   Set `simplification.target_face_count` to use a triangle count instead.
+  Final simplification keeps open boundary vertices fixed by default and
+  rejects candidates that add non-manifold edges or move border vertices,
+  retrying once with a milder target before keeping the mesh unchanged.
+- Cleaning removes duplicate and zero-area triangles before filtering components.
+  A positive `cleaning.min_triangle_area` also removes triangles below that area.
+  Faces that share an edge belong to the same component, even if three or more
+  faces share it. A shared vertex alone does not connect faces.
+  Set `cleaning.min_component_area` to zero to keep small components. Both
+  thresholds use squared input units. If cleaning removes every face, the run
+  stops before export.
+- Set `smoothing.preserve_boundary: true` to pin open boundaries. Smoothing
+  preserves sharp creases and limits vertex movement to avoid flipped or
+  collapsed faces. It stops early if a full pair of passes leaves the mesh
+  unchanged.
+
+`pipelines.reconstruction.virtual_depth.method` selects `expected` (the
+default) or `median`. Median depth selects the first front-to-back Gaussian
+contribution that reaches 50% of the pixel's final opacity, excluding
+background transmittance. Median uses separate checkpoints from Expected
+Depth. Set `pipelines.reconstruction.virtual_depth.save_maps: true` to save
+per-tile depth, opacity, and validity arrays as compressed NPZ files beside
+the output. For scalable TSDF, see [tile replay](../tools/README.md#replay-a-scalable-tsdf-tile) for camera metadata and offline fusion.
 
 ## Simplify tiles before stitching
 
-The standard samples leave this stage disabled. The 25% samples set
-`target_face_ratio: 0.25` and `preserve_border: true` under
+The standard samples leave this stage disabled. To target 25% of the faces,
+set `enabled: true`, `target_face_ratio: 0.25`, and `preserve_border: true` under
 `pipelines.reconstruction.tile_simplification`. The ratio applies to the
 face count of each clipped tile before stitching. Border preservation can leave
 more faces. Final simplification uses a separate target under
-`pipelines.mesh_postprocess.simplification`.
+`pipelines.mesh_postprocess.simplification` and also preserves open boundaries
+by default; set `simplification.preserve_border: false` to let the borders
+collapse.
+
+With border preservation, a triangle with at least two fixed vertices
+cannot be removed by an edge collapse. If these triangles already exceed the
+requested count, simplification starts with a more conservative target
+(at least 54% of the input faces) and smaller error increments.
+
+Both stages try to undo collapses that create duplicate
+faces or increase the number of non-manifold edges. If a candidate remains
+unsafe or is empty, the pipeline tries a milder target and keeps the input
+if both attempts fail. For final simplification, the report's
+`postprocess_stage_metrics.simplification` records the requested and applied
+targets and the reason each rejected candidate was dropped.
+
+### Final simplification
+
+Both `reconstruct` and `simplify` process the whole mesh by default.
+Set `pipelines.mesh_postprocess.simplification.partitioned: true` to reduce
+peak memory by processing two spatial regions in sequence. This option only
+applies to meshes with at least 5 million triangles and `preserve_border: true`.
+Smaller meshes and meshes with unprotected borders use the whole mesh.
+
+The split follows the longest sampled axis and assigns whole
+triangles by their centers. The conservative target rule above considers
+the full mesh before splitting, so a region with fewer protected faces
+does not lose detail simply because the global target is unreachable.
+
+The two regions share fixed vertices along the cut. If the rejoined mesh
+fails the topology or boundary checks, simplification retries the whole mesh
+and may need more memory. This option does not change per-tile simplification.
+A successful boundary check does not bound the surface error inside each
+region. For collision geometry, compare steps, narrow features, and ground
+clearance with the original mesh before using the partitioned result.
+
+### Hole filling checks
+
+Hole filling accepts or rejects each boundary loop atomically. A patch is
+rejected when it would create a non-manifold edge or duplicate an existing
+face. During reconstruction, every fill-triangle centroid must also have a
+Gaussian surface point within `2 x tsdf.voxel_size`, so patches over regions
+without source evidence (for example ghost geometry or real openings) are
+skipped. `fill-holes` applies the same evidence check when given `--source`
+with the original Gaussian PLY. The report's
+`postprocess_stage_metrics.hole_filling` records every loop with its
+acceptance, rejection reason, edge count, triangle count, area, center and
+bounds in source coordinates, and nearest evidence distance.
 
 If an older YAML reports an unknown setting, start from a current sample and
 copy over the settings you use.
@@ -36,7 +105,15 @@ copy over the settings you use.
 The tool fuses depth samples that meet the opacity threshold into a truncated
 signed distance field (TSDF) and extracts a surface mesh. With per-tile
 backends, neighboring tiles share input near their edges because their
-reconstruction regions overlap.
+reconstruction regions overlap. Gaussian centers are assigned to every tile
+their opacity-aware, rotated 3D support intersects, including tiles with no
+Gaussian centers of their own.
+Tile selection excludes Gaussians with sigmoid opacity below 1/255. For
+opacity `a` at or above that threshold, the support box extends by
+`min(3.33, sqrt(2 * ln(255 * a)))` standard deviations along each world
+axis, using the rotated covariance. The overlap expands each tile before
+the intersection test. Lower bounds are inclusive and upper bounds exclusive.
+This threshold is independent of the rendered depth setting `min_alpha`.
 
 `tsdf.backend` selects the TSDF integration and extraction path. The default
 `open3d_scalable` uses Open3D's CPU `ScalableTSDFVolume` separately for each
@@ -51,6 +128,13 @@ tile whose core contains its 3D position. This avoids weighting overlap samples
 from different tile camera rigs as repeated observations. Smoothing must
 preserve mesh boundaries. Final mesh simplification keeps border vertices
 fixed. All backends still use CUDA for virtual-depth rendering.
+
+`open3d_scalable` remains the default and reference backend. `open3d_tensor`
+is an optional CUDA path; benchmark it with the target scenes and hardware
+before use because performance and memory use are workload dependent.
+`shared_grid` is an experimental diagnostic for inspecting tile seams and may
+use substantially more host RAM, so ensure sufficient memory before running
+it.
 
 Tensor-only options belong under `tsdf.open3d_tensor`:
 
@@ -77,14 +161,15 @@ tied to their settings and Open3D version.
 
 ## Plane flattening
 
-The optional `pipelines.mesh_postprocess.plane_flattening` stage runs after
-smoothing and before final simplification. It detects large connected regions
-at multiple heights for each enabled surface and moves their interiors toward
-fitted planes. Open boundaries and vertices shared with other regions stay
-fixed. Candidate tolerance, maximum displacement, and the boundary transition
-use the reconstruction TSDF voxel size.
+All enabled surfaces are corrected after final simplification. The standalone
+`flatten-planes` command performs the same corrections on its input mesh.
+Walls and ceilings are processed first, followed by floors. Each surface uses
+its own detection rules. The correction groups nearby fragments, blends
+toward fixed edges, limits new height changes and checks for flipped or
+degenerate triangles, including after rounding to float32.
 
-Enable the surfaces that should be flattened:
+Floor and ramp correction is enabled by default. Wall and ceiling correction
+are disabled by default. To enable all three surfaces, use the following settings.
 
 ```yaml
 pipelines:
@@ -93,21 +178,98 @@ pipelines:
       floor: true
       walls: true
       ceiling: true
-      merge: true
 ```
 
-The `merge` option removes redundant triangles inside flattened regions while
-preserving their borders and openings. It defaults to `false`; the floor, wall,
-and ceiling switches also default to `false`.
+Connected coplanar interiors are
+automatically retriangulated when this reduces the face count and preserves
+the contours, winding and area. Collinear contour vertices can be removed
+where no other surface uses them. If these checks fail, the corrected
+vertices keep their existing triangles. Curved ground retains its connectivity.
 
-Floor and ceiling regions are classified by the majority direction of their
-near-horizontal face normals. Upward-facing regions are floors and
-downward-facing regions are ceilings. Regions with mixed or inconsistent face
-orientation are skipped.
+Shared edges of fitted planes can move toward their intersection by up to
+half a voxel. Small interior holes (at most 16 edges and a bounding box
+diagonal of four voxels) are eligible for filling only when Gaussian positions
+support the proposed triangles and no nearby layer is detected on either side.
+Reconstruction supplies this evidence automatically. For standalone processing,
+pass `flatten-planes --source <gaussian.ply>` in the mesh coordinate frame.
+Without a source this stage leaves holes open.
 
-For each candidate plane, the stage processes at most two connected regions.
-Each must contain at least 50 faces and have an area at least the larger of
-four voxel areas or 20% of the largest region's area for that candidate.
+Wall detection scores vertical planes and refines the fitted orientation.
+Ceiling detection requires at least 80% of the near-horizontal face area to
+face downward. Wall and ceiling groups need at least 50 faces and 64 voxel
+areas. Nearby fragments can contribute to the same group. Open edges on
+walls and ceilings stay fixed during projection.
+Grouping alone does not fill gaps. Match the configured TSDF voxel size
+to the input reconstruction.
+
+### Replace floors and ramps
+
+Floor correction rebuilds supported ground in the output mesh and can change
+the vertex and triangle counts. Set `floor: false` to disable it.
+
+The detector favors the lowest well-supported surface in each neighborhood.
+It fits planes up to 15 degrees from horizontal and can retain separate
+elevations side by side. Where floors overlap vertically, the lower one takes
+priority. Roofs or tabletops can still be selected if the ground below is
+missing. This geometric estimate does not establish robot clearance or safe
+traversability.
+
+Nearby fragments on the same plane can contribute to a common floor estimate
+when sampled vertices are within 1.5 voxels. Grouping alone leaves gaps open.
+
+With source evidence, separate fitted floor components can also be joined
+across narrow missing strips. The stage projects opposing open contours
+onto a common plane. Their vertices may have different counts and spacing.
+Contours must advance in the same projected direction after reversing one
+side, stay within two voxels and agree within one degree and 0.06 voxel.
+The stage samples across the gap along its length, checks for obstructions
+and rejects the entire connection if observations are missing along the run.
+Branches, sharp turns, unmatched endpoints and closed loops can prevent a join.
+
+Inspect `gap_filling` to follow the checks. `open_edges` and `contours` count
+exposed edges and runs. `nearby_contours` and `coplanar_contours` count pairs
+that pass proximity and plane checks. `candidate_bridges`, `supported_contours`
+and `bridged_contours` count pairs after triangulation, source verification
+and final acceptance respectively. `bridge_faces` counts triangles added
+before planar retriangulation.
+
+For broad, connected ground that does not fit a single plane or a set of
+well-defined planes, replacement uses a local height field. It estimates the
+grade from surrounding surface samples on a grid spaced four voxels apart
+and adjusts vertex heights before testing for local planes. The
+correction is limited to one voxel on this terrain. Unsupported areas and
+local grades above 15 degrees retain their original heights. On both planes
+and terrain, corrections near transitions are reduced when they would
+introduce sharp height changes along mesh edges.
+
+The corrected terrain is split along its longer horizontal axis until a plane
+fits at least 80% of the projected area or the remaining patch is too small.
+Only triangles with all three heights within 0.06 voxel of the plane qualify.
+Adjacent fits can be combined when they share mesh edges, differ by at most
+one degree and agree within 0.06 voxel in height along the common boundary.
+The combined plane is fitted again using projected area weights. Each side
+must retain at least 90% of its projected area. Outliers keep their triangles.
+Vertices shared with other patches stay fixed. Planar interiors can then be
+retriangulated while curved transitions retain their triangles.
+`terrain.local_planes` counts candidate fits after merging.
+`terrain.merged_local_planes` counts successful joins before triangulation. In `remesh`, `rebuilt_area` and
+`largest_area` report total and largest successfully retriangulated areas in
+squared scene units across all enabled surfaces when any are rebuilt.
+
+Inspect ramps, low obstacles, step edges and openings before collision
+simulation. Narrow or ambiguous sloping regions may retain noise. If
+simplification removes narrow features, increase `target_face_ratio` or
+disable simplification.
+
+Check `postprocess_stage_metrics.plane_flattening` for surface results.
+The `intersections`, `gap_filling` and `remesh` sections summarize the shared
+operations when fitted planes are available.
+Its `floor_replacement` section includes floor plane equations
+(`normal · position + offset = 0`), projected areas in squared scene units
+and rejected patch counts. The optional `terrain` section summarizes the
+height-field regions. The `limited_vertices` count records vertices whose
+correction was reduced to limit new steps. If no region is accepted the mesh
+stays unchanged.
 
 ## Output coordinate precision
 
@@ -137,5 +299,37 @@ Use `--report` to write the report to a file, replacing it if it exists.
 Without `--report`, the CLI prints the JSON after the progress messages on
 stdout.
 
-With `--profile`, the report also includes per-stage timings and sampled
-resource usage.
+With `--profile`, reconstruction also writes a per-run
+`<output>.profile-<id>.jsonl` timeline beside the mesh and adds a `profile`
+summary to the run report. The CLI logs the timeline path at startup.
+Each line is a JSON object. Stage boundary and periodic records include
+the elapsed time, stage, tile when applicable, and measurements in bytes.
+Buffer records describe selected arrays and capacity estimates. A final
+record summarizes the measurements and reports a handled failure if one
+occurred. An externally killed process may leave a partial timeline.
+
+- RSS is measured at stage boundaries and periodically. Linux's RSS
+  high-water mark can show an increase within a short stage even if the
+  allocation was released before the next sample. It is a cumulative
+  process value. PSS is sampled periodically. Array sizes and memory-mapped
+  attribute sizes describe logical data sizes rather than resident pages.
+- PyTorch allocated and reserved peaks cover allocator activity within
+  each stage interval. The top-level legacy GPU peak still summarizes
+  newly computed tiles. Sampled process VRAM includes CUDA memory outside
+  the PyTorch allocator and is matched by GPU UUID and process ID.
+- Periodic sampling targets a 0.5-second interval. Native calls that hold
+  Python's interpreter lock can delay sampling. Use the observation counts
+  to check coverage and the RSS high-water mark to detect missed host-memory
+  peaks. PSS or VRAM queries that span stage transitions count only toward
+  the run-wide summary. The `attributed_peaks` field reports
+  the highest observations with a stage assignment. CUDA work may outlive
+  the host stage that launched it. Missing readings are represented by
+  null values or zero observations in the coverage counts.
+- Checkpoint reuse is reported separately. A current sample taken while
+  loading a checkpoint describes the load, while any historical tile GPU
+  peak comes from the run that computed that tile.
+
+To measure profiling overhead, run the same input and configuration with
+and without `--profile` in separate fresh checkpoint directories, using
+the same GPU and a prepared gsplat extension. Compare elapsed time and
+process peak RSS, and confirm that the resulting meshes agree.

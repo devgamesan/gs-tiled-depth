@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+import yaml.resolver  # noqa: F401 -- imported explicitly so yaml.resolver is statically visible
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
@@ -119,17 +120,14 @@ def _validate(config: dict[str, Any]) -> None:
         },
     )
 
-    plane_flattening = mesh.setdefault(
-        "plane_flattening",
-        {"floor": False, "walls": False, "ceiling": False, "merge": False},
-    )
+    plane_flattening = mesh.setdefault("plane_flattening", {})
     _expect_mapping(
         plane_flattening,
         "mesh_postprocess.plane_flattening",
-        {"floor", "walls", "ceiling", "merge"},
+        {"floor", "walls", "ceiling"},
     )
-    for key in ("floor", "walls", "ceiling", "merge"):
-        plane_flattening.setdefault(key, False)
+    for key in ("floor", "walls", "ceiling"):
+        plane_flattening.setdefault(key, key == "floor")
         _boolean(plane_flattening[key], f"plane_flattening.{key}")
 
     floater = _expect_mapping(
@@ -186,6 +184,8 @@ def _validate(config: dict[str, Any]) -> None:
         reconstruction.get("virtual_depth"),
         "virtual_depth",
         {
+            "method",
+            "save_maps",
             "views",
             "resolution",
             "vertical_fov_degrees",
@@ -194,6 +194,9 @@ def _validate(config: dict[str, Any]) -> None:
             "min_alpha",
         },
     )
+    method = depth.get("method", "expected")
+    if not isinstance(method, str) or method not in {"expected", "median"}:
+        raise ValueError("virtual_depth.method must be expected or median")
     tsdf = _expect_mapping(
         reconstruction.get("tsdf"),
         "tsdf",
@@ -252,6 +255,7 @@ def _validate(config: dict[str, Any]) -> None:
             0,
             minimum_inclusive=False,
         )
+    _boolean(depth.get("save_maps", False), "virtual_depth.save_maps")
     _finite_number(tiling.get("vertical_overlap", 0.0), "tiling.vertical_overlap", 0)
     _finite_number(
         tiling.get("vertical_grid_origin", 0.0),
@@ -331,12 +335,13 @@ def _validate(config: dict[str, Any]) -> None:
         "cleaning": {"enabled", "min_component_area", "min_triangle_area"},
         "hole_filling": {"enabled", "max_boundary_edges", "max_diameter"},
         "smoothing": {"enabled", "iterations", "lambda", "mu", "preserve_boundary"},
-        "plane_flattening": {"floor", "walls", "ceiling", "merge"},
+        "plane_flattening": {"floor", "walls", "ceiling"},
         "simplification": {
             "enabled",
             "target_face_ratio",
             "target_face_count",
             "preserve_border",
+            "partitioned",
         },
         "appearance": {"color_srgb"},
     }.items():
@@ -374,6 +379,7 @@ def _validate(config: dict[str, Any]) -> None:
     _finite_number(smoothing.get("mu"), "smoothing.mu", -1, maximum=-lam, maximum_inclusive=False)
     _boolean(smoothing.get("preserve_boundary"), "smoothing.preserve_boundary")
     simplification = mesh["simplification"]
+    _boolean(simplification.get("partitioned", False), "simplification.partitioned")
     if "preserve_border" in simplification:
         _boolean(simplification["preserve_border"], "simplification.preserve_border")
     if backend == "shared_grid" and simplification["enabled"]:

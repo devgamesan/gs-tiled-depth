@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gs-tiled-depth"
-version = "0.6.0"
+version = "0.7.0"
 description = "Standalone tiled virtual-depth reconstruction for 3D Gaussian Splatting PLY files"
 requires-python = ">=3.12,<3.13"
 license = "MIT"
@@ -20,6 +20,9 @@ dependencies = [
   "trimesh>=4.6,<5",
   "gsplat==1.5.3",
   "usd-core>=25.5,<27",
+  "usd-convert-gsplat>=0.2.1,<0.3",
+  "mapbox-earcut>=2.1,<3",
+  "numba>=0.63,<1",
 ]
 
 [project.scripts]
@@ -31,8 +34,6 @@ packages = ["src/gs_tiled_depth"]
 [tool.hatch.build.targets.wheel.force-include]
 "pipeline_config.indoor.sample.yaml" = "gs_tiled_depth/pipeline_config.indoor.sample.yaml"
 "pipeline_config.outdoor.sample.yaml" = "gs_tiled_depth/pipeline_config.outdoor.sample.yaml"
-"pipeline_config.indoor.tile_simplification_25.sample.yaml" = "gs_tiled_depth/pipeline_config.indoor.tile_simplification_25.sample.yaml"
-"pipeline_config.outdoor.tile_simplification_25.sample.yaml" = "gs_tiled_depth/pipeline_config.outdoor.tile_simplification_25.sample.yaml"
 
 [tool.ruff]
 line-length = 100
@@ -50,8 +51,22 @@ select = [
     "UP", # pyupgrade: Python 3.12 向けのモダンな書き方への更新
 ]
 
+[tool.ty.src]
+include = ["src"]
+
+[tool.ty.environment]
+python-version = "3.12"
+
+[tool.ty.analysis]
+# pxr (usd-core) はコンパイル済み拡張で、モジュールメンバーは実行時に
+# 動的に注入されるため静的解決できない。Any に置き換える(スコープ付きの例外)。
+replace-imports-with-any = ["pxr.**", "scipy.spatial.**"]
+# scipy.spatial の cKDTree はコンパイル済みモジュール (_ckdtree) の
+# star-import で公開されており、静的解決できない。
+
 [dependency-groups]
 dev = [
     "pytest>=8.3,<9",
     "ruff>=0.14,<1",
+    "ty>=1.5,<2",
 ]

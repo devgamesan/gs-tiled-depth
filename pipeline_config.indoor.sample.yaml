@@ -5,7 +5,7 @@
 # -> render virtual depth from Fibonacci-distributed views
 # -> fuse each tile into its own TSDF -> clip tile meshes to their cores -> weld seams
 # -> restore the input coordinate frame -> clean -> fill holes
-# -> smooth -> simplify -> set appearance and export
+# -> smooth -> simplify -> correct enabled surfaces -> set appearance and export
 # All numbers must be finite. Distances use input-coordinate units; areas use squared units.
 # Values measured in voxels are relative to tsdf.voxel_size.
 # Input path, output path, and output format are command-line arguments, not YAML settings.
@@ -31,10 +31,10 @@ pipelines:
       # mode accepts 2d or 3d. 2d divides only horizontally; 3d also divides along the up axis.
       mode: 3d
       tile_size: 10.0              # Finite number > 0, in input-coordinate units. Larger tiles increase work per tile.
-      overlap: 1.0                 # Finite number >= 0, in input-coordinate units. More overlap increases coverage and compute.
+      overlap: 1.0                 # Finite number >= 0, in input-coordinate units. Expands horizontal Gaussian-support selection and compute.
       # Used only when mode is 3d. The vertical axis is scene.up_axis, with the same input-coordinate units as tile_size.
       vertical_tile_size: 5.0      # In 3d, finite number > 0. Sets the height of each tile.
-      vertical_overlap: 1.0        # In 3d, finite number >= 0. Extends Gaussian selection across vertical tile boundaries.
+      vertical_overlap: 1.0        # In 3d, finite number >= 0. Expands Gaussian-support selection and compute vertically.
       vertical_grid_origin: 0.0    # In 3d, any finite input-coordinate height. Vertical planes are origin + k * vertical_tile_size.
       grid_anchor_center: null     # Optional [x, y, z] input-coordinate center; set with grid_anchor_size for exact grid alignment.
       grid_anchor_size: null       # Optional [x, y, z] input-coordinate size; both anchor values must be set together.
@@ -42,6 +42,8 @@ pipelines:
       seam_plane_tolerance_voxels: 0.0001 # Finite number > 0, in voxels. Identifies vertices on tile planes.
 
     virtual_depth:
+      method: expected           # expected or median; ED remains the default.
+      save_maps: false            # Save per-tile depth, opacity, and validity arrays for evaluation.
       # Place virtual cameras around each tile and use gsplat to render expected depth and alpha for every view.
       # TSDF integration uses valid depths within the clipping range that meet min_alpha.
       views: 24                    # Integer >= 4. More Fibonacci-distributed views improve coverage and take longer.
@@ -71,12 +73,16 @@ pipelines:
       # Remove duplicate faces, zero-area triangles, and unreferenced vertices after extraction.
       # Set area thresholds to remove small components or triangles. The standalone command is clean.
       enabled: true                # true / false. Include this stage in one-shot reconstruction when true.
-      min_component_area: 0.5      # Finite number >= 0, in squared input-coordinate units. Removes smaller disconnected components; high values can remove real small objects.
+      min_component_area: 0.5      # Finite number >= 0, in squared input-coordinate units. Removes smaller edge-connected components. Set to 0 to keep small objects.
       min_triangle_area: 0.0       # Finite number >= 0, in squared input-coordinate units. Larger values remove more small triangles.
 
     hole_filling:
       # Find closed loops along open mesh boundaries and triangulate the region inside each accepted loop.
       # Both edge-count and diameter caps help avoid closing intentional openings. The standalone command is fill-holes.
+      # During reconstruction, each patch is also checked against the existing topology (no new non-manifold
+      # edges or duplicate faces) and against Gaussian surface evidence: every fill-triangle centroid must
+      # have a Gaussian within 2 x tsdf.voxel_size and closer than the nearest boundary segment.
+      # Pass --source to fill-holes to apply the same evidence check to a standalone mesh.
       enabled: true                # true / false. Set true to fill eligible holes during reconstruction.
       max_boundary_edges: 32       # Integer >= 3. Higher values allow loops with more edges to be considered.
       max_diameter: 0.1            # Finite number > 0, in input-coordinate units. Higher values allow larger loops.
@@ -85,18 +91,16 @@ pipelines:
       # Move neighboring mesh vertices in small steps to reduce fine surface variation.
       # Taubin smoothing counteracts shrinkage. The standalone command is smooth.
       enabled: true                # true / false. Include smoothing in one-shot reconstruction when true.
-      iterations: 15               # Integer >= 1. More iterations smooth more, including small shape details.
+      iterations: 15               # Maximum pass pairs (integer >= 1). Stops early if all vertices are unchanged.
       lambda: 0.5                  # Finite number > 0 and < 1. Larger values make each forward step stronger.
       mu: -0.53                    # Finite number >= -1 and < -lambda. A more negative value increases shrinkage correction.
       preserve_boundary: true      # true / false. When true, keep vertices along open mesh boundaries fixed.
 
     plane_flattening:
-      # Flatten detected floor, wall, and ceiling regions before final simplification.
-      # Set merge to true to remove redundant triangles while preserving region borders.
-      floor: false
+      # Correct walls, ceilings, then floors and ramps after simplification.
+      floor: true
       walls: false
       ceiling: false
-      merge: false
 
     simplification:
       # Collapse edges with low quadric error to reduce triangle count while approximating the original surface.
@@ -104,6 +108,8 @@ pipelines:
       enabled: true                # true / false. Include simplification in one-shot reconstruction when true.
       target_face_ratio: 0.1       # Finite number > 0 and <= 1. Retain about 10% after preceding stages (about 90% reduction); 1.0 leaves the mesh unchanged.
       target_face_count: null      # null or integer >= 1. An integer target takes precedence over the face ratio; targets at or above the input face count leave it unchanged.
+      preserve_border: true        # true / false. Keep open boundary vertices fixed so seams and openings survive; preserving borders can leave more faces than the target requests.
+      partitioned: false           # Set true to simplify in two parts at 5 million faces or more with preserve_border enabled.
 
     appearance:
       # Set one display color for the whole output mesh.
