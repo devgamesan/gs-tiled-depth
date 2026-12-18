@@ -282,7 +282,8 @@ class RunProfiler:
     def tile_peak_allocated(self) -> int:
         with self._lock:
             stats = self._allocator()
-            previous = self.tiles[self._tile]["pytorch_allocated_peak_bytes"]
+            # Only called while a tile is active; self._tile narrowing is not tracked.
+            previous = self.tiles[self._tile]["pytorch_allocated_peak_bytes"]  # ty: ignore[invalid-argument-type]
         return max(previous or 0, stats.get("pytorch_allocated_interval_peak_bytes") or 0)
 
     def finish(

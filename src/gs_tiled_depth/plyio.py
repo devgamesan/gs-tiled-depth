@@ -40,7 +40,7 @@ class GaussianPly:
     def positions(self) -> np.ndarray:
         return np.column_stack((self.columns["x"], self.columns["y"], self.columns["z"]))
 
-    def positions_at(self, indices: np.ndarray) -> np.ndarray:
+    def positions_at(self, indices: np.ndarray | slice) -> np.ndarray:
         return np.column_stack([self.columns[axis][indices] for axis in ("x", "y", "z")])
 
 

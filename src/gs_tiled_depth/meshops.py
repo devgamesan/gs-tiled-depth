@@ -9,7 +9,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import trimesh
@@ -46,8 +46,9 @@ def _edge_records(faces: np.ndarray, vertex_count: int) -> np.ndarray:
             second_vertices = faces[start:stop, second].astype(np.uint64, copy=False)
             low = np.minimum(first_vertices, second_vertices)
             high = np.maximum(first_vertices, second_vertices)
-            records["key"][edge_start + start : edge_start + stop] = (low << 32) | high
-            records["edge_id"][edge_start + start : edge_start + stop] = (
+            # Structured-dtype field access is invisible to ty's numpy stubs.
+            records["key"][edge_start + start : edge_start + stop] = (low << 32) | high  # ty: ignore[invalid-argument-type]
+            records["edge_id"][edge_start + start : edge_start + stop] = (  # ty: ignore[invalid-argument-type]
                 np.arange(start, stop, dtype=edge_id_dtype) * 3 + edge_index
             )
     records.sort(order=("key", "edge_id"), kind="quicksort")
@@ -209,19 +210,20 @@ def _unique_face_keep_mask(faces: np.ndarray, vertex_count: int) -> np.ndarray:
     for start in range(0, len(faces), _FACE_BATCH_SIZE):
         stop = min(start + _FACE_BATCH_SIZE, len(faces))
         canonical = np.sort(faces[start:stop], axis=1)
-        records["a"][start:stop] = canonical[:, 0]
-        records["b"][start:stop] = canonical[:, 1]
-        records["c"][start:stop] = canonical[:, 2]
-        records["face"][start:stop] = np.arange(start, stop, dtype=np.uint32)
+        # Structured-dtype field access is invisible to ty's numpy stubs.
+        records["a"][start:stop] = canonical[:, 0]  # ty: ignore[invalid-argument-type]
+        records["b"][start:stop] = canonical[:, 1]  # ty: ignore[invalid-argument-type]
+        records["c"][start:stop] = canonical[:, 2]  # ty: ignore[invalid-argument-type]
+        records["face"][start:stop] = np.arange(start, stop, dtype=np.uint32)  # ty: ignore[invalid-argument-type]
     records.sort(order=("a", "b", "c", "face"), kind="quicksort")
     first = np.ones(len(records), dtype=bool)
     first[1:] = (
-        (records["a"][1:] != records["a"][:-1])
-        | (records["b"][1:] != records["b"][:-1])
-        | (records["c"][1:] != records["c"][:-1])
+        (records["a"][1:] != records["a"][:-1])  # ty: ignore[invalid-argument-type]
+        | (records["b"][1:] != records["b"][:-1])  # ty: ignore[invalid-argument-type]
+        | (records["c"][1:] != records["c"][:-1])  # ty: ignore[invalid-argument-type]
     )
     keep = np.zeros(len(faces), dtype=bool)
-    keep[records["face"][first]] = True
+    keep[records["face"][first]] = True  # ty: ignore[invalid-argument-type]
     return keep
 
 
@@ -431,7 +433,8 @@ def _triangulate_simple_loop(points_2d: np.ndarray) -> list[tuple[int, int, int]
             return None
     if cross(*(points[index] for index in vertices)) * orientation <= 1e-12:
         return None
-    triangles.append(tuple(vertices))
+    # The clipping loop above exits with exactly three vertices.
+    triangles.append((vertices[0], vertices[1], vertices[2]))
     return triangles
 
 
@@ -696,15 +699,16 @@ def fill_holes(
             if triple in accepted_face_triples:
                 duplicate = True
                 break
-            if fits_packing:
+            if patch_lows is not None:
                 # Keep uint64 to avoid casting the entire lookup table to float64.
+                # ty cannot infer the uint64 element type through the None-guard.
                 low = patch_lows[position]
-                start = int(np.searchsorted(face_lows, low, side="left"))
-                stop = int(np.searchsorted(face_lows, low, side="right"))
-                if stop > start and np.any(face_highs[start:stop] == int(patch_highs[position])):
+                start = int(np.searchsorted(face_lows, low, side="left"))  # ty: ignore[no-matching-overload]
+                stop = int(np.searchsorted(face_lows, low, side="right"))  # ty: ignore[no-matching-overload]
+                if stop > start and np.any(face_highs[start:stop] == int(patch_highs[position])):  # ty: ignore[not-subscriptable]
                     duplicate = True
                     break
-            elif _hole_duplicate_in_table(face_rows, sorted(patch_face)):
+            elif _hole_duplicate_in_table(face_rows, np.sort(patch_face)):
                 duplicate = True
                 break
         if duplicate:
@@ -747,12 +751,13 @@ def fill_holes(
                 _hole_reject(summary, record["reason"])
                 continue
         for key, multiplicity in zip(patch_keys, patch_multiplicity, strict=True):
-            extra_edge_counts[int(key) if fits_packing else key] = extra_edge_counts.get(
-                int(key) if fits_packing else key, 0
-            ) + int(multiplicity)
-        accepted_face_triples.update(
-            tuple(int(value) for value in face) for face in np.sort(patch_faces, axis=1)
-        )
+            # numpy integers round-trip through int() at runtime; ty's stubs reject them.
+            packed_key = int(key) if fits_packing else key  # ty: ignore[invalid-argument-type]
+            count = extra_edge_counts.get(packed_key, 0) + int(multiplicity)
+            extra_edge_counts[packed_key] = count  # ty: ignore[invalid-assignment]
+        for face in np.sort(patch_faces, axis=1):
+            # patch_faces rows are always 3-wide; ty cannot narrow the row tuples.
+            accepted_face_triples.add(tuple(int(value) for value in face))  # ty: ignore[invalid-argument-type]
         faces_to_add.extend(tuple(fill_loop[index] for index in face) for face in triangles)
         record["accepted"] = True
         summary["accepted"]["loops"] += 1
@@ -821,7 +826,9 @@ def _limit_smoothing_step(
     for attempt in range(_SMOOTH_MAX_RETRIES + 1):
         rejected.fill(False)
         candidate_usd = usd_origin(candidate, source_origin, referenced)
-        recentered = not np.array_equal(candidate_usd, last_candidate_usd)
+        recentered = last_candidate_usd is None or not np.array_equal(
+            candidate_usd, last_candidate_usd
+        )
         restore_bounds = False
         failures = check_faces(
             faces,
@@ -1101,7 +1108,7 @@ def _simplify_attempt(
         return None, triangles, restored, "no reduction after restoration"
     if preserve_border and edges != before_counts["boundary_edges"]:
         return None, triangles, restored, "boundary edge count"
-    if preserve_border and edges:
+    if preserve_border and edges and before_points is not None:
         after_points = points[boundary]
         if not np.array_equal(after_points, before_points):
             distance, _ = cKDTree(after_points).query(before_points)
@@ -1827,7 +1834,7 @@ def _flatten_walls_and_ceilings(
         summary["moved_vertices"] += int(np.count_nonzero(np.linalg.norm(delta, axis=1) > 1e-9))
         quality_after = _plane_quality_metrics(updated, faces, patch, normal, offset, sample_faces)
         accepted.append((patch, normal[restore], float(offset - origin @ normal)))
-        summary.setdefault("regions", []).append(
+        summary.setdefault("regions", []).append(  # ty: ignore[no-matching-overload]
             {
                 "surface": kind,
                 "faces": int(len(patch)),
@@ -1875,13 +1882,14 @@ def apply_pipeline(
         if mesh is not None:
             raise ValueError("mesh and mesh_source cannot both be provided")
         result = mesh_source()
-    stages = (
+    # シグネチャはステージごとに異なるため、呼び出し側で選択される。
+    stages: list[tuple[str, Callable[..., Any]]] = [
         ("cleaning", clean_mesh),
         ("hole_filling", fill_holes),
         ("smoothing", smooth_mesh),
         ("simplification", simplify_mesh),
         ("plane_flattening", flatten_mesh_planes),
-    )
+    ]
     topology = stage_topology.get("stitched") if stage_topology is not None else None
     for name, operation in stages:
         stage = settings[name]

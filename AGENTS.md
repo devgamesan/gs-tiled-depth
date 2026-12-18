@@ -35,6 +35,7 @@ uv sync --locked
 uv run pytest
 uv run ruff check src tests
 uv run ruff format --check src tests
+uv run ty check src
 ```
 
-CI runs the same lint, format, and test checks. Validation of actual GPU reconstruction depends on the available environment and input data; report when it could not be performed.
+CI runs the same lint, format, type, and test checks. Validation of actual GPU reconstruction depends on the available environment and input data; report when it could not be performed.

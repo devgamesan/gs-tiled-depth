@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.utils.dlpack  # noqa: F401 -- imported explicitly so torch.utils.dlpack is statically visible
 
 from .console import log as log_message
 from .meshio import MESH_EXTENSIONS, mesh_from_arrays, save_mesh_atomic
@@ -924,7 +925,9 @@ def _render_tile_mesh(
             depth_max = float(far)
             camera_tensor = o3d.core.Tensor(world_to_camera, o3d.core.float64)
             try:
-                block_coordinates = integration_volume.compute_unique_block_coordinates(
+                # The open3d volume is never None in this backend branch; ty cannot
+                # narrow it because the None member comes from the shared_volume default.
+                block_coordinates = integration_volume.compute_unique_block_coordinates(  # ty: ignore[missing-union-attribute]
                     depth_image,
                     intrinsic_tensor,
                     camera_tensor,
@@ -933,15 +936,15 @@ def _render_tile_mesh(
                     truncation_voxels,
                 )
                 if block_coordinates.shape[0] > 0:
-                    active_blocks = integration_volume.hashmap().size()
-                    _, existing_mask = integration_volume.hashmap().find(block_coordinates)
+                    active_blocks = integration_volume.hashmap().size()  # ty: ignore[missing-union-attribute]
+                    _, existing_mask = integration_volume.hashmap().find(block_coordinates)  # ty: ignore[missing-union-attribute]
                     new_blocks = int(existing_mask.logical_not().to(o3d.core.int32).sum().item())
                     if active_blocks + new_blocks > block_count:
                         raise RuntimeError(
                             "Open3D Tensor TSDF exceeded configured block capacity "
                             f"({active_blocks}+{new_blocks} > {block_count})"
                         )
-                    integration_volume.integrate(
+                    integration_volume.integrate(  # ty: ignore[missing-union-attribute]
                         block_coordinates,
                         depth_image,
                         intrinsic_tensor,
@@ -982,7 +985,8 @@ def _render_tile_mesh(
             if profiler is not None:
                 profiler.set_stage("tsdf_integration")
             integration_started = time.perf_counter()
-            volume.integrate(rgbd, intrinsic, world_to_camera)
+            # The None member comes from the shared_volume default; not None here.
+            volume.integrate(rgbd, intrinsic, world_to_camera)  # ty: ignore[missing-union-attribute]
             integration_seconds += time.perf_counter() - integration_started
             valid_count = int(np.count_nonzero(depth_array))
             del depth_array
@@ -1041,10 +1045,11 @@ def _render_tile_mesh(
         profiler.set_stage("mesh_extraction")
     extraction_started = time.perf_counter()
     try:
+        # The None member comes from the shared_volume default; not None here.
         mesh = (
-            volume.extract_triangle_mesh(weight_threshold=weight_threshold)
+            volume.extract_triangle_mesh(weight_threshold=weight_threshold)  # ty: ignore[missing-union-attribute]
             if tensor_backend
-            else volume.extract_triangle_mesh()
+            else volume.extract_triangle_mesh()  # ty: ignore[missing-union-attribute]
         )
     except RuntimeError as exc:
         if tensor_backend and "Tensor has shape {0}" in str(exc):
@@ -1313,7 +1318,7 @@ def _reconstruct_stitched(
         normalized_vertical_origin = (
             vertical_grid_origin - normalization_center[2]
         ) * normalization_scale
-        if normalized_anchor_center is None:
+        if normalized_anchor_center is None or normalized_anchor_size is None:
             horizontal_origin = (
                 np.floor(normalized_minimum[:2] / normalized_tile_size) * normalized_tile_size
             )
@@ -1503,7 +1508,8 @@ def _reconstruct_stitched(
         def capture_tile(stage, key, vertices, faces):
             # Tiles are normalized Z-up. Postprocessing uses centered source units instead.
             points = (vertices / normalization_scale + normalization_center) @ coordinate_transform
-            capture(stage, key, points, faces)
+            # capture_tile is only invoked when capture is set; ty cannot narrow closure variables.
+            capture(stage, key, points, faces)  # ty: ignore[not-callable]
 
         if profiler is not None:
             profiler.record("tile_selection", time.perf_counter() - tile_selection_started)
@@ -1716,13 +1722,14 @@ def _reconstruct_stitched(
         if profiler is not None:
             profiler.record("tile_depth_generation", report["tile_depth_generation_seconds"])
         if tile_simplification_enabled:
-            report["tile_simplification_elapsed_seconds"] = sum(
+            # tile_reports values are Unknown dicts, so sum()'s numeric overloads do not match.
+            report["tile_simplification_elapsed_seconds"] = sum(  # ty: ignore[no-matching-overload]
                 tile.get("tile_simplification_seconds", 0.0) for tile in tile_reports
             )
-            report["tile_simplification_input_faces"] = sum(
+            report["tile_simplification_input_faces"] = sum(  # ty: ignore[no-matching-overload]
                 tile.get("faces_before_tile_simplification", tile["faces"]) for tile in tile_reports
             )
-            report["tile_simplification_output_faces"] = sum(
+            report["tile_simplification_output_faces"] = sum(  # ty: ignore[no-matching-overload]
                 tile.get("faces_after_tile_simplification", tile["faces"]) for tile in tile_reports
             )
 
@@ -1749,9 +1756,10 @@ def _reconstruct_stitched(
                 profiler.set_stage("mesh_extraction")
             extraction_started = time.perf_counter()
             log_message("[tsdf] extracting shared grid")
+            # The None member of shared_volume is only the unused default.
             shared_mesh = None
             try:
-                shared_mesh = shared_volume.extract_triangle_mesh()
+                shared_mesh = shared_volume.extract_triangle_mesh()  # ty: ignore[missing-union-attribute]
                 vertices = np.asarray(shared_mesh.vertices, dtype=np.float64)
                 faces = np.asarray(shared_mesh.triangles, dtype=np.int64)
             except RuntimeError as exc:
@@ -1820,7 +1828,8 @@ def _reconstruct_stitched(
             if profiler is not None:
                 profiler.set_stage("stitched_checkpoint_write")
             _save_tile(stitched_path, stitched_key, vertices, faces, seam_metrics)
-        mesh_topology = seam_metrics.get("mesh_topology")
+        # The dict value union comes from heterogeneous seam_metrics; runtime value is the topology dict.
+        mesh_topology: dict[str, dict[str, int]] | None = seam_metrics.get("mesh_topology")  # ty: ignore[invalid-assignment]
         if mesh_topology is None or "stitched" not in mesh_topology:
             if profiler is not None:
                 profiler.set_stage("topology_aggregation")
@@ -1847,7 +1856,8 @@ def _reconstruct_stitched(
         mesh = mesh_from_arrays(source_vertices, faces)
 
         def capture_mesh(stage, result):
-            capture(stage, None, result.vertices + source_origin, result.faces)
+            # capture_mesh is only invoked when capture is set; ty cannot narrow closure variables.
+            capture(stage, None, result.vertices + source_origin, result.faces)  # ty: ignore[not-callable]
 
         if capture is not None:
             capture_mesh("stitched", mesh)
@@ -1891,7 +1901,7 @@ def _reconstruct_stitched(
             stage_topology=mesh_topology,
             topology_elapsed_seconds=(stage_topology_elapsed if profiler is not None else None),
             profiler=profiler,
-            mesh_source=mesh_owner.pop,
+            mesh_source=lambda: mesh_owner.pop(),
             source_origin=source_origin,
             evidence=hole_evidence,
             stage_completed=capture_mesh if capture is not None else None,
@@ -1936,7 +1946,7 @@ def _reconstruct_stitched(
                 "tiling_mode": "3d" if use_3d_tiling else "2d",
                 "tile_count": len(tile_reports),
                 "grid_tile_count": len(tiles),
-                "checkpoint_reused_tiles": sum(tile["checkpoint_reused"] for tile in tile_reports),
+                "checkpoint_reused_tiles": sum(tile["checkpoint_reused"] for tile in tile_reports),  # ty: ignore[no-matching-overload]
                 "tiles": tile_reports,
                 "tile_cache_directory": str(run_root),
                 "elapsed_seconds": time.perf_counter() - started,

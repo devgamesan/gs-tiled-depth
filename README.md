@@ -186,6 +186,7 @@ pass `--overwrite` to replace an existing output.
 uv run pytest
 uv run ruff check src tests
 uv run ruff format --check src tests
+uv run ty check src
 ```
 
 ## License

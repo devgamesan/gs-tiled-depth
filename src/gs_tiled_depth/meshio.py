@@ -63,7 +63,8 @@ def load_mesh(path: str | Path) -> trimesh.Trimesh:
         else:
             mesh = loaded
         if source.suffix.lower() == ".stl":
-            mesh.merge_vertices(digits_vertex=None)
+            # trimesh types the loaded mesh as a Geometry union lacking merge_vertices.
+            mesh.merge_vertices(digits_vertex=None)  # ty: ignore[missing-union-attribute]
     if not isinstance(mesh, trimesh.Trimesh) or len(mesh.faces) == 0:
         raise ValueError("input file has no triangular mesh")
     if not np.isfinite(mesh.vertices).all():
@@ -129,9 +130,11 @@ def save_mesh(mesh: trimesh.Trimesh, path: str | Path, config: dict) -> None:
         return
     color = np.asarray(config["pipelines"]["mesh_postprocess"]["appearance"]["color_srgb"])
     rgba = np.rint(np.append(color, 1.0) * 255).astype(np.uint8)
-    original_visual = mesh.visual.copy()
+    # Trimesh visual is typed `ColorVisuals | TextureVisuals | None`; a Trimesh
+    # built here always carries ColorVisuals, so the None member never occurs.
+    original_visual = mesh.visual.copy()  # ty: ignore[missing-union-attribute]
     try:
-        mesh.visual.vertex_colors = np.tile(rgba, (len(mesh.vertices), 1))
+        mesh.visual.vertex_colors = np.tile(rgba, (len(mesh.vertices), 1))  # ty: ignore[invalid-assignment]
         mesh.export(target)
     finally:
         mesh.visual = original_visual
