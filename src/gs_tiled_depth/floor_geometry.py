@@ -16,7 +16,7 @@ def _upward(points, faces):
 
 def _unsafe_faces(vertices, selected):
     """Keep problematic triangles and their vertices untouched, not whole rooms."""
-    from .meshops import _sorted_edge_keys_and_indices
+    from .mesh_topology import _sorted_edge_keys_and_indices
 
     unsafe = (_upward(vertices, selected) <= 2e-12) | (
         _upward(vertices.astype(np.float32), selected) <= 2e-12

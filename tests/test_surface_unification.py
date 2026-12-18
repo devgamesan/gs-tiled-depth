@@ -2,7 +2,8 @@ import numpy as np
 import pytest
 import trimesh
 
-from gs_tiled_depth.meshops import _boundary_loops, flatten_mesh_planes
+from gs_tiled_depth.mesh_topology import _boundary_loops
+from gs_tiled_depth.meshops import flatten_mesh_planes
 from gs_tiled_depth.planar_remesh import rebuild_planes
 
 
@@ -159,12 +160,12 @@ def test_surface_stage_order_after_simplification():
 
 
 def test_local_float32_failure_pins_only_unsafe_triangle(monkeypatch):
-    from gs_tiled_depth import meshops
+    from gs_tiled_depth import mesh_geometry
     from gs_tiled_depth.surface_geometry import correct_surface
 
     points = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0]])
     faces = np.array([[0, 1, 2], [2, 1, 3]])
-    unsafe = meshops._unsafe_plane_faces
+    unsafe = mesh_geometry._unsafe_plane_faces
     calls = []
 
     def check(area, normals, candidate, triangles):
@@ -174,7 +175,7 @@ def test_local_float32_failure_pins_only_unsafe_triangle(monkeypatch):
             failed[0] = True
         return failed
 
-    monkeypatch.setattr(meshops, "_unsafe_plane_faces", check)
+    monkeypatch.setattr(mesh_geometry, "_unsafe_plane_faces", check)
     corrected, protected, failure = correct_surface(
         points,
         faces,

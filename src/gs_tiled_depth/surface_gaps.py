@@ -5,7 +5,8 @@ from scipy.spatial import cKDTree
 
 
 def _candidates(vertices, faces, regions, voxel_size, source_origin):
-    from .meshops import _boundary_loops, _triangulate_simple_loop
+    from .mesh_hole_filling import _triangulate_simple_loop
+    from .mesh_topology import _boundary_loops
 
     # A boundary shared with another surface is not a hole. Count mesh incidence
     # once rather than rebuilding an outside-face mask for every plane.
@@ -178,7 +179,7 @@ def fill_observed_gaps(
     if not accepted:
         return faces, metrics
     added = np.vstack(accepted)
-    from .meshops import edge_topology_counts
+    from .mesh_topology import edge_topology_counts
 
     combined = np.vstack((faces, added))
     if (

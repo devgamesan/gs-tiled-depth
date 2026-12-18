@@ -60,7 +60,7 @@ def _junctions(faces, regions, size):
 
 def _guard(vertices, result, faces, origin):
     """Recheck neighboring triangles whenever an unsafe displacement is withdrawn."""
-    from .meshops import _face_geometry_arrays, _unsafe_plane_faces
+    from .mesh_geometry import _face_geometry_arrays, _unsafe_plane_faces
 
     ids, inverse = np.unique(faces, return_inverse=True)
     local = inverse.reshape(-1, 3)

@@ -1,0 +1,299 @@
+"""Mesh topology counts, adjacency and boundary queries."""
+
+from __future__ import annotations
+
+import numpy as np
+
+_FACE_BATCH_SIZE = 250_000
+_UINT32_MAX = np.iinfo(np.uint32).max
+
+
+def _edge_records(faces: np.ndarray, vertex_count: int) -> np.ndarray:
+    """Sort packed undirected edges by key, face, and edge position."""
+    face_count = len(faces)
+    edge_id_dtype = np.uint32 if face_count * 3 <= _UINT32_MAX else np.uint64
+    record_dtype = np.dtype([("key", np.uint64), ("edge_id", edge_id_dtype)])
+    records = np.empty(face_count * 3, dtype=record_dtype)
+    pairs = ((0, 1), (1, 2), (2, 0))
+    for edge_index, (first, second) in enumerate(pairs):
+        edge_start = edge_index * face_count
+        for start in range(0, face_count, _FACE_BATCH_SIZE):
+            stop = min(start + _FACE_BATCH_SIZE, face_count)
+            first_vertices = faces[start:stop, first].astype(np.uint64, copy=False)
+            second_vertices = faces[start:stop, second].astype(np.uint64, copy=False)
+            low = np.minimum(first_vertices, second_vertices)
+            high = np.maximum(first_vertices, second_vertices)
+            # Structured-dtype field access is invisible to ty's numpy stubs.
+            records["key"][edge_start + start : edge_start + stop] = (low << 32) | high  # ty: ignore[invalid-argument-type]
+            records["edge_id"][edge_start + start : edge_start + stop] = (  # ty: ignore[invalid-argument-type]
+                np.arange(start, stop, dtype=edge_id_dtype) * 3 + edge_index
+            )
+    records.sort(order=("key", "edge_id"), kind="quicksort")
+    return records
+
+
+def edge_topology_counts(faces: np.ndarray, vertex_count: int) -> dict[str, int]:
+    """Count boundary and non-manifold edges by their distinct incident faces."""
+    if len(faces) == 0:
+        return {"boundary_edges": 0, "non_manifold_edges": 0}
+
+    degenerate_faces = (
+        (faces[:, 0] == faces[:, 1]) | (faces[:, 1] == faces[:, 2]) | (faces[:, 2] == faces[:, 0])
+    )
+    if not np.any(degenerate_faces) and vertex_count <= _UINT32_MAX:
+        keys = _sorted_edge_keys(faces)
+        singleton = _singleton_edges_from_keys(keys)
+        group_ends = np.empty(len(keys), dtype=bool)
+        group_ends[:-1] = keys[:-1] != keys[1:]
+        group_ends[-1] = True
+        non_manifold = group_ends[2:] & (keys[2:] == keys[1:-1]) & (keys[1:-1] == keys[:-2])
+        return {
+            "boundary_edges": int(np.count_nonzero(singleton)),
+            "non_manifold_edges": int(np.count_nonzero(non_manifold)),
+        }
+
+    if vertex_count > _UINT32_MAX or len(faces) * 3 > _UINT32_MAX:
+        edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
+        edges.sort(axis=1)
+        nondegenerate = edges[:, 0] != edges[:, 1]
+        edges = edges[nondegenerate]
+        unique_edges, inverse = np.unique(edges, axis=0, return_inverse=True)
+        edge_faces = np.concatenate(
+            (np.arange(len(faces)), np.arange(len(faces)), np.arange(len(faces)))
+        )[nondegenerate]
+        face_pairs = np.column_stack((inverse, edge_faces))
+        unique_face_pairs = np.unique(face_pairs, axis=0)
+        incident_faces = np.bincount(unique_face_pairs[:, 0], minlength=len(unique_edges))
+        nondegenerate = np.ones(len(unique_edges), dtype=bool)
+    else:
+        records = _edge_records(faces, vertex_count)
+        keys = records["key"]
+        face_ids = records["edge_id"] // 3
+        edge_starts = np.flatnonzero(np.r_[True, keys[1:] != keys[:-1]])
+        face_starts = np.r_[True, (keys[1:] != keys[:-1]) | (face_ids[1:] != face_ids[:-1])]
+        edge_keys = keys[edge_starts]
+        incident_faces = np.add.reduceat(face_starts, edge_starts)
+        nondegenerate = (edge_keys >> 32) != (edge_keys & _UINT32_MAX)
+
+    return {
+        "boundary_edges": int(np.count_nonzero((incident_faces == 1) & nondegenerate)),
+        "non_manifold_edges": int(np.count_nonzero((incident_faces >= 3) & nondegenerate)),
+    }
+
+
+def _singleton_edges_from_keys(keys: np.ndarray) -> np.ndarray:
+    singleton = np.ones(len(keys), dtype=bool)
+    singleton[1:] &= keys[1:] != keys[:-1]
+    singleton[:-1] &= keys[:-1] != keys[1:]
+    return singleton
+
+
+def _sorted_edge_keys(faces: np.ndarray) -> np.ndarray:
+    """Return sorted packed undirected edges without carrying edge indices."""
+    face_count = len(faces)
+    keys = np.empty(face_count * 3, dtype=np.uint64)
+    for edge_index, (first, second) in enumerate(((0, 1), (1, 2), (2, 0))):
+        edge_start = edge_index * face_count
+        for start in range(0, face_count, _FACE_BATCH_SIZE):
+            stop = min(start + _FACE_BATCH_SIZE, face_count)
+            first_vertices = faces[start:stop, first].astype(np.uint64, copy=False)
+            second_vertices = faces[start:stop, second].astype(np.uint64, copy=False)
+            low = np.minimum(first_vertices, second_vertices)
+            high = np.maximum(first_vertices, second_vertices)
+            keys[edge_start + start : edge_start + stop] = (low << 32) | high
+    keys.sort(kind="quicksort")
+    return keys
+
+
+def _sorted_edge_keys_and_indices(faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Sort edge keys and return their source positions for face lookup."""
+    face_count = len(faces)
+    keys = np.empty(face_count * 3, dtype=np.uint64)
+    for edge_index, (first, second) in enumerate(((0, 1), (1, 2), (2, 0))):
+        edge_start = edge_index * face_count
+        for start in range(0, face_count, _FACE_BATCH_SIZE):
+            stop = min(start + _FACE_BATCH_SIZE, face_count)
+            first_vertices = faces[start:stop, first].astype(np.uint64, copy=False)
+            second_vertices = faces[start:stop, second].astype(np.uint64, copy=False)
+            low = np.minimum(first_vertices, second_vertices)
+            high = np.maximum(first_vertices, second_vertices)
+            keys[edge_start + start : edge_start + stop] = (low << 32) | high
+    order = np.argsort(keys, kind="quicksort")
+    # Sort the key buffer in place instead of making a second 64-bit array via
+    # fancy indexing. The index permutation still maps sorted positions back
+    # to the original face-edge positions, including groups of equal keys.
+    keys.sort(kind="quicksort")
+    return keys, order
+
+
+def _singleton_edges(records: np.ndarray) -> np.ndarray:
+    keys = records["key"]
+    singleton = np.ones(len(records), dtype=bool)
+    singleton[1:] &= keys[1:] != keys[:-1]
+    singleton[:-1] &= keys[:-1] != keys[1:]
+    return singleton
+
+
+def _unique_edge_mask(records: np.ndarray) -> np.ndarray:
+    keys = records["key"]
+    first = np.ones(len(records), dtype=bool)
+    first[1:] = keys[1:] != keys[:-1]
+    return first
+
+
+def _face_adjacency_pairs(
+    faces: np.ndarray, vertex_count: int, *, include_nonmanifold: bool = False
+) -> np.ndarray:
+    """Link two-face edges by default, optionally chaining all incident faces."""
+    face_count = len(faces)
+    if not face_count:
+        return np.empty((0, 2), dtype=np.int32)
+    if vertex_count > _UINT32_MAX:
+        edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
+        edges.sort(axis=1)
+        edge_order = np.lexsort((edges[:, 1], edges[:, 0]))
+        ordered = edges[edge_order]
+        matching_next = (ordered[1:] == ordered[:-1]).all(axis=1)
+    else:
+        sorted_keys, edge_order = _sorted_edge_keys_and_indices(faces)
+        matching_next = sorted_keys[1:] == sorted_keys[:-1]
+
+    # A chain of k - 1 links connects k incident faces without building a clique.
+    if include_nonmanifold:
+        starts = np.flatnonzero(matching_next)
+    else:
+        pair_start = matching_next.copy()
+        pair_start[1:] &= ~matching_next[:-1]
+        pair_start[:-1] &= ~matching_next[1:]
+        starts = np.flatnonzero(pair_start)
+    dtype = np.int32 if face_count <= np.iinfo(np.int32).max else np.int64
+    pairs = np.empty((len(starts), 2), dtype=dtype)
+    pairs[:, 0] = edge_order[starts] % face_count
+    pairs[:, 1] = edge_order[starts + 1] % face_count
+    pairs.sort(axis=1)
+    return pairs
+
+
+def _unique_face_keep_mask(faces: np.ndarray, vertex_count: int) -> np.ndarray:
+    if vertex_count > _UINT32_MAX or len(faces) > _UINT32_MAX:
+        ordered = np.sort(faces, axis=1)
+        _, unique_indices = np.unique(ordered, axis=0, return_index=True)
+        keep = np.zeros(len(faces), dtype=bool)
+        keep[unique_indices] = True
+        return keep
+
+    dtype = np.dtype([("a", np.uint32), ("b", np.uint32), ("c", np.uint32), ("face", np.uint32)])
+    records = np.empty(len(faces), dtype=dtype)
+    for start in range(0, len(faces), _FACE_BATCH_SIZE):
+        stop = min(start + _FACE_BATCH_SIZE, len(faces))
+        canonical = np.sort(faces[start:stop], axis=1)
+        # Structured-dtype field access is invisible to ty's numpy stubs.
+        records["a"][start:stop] = canonical[:, 0]  # ty: ignore[invalid-argument-type]
+        records["b"][start:stop] = canonical[:, 1]  # ty: ignore[invalid-argument-type]
+        records["c"][start:stop] = canonical[:, 2]  # ty: ignore[invalid-argument-type]
+        records["face"][start:stop] = np.arange(start, stop, dtype=np.uint32)  # ty: ignore[invalid-argument-type]
+    records.sort(order=("a", "b", "c", "face"), kind="quicksort")
+    first = np.ones(len(records), dtype=bool)
+    first[1:] = (
+        (records["a"][1:] != records["a"][:-1])  # ty: ignore[invalid-argument-type]
+        | (records["b"][1:] != records["b"][:-1])  # ty: ignore[invalid-argument-type]
+        | (records["c"][1:] != records["c"][:-1])  # ty: ignore[invalid-argument-type]
+    )
+    keep = np.zeros(len(faces), dtype=bool)
+    keep[records["face"][first]] = True  # ty: ignore[invalid-argument-type]
+    return keep
+
+
+def _boundary_loops(faces: np.ndarray, boundary_faces: np.ndarray | None = None) -> list[list[int]]:
+    if len(faces) == 0:
+        return []
+    if len(faces) * 3 > _UINT32_MAX or int(faces.max(initial=0)) > _UINT32_MAX:
+        directed = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
+        undirected = np.sort(directed, axis=1)
+        _, inverse, counts = np.unique(undirected, axis=0, return_inverse=True, return_counts=True)
+        boundary_ids = np.flatnonzero(counts[inverse] == 1)
+        boundary_edges = directed[boundary_ids]
+        face_ids = boundary_ids % len(faces)
+    else:
+        sorted_keys, edge_order = _sorted_edge_keys_and_indices(faces)
+        singleton = np.ones(len(sorted_keys), dtype=bool)
+        singleton[1:] &= sorted_keys[1:] != sorted_keys[:-1]
+        singleton[:-1] &= sorted_keys[:-1] != sorted_keys[1:]
+        boundary_ids = np.sort(edge_order[singleton])
+        del sorted_keys, edge_order, singleton
+        face_count = len(faces)
+        face_ids = boundary_ids % face_count
+        edge_kinds = boundary_ids // face_count
+        boundary_edges = np.empty((len(boundary_ids), 2), dtype=faces.dtype)
+        for edge_kind, pair in enumerate(((0, 1), (1, 2), (2, 0))):
+            selected = edge_kinds == edge_kind
+            boundary_edges[selected] = faces[face_ids[selected]][:, pair]
+    if boundary_faces is not None:
+        # Each valid loop vertex has exactly one outgoing boundary edge.
+        boundary_faces[boundary_edges[:, 0]] = face_ids
+    outgoing: dict[int, int] = {}
+    incoming: dict[int, int] = {}
+    invalid_vertices: set[int] = set()
+    for start, end in boundary_edges:
+        start, end = int(start), int(end)
+        if start in outgoing or end in incoming:
+            invalid_vertices.update((start, end))
+        outgoing[start] = end
+        incoming[end] = start
+    invalid_vertices.update(set(outgoing) ^ set(incoming))
+    loops = []
+    visited: set[int] = set()
+    for first in outgoing:
+        if first in visited or first in invalid_vertices:
+            continue
+        loop = []
+        current = first
+        while current not in visited and current not in invalid_vertices:
+            visited.add(current)
+            loop.append(current)
+            current = outgoing.get(current, -1)
+            if current == first:
+                if len(loop) >= 3:
+                    loops.append(loop)
+                break
+            if current < 0 or len(loop) > len(boundary_edges):
+                break
+    return loops
+
+
+def _boundary_edges(faces: np.ndarray, *, return_topology: bool = False):
+    """Return boundary edge vertex pairs and, optionally, topology counts."""
+    if len(faces) * 3 > _UINT32_MAX or int(faces.max(initial=0)) > _UINT32_MAX:
+        edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
+        edges.sort(axis=1)
+        unique, counts = np.unique(edges, axis=0, return_counts=True)
+        boundary = unique[counts == 1]
+        if not return_topology:
+            return boundary
+        return boundary, {
+            "boundary_edges": int(np.count_nonzero(counts == 1)),
+            "non_manifold_edges": int(np.count_nonzero(counts >= 3)),
+        }
+    sorted_keys = _sorted_edge_keys(faces)
+    singleton = _singleton_edges_from_keys(sorted_keys)
+    boundary_keys = sorted_keys[singleton]
+    boundary = np.column_stack(
+        (
+            (boundary_keys >> 32).astype(np.int64),
+            (boundary_keys & _UINT32_MAX).astype(np.int64),
+        )
+    )
+    if not return_topology:
+        return boundary
+    group_ends = np.empty(len(sorted_keys), dtype=bool)
+    group_ends[:-1] = sorted_keys[:-1] != sorted_keys[1:]
+    group_ends[-1:] = True
+    non_manifold = (
+        group_ends[2:]
+        & (sorted_keys[2:] == sorted_keys[1:-1])
+        & (sorted_keys[1:-1] == sorted_keys[:-2])
+    )
+    return boundary, {
+        "boundary_edges": int(np.count_nonzero(singleton)),
+        "non_manifold_edges": int(np.count_nonzero(non_manifold)),
+    }

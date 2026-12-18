@@ -29,7 +29,7 @@ def _validate(vertices, before, points, triangles):
 
 
 def _part(vertices, source, mask, used, ratio, conservative, offset, shared, log):
-    from .meshops import _simplify_attempt
+    from .mesh_simplification import _simplify_attempt
 
     ids = _used_indices(used, np.int32)
     mapping = np.cumsum(used, dtype=np.int32)
