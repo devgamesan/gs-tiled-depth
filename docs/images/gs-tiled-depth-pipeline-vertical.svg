@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="1545" viewBox="0 0 960 1545" role="img" aria-labelledby="title desc">
   <title id="title">gs-tiled-depth reconstruction pipeline</title>
-  <desc id="desc">A trained Gaussian PLY is filtered and divided into overlapping tiles. Each tile is rendered to virtual depth, fused into a TSDF, clipped, and optionally simplified. The tiles are stitched, restored to the source coordinate frame, then cleaned, filled, smoothed, optionally flattened and merged on floors, walls, and ceilings, simplified, and exported.</desc>
+  <desc id="desc">The standard tiled pipeline reads a Gaussian PLY, optionally removes isolated splats, normalizes the scene, and divides it into overlapping tiles. Each tile is rendered to virtual depth, fused into a TSDF, clipped, and optionally simplified. Tile meshes are stitched, transformed back to the source axes and scale, then cleaned, filled, smoothed, simplified, and corrected on enabled surfaces before export in the source frame.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
       <path d="M0 0 10 5 0 10Z" fill="#64748b"/>
@@ -38,7 +38,7 @@
 
   <rect width="960" height="1545" rx="24" fill="#f3f6fb"/>
   <text class="title" x="54" y="59">Reconstruction pipeline</text>
-  <text class="subtitle" x="56" y="88">From trained 3D Gaussian Splats to a triangle mesh</text>
+  <text class="subtitle" x="56" y="88">Standard tiled pipeline · from trained Gaussian splats to a triangle mesh</text>
 
   <!-- Input -->
   <rect class="card" x="54" y="116" width="852" height="96" rx="16"/>
@@ -57,17 +57,17 @@
   <path class="connector" d="M480 213v18"/>
 
   <!-- Whole-scene preparation -->
-  <rect class="optional" x="54" y="239" width="852" height="110" rx="16"/>
-  <g transform="translate(830 264)">
+  <rect class="card" x="54" y="239" width="852" height="110" rx="16"/>
+  <g transform="translate(800 264)">
     <circle cx="10" cy="11" r="7" fill="#f59e0b" opacity=".8"/>
     <circle cx="34" cy="17" r="6" fill="#60a5fa" opacity=".75"/>
     <circle cx="21" cy="39" r="7" fill="#94a3b8" opacity=".8"/>
     <path d="M51 8h26M51 20h18M51 32h23M51 44h15" class="icon-line"/>
   </g>
-  <text class="tag optional-tag" x="86" y="270">OPTIONAL · WHOLE SCENE</text>
-  <text class="stage" x="86" y="302">Floater removal</text>
-  <text class="body" x="86" y="324">Remove isolated, low-opacity, and oversized splats.</text>
-  <text class="small" x="86" y="338">Then normalize the retained scene to Z-up.</text>
+  <text class="tag" x="86" y="270">WHOLE SCENE</text>
+  <text class="stage" x="86" y="298">Scene preparation</text>
+  <text class="body" x="86" y="321">Optionally remove isolated low-opacity or unsupported large splats.</text>
+  <text class="small" x="86" y="339">Normalize the retained scene and use internal Z-up coordinates.</text>
 
   <path class="connector" d="M480 350v18"/>
 
@@ -100,8 +100,8 @@
   </g>
   <text class="tag" x="220" y="546">PER TILE · GPU</text>
   <text class="stage" x="220" y="577">Virtual depth</text>
-  <text class="body" x="220" y="606">Place virtual cameras around each tile and render expected depth and opacity.</text>
-  <text class="small" x="220" y="628">These views provide the observations for surface reconstruction.</text>
+  <text class="body" x="220" y="606">Render virtual camera depth and opacity around each tile.</text>
+  <text class="small" x="220" y="628">Expected depth is the default; median depth is also supported.</text>
 
   <path class="connector" d="M480 644v18"/>
 
@@ -114,10 +114,10 @@
     <rect x="21" y="20" width="19" height="18" fill="#bfdbfe"/>
     <rect x="42" y="41" width="19" height="17" fill="#99f6e4"/>
   </g>
-  <text class="tag" x="220" y="699">PER TILE · CPU</text>
+  <text class="tag" x="220" y="699">DEFAULT · PER TILE · CPU</text>
   <text class="stage" x="220" y="730">TSDF fusion</text>
   <text class="body" x="220" y="759">Fuse depths that pass the opacity cutoff and extract a triangle mesh.</text>
-  <text class="small" x="220" y="781">TSDF means truncated signed distance field.</text>
+  <text class="small" x="220" y="781">Default backend: Open3D scalable TSDF.</text>
 
   <path class="connector" d="M480 797v18"/>
 
@@ -163,8 +163,8 @@
   <!-- Postprocess -->
   <rect class="card" x="54" y="1206" width="852" height="194" rx="16"/>
   <text class="tag" x="86" y="1237">AFTER STITCHING</text>
-  <text class="stage" x="86" y="1267">Restore the source frame and postprocess</text>
-  <text class="small" x="86" y="1291">Optional plane flattening can target multiple floors, walls, and ceilings.</text>
+  <text class="stage" x="86" y="1267">Restore source axes and scale, then postprocess</text>
+  <text class="small" x="86" y="1291">Postprocessing stages can be enabled or disabled in the configuration.</text>
 
   <g>
     <rect class="pill" x="82" y="1310" width="94" height="38" rx="9"/>
@@ -176,16 +176,13 @@
     <rect class="pill" x="334" y="1310" width="94" height="38" rx="9"/>
     <text class="pill-text" x="381" y="1334">Smooth</text>
     <path class="connector" d="M432 1329h16"/>
-    <rect class="pill pill-optional" x="452" y="1310" width="142" height="38" rx="9"/>
-    <text class="pill-text" x="523" y="1334">Flatten planes</text>
-    <path class="connector" d="M598 1329h16"/>
-    <rect class="pill pill-optional" x="618" y="1310" width="150" height="38" rx="9"/>
-    <text class="pill-text" x="693" y="1334">Merge flat areas</text>
-    <path class="connector" d="M772 1329h16"/>
-    <rect class="pill pill-green" x="792" y="1310" width="88" height="38" rx="9"/>
-    <text class="pill-text" x="836" y="1334">Simplify</text>
+    <rect class="pill" x="452" y="1310" width="108" height="38" rx="9"/>
+    <text class="pill-text" x="506" y="1334">Simplify</text>
+    <path class="connector" d="M564 1329h16"/>
+    <rect class="pill pill-green" x="584" y="1310" width="296" height="38" rx="9"/>
+    <text class="pill-text" x="732" y="1334">Correct and remesh enabled planes</text>
   </g>
-  <text class="small" x="86" y="1374">Merge is configurable; it removes redundant interior triangles while preserving borders and openings.</text>
+  <text class="small" x="86" y="1374">Floor and ramp correction is enabled by default; walls and ceilings are optional.</text>
 
   <path class="connector" d="M480 1401v18"/>
 
@@ -199,6 +196,6 @@
   </g>
   <text class="tag output-tag" x="220" y="1458">OUTPUT</text>
   <text class="stage" x="220" y="1488">Mesh export</text>
-  <text class="body" x="510" y="1470">Write the finished mesh in the chosen format.</text>
+  <text class="body" x="510" y="1470">Restore the source origin and export the mesh.</text>
   <text class="small" x="510" y="1495">USD · GLB · PLY · OBJ · STL</text>
 </svg>
