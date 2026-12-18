@@ -20,6 +20,16 @@ The project source code is MIT licensed. The runtime dependencies are independen
 
 These dependencies use commercial-permitting licenses. OpenUSD uses its own permissive license, which includes additional terms. Review the upstream license text and retain its notices when redistributing OpenUSD. CUDA-enabled PyTorch also relies on NVIDIA CUDA components governed by NVIDIA's license terms.
 
+## Development tools
+
+Development-only dependencies are not distributed with the package:
+
+| Dependency | License | Upstream license |
+| --- | --- | --- |
+| ty | MIT | https://github.com/astral-sh/ty/blob/main/LICENSE |
+
+The remaining development dependencies (pytest, ruff) are also MIT licensed.
+
 ## mapbox-earcut
 
 The bindings to the earcut library are licensed under the following terms:

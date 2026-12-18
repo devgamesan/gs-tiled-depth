@@ -7,7 +7,9 @@ import copy
 import json
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -27,7 +29,8 @@ from .plyio import read_gaussian_ply
 from .stitched import reconstruct_stitched as reconstruct
 from .usdmerge import merge_splat_mesh
 
-STAGE_OPERATIONS = {
+# シグネチャはステージごとに異なるため、呼び出し側で選択される。
+STAGE_OPERATIONS: dict[str, tuple[str, Callable[..., Any]]] = {
     "clean": ("cleaning", clean_mesh),
     "fill-holes": ("hole_filling", fill_holes),
     "smooth": ("smoothing", smooth_mesh),

@@ -69,7 +69,7 @@ def _part(vertices, source, mask, used, ratio, conservative, offset, shared, log
         local[boundary],
         agg,
     )
-    if reason is not None:
+    if reason is not None or points is None:
         log(f"[simplification] rejected partition: {reason}")
         return None
     after = _validate(local, before, points, triangles)

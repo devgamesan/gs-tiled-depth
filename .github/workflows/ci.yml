@@ -33,5 +33,8 @@ jobs:
       - name: Format check
         run: uv run ruff format --check src tests
 
+      - name: Type check
+        run: uv run ty check src
+
       - name: Test
         run: uv run pytest

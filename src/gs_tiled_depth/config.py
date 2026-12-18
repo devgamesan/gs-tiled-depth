@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+import yaml.resolver  # noqa: F401 -- imported explicitly so yaml.resolver is statically visible
 
 
 class UniqueKeyLoader(yaml.SafeLoader):

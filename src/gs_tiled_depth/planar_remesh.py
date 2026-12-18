@@ -142,9 +142,10 @@ def rebuild_planes(vertices, faces, regions, voxel_size, origin, *, bridge_faces
     if any(after[k] > before[k] for k in before):
         metrics["skipped"] += len(additions)
         return faces, metrics
+    # The metrics dict mixes int and float values; ty infers int from earlier keys.
     metrics.update(
-        rebuilt_area=sum(areas),
-        largest_area=max(areas),
+        rebuilt_area=sum(areas),  # ty: ignore[invalid-argument-type]
+        largest_area=max(areas),  # ty: ignore[invalid-argument-type]
         rebuilt=len(additions),
         removed_faces=len(faces) - len(rebuilt),
     )
