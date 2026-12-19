@@ -75,6 +75,12 @@ Floor and ramp correction is enabled by default. Set
 See the [configuration guide](docs/configuration.md) for depth methods and
 postprocessing settings.
 
+To reconstruct a shared surface around each tile interface, set
+`pipelines.reconstruction.tsdf.backend` to `local_shared_grid`. This optional
+backend uses temporary disk space for depth maps and is compatible with tile
+simplification and hole filling. See the [TSDF backend settings](docs/configuration.md#tsdf-backends)
+for tile-size requirements.
+
 ## Examples and performance measurements
 
 The examples use cropped [SuperSplat scenes by Paolo Tosolini](https://superspl.at/user/tosolini)
