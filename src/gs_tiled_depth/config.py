@@ -124,11 +124,47 @@ def _validate(config: dict[str, Any]) -> None:
     _expect_mapping(
         plane_flattening,
         "mesh_postprocess.plane_flattening",
-        {"floor", "walls", "ceiling"},
+        {"floor", "stairs", "walls", "ceiling", "semantic"},
     )
-    for key in ("floor", "walls", "ceiling"):
+    for key in ("floor", "stairs", "walls", "ceiling"):
         plane_flattening.setdefault(key, key == "floor")
         _boolean(plane_flattening[key], f"plane_flattening.{key}")
+
+    semantic = plane_flattening.setdefault("semantic", {})
+    _expect_mapping(
+        semantic,
+        "mesh_postprocess.plane_flattening.semantic",
+        {
+            "enabled",
+            "model",
+            "camera_mode",
+            "floor_veto",
+            "ceiling_veto",
+            "min_confidence",
+            "min_views",
+        },
+    )
+    semantic.setdefault("enabled", False)
+    semantic.setdefault("model", "tue-mps/coco_panoptic_eomt_small_640_2x")
+    semantic.setdefault("camera_mode", "combined")
+    semantic.setdefault("floor_veto", True)
+    semantic.setdefault("ceiling_veto", True)
+    semantic.setdefault("min_confidence", 0.5)
+    semantic.setdefault("min_views", 2)
+    for key in ("enabled", "floor_veto", "ceiling_veto"):
+        _boolean(semantic[key], f"plane_flattening.semantic.{key}")
+    if not isinstance(semantic["model"], str) or not semantic["model"].strip():
+        raise ValueError("plane_flattening.semantic.model must be a non-empty string")
+    if semantic["camera_mode"] not in {"combined", "auto_surface", "indoor_freespace"}:
+        raise ValueError(
+            "plane_flattening.semantic.camera_mode must be combined, auto_surface, or indoor_freespace"
+        )
+    _finite_number(
+        semantic["min_confidence"], "plane_flattening.semantic.min_confidence", 0.0, maximum=1.0
+    )
+    _integer(semantic["min_views"], "plane_flattening.semantic.min_views", 1)
+    if plane_flattening["stairs"] and not semantic["enabled"]:
+        raise ValueError("plane_flattening.stairs requires plane_flattening.semantic.enabled")
 
     floater = _expect_mapping(
         reconstruction.get("floater_removal"),
@@ -335,7 +371,7 @@ def _validate(config: dict[str, Any]) -> None:
         "cleaning": {"enabled", "min_component_area", "min_triangle_area"},
         "hole_filling": {"enabled", "max_boundary_edges", "max_diameter"},
         "smoothing": {"enabled", "iterations", "lambda", "mu", "preserve_boundary"},
-        "plane_flattening": {"floor", "walls", "ceiling"},
+        "plane_flattening": {"floor", "stairs", "walls", "ceiling", "semantic"},
         "simplification": {
             "enabled",
             "target_face_ratio",

@@ -819,8 +819,30 @@ def _reconstruct_stitched(
         report["raw_faces"] = int(len(mesh.faces))
         report.update(seam_metrics)
         hole_evidence = None
+        semantic_context = None
         post = config["pipelines"]["mesh_postprocess"]
-        if post["hole_filling"]["enabled"] or any(post["plane_flattening"].values()):
+        pf = post["plane_flattening"]
+        if pf.get("semantic", {}).get("enabled", False):
+            vdepth = reconstruction["virtual_depth"]
+            semantic_context = {
+                "ply_path": source,
+                "source_sha256": data.source_sha256,
+                "active_indices": None if active_indices is None else active_indices.copy(),
+                "normalization_center": normalization_center,
+                "normalization_scale": normalization_scale,
+                "coordinate_transform": coordinate_transform,
+                "up_axis": up_axis,
+                "voxel_size": voxel_size,
+                "resolution": list(vdepth["resolution"]),
+                "vertical_fov_degrees": float(vdepth["vertical_fov_degrees"]),
+                "min_alpha": float(vdepth["min_alpha"]),
+                "work_dir": run_root,
+                "source_origin": source_origin,
+                "device": device,
+            }
+        if post["hole_filling"]["enabled"] or any(
+            pf.get(k, False) for k in ("floor", "walls", "ceiling")
+        ):
             # Fill the centered evidence in batches without retaining a second
             # full copy of the Gaussian positions through postprocessing.
             count = data.count if active_indices is None else len(active_indices)
@@ -859,6 +881,7 @@ def _reconstruct_stitched(
             source_origin=source_origin,
             evidence=hole_evidence,
             stage_completed=capture_mesh if capture is not None else None,
+            semantic_context=semantic_context,
         )
         if profiler is not None:
             for stage_name, elapsed in stage_elapsed.items():
@@ -870,6 +893,7 @@ def _reconstruct_stitched(
                 for name in (
                     "plane_flattening",
                     "simplification",
+                    "semantic",
                     "smoothing",
                     "hole_filling",
                     "cleaning",

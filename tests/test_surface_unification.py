@@ -153,7 +153,8 @@ def test_surface_stage_order_after_simplification():
     post = cfg["pipelines"]["mesh_postprocess"]
     for key in ("cleaning", "smoothing", "hole_filling"):
         post[key]["enabled"] = False
-    post["plane_flattening"].update(floor=True, walls=True, ceiling=True)
+    post["plane_flattening"].update(floor=True, walls=True, ceiling=True, stairs=False)
+    post["plane_flattening"]["semantic"]["enabled"] = False
     stages = []
     apply_pipeline(_panel(0), cfg, stage_changed=stages.append)
     assert stages == ["simplification", "plane_flattening"]

@@ -34,7 +34,9 @@ uv run gs-tiled-depth --help
 ### Docker
 
 The image includes CUDA 12.8 and precompiled `gsplat` kernels for RTX 30, 40,
-and 50 series GPUs. Install the NVIDIA driver and configure Docker for GPU
+and 50 series GPUs, along with the semantic segmentation runtime packages.
+Mount a cache directory and set `HF_HOME` to reuse downloaded Hugging Face
+models across runs. Install the NVIDIA driver and configure Docker for GPU
 access. [NVIDIA Container Toolkit setup](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#configuring-docker)
 
 The container runs as root. Depending on your Docker setup, it can create
@@ -70,10 +72,15 @@ Use the same input, reconstruction settings, and checkpoint directory to
 resume a run. Checkpoints are saved beside the output mesh by default. Use
 `--work-dir` to choose a different directory.
 
-Floor and ramp correction is enabled by default. Set
-`pipelines.mesh_postprocess.plane_flattening.floor` to `false` to disable it.
-See the [configuration guide](docs/configuration.md) for depth methods and
-postprocessing settings.
+Floor and ramp correction, stair-tread flattening, and semantic veto are
+enabled by default under `pipelines.mesh_postprocess.plane_flattening`
+(`floor`, `stairs`, `walls`, `ceiling`, and `semantic`). The indoor sample
+defaults to `tue-mps/ade20k_semantic_eomt_large_512` and the outdoor sample
+defaults to `tue-mps/coco_panoptic_eomt_small_640_2x`; models are downloaded
+from Hugging Face on first run. Set `semantic.enabled` and `stairs` to `false`
+to run geometry-only plane flattening, or set `floor` to `false` to disable
+floor correction. See the [configuration guide](docs/configuration.md) for
+depth methods and postprocessing settings.
 
 ## Examples and performance measurements
 

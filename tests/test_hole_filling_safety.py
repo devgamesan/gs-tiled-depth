@@ -24,7 +24,11 @@ _SETTINGS = {"max_boundary_edges": 32, "max_diameter": 2.0}
 
 
 def _sample_config():
-    return load_config(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml")
+    config = load_config(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml")
+    pf = config["pipelines"]["mesh_postprocess"]["plane_flattening"]
+    pf["stairs"] = False
+    pf["semantic"]["enabled"] = False
+    return config
 
 
 def _sheet_with_interior_diagonals():

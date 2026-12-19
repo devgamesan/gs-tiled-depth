@@ -97,10 +97,21 @@ pipelines:
       preserve_boundary: true      # true / false. When true, keep vertices along open mesh boundaries fixed.
 
     plane_flattening:
-      # Correct walls, ceilings, then floors and ramps after simplification.
+      # Correct enabled planar surfaces. When semantic.enabled is true, semantic inference and
+      # stair-tread flattening run after smoothing (protecting treads during simplification),
+      # and floor/ceiling veto is applied when flattening floors and ceilings.
       floor: true
+      stairs: true
       walls: false
       ceiling: false
+      semantic:
+        enabled: true
+        model: tue-mps/ade20k_semantic_eomt_large_512 # Permissive MIT EoMT model tuned for indoor stairs and furniture.
+        camera_mode: combined        # combined, auto_surface, or indoor_freespace.
+        floor_veto: true             # Veto obstacle, wall/ceiling, and stair faces during floor replacement.
+        ceiling_veto: true           # Prevent floor-dominated planes from being accepted as ceilings.
+        min_confidence: 0.5          # 0 to 1. Minimum confidence for semantic veto decisions.
+        min_views: 2                 # Integer >= 1. Minimum supporting views for semantic veto decisions.
 
     simplification:
       # Collapse edges with low quadric error to reduce triangle count while approximating the original surface.
