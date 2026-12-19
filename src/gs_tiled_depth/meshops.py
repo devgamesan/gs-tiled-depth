@@ -26,6 +26,79 @@ if TYPE_CHECKING:
     from .profiling import RunProfiler
 
 
+def _simplify_with_protected_faces(
+    mesh: trimesh.Trimesh,
+    stage: dict,
+    protected_face_mask: np.ndarray,
+    *,
+    scratch_dir: str | Path | None = None,
+    log=log_message,
+    metrics: dict | None = None,
+) -> trimesh.Trimesh:
+    """Simplify mesh while holding out protected faces and their 1-ring neighbors."""
+    faces = np.asarray(mesh.faces)
+    if not len(faces) or not np.any(protected_face_mask):
+        if scratch_dir is not None:
+            return simplify_mesh(mesh, stage, scratch_dir=scratch_dir, log=log, metrics=metrics)
+        return simplify_mesh(mesh, stage, metrics=metrics)
+
+    prot_verts = np.zeros(len(mesh.vertices), dtype=bool)
+    prot_verts[faces[protected_face_mask].ravel()] = True
+    prot_1ring = protected_face_mask | prot_verts[faces].any(axis=1)
+    if np.all(prot_1ring):
+        if metrics is not None:
+            metrics.update(
+                input_faces=int(len(faces)),
+                output_faces=int(len(faces)),
+                protected_faces=int(len(faces)),
+                kept_input=True,
+            )
+        return mesh
+
+    before_nm = edge_topology_counts(faces, len(mesh.vertices))["non_manifold_edges"]
+    prot_sub = mesh.submesh([np.flatnonzero(prot_1ring)], append=True)
+    other_sub = mesh.submesh([np.flatnonzero(~prot_1ring)], append=True)
+    if not isinstance(prot_sub, trimesh.Trimesh) or not isinstance(other_sub, trimesh.Trimesh):
+        raise TypeError("Expected Trimesh from submesh extraction")
+    other_stage = {**stage, "preserve_border": True}
+    target_count = stage.get("target_face_count")
+    if target_count is not None:
+        other_stage["target_face_count"] = max(4, int(target_count) - len(prot_sub.faces))
+
+    other_metrics: dict = {}
+    if scratch_dir is not None:
+        other_simp = simplify_mesh(
+            other_sub, other_stage, scratch_dir=scratch_dir, log=log, metrics=other_metrics
+        )
+    else:
+        other_simp = simplify_mesh(other_sub, other_stage, metrics=other_metrics)
+
+    merged = trimesh.util.concatenate([other_simp, prot_sub])
+    merged.merge_vertices(digits_vertex=8)
+    after_nm = edge_topology_counts(merged.faces, len(merged.vertices))["non_manifold_edges"]
+    if after_nm > before_nm:
+        log(
+            f"[simplification] protected merge increased non-manifold edges "
+            f"({before_nm}->{after_nm}); keeping unsimplified protected mesh"
+        )
+        if metrics is not None:
+            metrics.update(
+                input_faces=int(len(faces)),
+                output_faces=int(len(faces)),
+                protected_faces=int(prot_1ring.sum()),
+                kept_input=True,
+                fallback_reason="non-manifold edges after protected merge",
+            )
+        return mesh
+
+    if metrics is not None:
+        metrics.update(other_metrics)
+        metrics["input_faces"] = int(len(faces))
+        metrics["output_faces"] = int(len(merged.faces))
+        metrics["protected_faces"] = int(prot_1ring.sum())
+    return merged
+
+
 def apply_pipeline(
     mesh: trimesh.Trimesh | None,
     config: dict,
@@ -42,8 +115,15 @@ def apply_pipeline(
     source_origin: np.ndarray | None = None,
     evidence: dict | None = None,
     profiler: RunProfiler | None = None,
+    semantic_context: dict | None = None,
 ) -> trimesh.Trimesh:
     settings = config["pipelines"]["mesh_postprocess"]
+    pf_settings = settings["plane_flattening"]
+    semantic_settings = pf_settings.get("semantic", {"enabled": False})
+    semantic_enabled = bool(semantic_settings.get("enabled", False))
+    stairs_enabled = bool(pf_settings.get("stairs", False))
+    semantic_sidecar: dict[str, Any] | None = None
+    tread_face_mask: np.ndarray | None = None
     if mesh_source is None:
         if mesh is None:
             raise ValueError("mesh is required when mesh_source is not provided")
@@ -60,9 +140,11 @@ def apply_pipeline(
         ("simplification", simplify_mesh),
         ("plane_flattening", flatten_mesh_planes),
     ]
+    if semantic_enabled:
+        stages.insert(3, ("semantic", lambda m, *a, **kw: m))
     topology = stage_topology.get("stitched") if stage_topology is not None else None
     for name, operation in stages:
-        stage = settings[name]
+        stage = semantic_settings if name == "semantic" else settings.get(name, {})
         if name == "plane_flattening":
             enabled = stage["floor"] or stage["walls"] or stage["ceiling"]
         else:
@@ -80,7 +162,38 @@ def apply_pipeline(
             previous = result
             connectivity_changed = False
             try:
-                if name == "hole_filling":
+                if name == "semantic":
+                    from .semantic_inference import run_semantic_inference
+                    from .stair_flattening import flatten_stairs
+
+                    if semantic_context is None:
+                        raise RuntimeError(
+                            "Semantic postprocessing requires semantic_context with input metadata"
+                        )
+                    semantic_sidecar = run_semantic_inference(
+                        result, semantic_settings, semantic_context, log=log
+                    )
+                    metrics = {
+                        "model": semantic_sidecar.get("model"),
+                        "commit": semantic_sidecar.get("commit"),
+                        "camera_count": semantic_sidecar.get("camera_count"),
+                        "inference_seconds": semantic_sidecar.get("inference_seconds"),
+                        "cache_reused": bool(semantic_sidecar.get("cache_reused", False)),
+                    }
+                    if stairs_enabled:
+                        stair_metrics: dict[str, Any] = {}
+                        result, tread_face_mask = flatten_stairs(
+                            result,
+                            semantic_sidecar["labels"],
+                            semantic_sidecar["confidences"],
+                            config["scene"]["up_axis"],
+                            log=log,
+                            metrics=stair_metrics,
+                        )
+                        metrics["stair_flattening"] = stair_metrics
+                    if stage_metrics is not None:
+                        stage_metrics[name] = metrics
+                elif name == "hole_filling":
                     metrics = {}
                     result = operation(result, stage, log=log, evidence=evidence, metrics=metrics)
                     if stage_metrics is not None:
@@ -91,6 +204,18 @@ def apply_pipeline(
                     metrics = {}
                     previous_faces = result.faces
                     previous_vertex_count = len(result.vertices)
+                    plane_semantic = None
+                    if semantic_sidecar is not None:
+                        if len(result.faces) == len(semantic_sidecar["labels"]):
+                            plane_semantic = semantic_sidecar
+                        else:
+                            from .semantic_inference import reproject_semantic_labels
+
+                            plane_semantic = reproject_semantic_labels(
+                                semantic_sidecar,
+                                result,
+                                config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
+                            )
                     result = operation(
                         result,
                         stage,
@@ -100,6 +225,8 @@ def apply_pipeline(
                         metrics=metrics,
                         evidence=evidence,
                         source_origin=source_origin,
+                        semantic_data=plane_semantic,
+                        semantic_settings=semantic_settings if plane_semantic is not None else None,
                     )
                     if source_origin is not None and "floor_replacement" in metrics:
                         for plane in metrics["floor_replacement"]["planes"]:
@@ -113,7 +240,16 @@ def apply_pipeline(
                     del previous_faces
                 elif name == "simplification":
                     metrics = {}
-                    if scratch_dir is not None:
+                    if tread_face_mask is not None and np.any(tread_face_mask):
+                        result = _simplify_with_protected_faces(
+                            result,
+                            stage,
+                            tread_face_mask,
+                            scratch_dir=scratch_dir,
+                            log=log,
+                            metrics=metrics,
+                        )
+                    elif scratch_dir is not None:
                         result = operation(
                             result, stage, scratch_dir=scratch_dir, log=log, metrics=metrics
                         )
@@ -144,7 +280,7 @@ def apply_pipeline(
                 if (
                     topology is None
                     or connectivity_changed
-                    or (result is not previous and name != "smoothing")
+                    or (result is not previous and name not in {"smoothing", "semantic"})
                 ):
                     topology = edge_topology_counts(result.faces, len(result.vertices))
                 stage_topology[name] = topology

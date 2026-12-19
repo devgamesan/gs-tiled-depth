@@ -42,7 +42,11 @@ PROJECT_ROOT = Path(__file__).parents[1]
 
 
 def sample_config():
-    return load_config(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml")
+    config = load_config(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml")
+    pf = config["pipelines"]["mesh_postprocess"]["plane_flattening"]
+    pf["stairs"] = False
+    pf["semantic"]["enabled"] = False
+    return config
 
 
 def write_gaussian_ply(
@@ -1224,19 +1228,29 @@ def test_old_config_enables_floor_flattening_by_default(tmp_path):
     loaded = load_config(path)
     assert loaded["pipelines"]["mesh_postprocess"]["plane_flattening"] == {
         "floor": True,
+        "stairs": False,
         "walls": False,
         "ceiling": False,
+        "semantic": {
+            "enabled": False,
+            "model": "tue-mps/coco_panoptic_eomt_small_640_2x",
+            "camera_mode": "combined",
+            "floor_veto": True,
+            "ceiling_veto": True,
+            "min_confidence": 0.5,
+            "min_views": 2,
+        },
     }
 
 
 @pytest.mark.parametrize(
-    ("filename", "mode"),
+    ("filename", "mode", "semantic_model"),
     [
-        ("pipeline_config.indoor.sample.yaml", "3d"),
-        ("pipeline_config.outdoor.sample.yaml", "2d"),
+        ("pipeline_config.indoor.sample.yaml", "3d", "tue-mps/ade20k_semantic_eomt_large_512"),
+        ("pipeline_config.outdoor.sample.yaml", "2d", "tue-mps/coco_panoptic_eomt_small_640_2x"),
     ],
 )
-def test_environment_sample_configs(filename, mode):
+def test_environment_sample_configs(filename, mode, semantic_model):
     config = load_config(PROJECT_ROOT / filename)
     reconstruction = config["pipelines"]["reconstruction"]
     assert config["scene"]["up_axis"] == "Y"
@@ -1246,8 +1260,18 @@ def test_environment_sample_configs(filename, mode):
     assert config["pipelines"]["mesh_postprocess"]["smoothing"]["iterations"] == 15
     assert config["pipelines"]["mesh_postprocess"]["plane_flattening"] == {
         "floor": True,
+        "stairs": True,
         "walls": False,
         "ceiling": False,
+        "semantic": {
+            "enabled": True,
+            "model": semantic_model,
+            "camera_mode": "combined",
+            "floor_veto": True,
+            "ceiling_veto": True,
+            "min_confidence": 0.5,
+            "min_views": 2,
+        },
     }
     assert not reconstruction.get("tile_simplification", {}).get("enabled", False)
 
@@ -2431,6 +2455,8 @@ def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(
         stream.write(values.astype("<f4").tobytes())
     config = yaml.safe_load((PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml").read_text())
     config["scene"]["up_axis"] = "Z"
+    config["pipelines"]["mesh_postprocess"]["plane_flattening"]["stairs"] = False
+    config["pipelines"]["mesh_postprocess"]["plane_flattening"]["semantic"]["enabled"] = False
     reconstruction_config = config["pipelines"]["reconstruction"]
     reconstruction_config["tiling"].update({"tile_size": 4.0, "overlap": 0.5})
     reconstruction_config["virtual_depth"].update(

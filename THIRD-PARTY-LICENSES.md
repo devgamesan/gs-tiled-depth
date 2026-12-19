@@ -17,6 +17,11 @@ The project source code is MIT licensed. The runtime dependencies are independen
 | mapbox-earcut | ISC | https://github.com/skogler/mapbox_earcut_python/blob/main/LICENSE.md |
 | fast-simplification | MIT | https://github.com/pyvista/fast-simplification/blob/main/LICENSE |
 | PyYAML | MIT | https://github.com/yaml/pyyaml/blob/main/LICENSE |
+| transformers | Apache-2.0 | https://github.com/huggingface/transformers/blob/main/LICENSE |
+| Pillow | MIT-CMU | https://github.com/python-pillow/Pillow/blob/main/LICENSE |
+| safetensors | Apache-2.0 | https://github.com/huggingface/safetensors/blob/main/LICENSE |
+| huggingface-hub (transitive) | Apache-2.0 | https://github.com/huggingface/huggingface_hub/blob/main/LICENSE |
+| tokenizers (transitive) | Apache-2.0 | https://github.com/huggingface/tokenizers/blob/main/LICENSE |
 
 These dependencies use commercial-permitting licenses. OpenUSD uses its own permissive license, which includes additional terms. Review the upstream license text and retain its notices when redistributing OpenUSD. CUDA-enabled PyTorch also relies on NVIDIA CUDA components governed by NVIDIA's license terms.
 

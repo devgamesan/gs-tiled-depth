@@ -354,6 +354,8 @@ def apply_pipeline_config():
     for name in ("cleaning", "hole_filling", "smoothing"):
         stages[name]["enabled"] = False
     stages["simplification"].update({"enabled": True, "target_face_ratio": 0.5})
+    stages["plane_flattening"]["stairs"] = False
+    stages["plane_flattening"]["semantic"]["enabled"] = False
     return config
 
 

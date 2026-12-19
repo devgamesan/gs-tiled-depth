@@ -131,6 +131,8 @@ def test_pipeline_replaces_after_simplification_and_reports_world_plane(tmp_path
     for name in ("cleaning", "hole_filling", "smoothing"):
         stages[name]["enabled"] = False
     stages["plane_flattening"]["floor"] = True
+    stages["plane_flattening"]["stairs"] = False
+    stages["plane_flattening"]["semantic"]["enabled"] = False
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     metrics = {}
