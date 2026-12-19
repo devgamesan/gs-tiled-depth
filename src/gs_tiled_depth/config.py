@@ -240,7 +240,9 @@ def _validate(config: dict[str, Any]) -> None:
         "floater_removal.isolated_scale_min_neighbors",
         1,
     )
-    _finite_number(tiling.get("tile_size"), "tiling.tile_size", 0, minimum_inclusive=False)
+    tile_size = _finite_number(
+        tiling.get("tile_size"), "tiling.tile_size", 0, minimum_inclusive=False
+    )
     _finite_number(tiling.get("overlap"), "tiling.overlap", 0)
     mode = tiling.get("mode", "2d")
     if not isinstance(mode, str) or mode not in {"2d", "3d"}:
@@ -249,7 +251,7 @@ def _validate(config: dict[str, Any]) -> None:
     if mode == "3d" and vertical_tile_size is None:
         raise ValueError("tiling.vertical_tile_size is required when tiling.mode is 3d")
     if vertical_tile_size is not None:
-        _finite_number(
+        vertical_tile_size = _finite_number(
             vertical_tile_size,
             "tiling.vertical_tile_size",
             0,
@@ -313,7 +315,9 @@ def _validate(config: dict[str, Any]) -> None:
         minimum_inclusive=False,
     )
     _finite_number(depth.get("min_alpha"), "virtual_depth.min_alpha", 0, maximum=1)
-    _finite_number(tsdf.get("voxel_size"), "tsdf.voxel_size", 0, minimum_inclusive=False)
+    voxel_size = _finite_number(
+        tsdf.get("voxel_size"), "tsdf.voxel_size", 0, minimum_inclusive=False
+    )
     _finite_number(
         tsdf.get("truncation_voxels"), "tsdf.truncation_voxels", 0, minimum_inclusive=False
     )
@@ -322,8 +326,21 @@ def _validate(config: dict[str, Any]) -> None:
         "open3d_scalable",
         "open3d_tensor",
         "shared_grid",
+        "local_shared_grid",
     }:
-        raise ValueError("tsdf.backend must be open3d_scalable, open3d_tensor, or shared_grid")
+        raise ValueError(
+            "tsdf.backend must be open3d_scalable, open3d_tensor, shared_grid, or local_shared_grid"
+        )
+    if backend == "local_shared_grid":
+        minimum_size = 40 * voxel_size
+        if tile_size <= minimum_size:
+            raise ValueError(
+                "tiling.tile_size must exceed 40 × tsdf.voxel_size for local_shared_grid"
+            )
+        if mode == "3d" and vertical_tile_size is not None and vertical_tile_size <= minimum_size:
+            raise ValueError(
+                "tiling.vertical_tile_size must exceed 40 × tsdf.voxel_size for local_shared_grid"
+            )
     if "block_count" in open3d_tensor:
         _integer(open3d_tensor["block_count"], "tsdf.open3d_tensor.block_count", 1)
     if "weight_threshold" in open3d_tensor:

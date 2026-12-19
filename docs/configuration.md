@@ -120,6 +120,28 @@ This threshold is independent of the rendered depth setting `min_alpha`.
 tile. `open3d_tensor` uses Open3D's CUDA `VoxelBlockGrid` separately for each
 tile and requires a CUDA-enabled Open3D build. Both per-tile paths clip and
 weld extracted meshes.
+
+`local_shared_grid` uses CPU `ScalableTSDFVolume` to reconstruct individual
+tiles and shares a local TSDF volume across each adjacent pair of tiles. It
+uses depth samples up to 40 voxels from the interface on each tile's own
+side, retaining overlap along the other axes. If either side lacks depth or
+the extracted mesh has no crossing on the shared face, the original tile
+meshes are kept there. Otherwise, the shared mesh replaces a
+20-voxel-wide strip on each side of the interface. At the outer edge of
+each strip, matching vertices on the same voxel grid edge can move up to
+a quarter voxel to align with the original surface. The adjustment tapers
+to zero four voxels into the strip. At intersections between
+interfaces, the lower grid axis takes precedence (X, Y, Z in the internal
+Z-up coordinates). Tile simplification and hole filling remain available.
+Both `tiling.tile_size` and, in 3D mode, `tiling.vertical_tile_size` must be
+greater than `40 × tsdf.voxel_size`. Allow temporary disk space in the
+checkpoint directory for the depth maps used during reconstruction.
+Check the two edges of each replacement strip and nearby narrow features.
+Changing the fusion region can introduce new openings or reduce clearance.
+For USD exports, this backend removes triangles that collapse to zero area
+at USD coordinate precision. The report records the count in
+`usd_collapsed_faces_removed`.
+
 `shared_grid` integrates every tile's depth views into one CPU
 `ScalableTSDFVolume` and extracts the combined surface once. It is experimental
 and may use substantial CPU memory. For this backend, disable tile

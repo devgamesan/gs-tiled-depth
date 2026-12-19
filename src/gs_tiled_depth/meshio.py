@@ -84,6 +84,32 @@ def usd_scene_settings(path: str | Path) -> dict[str, float | str]:
     }
 
 
+def _usd_points(mesh):
+    bounds = np.asarray(mesh.bounds, dtype=np.float64)
+    origin = (bounds[0] + bounds[1]) / 2
+    return origin, np.asarray(mesh.vertices - origin, dtype=np.float32)
+
+
+def discard_collapsed_usd_faces(mesh):
+    """Remove only triangles with exactly zero area at USD storage precision."""
+    original = len(mesh.faces)
+    while len(mesh.faces):
+        origin, points = _usd_points(mesh)
+        keep = np.empty(len(mesh.faces), dtype=bool)
+        for start in range(0, len(keep), 100_000):
+            batch = slice(start, start + 100_000)
+            a, b, c = (points[mesh.faces[batch]].astype(np.float64) + origin).transpose(1, 0, 2)
+            keep[batch] = np.any(np.cross(b - a, c - a) != 0, axis=1)
+        if keep.all():
+            return original - len(mesh.faces)
+        if not keep.any():
+            raise ValueError("No triangles survive USD coordinate precision")
+        mesh.update_faces(keep)
+        mesh.remove_unreferenced_vertices()
+        # Removing an extreme vertex can change the local origin used by USD.
+    return 0
+
+
 def _write_usd(mesh: trimesh.Trimesh, target: Path, config: dict) -> None:
     from pxr import Gf, Usd, UsdGeom, Vt
 
@@ -96,12 +122,10 @@ def _write_usd(mesh: trimesh.Trimesh, target: Path, config: dict) -> None:
     UsdGeom.SetStageUpAxis(stage, up_axis)
     UsdGeom.SetStageMetersPerUnit(stage, float(config["scene"]["meters_per_unit"]))
     root = UsdGeom.Xform.Define(stage, "/MeshAsset")
-    bounds = np.asarray(mesh.bounds, dtype=np.float64)
-    origin = (bounds[0] + bounds[1]) / 2
+    origin, points = _usd_points(mesh)
     root.AddTranslateOp().Set(Gf.Vec3d(*(float(component) for component in origin)))
     stage.SetDefaultPrim(root.GetPrim())
     usd_mesh = UsdGeom.Mesh.Define(stage, "/MeshAsset/Mesh")
-    points = np.asarray(mesh.vertices - origin, dtype=np.float32)
     faces = np.asarray(mesh.faces, dtype=np.int32)
     point_array = Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(points))
     face_indices = Vt.IntArray.FromNumpy(np.ascontiguousarray(faces.reshape(-1)))

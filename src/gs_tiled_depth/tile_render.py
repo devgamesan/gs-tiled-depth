@@ -69,6 +69,7 @@ def _render_tile_mesh(
     tile_key=(),
     tile_lower=None,
     tile_upper=None,
+    local_depth_dir=None,
 ):
     import open3d as o3d
     from gsplat import rasterization
@@ -300,6 +301,12 @@ def _render_tile_mesh(
             del depth_image
         else:
             depth_array = masked_depth.cpu().numpy()
+            if local_depth_dir is not None:
+                from .local_grid import write_frame
+
+                write_frame(
+                    local_depth_dir, view_index, depth_array, intrinsic_matrix, world_to_camera, far
+                )
             if shared_grid_backend:
                 depth_array = _mask_depth_to_tile_core(
                     depth_array,

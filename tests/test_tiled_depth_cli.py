@@ -225,7 +225,7 @@ def test_median_depth_uses_final_opacity_for_low_alpha_and_empty_pixels(monkeypa
         (
             "backend",
             "unknown",
-            "tsdf.backend must be open3d_scalable, open3d_tensor, or shared_grid",
+            "tsdf.backend must be open3d_scalable, open3d_tensor, shared_grid, or local_shared_grid",
         ),
         (
             "open3d_tensor.block_count",
@@ -312,6 +312,55 @@ def test_shared_grid_backend_requires_open_boundaries(tmp_path):
     path.write_text(yaml.safe_dump(loaded), encoding="utf-8")
     with pytest.raises(ValueError, match="shared_grid does not support hole_filling"):
         load_config(path)
+
+
+@pytest.mark.parametrize("mode", ["2d", "3d"])
+def test_local_shared_grid_supports_tile_simplification_and_hole_filling(tmp_path, mode):
+    config = sample_config()
+    reconstruction = config["pipelines"]["reconstruction"]
+    reconstruction["tsdf"]["backend"] = "local_shared_grid"
+    reconstruction["tiling"].update(mode=mode, tile_size=2.1, vertical_tile_size=2.1)
+    reconstruction["tile_simplification"] = {"enabled": True, "target_face_ratio": 0.25}
+    path = tmp_path / "local-shared-grid.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    loaded = load_config(path)["pipelines"]
+    assert loaded["reconstruction"]["tsdf"]["backend"] == "local_shared_grid"
+    assert loaded["reconstruction"]["tile_simplification"]["enabled"]
+    assert loaded["mesh_postprocess"]["hole_filling"]["enabled"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "key", "size"),
+    [
+        ("2d", "tile_size", 3.9),
+        ("3d", "tile_size", 4.0),
+        ("3d", "vertical_tile_size", 3.9),
+        ("3d", "vertical_tile_size", 4.0),
+    ],
+)
+def test_local_shared_grid_requires_tile_dimensions_above_40_voxels(tmp_path, mode, key, size):
+    config = sample_config()
+    reconstruction = config["pipelines"]["reconstruction"]
+    reconstruction["tsdf"].update(backend="local_shared_grid", voxel_size=0.1)
+    reconstruction["tiling"]["mode"] = mode
+    reconstruction["tiling"][key] = size
+    path = tmp_path / "local-shared-grid.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    with pytest.raises(ValueError, match=rf"tiling\.{key} must exceed 40"):
+        load_config(path)
+    reconstruction["tsdf"]["backend"] = "open3d_scalable"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    load_config(path)
+
+
+def test_local_shared_grid_ignores_vertical_tile_size_in_2d(tmp_path):
+    config = sample_config()
+    reconstruction = config["pipelines"]["reconstruction"]
+    reconstruction["tsdf"]["backend"] = "local_shared_grid"
+    reconstruction["tiling"].update(mode="2d", vertical_tile_size=1.0)
+    path = tmp_path / "local-shared-grid.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    load_config(path)
 
 
 def test_tensor_depth_image_shares_cuda_storage_and_synchronizes_stream():

@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
@@ -32,7 +33,8 @@ from .gaussian_geometry import _UP_Y_TO_Z_QUATERNION as _UP_Y_TO_Z_QUATERNION
 from .gaussian_geometry import _covariance_support_half_extents as _covariance_support_half_extents
 from .gaussian_geometry import _sigmoid as _sigmoid
 from .gaussian_geometry import _transformed_quaternions as _transformed_quaternions
-from .meshio import MESH_EXTENSIONS, mesh_from_arrays, save_mesh_atomic
+from .local_strips import LocalStrips
+from .meshio import MESH_EXTENSIONS, discard_collapsed_usd_faces, mesh_from_arrays, save_mesh_atomic
 from .meshops import (
     HOLE_EVIDENCE_TOLERANCE_VOXELS,
     apply_pipeline,
@@ -159,6 +161,7 @@ def _reconstruct_stitched(
     clip_radius_factor = float(depth["clip_radius_factor"])
     truncation_voxels = float(tsdf["truncation_voxels"])
     tsdf_backend = tsdf.get("backend", "open3d_scalable")
+    local_grid = tsdf_backend == "local_shared_grid"
     tsdf_settings = {"backend": tsdf_backend}
     if tsdf_backend == "open3d_tensor":
         open3d_tensor = tsdf.get("open3d_tensor", {})
@@ -348,6 +351,10 @@ def _reconstruct_stitched(
         generation["tsdf_backend"] = tsdf_backend
         generation["tsdf_settings"] = tsdf_settings
         generation["open3d_version"] = importlib.metadata.version("open3d")
+    if local_grid:
+        generation["tsdf_backend"] = tsdf_backend
+        generation["local_strip_algorithm"] = 4
+        generation["open3d_version"] = importlib.metadata.version("open3d")
     if use_3d_tiling:
         generation.update(
             {
@@ -400,6 +407,7 @@ def _reconstruct_stitched(
         os.close(descriptor)
         raise RuntimeError(f"tile checkpoint is already in use: {run_root}") from exc
 
+    scratch = None
     try:
         if profiler is not None:
             profiler.set_stage("tile_selection")
@@ -488,12 +496,60 @@ def _reconstruct_stitched(
         tile_started = time.perf_counter()
         if profiler is not None:
             profiler.set_stage("tile_depth_generation")
+        strips = None
+        if local_grid:
+            scratch = TemporaryDirectory(dir=run_root, prefix=".local-grid-")
+            strips = LocalStrips(
+                Path(scratch.name), tile_keys, tiles, normalized_voxel_size, truncation_voxels
+            )
+            report["method"] = "per-tile TSDF with local shared interface strips"
+            log_message("[tsdf] backend=local_shared_grid strip=20 voxels per side")
+
+        def render(key, folder=None, *, data=data, candidate_indices=candidate_indices):
+            lower, upper, _, _ = tiles[key]
+            if folder is not None and profiler is not None:
+                profiler.set_tile(key, "tile_depth_generation")
+            render_lower = np.maximum(lower, normalized_minimum[: len(lower)])
+            render_upper = np.minimum(upper, normalized_maximum[: len(upper)])
+            return _render_tile_mesh(
+                data,
+                candidate_indices[key],
+                normalization_center,
+                normalization_scale,
+                normalized_voxel_size,
+                truncation_voxels,
+                views,
+                resolution,
+                fov_degrees,
+                alpha_threshold,
+                camera_margin,
+                clip_radius_factor,
+                str(device),
+                up_axis,
+                profiler,
+                tsdf_settings,
+                depth_method=depth_method,
+                artifact_dir=artifact_dir,
+                tile_key=key,
+                tile_lower=render_lower,
+                tile_upper=render_upper,
+                **({"local_depth_dir": folder} if folder is not None else {}),
+                **(
+                    {
+                        "shared_volume": shared_volume,
+                        "shared_core_lower": lower,
+                        "shared_core_upper": upper,
+                        "shared_dimensions": len(key),
+                    }
+                    if tsdf_backend == "shared_grid"
+                    else {}
+                ),
+            )
+
         for key in tile_keys:
             if profiler is not None:
                 profiler.set_tile(key, "tile_checkpoint_lookup")
             lower, upper, clip_lower, clip_upper = tiles[key]
-            render_lower = np.maximum(lower, normalized_minimum[: len(lower)])
-            render_upper = np.minimum(upper, normalized_maximum[: len(upper)])
             tile_name = f"tile-{'-'.join(map(str, key))}.npz"
             tile_path = run_root / tile_name
             cache_key = hashlib.sha256(
@@ -505,6 +561,8 @@ def _reconstruct_stitched(
                 else None
             )
             if cached is not None:
+                if strips is not None:
+                    strips.discard(key)
                 vertices, faces, tile_report = cached
                 if profiler is not None:
                     profiler.buffers(
@@ -541,39 +599,12 @@ def _reconstruct_stitched(
                     faces = np.empty((0, 3), dtype=np.int64)
                 else:
                     log_message(f"[tile {key}] core={core_count:,} rendered={len(indices):,}")
-                    vertices, faces, valid_pixels = _render_tile_mesh(
-                        data,
-                        indices,
-                        normalization_center,
-                        normalization_scale,
-                        normalized_voxel_size,
-                        truncation_voxels,
-                        views,
-                        resolution,
-                        fov_degrees,
-                        alpha_threshold,
-                        camera_margin,
-                        clip_radius_factor,
-                        str(device),
-                        up_axis,
-                        profiler,
-                        tsdf_settings,
-                        depth_method=depth_method,
-                        artifact_dir=artifact_dir,
-                        tile_key=key,
-                        tile_lower=render_lower,
-                        tile_upper=render_upper,
-                        **(
-                            {
-                                "shared_volume": shared_volume,
-                                "shared_core_lower": lower,
-                                "shared_core_upper": upper,
-                                "shared_dimensions": len(key),
-                            }
-                            if tsdf_backend == "shared_grid"
-                            else {}
-                        ),
-                    )
+                    if strips is None:
+                        vertices, faces, valid_pixels = render(key)
+                    else:
+                        vertices, faces, valid_pixels = strips.build(key, render)
+                        if profiler is not None:
+                            profiler.set_tile(key, "tile_clipping")
                     if tsdf_backend != "shared_grid":
                         if profiler is not None:
                             profiler.set_stage("tile_clipping")
@@ -654,7 +685,8 @@ def _reconstruct_stitched(
                     )
                 else:
                     log_message(f"[tile {key}] {status} faces={len(faces):,}")
-            candidate_indices.pop(key, None)
+            if not local_grid:
+                candidate_indices.pop(key, None)
             core_counts.pop(key, None)
             tile_paths[key] = tile_path
             tile_reports.append(
@@ -670,8 +702,7 @@ def _reconstruct_stitched(
             del cached, vertices, faces, tile_report
         if profiler is not None:
             profiler.set_tile(None, "tile_cleanup")
-        if use_3d_tiling:
-            del candidate_indices, core_counts
+        del render, candidate_indices, core_counts
         report["tile_depth_generation_seconds"] = time.perf_counter() - tile_started
         if profiler is not None:
             profiler.record("tile_depth_generation", report["tile_depth_generation_seconds"])
@@ -879,6 +910,15 @@ def _reconstruct_stitched(
             "stitched",
         )
         mesh_topology["final"] = mesh_topology[last_stage].copy()
+        mesh.vertices += source_origin
+        if local_grid and output.suffix.lower() in {".usd", ".usdc", ".usda"}:
+            removed = discard_collapsed_usd_faces(mesh)
+            report["usd_collapsed_faces_removed"] = removed
+            if removed:
+                log_message(f"[output] removed {removed} triangles collapsed at USD precision")
+                mesh_topology["final"] = edge_topology_counts(mesh.faces, len(mesh.vertices))
+                if capture is not None:
+                    capture("usd_precision", None, mesh.vertices, mesh.faces)
         report["mesh_topology"] = mesh_topology
         report["postprocess_elapsed_seconds"] = time.perf_counter() - post_started
         report["postprocess_stage_elapsed_seconds"] = stage_elapsed
@@ -890,7 +930,6 @@ def _reconstruct_stitched(
             profiler.set_stage("output")
             profiler.buffers(vertices=mesh.vertices.nbytes, faces=mesh.faces.nbytes)
         output_started = time.perf_counter()
-        mesh.vertices += source_origin
         save_mesh_atomic(mesh, output, config, overwrite=overwrite)
         if profiler is not None:
             profiler.record("output", time.perf_counter() - output_started)
@@ -925,4 +964,6 @@ def _reconstruct_stitched(
     finally:
         fcntl.flock(descriptor, fcntl.LOCK_UN)
         os.close(descriptor)
+        if scratch is not None:
+            scratch.cleanup()
     return report
