@@ -7,7 +7,9 @@
 ![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)
 
 gs-tiled-depth reconstructs triangle meshes from a standard Graphdeco 3D
-Gaussian Splatting (3DGS) PLY file. It renders virtual depth views, processes
+Gaussian Splatting (3DGS) PLY file. The input PLY may provide opacity either
+as the standard logit-space `opacity` property or as the pre-activated
+`opacity_linear` property in [0, 1]. It renders virtual depth views, processes
 large scenes in tiles, and joins the tile meshes. Completed tiles can be
 reused when resuming a run.
 

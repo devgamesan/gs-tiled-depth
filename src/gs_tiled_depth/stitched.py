@@ -29,6 +29,7 @@ from .gaussian_geometry import (
     _selection_positions,
 )
 from .gaussian_geometry import _UP_Y_TO_Z_QUATERNION as _UP_Y_TO_Z_QUATERNION
+from .gaussian_geometry import _activated_opacity as _activated_opacity
 from .gaussian_geometry import _covariance_support_half_extents as _covariance_support_half_extents
 from .gaussian_geometry import _sigmoid as _sigmoid
 from .gaussian_geometry import _transformed_quaternions as _transformed_quaternions
