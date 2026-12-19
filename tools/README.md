@@ -389,3 +389,39 @@ Opposing pairs have negatively aligned incident normals within a quarter voxel.
 Vertex distance is the P95 nearest-vertex distance from the previous stage's
 band boundary, so it also reflects vertex removal. Use the same X for a shifted
 grid to check the original location, then repeat at the moved interface.
+
+## Check a mixed reconstruction against an orbit floor
+
+Run the experimental floor correction on two aligned, Y-up USD meshes from the
+same scene. Use the mixed reconstruction's configuration and a new output path.
+
+```bash
+uv run python tools/transfer_floor.py mixed.usdc orbit.usdc config.yaml corrected.usdc
+```
+
+The tool checks local height, slope and surface support against the orbit mesh.
+It fits heights from the mixed mesh to avoid transferring a vertical offset.
+Vertices shared with non-floor faces stay fixed. The output is a new mesh asset
+using the configured appearance. Inspect steps and slopes before use.
+
+## Compare 48-view layouts
+
+Run each layout in a new directory. Use the same real Gaussian input and YAML
+for both runs. The outdoor sample uses horizontal tiles. For indoor scenes
+use the indoor sample and check the up axis and tile dimensions first.
+
+```bash
+uv run python tools/eval_mixed_views.py scene.ply pipeline_config.outdoor.sample.yaml mixed --layout mixed
+uv run python tools/eval_mixed_views.py scene.ply pipeline_config.outdoor.sample.yaml orbit --layout orbit
+uv run python tools/transfer_floor.py mixed/mesh.usdc orbit/mesh.usdc mixed/config.yaml corrected.usdc
+```
+
+Both runs set 48 views, median depth, 90 degree vertical FOV and disable map
+export. Orbit uses all 48 views around the tile. Mixed uses 24 orbit views
+and six axis directions at each of four high-clearance positions. These
+positions can fall in unobserved space. Use square images for six-face coverage.
+
+Each run writes mesh.usdc, config.yaml, report.json and work/. Keep the report
+with the output. Only the report records the camera layout. The production CLI
+does not reproduce the mixed layout from the saved YAML. Never share these
+work directories with other runs because checkpoint keys omit the layout.
