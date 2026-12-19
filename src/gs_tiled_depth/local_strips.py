@@ -6,7 +6,8 @@ from pathlib import Path
 import numpy as np
 
 from .local_grid import STRIP_VOXELS, fuse_pair
-from .tile_mesh import clip_tile
+from .mesh_geometry import _triangle_crosses
+from .tile_mesh import _mutual_matches, _seam_normals, clip_tile
 
 
 def _crosses_face(mesh, axis, plane, lower, upper):
@@ -25,6 +26,57 @@ def _crosses_face(mesh, axis, plane, lower, upper):
     points, triangles = clip_tile(vertices[indices], local.reshape(-1, 3), low, high)
     x = points[triangles, axis]
     return bool(np.any((x.min(axis=1) < plane) & (x.max(axis=1) > plane)))
+
+
+def _grid_edges(points, axis, cut, side, voxel):
+    """Identify unique marching-cubes edges by their doubled grid midpoints."""
+    distance = side * (points[:, axis] - cut) / voxel
+    ids = np.flatnonzero((distance >= -1.5) & (distance <= 4.5))
+    grid = points[ids] / voxel - 0.5
+    fixed = np.abs(grid - np.rint(grid)) < 1e-8
+    valid = fixed.sum(axis=1) == 2
+    keys = np.where(fixed, 2 * np.rint(grid), 2 * np.floor(grid) + 1)[valid]
+    unique, first, counts = np.unique(keys, axis=0, return_index=True, return_counts=True)
+    return ids[valid][first[counts == 1]], unique[counts == 1]
+
+
+def _blend_strip(mesh, shared, axis, cut, side, voxel):
+    """Align matching grid edges at the cut and fade back to the shared surface."""
+    original, faces = mesh
+    points, patch = shared
+    left, a = _grid_edges(original, axis, cut, side, voxel)
+    right, b = _grid_edges(points, axis, cut, side, voxel)
+    pairs = _mutual_matches(a, b, 0)
+    src, dst = left[pairs[:, 0]], right[pairs[:, 1]]
+    delta = original[src] - points[dst]
+    near = (np.linalg.norm(delta, axis=1) <= voxel * 0.25) & (
+        np.abs(delta).max(axis=1) > voxel * 1e-9
+    )
+    src, dst = src[near], dst[near]
+    if not len(dst):
+        return shared
+    normals = _seam_normals(original, faces, src)
+    other = _seam_normals(points, patch, dst)
+    cosine = (normals * other).sum(axis=1)
+    offset = np.abs(((original[src] - points[dst]) * normals).sum(axis=1))
+    aligned = (cosine > 0.5) & ~((cosine > 0.99999) & (offset > voxel * 1e-4))
+    src, dst = src[aligned], dst[aligned]
+    if not len(dst):
+        return shared
+    distance = side * (points[dst, axis] - cut) / voxel
+    t = np.clip((distance - 1) / 3, 0, 1)
+    weight = 1 - t * t * (3 - 2 * t)
+    result = points.copy()
+    result[dst] += weight[:, None] * (original[src] - points[dst])
+    # Reject a whole transition if moving its vertices would invert a face.
+    moved = np.zeros(len(points), dtype=bool)
+    moved[dst] = True
+    incident = patch[moved[patch].any(axis=1)]
+    before = _triangle_crosses(points[incident])
+    after = _triangle_crosses(result[incident])
+    if np.any((before * after).sum(axis=1) <= 0):
+        return shared
+    return result, patch
 
 
 def _replace_strip(mesh, shared, axis, cut, side):
@@ -108,7 +160,8 @@ class LocalStrips:
                         self.discard(left)
                 if len(shared[1]):
                     cut = plane - side * STRIP_VOXELS * self.voxel
-                    mesh = _replace_strip(mesh, shared, axis, cut, side)
+                    blended = _blend_strip(mesh, shared, axis, cut, side, self.voxel)
+                    mesh = _replace_strip(mesh, blended, axis, cut, side)
         # Every incident pair now has a cached strip or has already been consumed.
         self.discard(key)
         return *mesh, pixels

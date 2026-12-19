@@ -353,7 +353,7 @@ def _reconstruct_stitched(
         generation["open3d_version"] = importlib.metadata.version("open3d")
     if local_grid:
         generation["tsdf_backend"] = tsdf_backend
-        generation["local_strip_algorithm"] = 3
+        generation["local_strip_algorithm"] = 4
         generation["open3d_version"] = importlib.metadata.version("open3d")
     if use_3d_tiling:
         generation.update(

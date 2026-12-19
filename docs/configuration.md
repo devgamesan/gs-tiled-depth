@@ -127,7 +127,10 @@ uses depth samples up to 40 voxels from the interface on each tile's own
 side, retaining overlap along the other axes. If either side lacks depth or
 the extracted mesh has no crossing on the shared face, the original tile
 meshes are kept there. Otherwise, the shared mesh replaces a
-20-voxel-wide strip on each side of the interface. At intersections between
+20-voxel-wide strip on each side of the interface. At the outer edge of
+each strip, matching vertices on the same voxel grid edge can move up to
+a quarter voxel to align with the original surface. The adjustment tapers
+to zero four voxels into the strip. At intersections between
 interfaces, the lower grid axis takes precedence (X, Y, Z in the internal
 Z-up coordinates). Tile simplification and hole filling remain available.
 Both `tiling.tile_size` and, in 3D mode, `tiling.vertical_tile_size` must be

@@ -149,3 +149,62 @@ def test_face_intersection_is_independent_of_winding(last_y):
     vertices = np.array([[-1, 0.5, 0], [1, 3, 0], [1, last_y, 0]], dtype=float)
     for faces in (np.array([[0, 1, 2]]), np.array([[0, 2, 1]])):
         assert local_strips._crosses_face((vertices, faces), 0, 0, [-1, 0], [0, 1])
+
+
+def test_grid_edges_excludes_ambiguous_and_clipped_points():
+    points = np.array(
+        [
+            [-0.25, 0.5, 0.5],
+            [-0.2, 0.5, 0.5],  # second intersection on the same grid edge
+            [0.5, 0.5, 0.5],  # grid corner
+            [0.0, 0.0, 0.5],  # clipped point, only one fixed coordinate
+            [0.5, -1.0, 0.5],
+            [8.5, 0.0, 0.5],  # outside transition
+        ]
+    )
+    ids, keys = local_strips._grid_edges(points, 0, 0, 1, 1.0)
+    np.testing.assert_array_equal(ids, [4])
+    np.testing.assert_array_equal(keys, [[0, -3, 0]])
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_blend_matches_at_cut_and_tapers_to_shared_surface(side):
+    points = np.array([[0.5 * side, 0.5, 0], [2.5 * side, 1.5, 0], [4.5 * side, 0.5, 0]])
+    faces = np.array([[0, 1, 2]])
+    original = points.copy()
+    original[:, 2] = [0.2, 0.1, 0.2]
+    result, patch = local_strips._blend_strip((original, faces), (points, faces), 0, 0, side, 1.0)
+    np.testing.assert_allclose(result[:, 2], [0.2, 0.05, 0])
+    np.testing.assert_array_equal(result[:, :2], points[:, :2])
+    np.testing.assert_array_equal(points[:, 2], 0)
+    np.testing.assert_array_equal(patch, faces)
+
+
+@pytest.mark.parametrize("opposed", [False, True])
+def test_blend_rejects_parallel_sheets_and_opposed_normals(opposed):
+    points = np.array([[0.5, 0.5, 0], [0.5, 1.5, 0], [-0.5, 0.5, 0]])
+    faces = np.array([[0, 1, 2]])
+    original = points.copy()
+    original[:, 2] = [0.1, 0.2, 0.1] if opposed else 0.1
+    reference = (original, faces[:, ::-1] if opposed else faces)
+    result, _ = local_strips._blend_strip(reference, (points, faces), 0, 0, 1, 1.0)
+    np.testing.assert_array_equal(result, points)
+
+
+def test_blend_rejects_face_reversal():
+    # Only vertex zero is grid-aligned. Matching it across the opposite edge
+    # would reverse this face even though both input normals agree.
+    points = np.array([[0, 0.5, 0.5], [0.1, 0.4, 0.5], [0.1, 0.6, 0.5]])
+    faces = np.array([[0, 1, 2]])
+    original = points + [0.2, 0, 0]
+    result, _ = local_strips._blend_strip((original, faces), (points, faces), 0, 0, 1, 1.0)
+    np.testing.assert_array_equal(result, points)
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_blend_keeps_shared_surface_without_matching_edges(empty):
+    points = np.array([[0.5, 0.5, 0], [0.5, 1.5, 0], [-0.5, 0.5, 0]])
+    faces = np.array([[0, 1, 2]])
+    reference = (points[:0], faces[:0]) if empty else (points + [0, 8, 0], faces)
+    result, _ = local_strips._blend_strip(reference, (points, faces), 0, 0, 1, 1.0)
+    np.testing.assert_array_equal(result, points)
