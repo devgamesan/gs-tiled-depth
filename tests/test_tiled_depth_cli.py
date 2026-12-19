@@ -45,7 +45,14 @@ def sample_config():
     return load_config(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml")
 
 
-def write_gaussian_ply(path: Path, *, binary: bool = True, values=None, value_dtype=np.float32):
+def write_gaussian_ply(
+    path: Path,
+    *,
+    binary: bool = True,
+    values=None,
+    value_dtype=np.float32,
+    opacity_property: str = "opacity",
+):
     value_dtype = np.dtype(value_dtype)
     ply_type = "double" if value_dtype == np.dtype(np.float64) else "float"
     header = (
@@ -53,7 +60,7 @@ def write_gaussian_ply(path: Path, *, binary: bool = True, values=None, value_dt
         + ("format binary_little_endian 1.0\n" if binary else "format ascii 1.0\n")
         + f"element vertex {len(values) if values is not None else 4}\n"
         + f"property {ply_type} x\nproperty {ply_type} y\nproperty {ply_type} z\n"
-        + f"property {ply_type} opacity\nproperty {ply_type} scale_0\nproperty {ply_type} scale_1\nproperty {ply_type} scale_2\n"
+        + f"property {ply_type} {opacity_property}\nproperty {ply_type} scale_0\nproperty {ply_type} scale_1\nproperty {ply_type} scale_2\n"
         + f"property {ply_type} rot_0\nproperty {ply_type} rot_1\nproperty {ply_type} rot_2\nproperty {ply_type} rot_3\n"
         + "end_header\n"
     )
@@ -1255,6 +1262,67 @@ def test_read_gaussian_ply_keeps_world_coordinates(tmp_path, binary):
     np.testing.assert_allclose(cloud.maximum, expected[:, :3].max(axis=0))
     assert cloud.count == 4
     assert len(cloud.source_sha256) == 64
+
+
+@pytest.mark.parametrize("binary", [True, False])
+def test_read_gaussian_ply_accepts_opacity_linear(tmp_path, binary):
+    values = np.asarray(
+        [
+            [1.0, 2.0, 3.0, 0.25, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0],
+            [2.0, 3.0, 4.0, 0.5, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0],
+            [3.0, 4.0, 5.0, 0.75, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0],
+            [4.0, 5.0, 6.0, 1.0, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    path = tmp_path / "linear.ply"
+    write_gaussian_ply(path, binary=binary, values=values, opacity_property="opacity_linear")
+    cloud = read_gaussian_ply(path)
+    assert "opacity" not in cloud.columns
+    np.testing.assert_allclose(cloud.columns["opacity_linear"], values[:, 3])
+    np.testing.assert_allclose(cloud.activated_opacity(), values[:, 3])
+    if binary:
+        assert isinstance(cloud.columns["opacity_linear"], np.memmap)
+
+
+def test_read_gaussian_ply_rejects_ply_without_opacity_property(tmp_path):
+    path = tmp_path / "no-opacity.ply"
+    header = (
+        "ply\nformat ascii 1.0\nelement vertex 1\n"
+        "property float x\nproperty float y\nproperty float z\n"
+        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        "end_header\n"
+    )
+    path.write_bytes(header.encode("ascii") + b"0 0 0 -2 -2 -2 1 0 0 0\n")
+    with pytest.raises(ValueError, match="expected 'opacity' or 'opacity_linear'"):
+        read_gaussian_ply(path)
+
+
+def test_support_half_extents_match_for_logit_and_linear_opacity(tmp_path):
+    base = np.asarray(
+        [
+            [1.0, 2.0, 3.0, -8.0, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0],
+            [2.0, 3.0, 4.0, 0.0, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0],
+            [3.0, 4.0, 5.0, 4.0, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    linear = base.copy()
+    linear[:, 3] = stitched._sigmoid(base[:, 3])
+    logit_path = tmp_path / "logit.ply"
+    linear_path = tmp_path / "linear.ply"
+    write_gaussian_ply(logit_path, values=base)
+    write_gaussian_ply(linear_path, values=linear, opacity_property="opacity_linear")
+    extents_logit, visible_logit = stitched._gaussian_support_half_extents(
+        read_gaussian_ply(logit_path), None, 1.0, "Z"
+    )
+    extents_linear, visible_linear = stitched._gaussian_support_half_extents(
+        read_gaussian_ply(linear_path), None, 1.0, "Z"
+    )
+    np.testing.assert_array_equal(extents_logit, extents_linear)
+    np.testing.assert_array_equal(visible_logit, visible_linear)
+    assert visible_logit.tolist() == [False, True, True]
 
 
 def test_floater_removal_uses_scene_neighbors_and_recomputes_bounds(tmp_path):

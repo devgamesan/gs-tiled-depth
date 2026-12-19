@@ -22,6 +22,22 @@ def _sigmoid(values: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-np.clip(values, -80, 80)))
 
 
+def _activated_opacity(
+    columns: dict[str, np.ndarray],
+    indices: np.ndarray | slice | None = None,
+) -> np.ndarray:
+    """Return activated opacity in [0, 1] from logit ``opacity`` or clipped ``opacity_linear``."""
+    if "opacity" in columns:
+        values = columns["opacity"] if indices is None else columns["opacity"][indices]
+        return _sigmoid(values)
+    if "opacity_linear" in columns:
+        values = columns["opacity_linear"]
+        if indices is not None:
+            values = values[indices]
+        return np.clip(values, 0.0, 1.0).astype(np.float32, copy=False)
+    raise ValueError("Gaussian columns provide neither 'opacity' nor 'opacity_linear'")
+
+
 def _normalize_scene_bounds(minimum, maximum, up_axis: str):
     if up_axis == "Y":
         rotated_minimum = np.asarray((minimum[0], -maximum[2], minimum[1]), dtype=np.float64)
@@ -67,7 +83,7 @@ def _gaussian_support_half_extents(data, indices, normalization_scale, up_axis):
         ).astype(np.float64)
         scales = np.exp(scales) * normalization_scale
         quaternions = _transformed_quaternions(data, source_indices, up_axis).astype(np.float64)
-        opacity = _sigmoid(data.columns["opacity"][source_indices]).astype(np.float64)
+        opacity = _activated_opacity(data.columns, source_indices).astype(np.float64)
         extents, visible = _covariance_support_half_extents(scales, quaternions, opacity)
         half_extents[chunk_start:chunk_stop] = extents
         eligible[chunk_start:chunk_stop] = visible

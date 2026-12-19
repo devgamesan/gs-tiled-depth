@@ -10,7 +10,7 @@ import torch
 import torch.utils.dlpack  # noqa: F401 -- imported explicitly so torch.utils.dlpack is statically visible
 
 from .console import log as log_message
-from .gaussian_geometry import _UP_Y_TO_Z, _sigmoid, _transformed_quaternions
+from .gaussian_geometry import _UP_Y_TO_Z, _activated_opacity, _transformed_quaternions
 from .virtual_depth import _mask_depth_to_tile_core, _render_depth_view, _tile_cameras, _valid_depth
 
 
@@ -87,9 +87,7 @@ def _render_tile_mesh(
     scales = (np.exp(scales_log) * normalization_scale).astype(np.float32)
     del scales_log
     quaternions = _transformed_quaternions(data, indices, up_axis)
-    opacity_logits = np.asarray(data.columns["opacity"][indices], dtype=np.float64)
-    opacity = _sigmoid(opacity_logits).astype(np.float32)
-    del opacity_logits
+    opacity = _activated_opacity(data.columns, indices)
     width, height = map(int, resolution)
     cameras, focal, near, far = _tile_cameras(
         points,

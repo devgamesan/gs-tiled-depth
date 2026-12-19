@@ -3,6 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from gs_tiled_depth import stitched as s
 
@@ -34,6 +35,35 @@ def test_opacity_infinities_are_valid_and_nan_is_distinct():
     assert alpha[0] < 1 / 255
     assert alpha[1] == 1
     assert np.isnan(alpha[2])
+
+
+def test_activated_opacity_clips_linear_values_and_keeps_nan():
+    columns = {
+        "opacity_linear": np.asarray(
+            [-0.5, 0.0, 0.25, 1.0, 1.5, float("nan"), -np.inf, np.inf], dtype=np.float32
+        )
+    }
+    alpha = s._activated_opacity(columns)
+    assert alpha.dtype == np.float32
+    np.testing.assert_allclose(alpha[[0, 1, 2, 3, 4]], [0.0, 0.0, 0.25, 1.0, 1.0])
+    np.testing.assert_allclose(alpha[[6, 7]], [0.0, 1.0])
+    assert np.isnan(alpha[5])
+    np.testing.assert_allclose(s._activated_opacity(columns, np.asarray([0, 4])), [0.0, 1.0])
+    np.testing.assert_allclose(s._activated_opacity(columns, slice(2, 5)), [0.25, 1.0, 1.0])
+
+
+def test_activated_opacity_prefers_logit_opacity_over_linear():
+    columns = {
+        "opacity": np.zeros(3, dtype=np.float32),
+        "opacity_linear": np.full(3, 0.9, dtype=np.float32),
+    }
+    alpha = s._activated_opacity(columns)
+    np.testing.assert_allclose(alpha, s._sigmoid(np.zeros(3, dtype=np.float32)))
+
+
+def test_activated_opacity_requires_an_opacity_property():
+    with pytest.raises(ValueError, match="neither 'opacity' nor 'opacity_linear'"):
+        s._activated_opacity({"x": np.zeros(1, dtype=np.float32)})
 
 
 def test_fixed_square_camera_support_and_sampling(monkeypatch):

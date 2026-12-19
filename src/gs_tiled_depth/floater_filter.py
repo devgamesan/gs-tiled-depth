@@ -6,7 +6,7 @@ import math
 
 import numpy as np
 
-from .gaussian_geometry import _sigmoid
+from .gaussian_geometry import _activated_opacity
 
 
 def _filter_floater_gaussians(data, settings, voxel_size):
@@ -33,7 +33,7 @@ def _filter_floater_gaussians(data, settings, voxel_size):
     for start in range(0, data.count, 1_000_000):
         stop = min(start + 1_000_000, data.count)
         if low_opacity_enabled:
-            opacity = _sigmoid(data.columns["opacity"][start:stop])
+            opacity = _activated_opacity(data.columns, slice(start, stop))
             low_opacity_chunks.append(np.flatnonzero(opacity <= floater["opacity_max"]) + start)
         if isolated_scale_enabled:
             largest_log_scale = np.maximum(
