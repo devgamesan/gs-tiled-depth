@@ -313,7 +313,7 @@ def _correct_floor(
     semantic_settings=None,
 ):
     """Replace supported floor planes in a centered, right-handed Y-up frame."""
-    from .floor_detection import detect_floors
+    from .floor_detection import detect_floors, shared_floor_regions
     from .floor_geometry import replace_patches
 
     if up_axis not in ("Y", "Z"):
@@ -344,21 +344,30 @@ def _correct_floor(
         and semantic_settings is not None
         and semantic_settings.get("floor_veto", True)
     )
+    floor_support = None
     non_floor_face_mask = None
     areas = None
     min_conf = 0.5
     min_views = 2
     if use_floor_veto:
-        from .semantic_inference import OBSTACLE_ID, STAIRS_ID, WALL_ID, semantic_breakdown
+        from .semantic_inference import (
+            FLOOR_ID,
+            OBSTACLE_ID,
+            STAIRS_ID,
+            WALL_ID,
+            semantic_breakdown,
+        )
 
         min_conf = float(semantic_settings["min_confidence"])
         min_views = int(semantic_settings["min_views"])
         areas, _ = _face_geometry_arrays(vertices, faces)
-        non_floor_face_mask = (
-            np.isin(semantic_data["labels"], (OBSTACLE_ID, WALL_ID, STAIRS_ID))
-            & (semantic_data["confidences"] >= min_conf)
-            & (semantic_data["views"] >= min_views)
+        reliable = (semantic_data["confidences"] >= min_conf) & (
+            semantic_data["views"] >= min_views
         )
+        non_floor_face_mask = reliable & np.isin(
+            semantic_data["labels"], (OBSTACLE_ID, WALL_ID, STAIRS_ID)
+        )
+        floor_support = reliable & (semantic_data["labels"] == FLOOR_ID)
     for mask, normal, offset in detect_floors(vertices, faces, voxel_size):
         use_mask = mask
         if use_floor_veto and areas is not None and non_floor_face_mask is not None:
@@ -385,6 +394,37 @@ def _correct_floor(
             if not np.any(use_mask):
                 metrics["vetoed_candidates"] += 1
                 continue
+        if normal is None:
+            diagnostics = metrics["shared_regions"] = []
+            for rows, n, d in shared_floor_regions(
+                vertices, faces, use_mask, voxel_size, floor_support, diagnostics
+            ):
+                selected = np.zeros(len(faces), bool)
+                selected[rows] = True
+                corrected, _, result = replace_patches(
+                    points,
+                    faces,
+                    selected,
+                    n,
+                    d,
+                    voxel_size,
+                    origin=(origin + source_origin)[order],
+                )
+                diagnostics[-1].update(result)
+                if not result["replaced_patches"]:
+                    diagnostics[-1]["reason"] = "unsafe_or_fixed"
+                    continue
+                ids = faces[selected].ravel()
+                diagnostics[-1]["max_displacement"] = float(
+                    np.max(abs(corrected[ids, 1] - points[ids, 1]))
+                )
+                points = corrected
+                # Keep these local to terrain. A fitted floor is not evidence
+                # for a new junction with a distant wall or ceiling.
+                terrain.append((np.flatnonzero(selected), n[restore], d - origin @ n[restore]))
+                use_mask[selected] = False
+                for key, value in result.items():
+                    metrics[key] = metrics.get(key, 0) + value
         fitted = []
         points, _, summary = replace_patches(
             points,

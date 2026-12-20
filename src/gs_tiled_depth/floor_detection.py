@@ -245,3 +245,107 @@ def detect_floors(vertices: np.ndarray, faces: np.ndarray, voxel_size: float):
             fitted = _fit(centers[mask], np.sqrt(areas[mask]))
             if fitted is not None:
                 yield mask, *fitted
+
+
+def shared_floor_regions(vertices, faces, mask, voxel_size, floor_support, diagnostics):
+    """Find broad planar sheets within the terrain left after semantic vetoes."""
+    ids = np.flatnonzero(mask)
+    triangles = vertices[faces[ids]]
+    cross = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    # A steep connector must not let separate levels share a consensus.
+    keep = cross[:, 1] > 0.86 * np.linalg.norm(cross, axis=1)
+    ids = ids[keep]
+    weights = cross[keep, 1] * 0.5
+    centers = triangles[keep].mean(axis=1)
+    del triangles, cross
+    yield from _fit_connected_regions(
+        vertices, faces, ids, centers, weights, voxel_size, floor_support, diagnostics, split=True
+    )
+
+
+def _fit_connected_regions(
+    vertices, faces, ids, centers, weights, voxel_size, floor_support, diagnostics, *, split
+):
+    pairs = trimesh.graph.face_adjacency(faces=faces[ids])
+    graph = csr_matrix(
+        (np.ones(len(pairs), bool), (pairs[:, 0], pairs[:, 1])), shape=(len(ids), len(ids))
+    )
+    _, labels = connected_components(graph, directed=False)
+    support = np.bincount(labels, weights=weights)
+    order = np.argsort(labels)
+    bounds = np.searchsorted(labels[order], np.arange(len(support) + 1))
+    for group in np.flatnonzero(support >= 400 * voxel_size**2):
+        rows = order[bounds[group] : bounds[group + 1]]
+        points = centers[rows]
+        area = weights[rows]
+        region = ids[rows]
+        record: dict = dict(area=float(support[group]), faces=len(region))
+        record["partial"] = not split
+        diagnostics.append(record)
+        xz = points[:, [0, 2]]
+        delta = xz - np.average(xz, axis=0, weights=area)
+        if np.linalg.eigvalsh((delta.T * area) @ delta / area.sum())[0] < (4 * voxel_size) ** 2:
+            record["reason"] = "narrow"
+            continue
+
+        # Give multiview floor seeds more weight without discarding uncertain geometry.
+        seed = np.zeros(len(region), bool) if floor_support is None else floor_support[region]
+        record["semantic_fraction"] = float(area[seed].sum() / area.sum())
+        # Partial fits come from an ambiguous parent, so require positive
+        # multiview support. Otherwise keep the original terrain correction.
+        if not split and record["semantic_fraction"] < 0.15:
+            record["reason"] = "insufficient_floor_evidence"
+            continue
+        base = area * (1.0 + seed)
+        weight = base
+        for _ in range(4):
+            model = _fit(points, np.sqrt(weight))
+            if model is None:
+                break
+            normal, offset = model
+            residual = (points @ normal + offset) / (normal[1] * voxel_size)
+            weight = base * np.maximum(0, 1 - residual**2) ** 2
+        if model is None:
+            record["reason"] = "unsupported_grade"
+            continue
+        core = abs(residual) <= 0.5
+        record["inlier_fraction"] = float(area[core].sum() / area.sum())
+        if record["inlier_fraction"] < 0.9:
+            record["reason"] = "weak_consensus"
+            # Cutting at a grade break can leave several unrelated islands.
+            # Recheck their width, support and grade separately. Never peel
+            # repeated bands off a slope to approximate it with terraces.
+            if split and area[core].sum() >= 400 * voxel_size**2:
+                yield from _fit_connected_regions(
+                    vertices,
+                    faces,
+                    region[core],
+                    points[core],
+                    area[core],
+                    voxel_size,
+                    floor_support,
+                    diagnostics,
+                    split=False,
+                )
+            continue
+
+        # Reject systematic departures from the fit, even if a global RMS
+        # would hide a grade change near the edge of a large plaza.
+        _, cells = np.unique(np.floor(delta / (20 * voxel_size)), axis=0, return_inverse=True)
+        cells = cells.ravel()
+        mass = np.bincount(cells, weights=area)
+        bias = np.bincount(cells, weights=area * residual) / mass
+        peak = float(np.max(abs(bias[mass >= 16 * voxel_size**2]), initial=0))
+        record["max_bias_voxels"] = peak
+        if peak > 0.22:
+            record["reason"] = "grade_change"
+            continue
+        distance = abs(vertices[faces[region]] @ normal + offset).max(axis=1)
+        within = distance <= normal[1] * voxel_size
+        if area[within].sum() < 400 * voxel_size**2:
+            record["reason"] = "vertex_outliers"
+            continue
+        accepted = region[within]
+        record["reason"] = "supported"
+        record["selected_faces"] = len(accepted)
+        yield accepted, normal, offset
