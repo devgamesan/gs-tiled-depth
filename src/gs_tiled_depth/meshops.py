@@ -55,15 +55,47 @@ def _simplify_with_protected_faces(
             )
         return mesh
 
-    before_nm = edge_topology_counts(faces, len(mesh.vertices))["non_manifold_edges"]
-    prot_sub = mesh.submesh([np.flatnonzero(prot_1ring)], append=True)
-    other_sub = mesh.submesh([np.flatnonzero(~prot_1ring)], append=True)
-    if not isinstance(prot_sub, trimesh.Trimesh) or not isinstance(other_sub, trimesh.Trimesh):
-        raise TypeError("Expected Trimesh from submesh extraction")
+    from ._partition import _merge, _remap_boundary, _validate
+    from ._simplification import topology_with_boundary
+
+    vertices = np.asarray(mesh.vertices)
+    protected = faces[prot_1ring]
+
+    def keep_input(reason: str) -> trimesh.Trimesh:
+        log(f"[simplification] {reason}; keeping unsimplified protected mesh")
+        if metrics is not None:
+            metrics.update(
+                input_faces=len(faces),
+                output_faces=len(faces),
+                protected_faces=len(protected),
+                kept_input=True,
+                fallback_reason=reason,
+            )
+        return mesh
+
+    # Boundary ranks and the compacted mesh use signed 32-bit indices.
+    if max(len(vertices), len(faces)) > np.iinfo(np.int32).max:
+        return keep_input("protected mesh exceeds the index limit")
+
+    before_nm = edge_topology_counts(faces, len(vertices))["non_manifold_edges"]
+    used = np.zeros(len(vertices), dtype=bool)
+    other = faces[~prot_1ring]
+    used[other] = True
+    ids = np.flatnonzero(used)
+    local_faces = (np.cumsum(used) - 1)[other]
+    del other, used
+    before = topology_with_boundary(local_faces, len(ids))
+    # Border pins cannot preserve a vertex-only connection outside the boundary.
+    prot_verts[protected] = True
+    if np.any(prot_verts[ids] & ~before[0]):
+        return keep_input("shared vertex outside the protected boundary")
+    boundary_ids = ids[before[0]]
+    other_sub = trimesh.Trimesh(vertices=vertices[ids], faces=local_faces, process=False)
+    del local_faces
     other_stage = {**stage, "preserve_border": True}
     target_count = stage.get("target_face_count")
     if target_count is not None:
-        other_stage["target_face_count"] = max(4, int(target_count) - len(prot_sub.faces))
+        other_stage["target_face_count"] = max(4, int(target_count) - len(protected))
 
     other_metrics: dict = {}
     if scratch_dir is not None:
@@ -73,29 +105,28 @@ def _simplify_with_protected_faces(
     else:
         other_simp = simplify_mesh(other_sub, other_stage, metrics=other_metrics)
 
-    merged = trimesh.util.concatenate([other_simp, prot_sub])
-    merged.merge_vertices(digits_vertex=8)
+    points = np.asarray(other_simp.vertices)
+    triangles = np.asarray(other_simp.faces)
+    after = _validate(vertices[ids], before, points, triangles)
+    if after is None:
+        return keep_input("invalid protected boundary")
+
+    # Only boundary vertices retain original IDs. Coincident vertices can
+    # represent distinct surfaces even within the protected region itself.
+    part = _remap_boundary(points, triangles, after, boundary_ids, len(vertices))
+    result = _merge(vertices, part, (vertices[:0], protected))
+    if result is None:
+        return keep_input("protected merge exceeds the index limit")
+    merged = trimesh.Trimesh(vertices=result[0], faces=result[1], process=False)
     after_nm = edge_topology_counts(merged.faces, len(merged.vertices))["non_manifold_edges"]
     if after_nm > before_nm:
-        log(
-            f"[simplification] protected merge increased non-manifold edges "
-            f"({before_nm}->{after_nm}); keeping unsimplified protected mesh"
-        )
-        if metrics is not None:
-            metrics.update(
-                input_faces=int(len(faces)),
-                output_faces=int(len(faces)),
-                protected_faces=int(prot_1ring.sum()),
-                kept_input=True,
-                fallback_reason="non-manifold edges after protected merge",
-            )
-        return mesh
+        return keep_input("non-manifold edges after protected merge")
 
     if metrics is not None:
         metrics.update(other_metrics)
-        metrics["input_faces"] = int(len(faces))
-        metrics["output_faces"] = int(len(merged.faces))
-        metrics["protected_faces"] = int(prot_1ring.sum())
+        metrics.update(
+            input_faces=len(faces), output_faces=len(merged.faces), protected_faces=len(protected)
+        )
     return merged
 
 

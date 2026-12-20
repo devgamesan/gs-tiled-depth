@@ -75,14 +75,19 @@ def _part(vertices, source, mask, used, ratio, conservative, offset, shared, log
     after = _validate(local, before, points, triangles)
     if after is None:
         return None
+    inner, remapped = _remap_boundary(points, triangles, after, ids[boundary], offset)
+    return inner, remapped, target, restored
+
+
+def _remap_boundary(points, triangles, after, boundary_ids, offset):
     # Both halves share the original IDs on the cut. Never weld by proximity.
     inner = points[~after]
     # Temporary IDs include unused originals until the two halves are merged.
     dtype = np.int32 if offset + len(inner) <= np.iinfo(np.int32).max else np.int64
     remap = np.empty(len(points), dtype=dtype)
-    remap[after] = ids[boundary]
+    remap[after] = boundary_ids
     remap[~after] = np.arange(offset, offset + len(inner), dtype=dtype)
-    return inner, remap[triangles], target, restored
+    return inner, remap[triangles]
 
 
 def _merge(vertices, left, right):

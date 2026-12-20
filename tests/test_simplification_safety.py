@@ -5,6 +5,7 @@ import trimesh
 from gs_tiled_depth._simplification import topology
 from gs_tiled_depth.mesh_simplification import _restore_collapses
 from gs_tiled_depth.meshops import (
+    _simplify_with_protected_faces,
     apply_pipeline,
     edge_topology_counts,
     simplify_mesh,
@@ -70,6 +71,43 @@ def edge_pairs(mesh):
     from gs_tiled_depth.mesh_topology import _boundary_edges
 
     return _boundary_edges(np.asarray(mesh.faces, dtype=np.int64))
+
+
+@pytest.mark.parametrize("use_scratch", [False, True])
+@pytest.mark.parametrize("offset", [0.0, 1e-9])
+def test_protected_merge_keeps_distinct_nearby_edges(tmp_path, use_scratch, offset):
+    # Two protected triangles share the first cell's diagonal. A separate
+    # triangle has its own edge just above that diagonal.
+    grid = _grid_with_hole(side=5, hole=(0, 0))
+    nearby = np.array([[0, 0, offset], [1, 1, offset], [0, 0, 1]])
+    mesh = trimesh.Trimesh(
+        vertices=np.vstack((grid.vertices, nearby)),
+        faces=np.vstack((grid.faces, np.arange(3) + len(grid.vertices))),
+        process=False,
+    )
+    before = edge_topology_counts(mesh.faces, len(mesh.vertices))
+    assert before["non_manifold_edges"] == 0
+    rounded = mesh.copy()
+    rounded.merge_vertices(digits_vertex=8)
+    assert edge_topology_counts(rounded.faces, len(rounded.vertices))["non_manifold_edges"] == 1
+
+    mask = np.arange(len(mesh.faces)) == 0
+    mask[-1] = offset == 0
+    protected = np.isin(mesh.faces, mesh.faces[mask]).any(axis=1)
+    metrics = {}
+    result = _simplify_with_protected_faces(
+        mesh,
+        {"target_face_ratio": 0.5},
+        mask,
+        scratch_dir=tmp_path if use_scratch else None,
+        metrics=metrics,
+    )
+    assert metrics["kept_input"] is False
+    assert len(result.faces) < len(mesh.faces)
+    assert edge_topology_counts(result.faces, len(result.vertices)) == before
+    actual = {tuple(t.ravel()) for t in result.triangles}
+    assert all(tuple(t.ravel()) in actual for t in mesh.triangles[protected])
+    assert tuple(nearby.ravel()) in actual
 
 
 @pytest.mark.parametrize("dtype", [np.int32, np.int64])
