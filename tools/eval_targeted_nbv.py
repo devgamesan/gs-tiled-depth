@@ -920,10 +920,10 @@ def make_instrumented_render_tile_mesh(
             interior_focal = _focal_for_fov(height, interior_fov)
             interior_near = float(nbv["interior_near_units"]) * normalization_scale
 
-            use_indep = variant in {"var_a_indep", "var_bc_both"}
+            use_indep = variant in {"var_a_indep", "var_bc_both", "var_ad_both"}
             use_cluster = variant in {"var_b_cluster", "var_bc_both"}
             use_aimed = variant in {"var_c_aimed", "var_bc_both"}
-            use_retry = variant in {"var_d_retry"}
+            use_retry = variant in {"var_d_retry", "var_ad_both"}
 
             def _cov_metric() -> tuple[float, float]:
                 if use_indep:
@@ -1014,7 +1014,7 @@ def make_instrumented_render_tile_mesh(
                             stop_reason = "no_available_candidates"
                             break
                         avail_idx = np.nonzero(available)[0]
-                        if variant in {"baseline", "control_extra"}:
+                        if variant in {"baseline", "control_extra", "control_matched"}:
                             scores = _score_nbv_candidates_los(
                                 candidates[avail_idx],
                                 uncov_sub,
