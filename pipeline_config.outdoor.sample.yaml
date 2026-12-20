@@ -45,7 +45,7 @@ pipelines:
       method: median              # median (default with nbv) or expected.
       camera_layout: nbv          # nbv (default: orbit pass + adaptive enclosed interior views) or orbit.
       nbv:
-        orbit_views: 6            # Integer >= 0. Initial external Fibonacci orbit views at vertical_fov_degrees.
+        orbit_views: 24           # Integer >= 0. Initial external Fibonacci orbit views at vertical_fov_degrees.
         max_positions: 12         # Integer >= 1. Maximum adaptive interior camera positions per tile.
         interior_fov_degrees: 90  # Finite number > 0 and < 179 degrees for interior axial views.
         interior_near_units: 0.05 # Finite number > 0, near plane for interior views in input-coordinate units.

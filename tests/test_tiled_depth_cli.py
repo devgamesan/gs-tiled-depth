@@ -1258,7 +1258,7 @@ def test_environment_sample_configs(filename, mode, semantic_model):
     assert reconstruction["tiling"]["mode"] == mode
     assert reconstruction["virtual_depth"]["camera_layout"] == "nbv"
     assert reconstruction["virtual_depth"]["method"] == "median"
-    assert reconstruction["virtual_depth"]["nbv"]["orbit_views"] == 6
+    assert reconstruction["virtual_depth"]["nbv"]["orbit_views"] == 24
     assert reconstruction["virtual_depth"]["views"] == 24
     assert reconstruction["tsdf"]["voxel_size"] == 0.05
     assert config["pipelines"]["mesh_postprocess"]["smoothing"]["iterations"] == 15
