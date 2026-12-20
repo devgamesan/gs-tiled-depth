@@ -424,3 +424,15 @@ def test_sidecar_cache_key_and_reuse(tmp_path: Path):
     loaded = run_semantic_inference(mesh, sem, ctx)
     assert loaded["cache_reused"] is True
     np.testing.assert_array_equal(loaded["labels"], sidecar["labels"])
+
+
+def test_semantic_inference_supports_opacity_linear():
+    import gs_tiled_depth.semantic_inference as sem_mod
+    from gs_tiled_depth.gaussian_geometry import _activated_opacity
+
+    assert sem_mod._activated_opacity is _activated_opacity
+    cols = {"opacity_linear": np.array([0.0, 0.25, 1.2], dtype=np.float32)}
+    np.testing.assert_allclose(
+        sem_mod._activated_opacity(cols, np.array([0, 1, 2])),
+        np.array([0.0, 0.25, 1.0], dtype=np.float32),
+    )

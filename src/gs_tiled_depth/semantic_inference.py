@@ -18,7 +18,7 @@ import trimesh
 from scipy.spatial import cKDTree
 
 from .console import log as log_message
-from .gaussian_geometry import _sigmoid, _transformed_quaternions
+from .gaussian_geometry import _activated_opacity, _transformed_quaternions
 from .plyio import read_gaussian_ply
 from .virtual_depth import _camera_matrices, _valid_depth
 
@@ -1025,9 +1025,7 @@ def run_semantic_inference(
     ).astype(np.float64)
     scales = (np.exp(scales_log) * float(context["normalization_scale"])).astype(np.float32)
     quats = _transformed_quaternions(data, indices, context["up_axis"])
-    opacity = _sigmoid(np.asarray(data.columns["opacity"][indices], dtype=np.float64)).astype(
-        np.float32
-    )
+    opacity = _activated_opacity(data.columns, indices).astype(np.float32)
     sh_dc = np.column_stack([data.columns[f"f_dc_{c}"][indices] for c in range(3)]).astype(
         np.float32
     )[:, None, :]

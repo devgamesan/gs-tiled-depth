@@ -87,8 +87,11 @@ depth methods and postprocessing settings.
 ## Examples and performance measurements
 
 The examples use cropped [SuperSplat scenes by Paolo Tosolini](https://superspl.at/user/tosolini)
-under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The indoor
-sample uses 3D tiles, and the outdoor sample uses 2D tiles.
+under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Both samples
+use 2D tiles with adaptive `nbv` camera placement and `median` depth by default;
+`3d` tiling, `orbit` camera placement, and `expected` depth remain available as
+options. The recorded measurements below were taken with the previous orbit /
+3D-indoor baseline before the `nbv` default change.
 
 Measurements were taken on Ubuntu 24.04.5 with an AMD Ryzen 5 7600,
 64 GiB RAM, and a GeForce RTX 3060 (12 GiB). The runs used the standard

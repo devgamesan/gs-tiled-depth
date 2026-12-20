@@ -90,6 +90,8 @@
   <g transform="translate(105 544)">
     <rect class="icon-fill" x="20" y="17" width="48" height="42" rx="8"/>
     <path d="M28 50 43 28l18 22Z" fill="#1d4ed8" opacity=".65"/>
+    <circle cx="34" cy="31" r="3.5" fill="#0f766e" stroke="#fff" stroke-width="1"/>
+    <circle cx="56" cy="40" r="3.5" fill="#0f766e" stroke="#fff" stroke-width="1"/>
     <circle cx="44" cy="1" r="5" fill="#2563eb"/>
     <circle cx="81" cy="19" r="5" fill="#2563eb"/>
     <circle cx="81" cy="57" r="5" fill="#2563eb"/>
@@ -100,8 +102,8 @@
   </g>
   <text class="tag" x="220" y="546">PER TILE · GPU</text>
   <text class="stage" x="220" y="577">Virtual depth</text>
-  <text class="body" x="220" y="606">Render virtual camera depth and opacity around each tile.</text>
-  <text class="small" x="220" y="628">Expected depth is the default; median depth is also supported.</text>
+  <text class="body" x="220" y="606">Render adaptive interior NBV (or orbit) virtual depth and opacity per tile.</text>
+  <text class="small" x="220" y="628">Median depth with NBV is the default; expected depth and orbit remain options.</text>
 
   <path class="connector" d="M480 644v18"/>
 

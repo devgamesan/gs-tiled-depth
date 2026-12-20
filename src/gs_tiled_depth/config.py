@@ -221,6 +221,8 @@ def _validate(config: dict[str, Any]) -> None:
         "virtual_depth",
         {
             "method",
+            "camera_layout",
+            "nbv",
             "save_maps",
             "views",
             "resolution",
@@ -230,7 +232,58 @@ def _validate(config: dict[str, Any]) -> None:
             "min_alpha",
         },
     )
-    method = depth.get("method", "expected")
+    camera_layout = depth.setdefault("camera_layout", "nbv")
+    if not isinstance(camera_layout, str) or camera_layout not in {"nbv", "orbit"}:
+        raise ValueError("virtual_depth.camera_layout must be nbv or orbit")
+    nbv = depth.get("nbv")
+    if nbv is not None:
+        _expect_mapping(
+            nbv,
+            "virtual_depth.nbv",
+            {
+                "orbit_views",
+                "max_positions",
+                "interior_fov_degrees",
+                "interior_near_units",
+                "target_coverage",
+                "min_gain",
+                "patience",
+            },
+        )
+        if "orbit_views" in nbv:
+            _integer(nbv["orbit_views"], "virtual_depth.nbv.orbit_views", 0)
+        if "max_positions" in nbv:
+            _integer(nbv["max_positions"], "virtual_depth.nbv.max_positions", 1)
+        if "interior_fov_degrees" in nbv:
+            _finite_number(
+                nbv["interior_fov_degrees"],
+                "virtual_depth.nbv.interior_fov_degrees",
+                0,
+                minimum_inclusive=False,
+                maximum=179,
+                maximum_inclusive=False,
+            )
+        if "interior_near_units" in nbv:
+            _finite_number(
+                nbv["interior_near_units"],
+                "virtual_depth.nbv.interior_near_units",
+                0,
+                minimum_inclusive=False,
+            )
+        if "target_coverage" in nbv:
+            _finite_number(
+                nbv["target_coverage"],
+                "virtual_depth.nbv.target_coverage",
+                0,
+                minimum_inclusive=False,
+                maximum=1.0,
+            )
+        if "min_gain" in nbv:
+            _finite_number(nbv["min_gain"], "virtual_depth.nbv.min_gain", 0, maximum=1.0)
+        if "patience" in nbv:
+            _integer(nbv["patience"], "virtual_depth.nbv.patience", 1)
+    default_method = "median" if camera_layout == "nbv" else "expected"
+    method = depth.setdefault("method", default_method)
     if not isinstance(method, str) or method not in {"expected", "median"}:
         raise ValueError("virtual_depth.method must be expected or median")
     tsdf = _expect_mapping(
