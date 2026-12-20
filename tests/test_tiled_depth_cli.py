@@ -92,7 +92,8 @@ def write_gaussian_ply(
 def test_sample_config_and_range_validation(tmp_path):
     config = sample_config()
     assert config["scene"]["up_axis"] == "Y"
-    assert config["pipelines"]["reconstruction"]["virtual_depth"]["method"] == "expected"
+    assert config["pipelines"]["reconstruction"]["virtual_depth"]["method"] == "median"
+    assert config["pipelines"]["reconstruction"]["virtual_depth"]["camera_layout"] == "nbv"
     invalid = tmp_path / "invalid.yaml"
     config["pipelines"]["reconstruction"]["virtual_depth"]["min_alpha"] = 1.1
     invalid.write_text(yaml.safe_dump(config), encoding="utf-8")
@@ -1246,7 +1247,7 @@ def test_old_config_enables_floor_flattening_by_default(tmp_path):
 @pytest.mark.parametrize(
     ("filename", "mode", "semantic_model"),
     [
-        ("pipeline_config.indoor.sample.yaml", "3d", "tue-mps/ade20k_semantic_eomt_large_512"),
+        ("pipeline_config.indoor.sample.yaml", "2d", "tue-mps/ade20k_semantic_eomt_large_512"),
         ("pipeline_config.outdoor.sample.yaml", "2d", "tue-mps/coco_panoptic_eomt_small_640_2x"),
     ],
 )
@@ -1255,6 +1256,9 @@ def test_environment_sample_configs(filename, mode, semantic_model):
     reconstruction = config["pipelines"]["reconstruction"]
     assert config["scene"]["up_axis"] == "Y"
     assert reconstruction["tiling"]["mode"] == mode
+    assert reconstruction["virtual_depth"]["camera_layout"] == "nbv"
+    assert reconstruction["virtual_depth"]["method"] == "median"
+    assert reconstruction["virtual_depth"]["nbv"]["orbit_views"] == 6
     assert reconstruction["virtual_depth"]["views"] == 24
     assert reconstruction["tsdf"]["voxel_size"] == 0.05
     assert config["pipelines"]["mesh_postprocess"]["smoothing"]["iterations"] == 15
