@@ -299,6 +299,60 @@ def _score_candidates_weighted(
     return scores
 
 
+def _score_candidates_weighted_angular(
+    candidates: np.ndarray,
+    uncovered_points: np.ndarray,
+    weights: np.ndarray,
+    first_ray_dirs: np.ndarray,
+    is_one_match: np.ndarray,
+    grid: np.ndarray,
+    lo: np.ndarray,
+    cell_size: float,
+    dims: np.ndarray,
+    scale: float,
+    max_range: float = 6.0,
+) -> np.ndarray:
+    """Weighted LOS visibility score with soft angular-separation bonus for 1-match probes."""
+    if len(candidates) == 0 or len(uncovered_points) == 0:
+        return np.zeros(len(candidates), dtype=np.float32)
+    min_dist = 0.20 * scale
+    max_dist = max_range * scale
+    scores = np.zeros(len(candidates), dtype=np.float32)
+    cand_f = np.asarray(candidates, dtype=np.float32)
+    uncov_f = np.asarray(uncovered_points, dtype=np.float32)
+    w_f = np.asarray(weights, dtype=np.float32)
+    ref_dirs = np.asarray(first_ray_dirs, dtype=np.float32)
+    one_mask = np.asarray(is_one_match, dtype=bool)
+    chunk_size = 32
+    for start in range(0, len(cand_f), chunk_size):
+        stop = min(start + chunk_size, len(cand_f))
+        cc = cand_f[start:stop]
+        diff = uncov_f[None, :, :] - cc[:, None, :]
+        dist = np.linalg.norm(diff, axis=2)
+        in_range = (dist >= min_dist) & (dist <= max_dist)
+        if not in_range.any():
+            continue
+        ci, ui = np.nonzero(in_range)
+        visible = _los_visible_mask(cc[ci], diff[ci, ui], grid, lo, cell_size, dims)
+        if visible.any():
+            v_ci = ci[visible]
+            v_ui = ui[visible]
+            w_eff = w_f[v_ui].copy()
+            om = one_mask[v_ui]
+            if om.any():
+                # Probe -> candidate ray direction.
+                ray = -diff[v_ci[om], v_ui[om]]
+                ray_norm = np.maximum(np.linalg.norm(ray, axis=1, keepdims=True), 1e-6)
+                ray_dir = ray / ray_norm
+                dots = np.clip(np.sum(ray_dir * ref_dirs[v_ui[om]], axis=1), -1.0, 1.0)
+                sin_ang = np.sqrt(np.maximum(0.0, 1.0 - dots * dots))
+                w_eff[om] *= 1.0 + 0.5 * sin_ang
+            scores[start:stop] = np.bincount(v_ci, weights=w_eff, minlength=stop - start).astype(
+                np.float32
+            )
+    return scores
+
+
 def _aimed_directions_greedy(
     position: np.ndarray,
     uncovered_points: np.ndarray,
@@ -899,16 +953,21 @@ def make_instrumented_render_tile_mesh(
                         if _cov_metric()[1] >= target_cov:
                             stop_reason = "target_coverage"
                             break
+                        first_ray_sub = None
+                        is_one_sub = None
                         if use_indep:
                             u_np = uniq_agree_gpu.cpu().numpy()
-                            ang_np = max_ang_gpu.cpu().numpy()
+                            first_ray_np = first_ray_gpu.cpu().numpy()
                             uncovered_mask = u_np < 2
                             uncovered_pts = probes_np[uncovered_mask]
                             if len(uncovered_pts) == 0:
                                 stop_reason = "target_coverage"
                                 break
-                            # 0-match prioritized first; 1-match gets soft bonus when angle not yet wide.
-                            w_all = np.where(u_np[uncovered_mask] == 0, 2.5, 1.0).astype(np.float32)
+                            u_uncov = u_np[uncovered_mask]
+                            first_ray_uncov = first_ray_np[uncovered_mask]
+                            is_one_uncov = u_uncov == 1
+                            # 0-match prioritized first; 1-match gets soft angular-separation bonus.
+                            w_all = np.where(u_uncov == 0, 2.5, 1.0).astype(np.float32)
                             if use_cluster and len(uncovered_pts) > 3000:
                                 uncov_sub, w_sub, centroids = _sample_cluster_balanced(
                                     uncovered_pts, coarse_cell_size, 3000, rng, base_weights=w_all
@@ -917,12 +976,15 @@ def make_instrumented_render_tile_mesh(
                                 pick = rng.choice(len(uncovered_pts), 3000, replace=False)
                                 uncov_sub = uncovered_pts[pick]
                                 w_sub = w_all[pick]
+                                first_ray_sub = first_ray_uncov[pick]
+                                is_one_sub = is_one_uncov[pick]
                                 centroids = np.empty((0, 3), dtype=np.float32)
                             else:
                                 uncov_sub = uncovered_pts
                                 w_sub = w_all
+                                first_ray_sub = first_ray_uncov
+                                is_one_sub = is_one_uncov
                                 centroids = np.empty((0, 3), dtype=np.float32)
-                            _ = ang_np
                         else:
                             a_np = agree_gpu.cpu().numpy()
                             uncovered_mask = a_np < 2
@@ -956,6 +1018,19 @@ def make_instrumented_render_tile_mesh(
                             scores = _score_nbv_candidates_los(
                                 candidates[avail_idx],
                                 uncov_sub,
+                                grid,
+                                lo,
+                                cell_size,
+                                dims,
+                                normalization_scale,
+                            )
+                        elif use_indep and first_ray_sub is not None and is_one_sub is not None:
+                            scores = _score_candidates_weighted_angular(
+                                candidates[avail_idx],
+                                uncov_sub,
+                                w_sub,
+                                first_ray_sub,
+                                is_one_sub,
                                 grid,
                                 lo,
                                 cell_size,
