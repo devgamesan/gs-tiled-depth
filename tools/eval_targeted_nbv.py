@@ -1014,7 +1014,7 @@ def make_instrumented_render_tile_mesh(
                             stop_reason = "no_available_candidates"
                             break
                         avail_idx = np.nonzero(available)[0]
-                        if variant in {"baseline", "control_extra", "control_matched"}:
+                        if variant in {"baseline", "control_extra", "control_matched", "patience5"}:
                             scores = _score_nbv_candidates_los(
                                 candidates[avail_idx],
                                 uncov_sub,
