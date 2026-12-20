@@ -40,7 +40,7 @@ coverage inside the tile, and iteratively adds enclosed free-space interior
 views at `nbv.interior_fov_degrees` (default `90°`) with selective axial
 directions until coverage reaches `nbv.target_coverage` (default `0.88`),
 combined gain drops below `nbv.min_gain` (default `0.008`) for `nbv.patience`
-consecutive positions (default `2`), or `nbv.max_positions` (default `12`) is
+consecutive positions (default `3`), or `nbv.max_positions` (default `12`) is
 reached. Set `camera_layout: orbit` to use only the fixed external Fibonacci
 views controlled by `virtual_depth.views`. Changing `camera_layout` or `nbv`
 parameters invalidates tile checkpoints automatically.

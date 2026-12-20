@@ -15,7 +15,7 @@ DEFAULT_NBV_SETTINGS: dict[str, int | float] = {
     "interior_near_units": 0.05,
     "target_coverage": 0.88,
     "min_gain": 0.008,
-    "patience": 2,
+    "patience": 3,
 }
 _AXIAL_6_DIRECTIONS = np.vstack((np.eye(3, dtype=np.float64), -np.eye(3, dtype=np.float64)))
 _MEDIAN_CHUNK_INTERSECTIONS = 1_000_000

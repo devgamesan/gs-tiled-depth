@@ -51,7 +51,7 @@ pipelines:
         interior_near_units: 0.05 # Finite number > 0, near plane for interior views in input-coordinate units.
         target_coverage: 0.88     # Stop adding interior views once >= target fraction of tile probes match 2+ views.
         min_gain: 0.008           # Minimum combined (1+ and 2+) coverage gain per interior position.
-        patience: 2               # Consecutive low-gain interior positions allowed before stopping.
+        patience: 3               # Consecutive low-gain interior positions allowed before stopping.
       save_maps: false            # Save per-tile depth, opacity, and validity arrays for evaluation.
       # views is used when camera_layout is orbit.
       # TSDF integration uses valid depths within the clipping range that meet min_alpha.
