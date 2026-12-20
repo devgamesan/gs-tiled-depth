@@ -861,7 +861,7 @@ def make_instrumented_render_tile_mesh(
                 _integrate_view(w2c, c2w[:3, 3], i, focal, near, far)
                 orbit_frames += 1
         else:
-            cluster_cap = variant in {"var_b_cluster", "var_c_aimed", "var_d_retry"}
+            cluster_cap = variant in {"var_b_cluster", "var_bc_both"}
             probes_np, pre_cap_count, was_capped = _build_probes_with_meta(
                 points,
                 opacity,
@@ -921,7 +921,7 @@ def make_instrumented_render_tile_mesh(
             interior_near = float(nbv["interior_near_units"]) * normalization_scale
 
             use_indep = variant in {"var_a_indep", "var_bc_both"}
-            use_cluster = variant in {"var_b_cluster", "var_bc_both", "var_d_retry"}
+            use_cluster = variant in {"var_b_cluster", "var_bc_both"}
             use_aimed = variant in {"var_c_aimed", "var_bc_both"}
             use_retry = variant in {"var_d_retry"}
 
@@ -1143,33 +1143,44 @@ def make_instrumented_render_tile_mesh(
                         else:
                             low_gain_streak = 0
 
-            # Variant D: bounded local retry after global coverage is met.
-            if use_retry and len(probes_np) > 0 and stop_reason == "target_coverage":
+            # Variant D: bounded local retry after main NBV pass if large c0 clusters remain.
+            if (
+                use_retry
+                and len(probes_np) > 0
+                and stop_reason in {"target_coverage", "patience", "max_positions"}
+            ):
                 if len(candidates) == 0:
                     candidates, grid, cell_size, dims = _build_nbv_candidate_pool(
                         points, opacity, lo, hi, normalization_scale, voxel_size
                     )
                 if len(candidates) > 0:
                     budget_left = retry_budget_frames
-                    tried_clusters: set[int] = set()
-                    while budget_left > 0:
+                    tried_centers: list[np.ndarray] = []
+                    no_gain_streak = 0
+                    while budget_left > 0 and no_gain_streak < 2:
                         a_np = agree_gpu.cpu().numpy()
                         z_pts = probes_np[a_np == 0]
                         if len(z_pts) < min_retry_cluster_cells:
                             break
                         pt_lbl, counts = _cluster_cells(z_pts, coarse_cell_size)
-                        cand_cids = [
-                            int(cid)
-                            for cid in np.argsort(-counts)
-                            if int(counts[cid]) >= min_retry_cluster_cells
-                            and int(cid) not in tried_clusters
-                        ]
-                        if not cand_cids:
+                        selected_cid = None
+                        for cid in np.argsort(-counts):
+                            if int(counts[cid]) < min_retry_cluster_cells:
+                                break
+                            c_pts = z_pts[pt_lbl == int(cid)]
+                            c_ctr = c_pts.mean(axis=0)
+                            if any(
+                                float(np.linalg.norm(c_ctr - prev_c)) < coarse_cell_size * 2.0
+                                for prev_c in tried_centers
+                            ):
+                                continue
+                            selected_cid = int(cid)
                             break
-                        target_cid = cand_cids[0]
-                        tried_clusters.add(target_cid)
-                        cl_pts = z_pts[pt_lbl == target_cid]
+                        if selected_cid is None:
+                            break
+                        cl_pts = z_pts[pt_lbl == selected_cid]
                         cl_center = cl_pts.mean(axis=0)
+                        tried_centers.append(cl_center)
                         available = np.ones(len(candidates), dtype=bool)
                         for prev in chosen_positions:
                             available &= np.linalg.norm(candidates - prev, axis=1) >= (
@@ -1178,12 +1189,15 @@ def make_instrumented_render_tile_mesh(
                         if not available.any():
                             break
                         avail_idx = np.nonzero(available)[0]
-                        sc = _score_candidates_weighted(
-                            candidates[avail_idx],
+                        cl_sub = (
                             cl_pts
                             if len(cl_pts) <= 600
-                            else cl_pts[rng.choice(len(cl_pts), 600, replace=False)],
-                            np.ones(min(len(cl_pts), 600), dtype=np.float32),
+                            else cl_pts[rng.choice(len(cl_pts), 600, replace=False)]
+                        )
+                        sc = _score_candidates_weighted(
+                            candidates[avail_idx],
+                            cl_sub,
+                            np.ones(len(cl_sub), dtype=np.float32),
                             grid,
                             lo,
                             cell_size,
@@ -1191,6 +1205,7 @@ def make_instrumented_render_tile_mesh(
                             normalization_scale,
                         )
                         if float(sc.max()) <= 0:
+                            no_gain_streak += 1
                             continue
                         pos = candidates[int(avail_idx[int(np.argmax(sc))])]
                         chosen_positions.append(pos)
@@ -1199,10 +1214,8 @@ def make_instrumented_render_tile_mesh(
                         next_origin_id += 1
                         dirs, _ = _aimed_directions_greedy(
                             pos,
-                            cl_pts
-                            if len(cl_pts) <= 600
-                            else cl_pts[rng.choice(len(cl_pts), 600, replace=False)],
-                            np.ones(min(len(cl_pts), 600), dtype=np.float32),
+                            cl_sub,
+                            np.ones(len(cl_sub), dtype=np.float32),
                             width,
                             height,
                             interior_fov,
@@ -1219,6 +1232,7 @@ def make_instrumented_render_tile_mesh(
                             candidate_targets=cl_center[None, :],
                         )
                         if not dirs:
+                            no_gain_streak += 1
                             continue
                         prev_z = int((agree_gpu == 0).sum().item())
                         for d in dirs:
@@ -1242,10 +1256,11 @@ def make_instrumented_render_tile_mesh(
                         new_z = int((agree_gpu == 0).sum().item())
                         c0, c2, u0, u2 = _snapshot()
                         if (prev_z - new_z) < 10:
-                            # Per-region no-gain stop
-                            continue
+                            no_gain_streak += 1
+                        else:
+                            no_gain_streak = 0
                     if retry_frames > 0:
-                        stop_reason = f"target_coverage+retry({retry_frames}f)"
+                        stop_reason = f"{stop_reason}+retry({retry_frames}f)"
 
             # Final independent-observation & residual-cluster telemetry.
             agree_np = agree_gpu.cpu().numpy()
