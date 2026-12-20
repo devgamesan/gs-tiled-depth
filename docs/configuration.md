@@ -35,7 +35,7 @@ Tile sizes and overlaps use source coordinate units.
 
 `pipelines.reconstruction.virtual_depth.camera_layout` selects `nbv` (the
 default) or `orbit`. `nbv` renders an initial Fibonacci orbit pass
-(`nbv.orbit_views`, default `6`) at `vertical_fov_degrees`, tracks probe depth
+(`nbv.orbit_views`, default `24`) at `vertical_fov_degrees`, tracks probe depth
 coverage inside the tile, and iteratively adds enclosed free-space interior
 views at `nbv.interior_fov_degrees` (default `90°`) with selective axial
 directions until coverage reaches `nbv.target_coverage` (default `0.88`),

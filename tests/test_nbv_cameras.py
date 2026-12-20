@@ -53,7 +53,7 @@ def test_config_defaults_and_nbv_validation(tmp_path: Path):
     vd = cfg["pipelines"]["reconstruction"]["virtual_depth"]
     assert vd["camera_layout"] == "nbv"
     assert vd["method"] == "median"
-    assert vd["nbv"]["orbit_views"] == 6
+    assert vd["nbv"]["orbit_views"] == 24
     assert cfg["pipelines"]["reconstruction"]["tiling"]["mode"] == "2d"
 
     # Omitting camera_layout and method defaults to nbv + median.
@@ -288,7 +288,7 @@ def test_nbv_checkpoint_keys_invalidate_and_preserve_orbit(tmp_path: Path):
     cfg_nbv6 = _base_config()
     gen_nbv6 = run_hash_for(cfg_nbv6)
     assert gen_nbv6["virtual_depth_camera_layout"] == "nbv"
-    assert gen_nbv6["virtual_depth_nbv_settings"]["orbit_views"] == 6
+    assert gen_nbv6["virtual_depth_nbv_settings"]["orbit_views"] == 24
 
     cfg_nbv12 = _base_config()
     cfg_nbv12["pipelines"]["reconstruction"]["virtual_depth"]["nbv"]["orbit_views"] = 12
