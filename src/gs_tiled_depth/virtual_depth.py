@@ -204,8 +204,8 @@ def _mask_depth_to_tile_core(depth, intrinsic, world_to_camera, lower, upper, di
     values = depth[rows, columns]
     camera_points = np.column_stack(
         (
-            (columns - intrinsic[0, 2]) * values / intrinsic[0, 0],
-            (rows - intrinsic[1, 2]) * values / intrinsic[1, 1],
+            (columns + 0.5 - intrinsic[0, 2]) * values / intrinsic[0, 0],
+            (rows + 0.5 - intrinsic[1, 2]) * values / intrinsic[1, 1],
             values,
             np.ones(len(values)),
         )

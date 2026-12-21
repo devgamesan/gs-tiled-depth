@@ -2402,6 +2402,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
         assert report["low_opacity_gaussians"] == 0
         assert report["retained_gaussians"] == count
         assert report["reconstruction_settings"]["floater_removal"]["algorithm"] == 6
+        assert report["reconstruction_settings"]["tsdf_projection_algorithm"] == 2
         assert report["reconstruction_settings"]["seam_algorithm"] == 4
         settings = json.dumps(report["reconstruction_settings"], sort_keys=True).encode()
         assert (checkpoint_dir / hashlib.sha256(settings).hexdigest() / "stitched.npz").is_file()
@@ -2754,3 +2755,171 @@ def test_split_rejects_duplicate_face_and_non_manifold_edge():
     owners = {i: {(0, 0), (1, 0)} for i in (0, 1)}
     result = _split_seams(points, faces.copy(), owners, 1e-4, 0.1)
     np.testing.assert_array_equal(result, faces)
+
+
+def test_render_tile_mesh_aligns_open3d_scalable_principal_point(monkeypatch):
+    import sys
+
+    from gs_tiled_depth import stitched, tile_render, virtual_depth
+
+    captured_o3d_intrinsics = []
+    captured_gsplat_ks = []
+
+    class FakeVolume:
+        def integrate(self, rgbd, intrinsic, extrinsic):
+            pass
+
+        def extract_triangle_mesh(self):
+            return SimpleNamespace(
+                has_triangles=lambda: False,
+                vertices=np.empty((0, 3)),
+                triangles=np.empty((0, 3), dtype=np.int64),
+            )
+
+    def fake_pinhole(width, height, fx, fy, cx, cy):
+        captured_o3d_intrinsics.append((width, height, fx, fy, cx, cy))
+        return object()
+
+    def fake_render_depth_view(rasterization, *args):
+        intrinsics_gpu = args[6]
+        captured_gsplat_ks.append(intrinsics_gpu[0].cpu().numpy().copy())
+        return torch.full((6, 8), 2e-5), torch.ones((6, 8))
+
+    fake_open3d = SimpleNamespace(
+        camera=SimpleNamespace(PinholeCameraIntrinsic=fake_pinhole),
+        geometry=SimpleNamespace(
+            Image=lambda value: object(),
+            RGBDImage=SimpleNamespace(create_from_color_and_depth=lambda *a, **kw: object()),
+        ),
+        pipelines=SimpleNamespace(
+            integration=SimpleNamespace(
+                ScalableTSDFVolume=lambda **kwargs: FakeVolume(),
+                TSDFVolumeColorType=SimpleNamespace(NoColor=0),
+            )
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "open3d", fake_open3d)
+    monkeypatch.setitem(sys.modules, "gsplat", SimpleNamespace(rasterization=object()))
+    monkeypatch.setattr(virtual_depth, "_fibonacci_directions", lambda count: np.zeros((count, 3)))
+    monkeypatch.setattr(
+        virtual_depth, "_camera_matrices", lambda eye, target: (np.eye(4), np.eye(4))
+    )
+    monkeypatch.setattr(tile_render, "_transformed_quaternions", lambda *args: np.ones((1, 4)))
+    monkeypatch.setattr(tile_render, "_render_depth_view", fake_render_depth_view)
+
+    class GaussianData:
+        columns = {
+            "scale_0": np.zeros(1),
+            "scale_1": np.zeros(1),
+            "scale_2": np.zeros(1),
+            "opacity": np.ones(1),
+        }
+
+        @staticmethod
+        def positions_at(indices):
+            return np.zeros((1, 3))
+
+    stitched._render_tile_mesh(
+        GaussianData(),
+        np.array([0]),
+        np.zeros(3),
+        1.0,
+        0.1,
+        3.0,
+        1,
+        (8, 6),
+        60.0,
+        0.0,
+        1.2,
+        3.0,
+        "cpu",
+        "Z",
+        tsdf_settings={"backend": "open3d_scalable"},
+    )
+
+    assert len(captured_o3d_intrinsics) == 1
+    w, h, fx, fy, cx, cy = captured_o3d_intrinsics[0]
+    assert (w, h) == (8, 6)
+    assert cx == pytest.approx(w / 2.0 - 0.5)
+    assert cy == pytest.approx(h / 2.0 - 0.5)
+    assert len(captured_gsplat_ks) == 1
+    assert captured_gsplat_ks[0][0, 2] == pytest.approx(w / 2.0)
+    assert captured_gsplat_ks[0][1, 2] == pytest.approx(h / 2.0)
+    assert captured_gsplat_ks[0][0, 0] == pytest.approx(fx)
+    assert captured_gsplat_ks[0][1, 1] == pytest.approx(fy)
+
+
+def test_tsdf_projection_algorithm_omitted_for_open3d_tensor(tmp_path, monkeypatch):
+    import struct
+    from unittest.mock import patch
+
+    from gs_tiled_depth import stitched
+
+    ply = tmp_path / "scene.ply"
+    header = (
+        "ply\nformat binary_little_endian 1.0\nelement vertex 4\n"
+        + "\n".join(
+            f"property float {name}"
+            for name in (
+                "x",
+                "y",
+                "z",
+                "scale_0",
+                "scale_1",
+                "scale_2",
+                "rot_0",
+                "rot_1",
+                "rot_2",
+                "rot_3",
+                "opacity",
+            )
+        )
+        + "\nend_header\n"
+    ).encode("ascii")
+    rows = b"".join(
+        struct.pack("<11f", x, y, z, -3.0, -3.0, -3.0, 1.0, 0.0, 0.0, 0.0, 2.0)
+        for x, y, z in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 1))
+    )
+    ply.write_bytes(header + rows)
+
+    def run_for_backend(backend: str) -> dict:
+        cfg = sample_config()
+        cfg["pipelines"]["reconstruction"]["tsdf"]["backend"] = backend
+        cfg["pipelines"]["mesh_postprocess"]["cleaning"]["enabled"] = False
+        cfg["pipelines"]["mesh_postprocess"]["hole_filling"]["enabled"] = False
+        cfg["pipelines"]["mesh_postprocess"]["smoothing"]["enabled"] = False
+        cfg["pipelines"]["mesh_postprocess"]["plane_flattening"]["floor"] = False
+        cfg["pipelines"]["mesh_postprocess"]["plane_flattening"]["stairs"] = False
+        cfg["pipelines"]["mesh_postprocess"]["plane_flattening"]["semantic"]["enabled"] = False
+        cfg["pipelines"]["mesh_postprocess"]["simplification"]["enabled"] = False
+
+        def fake_render(*args, **kwargs):
+            verts = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0]])
+            faces = np.array([[0, 1, 2]], dtype=np.int64)
+            return verts, faces, 100
+
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "device_count", return_value=1),
+            patch.object(torch.cuda, "set_device", return_value=None),
+            patch.object(torch.cuda, "reset_peak_memory_stats", return_value=None),
+            patch.object(torch.cuda, "max_memory_allocated", return_value=0),
+            patch.object(torch.cuda, "empty_cache", return_value=None),
+            patch.object(stitched, "_render_tile_mesh", fake_render),
+        ):
+            report = stitched._reconstruct_stitched(
+                ply,
+                tmp_path / f"{backend}.usdc",
+                cfg,
+                "cuda:0",
+                tmp_path / f"work-{backend}",
+                None,
+                True,
+                None,
+            )
+        return report["reconstruction_settings"]
+
+    scalable_settings = run_for_backend("open3d_scalable")
+    tensor_settings = run_for_backend("open3d_tensor")
+    assert scalable_settings["tsdf_projection_algorithm"] == 2
+    assert "tsdf_projection_algorithm" not in tensor_settings

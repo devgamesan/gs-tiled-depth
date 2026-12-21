@@ -222,7 +222,7 @@ def _render_tile_mesh(
                 dtype=np.float64,
             )
             o3d_intr = o3d.camera.PinholeCameraIntrinsic(
-                width, height, view_focal, view_focal, width / 2.0, height / 2.0
+                width, height, view_focal, view_focal, width / 2.0 - 0.5, height / 2.0 - 0.5
             )
             gpu_intr = torch.as_tensor(matrix, dtype=torch.float32, device=target_device).unsqueeze(
                 0
