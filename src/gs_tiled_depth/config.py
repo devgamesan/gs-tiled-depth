@@ -124,11 +124,47 @@ def _validate(config: dict[str, Any]) -> None:
     _expect_mapping(
         plane_flattening,
         "mesh_postprocess.plane_flattening",
-        {"floor", "walls", "ceiling"},
+        {"floor", "stairs", "walls", "ceiling", "semantic"},
     )
-    for key in ("floor", "walls", "ceiling"):
+    for key in ("floor", "stairs", "walls", "ceiling"):
         plane_flattening.setdefault(key, key == "floor")
         _boolean(plane_flattening[key], f"plane_flattening.{key}")
+
+    semantic = plane_flattening.setdefault("semantic", {})
+    _expect_mapping(
+        semantic,
+        "mesh_postprocess.plane_flattening.semantic",
+        {
+            "enabled",
+            "model",
+            "camera_mode",
+            "floor_veto",
+            "ceiling_veto",
+            "min_confidence",
+            "min_views",
+        },
+    )
+    semantic.setdefault("enabled", False)
+    semantic.setdefault("model", "tue-mps/coco_panoptic_eomt_small_640_2x")
+    semantic.setdefault("camera_mode", "combined")
+    semantic.setdefault("floor_veto", True)
+    semantic.setdefault("ceiling_veto", True)
+    semantic.setdefault("min_confidence", 0.5)
+    semantic.setdefault("min_views", 2)
+    for key in ("enabled", "floor_veto", "ceiling_veto"):
+        _boolean(semantic[key], f"plane_flattening.semantic.{key}")
+    if not isinstance(semantic["model"], str) or not semantic["model"].strip():
+        raise ValueError("plane_flattening.semantic.model must be a non-empty string")
+    if semantic["camera_mode"] not in {"combined", "auto_surface", "indoor_freespace"}:
+        raise ValueError(
+            "plane_flattening.semantic.camera_mode must be combined, auto_surface, or indoor_freespace"
+        )
+    _finite_number(
+        semantic["min_confidence"], "plane_flattening.semantic.min_confidence", 0.0, maximum=1.0
+    )
+    _integer(semantic["min_views"], "plane_flattening.semantic.min_views", 1)
+    if plane_flattening["stairs"] and not semantic["enabled"]:
+        raise ValueError("plane_flattening.stairs requires plane_flattening.semantic.enabled")
 
     floater = _expect_mapping(
         reconstruction.get("floater_removal"),
@@ -185,6 +221,8 @@ def _validate(config: dict[str, Any]) -> None:
         "virtual_depth",
         {
             "method",
+            "camera_layout",
+            "nbv",
             "save_maps",
             "views",
             "resolution",
@@ -194,7 +232,58 @@ def _validate(config: dict[str, Any]) -> None:
             "min_alpha",
         },
     )
-    method = depth.get("method", "expected")
+    camera_layout = depth.setdefault("camera_layout", "nbv")
+    if not isinstance(camera_layout, str) or camera_layout not in {"nbv", "orbit"}:
+        raise ValueError("virtual_depth.camera_layout must be nbv or orbit")
+    nbv = depth.get("nbv")
+    if nbv is not None:
+        _expect_mapping(
+            nbv,
+            "virtual_depth.nbv",
+            {
+                "orbit_views",
+                "max_positions",
+                "interior_fov_degrees",
+                "interior_near_units",
+                "target_coverage",
+                "min_gain",
+                "patience",
+            },
+        )
+        if "orbit_views" in nbv:
+            _integer(nbv["orbit_views"], "virtual_depth.nbv.orbit_views", 0)
+        if "max_positions" in nbv:
+            _integer(nbv["max_positions"], "virtual_depth.nbv.max_positions", 1)
+        if "interior_fov_degrees" in nbv:
+            _finite_number(
+                nbv["interior_fov_degrees"],
+                "virtual_depth.nbv.interior_fov_degrees",
+                0,
+                minimum_inclusive=False,
+                maximum=179,
+                maximum_inclusive=False,
+            )
+        if "interior_near_units" in nbv:
+            _finite_number(
+                nbv["interior_near_units"],
+                "virtual_depth.nbv.interior_near_units",
+                0,
+                minimum_inclusive=False,
+            )
+        if "target_coverage" in nbv:
+            _finite_number(
+                nbv["target_coverage"],
+                "virtual_depth.nbv.target_coverage",
+                0,
+                minimum_inclusive=False,
+                maximum=1.0,
+            )
+        if "min_gain" in nbv:
+            _finite_number(nbv["min_gain"], "virtual_depth.nbv.min_gain", 0, maximum=1.0)
+        if "patience" in nbv:
+            _integer(nbv["patience"], "virtual_depth.nbv.patience", 1)
+    default_method = "median" if camera_layout == "nbv" else "expected"
+    method = depth.setdefault("method", default_method)
     if not isinstance(method, str) or method not in {"expected", "median"}:
         raise ValueError("virtual_depth.method must be expected or median")
     tsdf = _expect_mapping(
@@ -335,7 +424,7 @@ def _validate(config: dict[str, Any]) -> None:
         "cleaning": {"enabled", "min_component_area", "min_triangle_area"},
         "hole_filling": {"enabled", "max_boundary_edges", "max_diameter"},
         "smoothing": {"enabled", "iterations", "lambda", "mu", "preserve_boundary"},
-        "plane_flattening": {"floor", "walls", "ceiling"},
+        "plane_flattening": {"floor", "stairs", "walls", "ceiling", "semantic"},
         "simplification": {
             "enabled",
             "target_face_ratio",
@@ -379,7 +468,7 @@ def _validate(config: dict[str, Any]) -> None:
     _finite_number(smoothing.get("mu"), "smoothing.mu", -1, maximum=-lam, maximum_inclusive=False)
     _boolean(smoothing.get("preserve_boundary"), "smoothing.preserve_boundary")
     simplification = mesh["simplification"]
-    _boolean(simplification.get("partitioned", False), "simplification.partitioned")
+    _boolean(simplification.setdefault("partitioned", True), "simplification.partitioned")
     if "preserve_border" in simplification:
         _boolean(simplification["preserve_border"], "simplification.preserve_border")
     if backend == "shared_grid" and simplification["enabled"]:

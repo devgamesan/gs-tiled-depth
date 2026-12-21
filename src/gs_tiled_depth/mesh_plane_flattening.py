@@ -209,11 +209,22 @@ def _detect_plane_regions(
     enabled: list[str],
     voxel_size: float,
     orientation_sign: float,
+    *,
+    semantic_data: dict | None = None,
+    semantic_settings: dict | None = None,
+    vetoed_ceilings: list[int] | None = None,
 ) -> list[tuple[str, np.ndarray, np.ndarray, float, np.ndarray]]:
     centers = vertices[faces].mean(axis=1)
     areas, normals = _face_geometry_arrays(vertices, faces)
     regions = []
     accepted_faces = np.zeros(len(faces), dtype=bool)
+    use_ceiling_veto = (
+        semantic_data is not None
+        and semantic_settings is not None
+        and semantic_settings.get("ceiling_veto", True)
+    )
+    if use_ceiling_veto:
+        from .semantic_inference import semantic_breakdown
     for kind, candidate_normal, candidate_offset in _plane_hypotheses(
         centers, normals, areas, up, enabled, voxel_size
     ):
@@ -240,6 +251,22 @@ def _detect_plane_regions(
             if len(patch) < 50 or areas[patch].sum() < 64 * voxel_size**2:
                 continue
             if kind == "ceiling":
+                if use_ceiling_veto and semantic_data is not None and semantic_settings is not None:
+                    patch_mask = np.zeros(len(faces), dtype=bool)
+                    patch_mask[patch] = True
+                    sem = semantic_breakdown(
+                        patch_mask,
+                        areas,
+                        semantic_data["labels"],
+                        semantic_data["confidences"],
+                        semantic_data["views"],
+                        float(semantic_settings["min_confidence"]),
+                        int(semantic_settings["min_views"]),
+                    )
+                    if sem["known_frac"] >= 0.15 and sem["floor_frac_of_known"] >= 0.5:
+                        if vetoed_ceilings is not None:
+                            vetoed_ceilings[0] += 1
+                        continue
                 vertical_normal = orientation_sign * (normals[patch] @ up)
                 horizontal_faces = np.abs(vertical_normal) >= np.cos(np.deg2rad(30))
                 upward_area = areas[patch][horizontal_faces & (vertical_normal > 0)].sum()
@@ -273,7 +300,18 @@ def replace_floor(mesh, up_axis, voxel_size, metrics=None, *, evidence=None):
     return result
 
 
-def _correct_floor(mesh, up_axis, voxel_size, metrics, regions, source_origin, terrain):
+def _correct_floor(
+    mesh,
+    up_axis,
+    voxel_size,
+    metrics,
+    regions,
+    source_origin,
+    terrain,
+    *,
+    semantic_data=None,
+    semantic_settings=None,
+):
     """Replace supported floor planes in a centered, right-handed Y-up frame."""
     from .floor_detection import detect_floors
     from .floor_geometry import replace_patches
@@ -285,7 +323,13 @@ def _correct_floor(mesh, up_axis, voxel_size, metrics, regions, source_origin, t
     if metrics is None:
         metrics = {}
     metrics.update(
-        detected=False, planes=[], replaced_area=0.0, filled_area=0.0, replaced_patches=0
+        detected=False,
+        planes=[],
+        replaced_area=0.0,
+        filled_area=0.0,
+        replaced_patches=0,
+        vetoed_candidates=0,
+        vetoed_faces=0,
     )
     if not len(mesh.faces):
         return mesh
@@ -295,12 +339,57 @@ def _correct_floor(mesh, up_axis, voxel_size, metrics, regions, source_origin, t
     faces = np.asarray(mesh.faces)
     restore = np.argsort(order)
     points = vertices
+    use_floor_veto = (
+        semantic_data is not None
+        and semantic_settings is not None
+        and semantic_settings.get("floor_veto", True)
+    )
+    non_floor_face_mask = None
+    areas = None
+    min_conf = 0.5
+    min_views = 2
+    if use_floor_veto:
+        from .semantic_inference import OBSTACLE_ID, STAIRS_ID, WALL_ID, semantic_breakdown
+
+        min_conf = float(semantic_settings["min_confidence"])
+        min_views = int(semantic_settings["min_views"])
+        areas, _ = _face_geometry_arrays(vertices, faces)
+        non_floor_face_mask = (
+            np.isin(semantic_data["labels"], (OBSTACLE_ID, WALL_ID, STAIRS_ID))
+            & (semantic_data["confidences"] >= min_conf)
+            & (semantic_data["views"] >= min_views)
+        )
     for mask, normal, offset in detect_floors(vertices, faces, voxel_size):
+        use_mask = mask
+        if use_floor_veto and areas is not None and non_floor_face_mask is not None:
+            sem = semantic_breakdown(
+                mask,
+                areas,
+                semantic_data["labels"],
+                semantic_data["confidences"],
+                semantic_data["views"],
+                min_conf,
+                min_views,
+                veto_stairs=True,
+            )
+            if (
+                sem["known_frac"] >= 0.15
+                and sem["non_floor_frac_of_known"] >= 0.5
+                and sem["floor_frac_of_known"] < 0.2
+            ):
+                metrics["vetoed_candidates"] += 1
+                continue
+            veto_faces = mask & non_floor_face_mask
+            metrics["vetoed_faces"] += int(veto_faces.sum())
+            use_mask = mask & ~veto_faces
+            if not np.any(use_mask):
+                metrics["vetoed_candidates"] += 1
+                continue
         fitted = []
         points, _, summary = replace_patches(
             points,
             faces,
-            mask,
+            use_mask,
             normal,
             offset,
             voxel_size,
@@ -310,7 +399,7 @@ def _correct_floor(mesh, up_axis, voxel_size, metrics, regions, source_origin, t
         metrics["detected"] = True
         if normal is None:
             metrics["terrain"] = dict(
-                candidate_faces=int(mask.sum()), local_planes=len(fitted), **summary
+                candidate_faces=int(use_mask.sum()), local_planes=len(fitted), **summary
             )
             for rows, n, d in fitted:
                 terrain.append((rows, n[restore], d - origin @ n[restore]))
@@ -320,7 +409,7 @@ def _correct_floor(mesh, up_axis, voxel_size, metrics, regions, source_origin, t
                 dict(
                     normal=axis_normal.tolist(),
                     offset=float(offset - origin @ axis_normal),
-                    candidate_faces=int(mask.sum()),
+                    candidate_faces=int(use_mask.sum()),
                     **summary,
                 )
             )
@@ -328,7 +417,7 @@ def _correct_floor(mesh, up_axis, voxel_size, metrics, regions, source_origin, t
             metrics[key] = metrics.get(key, 0) + value
         if normal is not None and summary["replaced_patches"]:
             regions.append(
-                (np.flatnonzero(mask), axis_normal, float(offset - origin @ axis_normal))
+                (np.flatnonzero(use_mask), axis_normal, float(offset - origin @ axis_normal))
             )
     if metrics["replaced_patches"]:
         mesh = trimesh.Trimesh(vertices=points[:, restore] + origin, faces=faces, process=False)
@@ -345,6 +434,8 @@ def flatten_mesh_planes(
     metrics: dict | None = None,
     evidence: dict | None = None,
     source_origin: np.ndarray | None = None,
+    semantic_data: dict | None = None,
+    semantic_settings: dict | None = None,
 ) -> trimesh.Trimesh:
     """Correct surfaces, reconcile their junctions and retriangulate planar interiors."""
     from .intersections import align_intersections
@@ -357,16 +448,40 @@ def flatten_mesh_planes(
     if source_origin is None:
         source_origin = np.zeros(3)
     mesh = _flatten_walls_and_ceilings(
-        mesh, settings, up_axis, voxel_size, log, metrics, regions, source_origin
+        mesh,
+        settings,
+        up_axis,
+        voxel_size,
+        log,
+        metrics,
+        regions,
+        source_origin,
+        semantic_data=semantic_data,
+        semantic_settings=semantic_settings,
     )
     floor_start = len(regions)
     terrain = []
     if settings["floor"]:
         floor = {}
-        mesh = _correct_floor(mesh, up_axis, voxel_size, floor, regions, source_origin, terrain)
+        mesh = _correct_floor(
+            mesh,
+            up_axis,
+            voxel_size,
+            floor,
+            regions,
+            source_origin,
+            terrain,
+            semantic_data=semantic_data,
+            semantic_settings=semantic_settings,
+        )
         metrics["floor_replacement"] = floor
         log(
             f"[floor_replacement] detected={floor['detected']} replaced_area={floor['replaced_area']:.6g}"
+            + (
+                f" vetoed_candidates={floor['vetoed_candidates']} vetoed_faces={floor['vetoed_faces']}"
+                if semantic_data is not None
+                else ""
+            )
         )
     if not regions and not terrain:
         return mesh
@@ -417,11 +532,22 @@ def flatten_mesh_planes(
 
 
 def _flatten_walls_and_ceilings(
-    mesh, settings, up_axis, voxel_size, log, metrics, accepted, source_origin
+    mesh,
+    settings,
+    up_axis,
+    voxel_size,
+    log,
+    metrics,
+    accepted,
+    source_origin,
+    *,
+    semantic_data=None,
+    semantic_settings=None,
 ):
     enabled = [name for name in ("walls", "ceiling") if settings[name]]
     summary = {
         "planes": {"walls": 0, "ceiling": 0},
+        "vetoed_ceilings": 0,
         "moved_vertices": 0,
         "new_degenerate_faces": 0,
         "flipped_faces": 0,
@@ -446,7 +572,19 @@ def _flatten_walls_and_ceilings(
     vertices -= origin
     up = np.eye(3)[1]
     orientation_sign = -1.0 if up_axis == "Z" else 1.0
-    regions = _detect_plane_regions(vertices, faces, up, enabled, voxel_size, orientation_sign)
+    vetoed_ceilings = [0]
+    regions = _detect_plane_regions(
+        vertices,
+        faces,
+        up,
+        enabled,
+        voxel_size,
+        orientation_sign,
+        semantic_data=semantic_data,
+        semantic_settings=semantic_settings,
+        vetoed_ceilings=vetoed_ceilings,
+    )
+    summary["vetoed_ceilings"] = vetoed_ceilings[0]
     updated = vertices.copy()
     usage = np.bincount(faces.ravel(), minlength=len(vertices))
     for region_index, (kind, patch, normal, offset, areas) in enumerate(regions):

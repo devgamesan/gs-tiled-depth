@@ -2,7 +2,7 @@
 # Pipeline order
 # Read PLY -> optionally remove floaters -> normalize to internal Z-up
 # -> select overlapping 2D or 3D tiles
-# -> render virtual depth from Fibonacci-distributed views
+# -> render virtual depth (adaptive interior NBV by default, or external Fibonacci orbit)
 # -> fuse each tile into its own TSDF -> clip tile meshes to their cores -> weld seams
 # -> restore the input coordinate frame -> clean -> fill holes
 # -> smooth -> simplify -> correct enabled surfaces -> set appearance and export
@@ -20,7 +20,7 @@ pipelines:
       enabled: false               # Master switch for the two independent removal checks.
       low_opacity_enabled: true    # Remove low-opacity isolated points.
       isolated_scale_enabled: true # Remove unsupported large-scale points regardless of opacity.
-      opacity_max: 0.1             # 0 to 1. Points at or below this sigmoid opacity are checked for isolation.
+      opacity_max: 0.1             # 0 to 1. Points at or below this activated opacity are checked for isolation.
       neighbor_radius_voxels: 3    # Finite number > 0, in voxels. Radius uses tsdf.voxel_size and input coordinates.
       min_neighbors: 3             # Integer >= 1. Counts other points within neighbor_radius_voxels.
       isolated_scale_threshold_voxels: 4  # Check Gaussians whose largest scale meets this threshold, in voxels.
@@ -28,8 +28,9 @@ pipelines:
       isolated_scale_min_neighbors: 1  # Remove candidates with fewer supporting Gaussians.
 
     tiling:
-      # mode accepts 2d or 3d. 2d divides only horizontally; 3d also divides along the up axis.
-      mode: 3d
+      # mode accepts 2d or 3d. 2d divides only horizontally and is recommended with camera_layout: nbv;
+      # set mode: 3d to also divide along the up axis if needed.
+      mode: 2d
       tile_size: 10.0              # Finite number > 0, in input-coordinate units. Larger tiles increase work per tile.
       overlap: 1.0                 # Finite number >= 0, in input-coordinate units. Expands horizontal Gaussian-support selection and compute.
       # Used only when mode is 3d. The vertical axis is scene.up_axis, with the same input-coordinate units as tile_size.
@@ -42,11 +43,20 @@ pipelines:
       seam_plane_tolerance_voxels: 0.0001 # Finite number > 0, in voxels. Identifies vertices on tile planes.
 
     virtual_depth:
-      method: expected           # expected or median; ED remains the default.
+      method: median              # median (default with nbv) or expected.
+      camera_layout: nbv          # nbv (default: orbit pass + adaptive enclosed interior views) or orbit.
+      nbv:
+        orbit_views: 24           # Integer >= 0. Initial external Fibonacci orbit views at vertical_fov_degrees.
+        max_positions: 12         # Integer >= 1. Maximum adaptive interior camera positions per tile.
+        interior_fov_degrees: 90  # Finite number > 0 and < 179 degrees for interior axial views.
+        interior_near_units: 0.05 # Finite number > 0, near plane for interior views in input-coordinate units.
+        target_coverage: 0.88     # Stop adding interior views once >= target fraction of tile probes match 2+ views.
+        min_gain: 0.008           # Minimum combined (1+ and 2+) coverage gain per interior position.
+        patience: 3               # Consecutive low-gain interior positions allowed before stopping.
       save_maps: false            # Save per-tile depth, opacity, and validity arrays for evaluation.
-      # Place virtual cameras around each tile and use gsplat to render expected depth and alpha for every view.
+      # views is used when camera_layout is orbit.
       # TSDF integration uses valid depths within the clipping range that meet min_alpha.
-      views: 24                    # Integer >= 4. More Fibonacci-distributed views improve coverage and take longer.
+      views: 24                    # Integer >= 4. Used when camera_layout is orbit.
       resolution: [768, 768]       # [width, height], each integer >= 32 pixels. Higher resolution preserves detail and uses more GPU.
       vertical_fov_degrees: 60     # Finite number > 0 and < 179 degrees. A wider field sees more area but uses fewer pixels per detail.
       camera_margin: 1.35          # Finite multiplier >= 1. A larger margin places the cameras farther from the tile.
@@ -97,10 +107,21 @@ pipelines:
       preserve_boundary: true      # true / false. When true, keep vertices along open mesh boundaries fixed.
 
     plane_flattening:
-      # Correct walls, ceilings, then floors and ramps after simplification.
+      # Correct enabled planar surfaces. When semantic.enabled is true, semantic inference and
+      # stair-tread flattening run after smoothing (protecting treads during simplification),
+      # and floor/ceiling veto is applied when flattening floors and ceilings.
       floor: true
+      stairs: true
       walls: false
       ceiling: false
+      semantic:
+        enabled: true
+        model: tue-mps/ade20k_semantic_eomt_large_512 # Permissive MIT EoMT model tuned for indoor stairs and furniture.
+        camera_mode: combined        # combined, auto_surface, or indoor_freespace.
+        floor_veto: true             # Veto obstacle, wall/ceiling, and stair faces during floor replacement.
+        ceiling_veto: true           # Prevent floor-dominated planes from being accepted as ceilings.
+        min_confidence: 0.5          # 0 to 1. Minimum confidence for semantic veto decisions.
+        min_views: 2                 # Integer >= 1. Minimum supporting views for semantic veto decisions.
 
     simplification:
       # Collapse edges with low quadric error to reduce triangle count while approximating the original surface.
@@ -109,7 +130,7 @@ pipelines:
       target_face_ratio: 0.1       # Finite number > 0 and <= 1. Retain about 10% after preceding stages (about 90% reduction); 1.0 leaves the mesh unchanged.
       target_face_count: null      # null or integer >= 1. An integer target takes precedence over the face ratio; targets at or above the input face count leave it unchanged.
       preserve_border: true        # true / false. Keep open boundary vertices fixed so seams and openings survive; preserving borders can leave more faces than the target requests.
-      partitioned: false           # Set true to simplify in two parts at 5 million faces or more with preserve_border enabled.
+      partitioned: true            # Simplify in spatial partitions (2, or up to 4 above 50M faces) at 5 million faces or more with preserve_border enabled.
 
     appearance:
       # Set one display color for the whole output mesh.

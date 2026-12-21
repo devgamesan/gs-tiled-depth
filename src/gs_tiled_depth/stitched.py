@@ -29,6 +29,7 @@ from .gaussian_geometry import (
     _selection_positions,
 )
 from .gaussian_geometry import _UP_Y_TO_Z_QUATERNION as _UP_Y_TO_Z_QUATERNION
+from .gaussian_geometry import _activated_opacity as _activated_opacity
 from .gaussian_geometry import _covariance_support_half_extents as _covariance_support_half_extents
 from .gaussian_geometry import _sigmoid as _sigmoid
 from .gaussian_geometry import _transformed_quaternions as _transformed_quaternions
@@ -56,6 +57,7 @@ from .tiling import _tile_core_count as _tile_core_count
 from .tiling import _tile_core_count_3d as _tile_core_count_3d
 from .tiling import _tile_gaussian_indices as _tile_gaussian_indices
 from .tiling import _tile_gaussian_indices_3d as _tile_gaussian_indices_3d
+from .virtual_depth import DEFAULT_NBV_SETTINGS
 from .virtual_depth import _camera_matrices as _camera_matrices
 from .virtual_depth import _fibonacci_directions as _fibonacci_directions
 from .virtual_depth import _mask_depth_to_tile_core as _mask_depth_to_tile_core
@@ -139,7 +141,9 @@ def _reconstruct_stitched(
     tile_simplification_preserve_border = tile_simplification.get("preserve_border", True)
     use_3d_tiling = tiling.get("mode", "2d") == "3d"
     depth = reconstruction["virtual_depth"]
-    depth_method = depth.get("method", "expected")
+    camera_layout = depth.get("camera_layout", "nbv")
+    nbv_settings = {**DEFAULT_NBV_SETTINGS, **(depth.get("nbv") or {})}
+    depth_method = depth.get("method", "median" if camera_layout == "nbv" else "expected")
     tsdf = reconstruction["tsdf"]
     anchor_center = tiling.get("grid_anchor_center")
     anchor_size = tiling.get("grid_anchor_size")
@@ -180,6 +184,7 @@ def _reconstruct_stitched(
         ),
         "status": "running",
         "virtual_depth_method": depth_method,
+        "virtual_depth_camera_layout": camera_layout,
         "tsdf_backend": tsdf_backend,
         "tsdf_settings": tsdf_settings,
         "scene_settings": config["scene"],
@@ -338,6 +343,11 @@ def _reconstruct_stitched(
     if depth_method != "expected":
         generation["virtual_depth_method"] = depth_method
         generation["virtual_depth_algorithm"] = 2
+    if camera_layout != "orbit":
+        generation["virtual_depth_camera_layout"] = camera_layout
+        generation["virtual_depth_nbv_algorithm"] = 1
+        generation["virtual_depth_nbv_settings"] = nbv_settings
+        report["virtual_depth_nbv_settings"] = nbv_settings
     artifact_dir = output.with_name(f"{output.stem}_artifacts") if depth.get("save_maps") else None
     if tsdf_backend == "open3d_tensor":
         generation["tsdf_backend"] = tsdf_backend
@@ -559,6 +569,8 @@ def _reconstruct_stitched(
                         profiler,
                         tsdf_settings,
                         depth_method=depth_method,
+                        camera_layout=camera_layout,
+                        nbv_settings=nbv_settings,
                         artifact_dir=artifact_dir,
                         tile_key=key,
                         tile_lower=render_lower,
@@ -819,8 +831,30 @@ def _reconstruct_stitched(
         report["raw_faces"] = int(len(mesh.faces))
         report.update(seam_metrics)
         hole_evidence = None
+        semantic_context = None
         post = config["pipelines"]["mesh_postprocess"]
-        if post["hole_filling"]["enabled"] or any(post["plane_flattening"].values()):
+        pf = post["plane_flattening"]
+        if pf.get("semantic", {}).get("enabled", False):
+            vdepth = reconstruction["virtual_depth"]
+            semantic_context = {
+                "ply_path": source,
+                "source_sha256": data.source_sha256,
+                "active_indices": None if active_indices is None else active_indices.copy(),
+                "normalization_center": normalization_center,
+                "normalization_scale": normalization_scale,
+                "coordinate_transform": coordinate_transform,
+                "up_axis": up_axis,
+                "voxel_size": voxel_size,
+                "resolution": list(vdepth["resolution"]),
+                "vertical_fov_degrees": float(vdepth["vertical_fov_degrees"]),
+                "min_alpha": float(vdepth["min_alpha"]),
+                "work_dir": run_root,
+                "source_origin": source_origin,
+                "device": device,
+            }
+        if post["hole_filling"]["enabled"] or any(
+            pf.get(k, False) for k in ("floor", "walls", "ceiling")
+        ):
             # Fill the centered evidence in batches without retaining a second
             # full copy of the Gaussian positions through postprocessing.
             count = data.count if active_indices is None else len(active_indices)
@@ -859,6 +893,7 @@ def _reconstruct_stitched(
             source_origin=source_origin,
             evidence=hole_evidence,
             stage_completed=capture_mesh if capture is not None else None,
+            semantic_context=semantic_context,
         )
         if profiler is not None:
             for stage_name, elapsed in stage_elapsed.items():
@@ -870,6 +905,7 @@ def _reconstruct_stitched(
                 for name in (
                     "plane_flattening",
                     "simplification",
+                    "semantic",
                     "smoothing",
                     "hole_filling",
                     "cleaning",

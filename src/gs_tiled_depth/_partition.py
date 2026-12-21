@@ -1,9 +1,14 @@
-"""Reduce peak QEM memory by simplifying two spatial partitions sequentially."""
+"""Reduce peak QEM memory by simplifying spatial partitions sequentially."""
+
+import gc
 
 import numpy as np
 
 from ._replay import _used_indices, protected_face_count
 from ._simplification import topology_with_boundary
+
+_MAX_PART_FACES = 25_000_000
+_MAX_PARTITION_DEPTH = 2
 
 
 def _split(vertices, faces):
@@ -18,17 +23,18 @@ def _split(vertices, faces):
     return side
 
 
-def _validate(vertices, before, points, triangles):
+def _validate(vertices, before, points, triangles, *, boundary_points=None):
     boundary, edges, non_manifold, _ = before
     after, keys, count, duplicate = topology_with_boundary(triangles, len(points))
     if duplicate or count > non_manifold or not np.array_equal(edges, keys):
         return None
-    if not np.array_equal(vertices[boundary], points[after]):
+    expected = vertices[boundary] if boundary_points is None else boundary_points
+    if not np.array_equal(expected, points[after]):
         return None
     return after
 
 
-def _part(vertices, source, mask, used, ratio, conservative, offset, shared, log):
+def _part(vertices, source, mask, used, ratio, conservative, offset, shared, log, depth=0):
     from .mesh_simplification import _simplify_attempt
 
     ids = _used_indices(used, np.int32)
@@ -59,6 +65,17 @@ def _part(vertices, source, mask, used, ratio, conservative, offset, shared, log
     if target >= len(faces):
         return vertices[:0], ids[faces], len(faces), 0
 
+    if len(faces) > _MAX_PART_FACES and depth < _MAX_PARTITION_DEPTH:
+        sub = simplify_partitioned(local, faces, target, None, log, before, depth=depth + 1)
+        if sub is not None:
+            sub_points, sub_triangles = sub
+            after = _validate(local, before, sub_points, sub_triangles)
+            if after is not None:
+                inner, remapped = _remap_boundary(
+                    sub_points, sub_triangles, after, ids[boundary], offset
+                )
+                return inner, remapped, target, 0
+
     points, triangles, restored, reason = _simplify_attempt(
         local,
         faces,
@@ -75,14 +92,19 @@ def _part(vertices, source, mask, used, ratio, conservative, offset, shared, log
     after = _validate(local, before, points, triangles)
     if after is None:
         return None
+    inner, remapped = _remap_boundary(points, triangles, after, ids[boundary], offset)
+    return inner, remapped, target, restored
+
+
+def _remap_boundary(points, triangles, after, boundary_ids, offset):
     # Both halves share the original IDs on the cut. Never weld by proximity.
     inner = points[~after]
     # Temporary IDs include unused originals until the two halves are merged.
     dtype = np.int32 if offset + len(inner) <= np.iinfo(np.int32).max else np.int64
     remap = np.empty(len(points), dtype=dtype)
-    remap[after] = ids[boundary]
+    remap[after] = boundary_ids
     remap[~after] = np.arange(offset, offset + len(inner), dtype=dtype)
-    return inner, remap[triangles], target, restored
+    return inner, remap[triangles]
 
 
 def _merge(vertices, left, right):
@@ -118,8 +140,10 @@ def _merge(vertices, left, right):
     return points, triangles
 
 
-def simplify_partitioned(vertices, faces, requested, metrics, log, before):
-    """Try two boundary-preserving QEM passes, returning None for a full-mesh retry."""
+def simplify_partitioned(vertices, faces, requested, metrics, log, before, depth=0):
+    """Try boundary-preserving QEM passes, returning None for a full-mesh retry."""
+    from .mesh_simplification import _trim_free_heap_pages
+
     if len(faces) < 4 or max(len(vertices), len(faces)) > np.iinfo(np.int32).max:
         return None
     side = _split(vertices, faces)
@@ -150,7 +174,10 @@ def simplify_partitioned(vertices, faces, requested, metrics, log, before):
             offset,
             shared,
             log,
+            depth=depth,
         )
+        gc.collect()
+        _trim_free_heap_pages()
         if part is None:
             return None
         parts.append(part)

@@ -1,0 +1,314 @@
+"""Unit tests for NBV camera placement, config defaults, VRAM chunking, and checkpoints."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+import torch
+import yaml
+
+from gs_tiled_depth import config as cfg_mod
+from gs_tiled_depth import stitched, virtual_depth
+from gs_tiled_depth.config import load_config
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _base_config() -> dict:
+    return load_config(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml")
+
+
+def _write_yaml(tmp_path: Path, data: dict) -> Path:
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    return path
+
+
+def _hollow_box_points(half: float = 2.0, n_per_face: int = 20) -> tuple[np.ndarray, np.ndarray]:
+    """Create a 6-sided hollow cube shell of Gaussians centered at the origin."""
+    lin = np.linspace(-half, half, n_per_face)
+    u, v = np.meshgrid(lin, lin)
+    u, v = u.ravel(), v.ravel()
+    faces = []
+    for axis in range(3):
+        for sign in (-half, half):
+            pts = np.zeros((len(u), 3), dtype=np.float32)
+            other = [a for a in range(3) if a != axis]
+            pts[:, axis] = sign
+            pts[:, other[0]] = u
+            pts[:, other[1]] = v
+            faces.append(pts)
+    points = np.vstack(faces)
+    opacity = np.full(len(points), 0.9, dtype=np.float32)
+    return points, opacity
+
+
+def test_config_defaults_and_nbv_validation(tmp_path: Path):
+    cfg = _base_config()
+    vd = cfg["pipelines"]["reconstruction"]["virtual_depth"]
+    assert vd["camera_layout"] == "nbv"
+    assert vd["method"] == "median"
+    assert vd["nbv"]["orbit_views"] == 24
+    assert vd["nbv"]["patience"] == 3
+    assert virtual_depth.DEFAULT_NBV_SETTINGS["patience"] == 3
+    assert cfg["pipelines"]["reconstruction"]["tiling"]["mode"] == "2d"
+
+    # Omitting camera_layout and method defaults to nbv + median.
+    omitted = _base_config()
+    omitted["pipelines"]["reconstruction"]["virtual_depth"].pop("camera_layout")
+    omitted["pipelines"]["reconstruction"]["virtual_depth"].pop("method")
+    omitted["pipelines"]["reconstruction"]["virtual_depth"].pop("nbv")
+    loaded = load_config(_write_yaml(tmp_path, omitted))
+    assert loaded["pipelines"]["reconstruction"]["virtual_depth"]["camera_layout"] == "nbv"
+    assert loaded["pipelines"]["reconstruction"]["virtual_depth"]["method"] == "median"
+
+    # Omitting method with camera_layout: orbit keeps legacy expected default.
+    orb = _base_config()
+    orb["pipelines"]["reconstruction"]["virtual_depth"]["camera_layout"] = "orbit"
+    orb["pipelines"]["reconstruction"]["virtual_depth"].pop("method")
+    loaded_orb = load_config(_write_yaml(tmp_path, orb))
+    assert loaded_orb["pipelines"]["reconstruction"]["virtual_depth"]["method"] == "expected"
+
+    # Invalid camera_layout rejected.
+    bad = _base_config()
+    bad["pipelines"]["reconstruction"]["virtual_depth"]["camera_layout"] = "spiral"
+    with pytest.raises(ValueError, match="camera_layout must be nbv or orbit"):
+        load_config(_write_yaml(tmp_path, bad))
+
+    # Unknown nbv key rejected.
+    bad_key = _base_config()
+    bad_key["pipelines"]["reconstruction"]["virtual_depth"]["nbv"]["extra"] = 1
+    with pytest.raises(ValueError, match="unknown setting virtual_depth.nbv.extra"):
+        load_config(_write_yaml(tmp_path, bad_key))
+
+    # Invalid nbv bounds rejected.
+    for key, value, pattern in [
+        ("orbit_views", -1, r"nbv\.orbit_views must be an integer ≥ 0"),
+        ("max_positions", 0, r"nbv\.max_positions must be an integer ≥ 1"),
+        ("interior_fov_degrees", 180, r"nbv\.interior_fov_degrees"),
+        ("interior_near_units", 0.0, r"nbv\.interior_near_units"),
+        ("target_coverage", 1.1, r"nbv\.target_coverage"),
+        ("min_gain", -0.01, r"nbv\.min_gain"),
+        ("patience", 0, r"nbv\.patience must be an integer ≥ 1"),
+    ]:
+        invalid = _base_config()
+        invalid["pipelines"]["reconstruction"]["virtual_depth"]["nbv"][key] = value
+        with pytest.raises(ValueError, match=pattern):
+            load_config(_write_yaml(tmp_path, invalid))
+
+
+def test_enclosure_and_candidate_pool_stay_inside_room():
+    points, opacity = _hollow_box_points(half=2.0, n_per_face=21)
+    lo = np.array([-4.0, -4.0, -4.0], dtype=np.float64)
+    hi = np.array([4.0, 4.0, 4.0], dtype=np.float64)
+    grid, cell_size, dims, _ = virtual_depth._build_occupancy_grid(points, opacity, lo, hi, 0.25)
+
+    inside = np.array([[0.0, 0.0, 0.0]], dtype=np.float64)
+    outside = np.array([[3.2, 3.2, 3.2]], dtype=np.float64)
+    assert virtual_depth._enclosure_scores(inside, grid, lo, cell_size, dims).sum() == 6
+    assert virtual_depth._enclosure_scores(outside, grid, lo, cell_size, dims).sum() == 0
+
+    cands1, _, _, _ = virtual_depth._build_nbv_candidate_pool(
+        points, opacity, lo, hi, scale=1.0, voxel_size=0.05, seed=156
+    )
+    cands2, _, _, _ = virtual_depth._build_nbv_candidate_pool(
+        points, opacity, lo, hi, scale=1.0, voxel_size=0.05, seed=156
+    )
+    assert len(cands1) > 0
+    np.testing.assert_array_equal(cands1, cands2)
+    # Every selected candidate must lie strictly inside the hollow box.
+    assert np.all(np.abs(cands1) < 2.0)
+
+
+def test_los_scorer_blocks_wall_and_direction_filter_selects_visible_axis():
+    # Vertical wall at x = 0 blocking (+x) line of sight from (-1, 0, 0) to (+1, 0, 0).
+    lin = np.linspace(-2.0, 2.0, 25)
+    yy, zz = np.meshgrid(lin, lin)
+    wall = np.column_stack((np.zeros(yy.size), yy.ravel(), zz.ravel())).astype(np.float32)
+    opacity = np.full(len(wall), 0.9, dtype=np.float32)
+    lo = np.array([-3.0, -3.0, -3.0], dtype=np.float64)
+    hi = np.array([3.0, 3.0, 3.0], dtype=np.float64)
+    grid, cell_size, dims, _ = virtual_depth._build_occupancy_grid(wall, opacity, lo, hi, 0.25)
+
+    uncov = np.array([[1.2, 0.0, 0.0], [-1.8, 0.0, 0.0]], dtype=np.float32)
+    cands = np.array([[-1.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float64)
+    scores = virtual_depth._score_nbv_candidates_los(cands, uncov, grid, lo, cell_size, dims, 1.0)
+    # Both candidates see only the probe on their own side of the wall.
+    np.testing.assert_array_equal(scores, np.array([1, 1], dtype=np.int32))
+
+    # From (-1, 0, 0), only the -x direction (index 3) sees the uncovered probe at (-1.8, 0, 0).
+    dir_counts = virtual_depth._nbv_visible_directions(
+        np.array([-1.0, 0.0, 0.0]),
+        uncov,
+        virtual_depth._AXIAL_6_DIRECTIONS,
+        90.0,
+        grid,
+        lo,
+        cell_size,
+        dims,
+        1.0,
+    )
+    assert dir_counts[3] == 1  # -x
+    assert dir_counts[0] == 0  # +x blocked by wall
+
+
+def test_tile_interior_box_supports_2d_and_3d():
+    pts = np.array([[0.0, 0.0, -1.0], [1.0, 1.0, 5.0]], dtype=np.float32)
+    lo2, hi2 = virtual_depth._tile_interior_box(
+        pts, np.array([0.0, 0.0]), np.array([2.0, 2.0]), 1.0
+    )
+    assert lo2.shape == (3,) and hi2.shape == (3,)
+    assert hi2[2] - lo2[2] >= 3.0
+
+    lo3, hi3 = virtual_depth._tile_interior_box(
+        pts, np.array([0.0, 0.0, 1.0]), np.array([2.0, 2.0, 3.0]), 1.0
+    )
+    np.testing.assert_array_equal(lo3, np.array([0.0, 0.0, 1.0]))
+    np.testing.assert_array_equal(hi3, np.array([2.0, 2.0, 3.0]))
+
+
+def test_median_chunking_matches_unsplit_result(monkeypatch):
+    """Forcing tiny chunks inside _render_opacity_median must produce identical depths."""
+    import gsplat.cuda._wrapper as wrapper
+
+    height, width = 8, 8
+    # Build sorted pixel_ids with 3 Gaussians per pixel across 6 pixels.
+    pixel_ids = torch.tensor([1, 1, 1, 2, 2, 5, 5, 5, 7, 7, 7, 7], dtype=torch.int32)
+    gaussian_ids = torch.arange(len(pixel_ids), dtype=torch.int32)
+    means2d = torch.stack(
+        (
+            (pixel_ids % width).float() + 0.5,
+            torch.div(pixel_ids, width, rounding_mode="floor").float() + 0.5,
+        ),
+        dim=-1,
+    )
+    conics = torch.tensor([[1.0, 0.0, 1.0]], dtype=torch.float32).repeat(len(pixel_ids), 1)
+    opacities = torch.linspace(0.25, 0.65, len(pixel_ids), dtype=torch.float32)
+    depths = torch.linspace(1.0, 4.0, len(pixel_ids), dtype=torch.float32)
+    final_alpha = torch.full((1, height, width, 1), 0.7, dtype=torch.float32)
+    meta = {
+        "means2d": means2d,
+        "conics": conics,
+        "opacities": opacities,
+        "depths": depths,
+        "isect_offsets": torch.tensor([[[0]]], dtype=torch.int32),
+        "flatten_ids": torch.arange(len(pixel_ids), dtype=torch.int32),
+        "width": width,
+        "height": height,
+        "tile_size": 16,
+    }
+
+    monkeypatch.setattr(
+        wrapper,
+        "rasterize_to_indices_in_range",
+        lambda *args, **kwargs: (gaussian_ids, pixel_ids, None),
+    )
+
+    with monkeypatch.context() as m:
+        m.setattr(virtual_depth, "_MEDIAN_CHUNK_INTERSECTIONS", 1_000_000)
+        ref = virtual_depth._render_opacity_median(meta, final_alpha)
+
+    with monkeypatch.context() as m:
+        m.setattr(virtual_depth, "_MEDIAN_CHUNK_INTERSECTIONS", 2)
+        chunked = virtual_depth._render_opacity_median(meta, final_alpha)
+
+    torch.testing.assert_close(chunked, ref, rtol=0.0, atol=0.0)
+
+
+def test_nbv_checkpoint_keys_invalidate_and_preserve_orbit(tmp_path: Path):
+    """Run a tiny mock generation hash check via stitched._reconstruct_stitched."""
+    import struct
+
+    ply = tmp_path / "scene.ply"
+    header = (
+        "ply\nformat binary_little_endian 1.0\nelement vertex 4\n"
+        + "".join(
+            f"property float {p}\n"
+            for p in (
+                "x",
+                "y",
+                "z",
+                "scale_0",
+                "scale_1",
+                "scale_2",
+                "rot_0",
+                "rot_1",
+                "rot_2",
+                "rot_3",
+                "opacity",
+            )
+        )
+        + "end_header\n"
+    ).encode("ascii")
+    rows = b"".join(
+        struct.pack("<11f", x, y, z, -3.0, -3.0, -3.0, 1.0, 0.0, 0.0, 0.0, 2.0)
+        for x, y, z in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 1))
+    )
+    ply.write_bytes(header + rows)
+
+    def run_hash_for(cfg: dict) -> dict:
+        out = tmp_path / "out.usdc"
+        cfg["pipelines"]["mesh_postprocess"]["cleaning"]["enabled"] = False
+        cfg["pipelines"]["mesh_postprocess"]["hole_filling"]["enabled"] = False
+        cfg["pipelines"]["mesh_postprocess"]["smoothing"]["enabled"] = False
+        cfg["pipelines"]["mesh_postprocess"]["plane_flattening"]["floor"] = False
+        cfg["pipelines"]["mesh_postprocess"]["plane_flattening"]["stairs"] = False
+        cfg["pipelines"]["mesh_postprocess"]["plane_flattening"]["semantic"]["enabled"] = False
+        cfg["pipelines"]["mesh_postprocess"]["simplification"]["enabled"] = False
+
+        def fake_render(*args, **kwargs):
+            verts = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0]])
+            faces = np.array([[0, 1, 2]], dtype=np.int64)
+            return verts, faces, 100
+
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "device_count", return_value=1),
+            patch.object(torch.cuda, "set_device", return_value=None),
+            patch.object(torch.cuda, "reset_peak_memory_stats", return_value=None),
+            patch.object(torch.cuda, "max_memory_allocated", return_value=0),
+            patch.object(torch.cuda, "empty_cache", return_value=None),
+            patch.object(stitched, "_render_tile_mesh", fake_render),
+        ):
+            report = stitched._reconstruct_stitched(
+                ply, out, cfg, "cuda:0", tmp_path / "work", None, True, None
+            )
+        return report["reconstruction_settings"]
+
+    cfg_orbit = _base_config()
+    cfg_orbit["pipelines"]["reconstruction"]["virtual_depth"]["camera_layout"] = "orbit"
+    cfg_orbit["pipelines"]["reconstruction"]["virtual_depth"]["method"] = "expected"
+    gen_orbit = run_hash_for(cfg_orbit)
+    assert "virtual_depth_camera_layout" not in gen_orbit
+    assert "virtual_depth_nbv_settings" not in gen_orbit
+
+    cfg_nbv6 = _base_config()
+    gen_nbv6 = run_hash_for(cfg_nbv6)
+    assert gen_nbv6["virtual_depth_camera_layout"] == "nbv"
+    assert gen_nbv6["virtual_depth_nbv_settings"]["orbit_views"] == 24
+    assert gen_nbv6["virtual_depth_nbv_settings"]["patience"] == 3
+
+    cfg_nbv_p2 = _base_config()
+    cfg_nbv_p2["pipelines"]["reconstruction"]["virtual_depth"]["nbv"]["patience"] = 2
+    gen_nbv_p2 = run_hash_for(cfg_nbv_p2)
+
+    cfg_nbv12 = _base_config()
+    cfg_nbv12["pipelines"]["reconstruction"]["virtual_depth"]["nbv"]["orbit_views"] = 12
+    gen_nbv12 = run_hash_for(cfg_nbv12)
+
+    hashes = {
+        hashlib.sha256(json.dumps(g, sort_keys=True).encode()).hexdigest()
+        for g in (gen_orbit, gen_nbv6, gen_nbv_p2, gen_nbv12)
+    }
+    assert len(hashes) == 4
+    assert (
+        cfg_mod.load_config(PROJECT_ROOT / "pipeline_config.indoor.sample.yaml")["pipelines"][
+            "reconstruction"
+        ]["tiling"]["mode"]
+        == "2d"
+    )

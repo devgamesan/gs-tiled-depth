@@ -7,6 +7,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .gaussian_geometry import _activated_opacity
+
 PLY_TYPES = {
     "char": "i1",
     "int8": "i1",
@@ -42,6 +44,9 @@ class GaussianPly:
 
     def positions_at(self, indices: np.ndarray | slice) -> np.ndarray:
         return np.column_stack([self.columns[axis][indices] for axis in ("x", "y", "z")])
+
+    def activated_opacity(self, indices: np.ndarray | slice | None = None) -> np.ndarray:
+        return _activated_opacity(self.columns, indices)
 
 
 def _header(path: Path):
@@ -82,7 +87,6 @@ def _header(path: Path):
         "x",
         "y",
         "z",
-        "opacity",
         "scale_0",
         "scale_1",
         "scale_2",
@@ -94,6 +98,10 @@ def _header(path: Path):
     missing = required - names
     if missing:
         raise ValueError(f"PLY is missing Gaussian properties: {', '.join(sorted(missing))}")
+    if "opacity" not in names and "opacity_linear" not in names:
+        raise ValueError(
+            "PLY is missing an opacity property: expected 'opacity' or 'opacity_linear'"
+        )
     return count, properties, format_name, offset
 
 

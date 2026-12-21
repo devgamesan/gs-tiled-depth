@@ -4,9 +4,9 @@ Use the [README](../README.md#reconstruct-a-mesh) to run your first reconstructi
 
 ## Adjust reconstruction and postprocessing
 
-The indoor samples use 3D tiling and the outdoor samples use 2D tiling.
-Set `vertical_tile_size` for 3D tiling. Tile sizes and overlaps use source
-coordinate units.
+Both indoor and outdoor samples use 2D tiling by default.
+Set `tiling.mode: 3d` and `vertical_tile_size` to also divide along the up axis.
+Tile sizes and overlaps use source coordinate units.
 
 - Set `floater_removal.enabled: true` to filter isolated Gaussians before
   tiling. The filter can remove isolated low-opacity Gaussians and large
@@ -33,13 +33,26 @@ coordinate units.
   collapsed faces. It stops early if a full pair of passes leaves the mesh
   unchanged.
 
-`pipelines.reconstruction.virtual_depth.method` selects `expected` (the
-default) or `median`. Median depth selects the first front-to-back Gaussian
-contribution that reaches 50% of the pixel's final opacity, excluding
-background transmittance. Median uses separate checkpoints from Expected
-Depth. Set `pipelines.reconstruction.virtual_depth.save_maps: true` to save
-per-tile depth, opacity, and validity arrays as compressed NPZ files beside
-the output. For scalable TSDF, see [tile replay](../tools/README.md#replay-a-scalable-tsdf-tile) for camera metadata and offline fusion.
+`pipelines.reconstruction.virtual_depth.camera_layout` selects `nbv` (the
+default) or `orbit`. `nbv` renders an initial Fibonacci orbit pass
+(`nbv.orbit_views`, default `24`) at `vertical_fov_degrees`, tracks probe depth
+coverage inside the tile, and iteratively adds enclosed free-space interior
+views at `nbv.interior_fov_degrees` (default `90°`) with selective axial
+directions until coverage reaches `nbv.target_coverage` (default `0.88`),
+combined gain drops below `nbv.min_gain` (default `0.008`) for `nbv.patience`
+consecutive positions (default `3`), or `nbv.max_positions` (default `12`) is
+reached. Set `camera_layout: orbit` to use only the fixed external Fibonacci
+views controlled by `virtual_depth.views`. Changing `camera_layout` or `nbv`
+parameters invalidates tile checkpoints automatically.
+
+`pipelines.reconstruction.virtual_depth.method` selects `median` (the default
+with `nbv`) or `expected` (the default when `camera_layout` is `orbit`). Median
+depth selects the first front-to-back Gaussian contribution that reaches 50% of
+the pixel's final opacity, excluding background transmittance. Median uses
+separate checkpoints from Expected Depth. Set
+`pipelines.reconstruction.virtual_depth.save_maps: true` to save per-tile
+depth, opacity, and validity arrays as compressed NPZ files beside the output.
+For scalable TSDF, see [tile replay](../tools/README.md#replay-a-scalable-tsdf-tile) for camera metadata and offline fusion.
 
 ## Simplify tiles before stitching
 
@@ -66,11 +79,12 @@ targets and the reason each rejected candidate was dropped.
 
 ### Final simplification
 
-Both `reconstruct` and `simplify` process the whole mesh by default.
-Set `pipelines.mesh_postprocess.simplification.partitioned: true` to reduce
-peak memory by processing two spatial regions in sequence. This option only
-applies to meshes with at least 5 million triangles and `preserve_border: true`.
-Smaller meshes and meshes with unprotected borders use the whole mesh.
+`pipelines.mesh_postprocess.simplification.partitioned` defaults to `true`
+to reduce peak memory by processing spatial regions in sequence (set it to
+`false` to process the whole mesh in one pass). This option only applies to
+meshes with at least 5 million triangles and `preserve_border: true`; partitions
+above 25 million triangles split recursively up to 4 regions. Smaller meshes
+and meshes with unprotected borders use the whole mesh.
 
 The split follows the longest sampled axis and assigns whole
 triangles by their centers. The conservative target rule above considers
@@ -108,7 +122,7 @@ backends, neighboring tiles share input near their edges because their
 reconstruction regions overlap. Gaussian centers are assigned to every tile
 their opacity-aware, rotated 3D support intersects, including tiles with no
 Gaussian centers of their own.
-Tile selection excludes Gaussians with sigmoid opacity below 1/255. For
+Tile selection excludes Gaussians with activated opacity below 1/255. For
 opacity `a` at or above that threshold, the support box extends by
 `min(3.33, sqrt(2 * ln(255 * a)))` standard deviations along each world
 axis, using the rotated covariance. The overlap expands each tile before

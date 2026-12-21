@@ -7,7 +7,9 @@
 ![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)
 
 gs-tiled-depth reconstructs triangle meshes from a standard Graphdeco 3D
-Gaussian Splatting (3DGS) PLY file. It renders virtual depth views, processes
+Gaussian Splatting (3DGS) PLY file. The input PLY may provide opacity either
+as the standard logit-space `opacity` property or as the pre-activated
+`opacity_linear` property in [0, 1]. It renders virtual depth views, processes
 large scenes in tiles, and joins the tile meshes. Completed tiles can be
 reused when resuming a run.
 
@@ -34,7 +36,9 @@ uv run gs-tiled-depth --help
 ### Docker
 
 The image includes CUDA 12.8 and precompiled `gsplat` kernels for RTX 30, 40,
-and 50 series GPUs. Install the NVIDIA driver and configure Docker for GPU
+and 50 series GPUs, along with the semantic segmentation runtime packages.
+Mount a cache directory and set `HF_HOME` to reuse downloaded Hugging Face
+models across runs. Install the NVIDIA driver and configure Docker for GPU
 access. [NVIDIA Container Toolkit setup](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#configuring-docker)
 
 The container runs as root. Depending on your Docker setup, it can create
@@ -70,44 +74,53 @@ Use the same input, reconstruction settings, and checkpoint directory to
 resume a run. Checkpoints are saved beside the output mesh by default. Use
 `--work-dir` to choose a different directory.
 
-Floor and ramp correction is enabled by default. Set
-`pipelines.mesh_postprocess.plane_flattening.floor` to `false` to disable it.
-See the [configuration guide](docs/configuration.md) for depth methods and
-postprocessing settings.
+Both samples enable floor and ramp correction, stair-tread flattening, and
+semantic veto under `pipelines.mesh_postprocess.plane_flattening`. Wall and
+ceiling correction are optional and disabled in both samples. The indoor sample
+defaults to `tue-mps/ade20k_semantic_eomt_large_512` and the outdoor sample
+defaults to `tue-mps/coco_panoptic_eomt_small_640_2x`; models are downloaded
+from Hugging Face on first run. Set `semantic.enabled` and `stairs` to `false`
+to run geometry-only plane flattening, or set `floor` to `false` to disable
+floor correction. See the [configuration guide](docs/configuration.md) for
+depth methods and postprocessing settings.
 
 ## Examples and performance measurements
 
 The examples use cropped [SuperSplat scenes by Paolo Tosolini](https://superspl.at/user/tosolini)
-under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The indoor
-sample uses 3D tiles, and the outdoor sample uses 2D tiles.
+under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Both samples
+use 2D tiles with adaptive `nbv` camera placement and `median` depth by default;
+`3d` tiling, `orbit` camera placement, and `expected` depth remain available as
+options.
 
 Measurements were taken on Ubuntu 24.04.5 with an AMD Ryzen 5 7600,
 64 GiB RAM, and a GeForce RTX 3060 (12 GiB). The runs used the standard
-samples with floor correction enabled and fresh checkpoints. Recorded times
-include CUDA extension compilation when triggered (Council Chamber and Trogir).
-The updated 3DGS and mesh images use matching camera poses.
+samples with fresh checkpoints and `--profile`. The Council Chamber run
+includes the initial CUDA extension compilation. Peak RSS is the process
+memory high-water mark, and PyTorch peak VRAM is the peak allocated GPU memory
+across all reconstruction and postprocessing stages. The mesh images show
+earlier reconstructions with camera poses matching the 3DGS captures.
 
 **Indoor scenes**
 
 | Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
-| [Tucson Military Vehicle Museum, Arizona](https://superspl.at/scene/e15bf2d0) | <img src="docs/images/tucson-capture.png"> | <img src="docs/images/tucson-mesh-standard.png"> | 7.15 | 11.11 | 0.297 |
-| [Council Chamber, Trieste, Italy](https://superspl.at/scene/b1143d5c) | <img src="docs/images/council-chamber-capture.png"> | <img src="docs/images/council-chamber-mesh-standard.png"> | 3.71 | 3.82 | 0.345 |
+| [Tucson Military Vehicle Museum, Arizona](https://superspl.at/scene/e15bf2d0) | <img src="docs/images/tucson-capture.png"> | <img src="docs/images/tucson-mesh-standard.png"> | 13.85 | 8.61 | 3.414 |
+| [Council Chamber, Trieste, Italy](https://superspl.at/scene/b1143d5c) | <img src="docs/images/council-chamber-capture.png"> | <img src="docs/images/council-chamber-mesh-standard.png"> | 5.00 | 4.52 | 2.179 |
 
 **Outdoor scenes**
 
 | Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
-| [Gold King Mine, Arizona](https://superspl.at/scene/bb5062d1) | <img src="docs/images/gold-king-mine-capture.png"> | <img src="docs/images/gold-king-mine-mesh-standard.png"> | 6.75 | 11.85 | 0.669 |
-| [Main Square, Trogir, Croatia](https://superspl.at/scene/89f82474) | <img src="docs/images/main-square-trogir-capture.png"> | <img src="docs/images/main-square-trogir-mesh-standard.png"> | 9.07 | 13.28 | 0.105 |
-| [Historical Alleys, Muggia, Italy](https://superspl.at/scene/44a2f8cc) | <img src="docs/images/muggia-capture.png"> | <img src="docs/images/muggia-mesh-standard.png"> | 19.09 | 31.31 | 0.294 |
+| [Gold King Mine, Arizona](https://superspl.at/scene/bb5062d1) | <img src="docs/images/gold-king-mine-capture.png"> | <img src="docs/images/gold-king-mine-mesh-standard.png"> | 12.91 | 9.64 | 4.968 |
+| [Main Square, Trogir, Croatia](https://superspl.at/scene/89f82474) | <img src="docs/images/main-square-trogir-capture.png"> | <img src="docs/images/main-square-trogir-mesh-standard.png"> | 12.51 | 11.79 | 2.947 |
 
 ## Reducing peak RAM use
 
 - **25% tile simplification.** Simplify each clipped tile before stitching,
   targeting 25% of its original faces. This can lower peak RAM use during
   stitching and postprocessing. Topology and border checks may retain more
-  faces. In `scene-config.yaml`, add the following settings under the existing
+  faces. Both samples leave this stage disabled. In `scene-config.yaml`, add
+  the following settings under the existing
   `pipelines.reconstruction` section.
 
   ```yaml
@@ -117,12 +130,14 @@ The updated 3DGS and mesh images use matching camera poses.
       preserve_border: true
   ```
 
-- **Partitioned final simplification.** Set
-  `pipelines.mesh_postprocess.simplification.partitioned` to
+- **Partitioned final simplification.**
+  `pipelines.mesh_postprocess.simplification.partitioned` defaults to
   `true`. With `preserve_border` enabled and at least 5 million input
-  triangles, the final simplifier tries processing two spatial regions in
-  sequence to lower peak RAM use. It retries with the full mesh if the
-  partitioned result fails validation. See the
+  triangles, the final simplifier processes spatial regions in sequence to
+  lower peak RAM use. Regions above 25 million triangles can be split
+  recursively. It retries with the full mesh if the partitioned result fails
+  validation. Set `partitioned` to `false` to process the whole mesh in one
+  pass. See the
   [configuration guide](docs/configuration.md#final-simplification) for details.
 
 ## Reconstruction pipeline

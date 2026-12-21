@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gs-tiled-depth"
-version = "0.7.0"
+version = "0.8.0"
 description = "Standalone tiled virtual-depth reconstruction for 3D Gaussian Splatting PLY files"
 requires-python = ">=3.12,<3.13"
 license = "MIT"
@@ -23,6 +23,9 @@ dependencies = [
   "usd-convert-gsplat>=0.2.1,<0.3",
   "mapbox-earcut>=2.1,<3",
   "numba>=0.63,<1",
+  "transformers>=5.0,<6",
+  "pillow>=11,<14",
+  "safetensors>=0.4,<1",
 ]
 
 [project.scripts]
@@ -60,7 +63,7 @@ python-version = "3.12"
 [tool.ty.analysis]
 # pxr (usd-core) はコンパイル済み拡張で、モジュールメンバーは実行時に
 # 動的に注入されるため静的解決できない。Any に置き換える(スコープ付きの例外)。
-replace-imports-with-any = ["pxr.**", "scipy.spatial.**"]
+replace-imports-with-any = ["pxr.**", "scipy.spatial.**", "transformers.**", "safetensors.**", "huggingface_hub.**"]
 # scipy.spatial の cKDTree はコンパイル済みモジュール (_ckdtree) の
 # star-import で公開されており、静的解決できない。
 

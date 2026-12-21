@@ -10,8 +10,23 @@ import torch
 import torch.utils.dlpack  # noqa: F401 -- imported explicitly so torch.utils.dlpack is statically visible
 
 from .console import log as log_message
-from .gaussian_geometry import _UP_Y_TO_Z, _sigmoid, _transformed_quaternions
-from .virtual_depth import _mask_depth_to_tile_core, _render_depth_view, _tile_cameras, _valid_depth
+from .gaussian_geometry import _UP_Y_TO_Z, _activated_opacity, _transformed_quaternions
+from .virtual_depth import (
+    _AXIAL_6_DIRECTIONS,
+    DEFAULT_NBV_SETTINGS,
+    _build_nbv_candidate_pool,
+    _build_nbv_probes,
+    _camera_matrices,
+    _focal_for_fov,
+    _mask_depth_to_tile_core,
+    _nbv_visible_directions,
+    _render_depth_view,
+    _score_nbv_candidates_los,
+    _tile_cameras,
+    _tile_interior_box,
+    _update_probe_coverage_gpu,
+    _valid_depth,
+)
 
 
 def _open3d_depth_image(depth: torch.Tensor, device: torch.device):
@@ -69,6 +84,8 @@ def _render_tile_mesh(
     tile_key=(),
     tile_lower=None,
     tile_upper=None,
+    camera_layout="orbit",
+    nbv_settings=None,
 ):
     import open3d as o3d
     from gsplat import rasterization
@@ -87,27 +104,37 @@ def _render_tile_mesh(
     scales = (np.exp(scales_log) * normalization_scale).astype(np.float32)
     del scales_log
     quaternions = _transformed_quaternions(data, indices, up_axis)
-    opacity_logits = np.asarray(data.columns["opacity"][indices], dtype=np.float64)
-    opacity = _sigmoid(opacity_logits).astype(np.float32)
-    del opacity_logits
+    opacity = _activated_opacity(data.columns, indices)
     width, height = map(int, resolution)
-    cameras, focal, near, far = _tile_cameras(
-        points,
-        tile_lower,
-        tile_upper,
-        views,
-        resolution,
-        fov_degrees,
-        camera_margin,
-        clip_radius_factor,
-    )
-    intrinsic_matrix = np.asarray(
-        ((focal, 0.0, width / 2.0), (0.0, focal, height / 2.0), (0.0, 0.0, 1.0)),
-        dtype=np.float64,
-    )
-    intrinsic = o3d.camera.PinholeCameraIntrinsic(
-        width, height, focal, focal, width / 2.0, height / 2.0
-    )
+    use_nbv = camera_layout == "nbv"
+    nbv = {**DEFAULT_NBV_SETTINGS, **(nbv_settings or {})}
+    orbit_views = int(nbv["orbit_views"]) if use_nbv else views
+    cameras = []
+    focal = _focal_for_fov(height, fov_degrees)
+    near = 1e-5
+    far = 1.0
+    if orbit_views > 0:
+        cameras, focal, near, far = _tile_cameras(
+            points,
+            tile_lower,
+            tile_upper,
+            orbit_views,
+            resolution,
+            fov_degrees,
+            camera_margin,
+            clip_radius_factor,
+        )
+    else:
+        _, _, _, far = _tile_cameras(
+            points,
+            tile_lower,
+            tile_upper,
+            4,
+            resolution,
+            float(nbv["interior_fov_degrees"]),
+            camera_margin,
+            clip_radius_factor,
+        )
     if profiler is not None:
         profiler.buffers(
             points=points.nbytes,
@@ -143,7 +170,6 @@ def _render_tile_mesh(
             )
         except RuntimeError as exc:
             raise RuntimeError(f"Open3D Tensor TSDF allocation failed: {exc}") from exc
-        intrinsic_tensor = o3d.core.Tensor(intrinsic_matrix, o3d.core.float64)
         weight_threshold = float(tensor_settings.get("weight_threshold", 0.0))
         log_message(
             f"[tsdf] backend=open3d_tensor blocks={block_count} "
@@ -166,9 +192,6 @@ def _render_tile_mesh(
     quaternions_gpu = torch.as_tensor(quaternions, device=target_device)
     opacity_gpu = torch.as_tensor(opacity, device=target_device)
     colors_gpu = torch.zeros((len(indices), 3), dtype=torch.float32, device=target_device)
-    intrinsics_gpu = torch.as_tensor(
-        intrinsic_matrix, dtype=torch.float32, device=target_device
-    ).unsqueeze(0)
     if profiler is not None:
         profiler.record("tile_preprocessing", time.perf_counter() - tile_preprocess_started)
         profiler.buffers(
@@ -184,7 +207,53 @@ def _render_tile_mesh(
     first_rasterization_host_seconds = 0.0
     transfer_seconds = 0.0
     integration_seconds = 0.0
-    for view_index, (_, world_to_camera) in enumerate(cameras):
+    view_index = 0
+    intrinsic_cache: dict[float, tuple[np.ndarray, object, torch.Tensor, object]] = {}
+
+    def _intrinsic_bundle(view_focal: float):
+        bundle = intrinsic_cache.get(view_focal)
+        if bundle is None:
+            matrix = np.asarray(
+                (
+                    (view_focal, 0.0, width / 2.0),
+                    (0.0, view_focal, height / 2.0),
+                    (0.0, 0.0, 1.0),
+                ),
+                dtype=np.float64,
+            )
+            o3d_intr = o3d.camera.PinholeCameraIntrinsic(
+                width, height, view_focal, view_focal, width / 2.0, height / 2.0
+            )
+            gpu_intr = torch.as_tensor(matrix, dtype=torch.float32, device=target_device).unsqueeze(
+                0
+            )
+            o3d_intr_tensor = o3d.core.Tensor(matrix, o3d.core.float64) if tensor_backend else None
+            bundle = (matrix, o3d_intr, gpu_intr, o3d_intr_tensor)
+            intrinsic_cache[view_focal] = bundle
+        return bundle
+
+    gpu_state = {
+        "volume": volume,
+        "points": points_gpu,
+        "scales": scales_gpu,
+        "quaternions": quaternions_gpu,
+        "opacity": opacity_gpu,
+        "colors": colors_gpu,
+    }
+
+    def _integrate_view(
+        world_to_camera: np.ndarray,
+        view_focal: float,
+        view_near: float,
+        view_far: float,
+        probes_gpu: torch.Tensor | None = None,
+        agree_gpu: torch.Tensor | None = None,
+    ) -> None:
+        nonlocal valid_depth_pixels, rasterization_host_seconds, first_rasterization_host_seconds
+        nonlocal transfer_seconds, integration_seconds, view_index
+        intrinsic_matrix, intrinsic, intrinsics_gpu, view_intrinsic_tensor = _intrinsic_bundle(
+            view_focal
+        )
         if profiler is not None:
             profiler.set_stage("rasterization_host_call")
         render_started = time.perf_counter()
@@ -195,17 +264,17 @@ def _render_tile_mesh(
         camera_tensor = torch.as_tensor(world_to_camera, dtype=torch.float32, device=target_device)
         depth, alpha_image = _render_depth_view(
             rasterization,
-            points_gpu,
-            quaternions_gpu,
-            scales_gpu,
-            opacity_gpu,
-            colors_gpu,
+            gpu_state["points"],
+            gpu_state["quaternions"],
+            gpu_state["scales"],
+            gpu_state["opacity"],
+            gpu_state["colors"],
             camera_tensor,
             intrinsics_gpu,
             width,
             height,
-            near,
-            far,
+            view_near,
+            view_far,
             depth_method,
         )
         if profiler is not None:
@@ -217,7 +286,20 @@ def _render_tile_mesh(
             first_rasterization_host_seconds = render_call_seconds
         if profiler is not None:
             profiler.set_stage("depth_masking")
-        valid = _valid_depth(depth, alpha_image, near, far, alpha_threshold)
+        valid = _valid_depth(depth, alpha_image, view_near, view_far, alpha_threshold)
+        if probes_gpu is not None and agree_gpu is not None:
+            _update_probe_coverage_gpu(
+                agree_gpu,
+                probes_gpu,
+                depth,
+                valid,
+                intrinsic_matrix,
+                world_to_camera,
+                view_near,
+                view_far,
+                voxel_size,
+                target_device,
+            )
         if profiler is not None:
             profiler.set_stage("device_to_host_transfer_and_wait")
         transfer_started = time.perf_counter()
@@ -231,8 +313,8 @@ def _render_tile_mesh(
                     tile_artifact_dir / "params.npz",
                     views=views,
                     intrinsic_matrix=intrinsic_matrix,
-                    far=far,
-                    near=near,
+                    far=view_far,
+                    near=view_near,
                     alpha_threshold=alpha_threshold,
                     voxel_size=voxel_size,
                     truncation_voxels=truncation_voxels,
@@ -240,6 +322,7 @@ def _render_tile_mesh(
                     normalization_scale=normalization_scale,
                     coordinate_transform=coordinate_transform,
                     method=depth_method,
+                    camera_layout=camera_layout,
                     backend=settings.get("backend", "open3d_scalable"),
                 )
             artifact_path = tile_artifact_dir / f"view_{view_index:03d}.npz"
@@ -249,23 +332,23 @@ def _render_tile_mesh(
                 alpha=alpha_image.cpu().numpy(),
                 valid=valid.cpu().numpy(),
                 pose=world_to_camera,
+                intrinsic_matrix=intrinsic_matrix,
+                near=view_near,
+                far=view_far,
             )
         if tensor_backend:
             if profiler is not None:
                 profiler.set_stage("tsdf_integration")
             integration_started = time.perf_counter()
-            integration_volume = volume
-            backend_device = _open3d_cuda_device(o3d, target_device.index or 0)
+            integration_volume = gpu_state["volume"]
             depth_image = _open3d_depth_image(masked_depth, target_device)
-            depth_max = float(far)
-            camera_tensor = o3d.core.Tensor(world_to_camera, o3d.core.float64)
+            depth_max = float(view_far)
+            cam_o3d = o3d.core.Tensor(world_to_camera, o3d.core.float64)
             try:
-                # The open3d volume is never None in this backend branch; ty cannot
-                # narrow it because the None member comes from the shared_volume default.
                 block_coordinates = integration_volume.compute_unique_block_coordinates(  # ty: ignore[missing-union-attribute]
                     depth_image,
-                    intrinsic_tensor,
-                    camera_tensor,
+                    view_intrinsic_tensor,
+                    cam_o3d,
                     1.0,
                     depth_max,
                     truncation_voxels,
@@ -282,19 +365,16 @@ def _render_tile_mesh(
                     integration_volume.integrate(  # ty: ignore[missing-union-attribute]
                         block_coordinates,
                         depth_image,
-                        intrinsic_tensor,
-                        camera_tensor,
+                        view_intrinsic_tensor,
+                        cam_o3d,
                         1.0,
                         depth_max,
                         truncation_voxels,
                     )
-                    if tensor_backend:
-                        o3d.core.cuda.synchronize()
+                    o3d.core.cuda.synchronize()
                     integration_seconds += time.perf_counter() - integration_started
             except RuntimeError as exc:
-                if "No block is touched in TSDF volume" in str(exc):
-                    pass
-                else:
+                if "No block is touched in TSDF volume" not in str(exc):
                     raise
             valid_count = int(torch.count_nonzero(masked_depth).item())
             del depth_image
@@ -314,20 +394,121 @@ def _render_tile_mesh(
                 color,
                 o3d.geometry.Image(np.ascontiguousarray(depth_array)),
                 depth_scale=1.0,
-                depth_trunc=far,
+                depth_trunc=view_far,
                 convert_rgb_to_intensity=False,
             )
             if profiler is not None:
                 profiler.set_stage("tsdf_integration")
             integration_started = time.perf_counter()
-            # The None member comes from the shared_volume default; not None here.
-            volume.integrate(rgbd, intrinsic, world_to_camera)  # ty: ignore[missing-union-attribute]
+            gpu_state["volume"].integrate(rgbd, intrinsic, world_to_camera)  # ty: ignore[missing-union-attribute]
             integration_seconds += time.perf_counter() - integration_started
             valid_count = int(np.count_nonzero(depth_array))
             del depth_array
         valid_depth_pixels += valid_count
+        view_index += 1
         del camera_tensor, depth, alpha_image, valid, masked_depth
-    del points_gpu, scales_gpu, quaternions_gpu, opacity_gpu, colors_gpu, intrinsics_gpu
+
+    if not use_nbv:
+        for _, world_to_camera in cameras:
+            _integrate_view(world_to_camera, focal, near, far)
+    else:
+        probes_np = _build_nbv_probes(points, opacity, tile_lower, tile_upper, voxel_size)
+        probes_gpu = torch.as_tensor(probes_np, dtype=torch.float32, device=target_device)
+        agree_gpu = torch.zeros(len(probes_np), dtype=torch.int32, device=target_device)
+        for _, world_to_camera in cameras:
+            _integrate_view(world_to_camera, focal, near, far, probes_gpu, agree_gpu)
+
+        def _coverage_snapshot() -> tuple[float, float]:
+            if len(probes_np) == 0:
+                return 0.0, 0.0
+            c0 = float((agree_gpu == 0).float().mean().item())
+            c2 = float((agree_gpu >= 2).float().mean().item())
+            return c0, c2
+
+        c0, c2 = _coverage_snapshot()
+        target_cov = float(nbv["target_coverage"])
+        min_gain = float(nbv["min_gain"])
+        patience = int(nbv["patience"])
+        max_positions = int(nbv["max_positions"])
+        interior_fov = float(nbv["interior_fov_degrees"])
+        interior_focal = _focal_for_fov(height, interior_fov)
+        interior_near = float(nbv["interior_near_units"]) * normalization_scale
+
+        if len(probes_np) > 0 and c2 < target_cov:
+            lo, hi = _tile_interior_box(points, tile_lower, tile_upper, normalization_scale)
+            candidates, grid, cell_size, dims = _build_nbv_candidate_pool(
+                points, opacity, lo, hi, normalization_scale, voxel_size
+            )
+            chosen_positions: list[np.ndarray] = []
+            min_sep = 1.0 * normalization_scale
+            low_gain_streak = 0
+            rng = np.random.default_rng(156)
+
+            for _ in range(max_positions):
+                if c2 >= target_cov or len(candidates) == 0:
+                    break
+                uncovered_mask = (agree_gpu < 2).cpu().numpy()
+                uncovered_pts = probes_np[uncovered_mask]
+                if len(uncovered_pts) == 0:
+                    break
+                if len(uncovered_pts) > 3000:
+                    uncov_sub = uncovered_pts[rng.choice(len(uncovered_pts), 3000, replace=False)]
+                else:
+                    uncov_sub = uncovered_pts
+                available = np.ones(len(candidates), dtype=bool)
+                for prev in chosen_positions:
+                    available &= np.linalg.norm(candidates - prev, axis=1) >= min_sep
+                if not available.any():
+                    break
+                avail_idx = np.nonzero(available)[0]
+                scores = _score_nbv_candidates_los(
+                    candidates[avail_idx], uncov_sub, grid, lo, cell_size, dims, normalization_scale
+                )
+                if int(scores.max()) <= 0:
+                    break
+                pos = candidates[int(avail_idx[int(np.argmax(scores))])]
+                chosen_positions.append(pos)
+
+                dir_counts = _nbv_visible_directions(
+                    pos,
+                    uncovered_pts,
+                    _AXIAL_6_DIRECTIONS,
+                    interior_fov,
+                    grid,
+                    lo,
+                    cell_size,
+                    dims,
+                    normalization_scale,
+                )
+                min_dir = max(30, int(0.005 * len(probes_np)))
+                chosen_dirs = [i for i, cnt in enumerate(dir_counts) if cnt >= min_dir]
+                if not chosen_dirs:
+                    chosen_dirs = [int(np.argmax(dir_counts))]
+
+                prev_c0, prev_c2 = c0, c2
+                for di in chosen_dirs:
+                    _, world_to_camera = _camera_matrices(pos, pos + _AXIAL_6_DIRECTIONS[di])
+                    _integrate_view(
+                        world_to_camera,
+                        interior_focal,
+                        interior_near,
+                        far,
+                        probes_gpu,
+                        agree_gpu,
+                    )
+                c0, c2 = _coverage_snapshot()
+                gain = 0.5 * ((prev_c0 - c0) + (c2 - prev_c2))
+                if gain < min_gain:
+                    low_gain_streak += 1
+                    if low_gain_streak >= patience:
+                        break
+                else:
+                    low_gain_streak = 0
+
+        del probes_gpu, agree_gpu
+    intrinsic_cache.clear()
+    gpu_state.clear()
+    del points_gpu, scales_gpu, quaternions_gpu, opacity_gpu, colors_gpu
     if not valid_depth_pixels:
         if not shared_grid_backend:
             del volume

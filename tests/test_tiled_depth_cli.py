@@ -42,10 +42,21 @@ PROJECT_ROOT = Path(__file__).parents[1]
 
 
 def sample_config():
-    return load_config(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml")
+    config = load_config(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml")
+    pf = config["pipelines"]["mesh_postprocess"]["plane_flattening"]
+    pf["stairs"] = False
+    pf["semantic"]["enabled"] = False
+    return config
 
 
-def write_gaussian_ply(path: Path, *, binary: bool = True, values=None, value_dtype=np.float32):
+def write_gaussian_ply(
+    path: Path,
+    *,
+    binary: bool = True,
+    values=None,
+    value_dtype=np.float32,
+    opacity_property: str = "opacity",
+):
     value_dtype = np.dtype(value_dtype)
     ply_type = "double" if value_dtype == np.dtype(np.float64) else "float"
     header = (
@@ -53,7 +64,7 @@ def write_gaussian_ply(path: Path, *, binary: bool = True, values=None, value_dt
         + ("format binary_little_endian 1.0\n" if binary else "format ascii 1.0\n")
         + f"element vertex {len(values) if values is not None else 4}\n"
         + f"property {ply_type} x\nproperty {ply_type} y\nproperty {ply_type} z\n"
-        + f"property {ply_type} opacity\nproperty {ply_type} scale_0\nproperty {ply_type} scale_1\nproperty {ply_type} scale_2\n"
+        + f"property {ply_type} {opacity_property}\nproperty {ply_type} scale_0\nproperty {ply_type} scale_1\nproperty {ply_type} scale_2\n"
         + f"property {ply_type} rot_0\nproperty {ply_type} rot_1\nproperty {ply_type} rot_2\nproperty {ply_type} rot_3\n"
         + "end_header\n"
     )
@@ -81,7 +92,8 @@ def write_gaussian_ply(path: Path, *, binary: bool = True, values=None, value_dt
 def test_sample_config_and_range_validation(tmp_path):
     config = sample_config()
     assert config["scene"]["up_axis"] == "Y"
-    assert config["pipelines"]["reconstruction"]["virtual_depth"]["method"] == "expected"
+    assert config["pipelines"]["reconstruction"]["virtual_depth"]["method"] == "median"
+    assert config["pipelines"]["reconstruction"]["virtual_depth"]["camera_layout"] == "nbv"
     invalid = tmp_path / "invalid.yaml"
     config["pipelines"]["reconstruction"]["virtual_depth"]["min_alpha"] = 1.1
     invalid.write_text(yaml.safe_dump(config), encoding="utf-8")
@@ -284,13 +296,22 @@ def test_tensor_tsdf_backend_settings_are_loaded(tmp_path):
 def test_partitioned_simplification_is_optional_and_boolean(tmp_path):
     config = sample_config()
     settings = config["pipelines"]["mesh_postprocess"]["simplification"]
-    assert settings.pop("partitioned") is False
+    assert settings.pop("partitioned") is True
     path = tmp_path / "partition.yaml"
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    load_config(path)
+    assert (
+        load_config(path)["pipelines"]["mesh_postprocess"]["simplification"]["partitioned"] is True
+    )
+    settings["partitioned"] = False
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert (
+        load_config(path)["pipelines"]["mesh_postprocess"]["simplification"]["partitioned"] is False
+    )
     settings["partitioned"] = True
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    assert load_config(path)["pipelines"]["mesh_postprocess"]["simplification"]["partitioned"]
+    assert (
+        load_config(path)["pipelines"]["mesh_postprocess"]["simplification"]["partitioned"] is True
+    )
     settings["partitioned"] = "false"
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
     with pytest.raises(ValueError, match="simplification.partitioned"):
@@ -1217,30 +1238,53 @@ def test_old_config_enables_floor_flattening_by_default(tmp_path):
     loaded = load_config(path)
     assert loaded["pipelines"]["mesh_postprocess"]["plane_flattening"] == {
         "floor": True,
+        "stairs": False,
         "walls": False,
         "ceiling": False,
+        "semantic": {
+            "enabled": False,
+            "model": "tue-mps/coco_panoptic_eomt_small_640_2x",
+            "camera_mode": "combined",
+            "floor_veto": True,
+            "ceiling_veto": True,
+            "min_confidence": 0.5,
+            "min_views": 2,
+        },
     }
 
 
 @pytest.mark.parametrize(
-    ("filename", "mode"),
+    ("filename", "mode", "semantic_model"),
     [
-        ("pipeline_config.indoor.sample.yaml", "3d"),
-        ("pipeline_config.outdoor.sample.yaml", "2d"),
+        ("pipeline_config.indoor.sample.yaml", "2d", "tue-mps/ade20k_semantic_eomt_large_512"),
+        ("pipeline_config.outdoor.sample.yaml", "2d", "tue-mps/coco_panoptic_eomt_small_640_2x"),
     ],
 )
-def test_environment_sample_configs(filename, mode):
+def test_environment_sample_configs(filename, mode, semantic_model):
     config = load_config(PROJECT_ROOT / filename)
     reconstruction = config["pipelines"]["reconstruction"]
     assert config["scene"]["up_axis"] == "Y"
     assert reconstruction["tiling"]["mode"] == mode
+    assert reconstruction["virtual_depth"]["camera_layout"] == "nbv"
+    assert reconstruction["virtual_depth"]["method"] == "median"
+    assert reconstruction["virtual_depth"]["nbv"]["orbit_views"] == 24
     assert reconstruction["virtual_depth"]["views"] == 24
     assert reconstruction["tsdf"]["voxel_size"] == 0.05
     assert config["pipelines"]["mesh_postprocess"]["smoothing"]["iterations"] == 15
     assert config["pipelines"]["mesh_postprocess"]["plane_flattening"] == {
         "floor": True,
+        "stairs": True,
         "walls": False,
         "ceiling": False,
+        "semantic": {
+            "enabled": True,
+            "model": semantic_model,
+            "camera_mode": "combined",
+            "floor_veto": True,
+            "ceiling_veto": True,
+            "min_confidence": 0.5,
+            "min_views": 2,
+        },
     }
     assert not reconstruction.get("tile_simplification", {}).get("enabled", False)
 
@@ -1255,6 +1299,67 @@ def test_read_gaussian_ply_keeps_world_coordinates(tmp_path, binary):
     np.testing.assert_allclose(cloud.maximum, expected[:, :3].max(axis=0))
     assert cloud.count == 4
     assert len(cloud.source_sha256) == 64
+
+
+@pytest.mark.parametrize("binary", [True, False])
+def test_read_gaussian_ply_accepts_opacity_linear(tmp_path, binary):
+    values = np.asarray(
+        [
+            [1.0, 2.0, 3.0, 0.25, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0],
+            [2.0, 3.0, 4.0, 0.5, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0],
+            [3.0, 4.0, 5.0, 0.75, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0],
+            [4.0, 5.0, 6.0, 1.0, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    path = tmp_path / "linear.ply"
+    write_gaussian_ply(path, binary=binary, values=values, opacity_property="opacity_linear")
+    cloud = read_gaussian_ply(path)
+    assert "opacity" not in cloud.columns
+    np.testing.assert_allclose(cloud.columns["opacity_linear"], values[:, 3])
+    np.testing.assert_allclose(cloud.activated_opacity(), values[:, 3])
+    if binary:
+        assert isinstance(cloud.columns["opacity_linear"], np.memmap)
+
+
+def test_read_gaussian_ply_rejects_ply_without_opacity_property(tmp_path):
+    path = tmp_path / "no-opacity.ply"
+    header = (
+        "ply\nformat ascii 1.0\nelement vertex 1\n"
+        "property float x\nproperty float y\nproperty float z\n"
+        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        "end_header\n"
+    )
+    path.write_bytes(header.encode("ascii") + b"0 0 0 -2 -2 -2 1 0 0 0\n")
+    with pytest.raises(ValueError, match="expected 'opacity' or 'opacity_linear'"):
+        read_gaussian_ply(path)
+
+
+def test_support_half_extents_match_for_logit_and_linear_opacity(tmp_path):
+    base = np.asarray(
+        [
+            [1.0, 2.0, 3.0, -8.0, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0],
+            [2.0, 3.0, 4.0, 0.0, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0],
+            [3.0, 4.0, 5.0, 4.0, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    linear = base.copy()
+    linear[:, 3] = stitched._sigmoid(base[:, 3])
+    logit_path = tmp_path / "logit.ply"
+    linear_path = tmp_path / "linear.ply"
+    write_gaussian_ply(logit_path, values=base)
+    write_gaussian_ply(linear_path, values=linear, opacity_property="opacity_linear")
+    extents_logit, visible_logit = stitched._gaussian_support_half_extents(
+        read_gaussian_ply(logit_path), None, 1.0, "Z"
+    )
+    extents_linear, visible_linear = stitched._gaussian_support_half_extents(
+        read_gaussian_ply(linear_path), None, 1.0, "Z"
+    )
+    np.testing.assert_array_equal(extents_logit, extents_linear)
+    np.testing.assert_array_equal(visible_logit, visible_linear)
+    assert visible_logit.tolist() == [False, True, True]
 
 
 def test_floater_removal_uses_scene_neighbors_and_recomputes_bounds(tmp_path):
@@ -2363,6 +2468,8 @@ def test_small_cuda_stitched_reconstruction_preserves_source_coordinate_frame(
         stream.write(values.astype("<f4").tobytes())
     config = yaml.safe_load((PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml").read_text())
     config["scene"]["up_axis"] = "Z"
+    config["pipelines"]["mesh_postprocess"]["plane_flattening"]["stairs"] = False
+    config["pipelines"]["mesh_postprocess"]["plane_flattening"]["semantic"]["enabled"] = False
     reconstruction_config = config["pipelines"]["reconstruction"]
     reconstruction_config["tiling"].update({"tile_size": 4.0, "overlap": 0.5})
     reconstruction_config["virtual_depth"].update(
