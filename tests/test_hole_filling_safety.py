@@ -158,6 +158,129 @@ def test_fill_holes_does_not_cover_a_flat_fan_with_a_second_sheet():
     assert len(result.faces) == 4
 
 
+def test_fill_holes_rejects_slightly_curved_open_sheet_with_evidence():
+    # A 1 mm center bump on a 10 cm x 10 cm sheet tilts normals by ~1.1 deg,
+    # bypassing an anti-parallel tolerance of 1e-6 while Gaussian evidence sits on the sheet.
+    mesh = trimesh.Trimesh(
+        vertices=[
+            [0.0, 0.0, 0.0],
+            [0.1, 0.0, 0.0],
+            [0.1, 0.1, 0.0],
+            [0.0, 0.1, 0.0],
+            [0.05, 0.05, 0.001],
+        ],
+        faces=[[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]],
+        process=False,
+    )
+    grid = np.linspace(0.0, 0.1, 9)
+    positions = np.asarray(
+        [
+            (x, y, 0.001 * (1.0 - max(abs(x - 0.05), abs(y - 0.05)) / 0.05))
+            for y in grid
+            for x in grid
+        ],
+        dtype=np.float32,
+    )
+    evidence = {"positions": positions, "tolerance": 0.05}
+    metrics = {}
+    result = fill_holes(mesh, _SETTINGS, evidence=evidence, metrics=metrics)
+    assert result is mesh
+    assert metrics["boundary_loops"] == 1
+    assert metrics["accepted"]["loops"] == 0
+    assert metrics["rejected"] == {"overlapping_surface": 1}
+    assert len(result.faces) == 4
+
+
+def test_fill_holes_rejects_bent_saddle_open_sheet_with_evidence():
+    # Opposing bends produce a small net patch normal compared to individual triangle areas
+    # and strongly non-parallel rim face normals, yet the patch folds directly back over the sheet.
+    vertices = np.asarray(
+        [
+            [-0.05, -0.05, 0.05],
+            [0.0, -0.05, 0.0],
+            [0.05, -0.05, 0.05],
+            [0.05, 0.05, -0.05],
+            [0.0, 0.05, 0.0],
+            [-0.05, 0.05, -0.05],
+            [0.0, 0.0, 0.0],
+        ]
+    )
+    faces = np.asarray([[i, (i + 1) % 6, 6] for i in range(6)])
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    samples = []
+    for face in faces:
+        a, b, c = vertices[face]
+        for u in (0.2, 0.4, 0.6):
+            for v in (0.2, 0.4, 0.6):
+                if u + v < 1.0:
+                    samples.append(a + u * (b - a) + v * (c - a))
+    evidence = {"positions": np.asarray(samples, dtype=np.float32), "tolerance": 0.05}
+    metrics = {}
+    result = fill_holes(mesh, _SETTINGS, evidence=evidence, metrics=metrics)
+    assert result is mesh
+    assert metrics["boundary_loops"] == 1
+    assert metrics["accepted"]["loops"] == 0
+    assert metrics["rejected"] == {"overlapping_surface": 1}
+    assert len(result.faces) == 6
+
+
+def test_fill_holes_rejects_open_sheet_with_local_boundary_noise():
+    # One rim triangle is tilted steeply (noise), so an all-faces check would fail,
+    # while the length-weighted rim-to-patch normal dot product still indicates back-capping.
+    mesh = trimesh.Trimesh(
+        vertices=[
+            [0.0, 0.0, 0.0],
+            [0.1, 0.0, 0.0],
+            [0.1, 0.1, 0.0],
+            [0.0, 0.1, 0.0],
+            [0.05, 0.02, 0.03],
+        ],
+        faces=[[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]],
+        process=False,
+    )
+    metrics = {}
+    result = fill_holes(mesh, _SETTINGS, metrics=metrics)
+    assert result is mesh
+    assert metrics["boundary_loops"] == 1
+    assert metrics["accepted"]["loops"] == 0
+    assert metrics["rejected"] == {"overlapping_surface": 1}
+    assert len(result.faces) == 4
+
+
+def test_fill_holes_fills_legitimate_hole_on_curved_surface_with_evidence():
+    # Build a 3x3 curved grid missing the center quad:
+    # the inner 4-edge loop is a legitimate hole (accepted), while the outer loop is rejected.
+    xs = np.linspace(-0.15, 0.15, 4)
+    ys = np.linspace(-0.15, 0.15, 4)
+    vertices = np.asarray([[x, y, 0.5 * (x * x + y * y)] for y in ys for x in xs], dtype=np.float64)
+    faces = []
+    for row in range(3):
+        for col in range(3):
+            if row == 1 and col == 1:
+                continue
+            i0 = row * 4 + col
+            i1 = i0 + 1
+            i2 = i1 + 4
+            i3 = i0 + 4
+            faces.append([i0, i1, i2])
+            faces.append([i0, i2, i3])
+    mesh = trimesh.Trimesh(vertices=vertices, faces=np.asarray(faces), process=False)
+    grid = np.linspace(-0.04, 0.04, 5)
+    positions = np.asarray(
+        [(x, y, 0.5 * (x * x + y * y)) for y in grid for x in grid], dtype=np.float32
+    )
+    evidence = {"positions": positions, "tolerance": 0.05}
+    metrics = {}
+    result = fill_holes(mesh, _SETTINGS, evidence=evidence, metrics=metrics)
+    assert result is not mesh
+    assert metrics["boundary_loops"] == 2
+    assert metrics["accepted"]["loops"] == 1
+    assert metrics["accepted"]["triangles"] == 2
+    assert "overlapping_surface" not in metrics["rejected"]
+    assert metrics["rejected"] == {"non_manifold_edges": 1}
+    assert len(result.faces) == len(mesh.faces) + 2
+
+
 def test_fill_holes_records_cap_rejected_loops_with_locations():
     mesh = _box_without_top()
     settings = {"max_boundary_edges": 32, "max_diameter": 0.1}

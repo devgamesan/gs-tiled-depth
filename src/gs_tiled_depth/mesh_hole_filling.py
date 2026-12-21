@@ -6,11 +6,12 @@ import numpy as np
 import trimesh
 from scipy.spatial import cKDTree
 
-from .mesh_geometry import _face_geometry_arrays, _triangle_crosses
+from .mesh_geometry import _face_geometry_arrays
 from .mesh_topology import _UINT32_MAX, _boundary_loops, _edge_records, _sorted_edge_keys
 from .surface_gaps import _clearance
 
 HOLE_EVIDENCE_TOLERANCE_VOXELS = 2.0
+HOLE_OVERLAP_NORMAL_DOT_THRESHOLD = -0.5
 
 
 def _project_loop(points: np.ndarray) -> np.ndarray:
@@ -151,6 +152,35 @@ def _hole_edge_over_limit_large(
     edge = np.asarray(key, dtype=unique_edges.dtype)
     existing = int(edge_counts[np.flatnonzero(np.all(unique_edges == edge, axis=1))].sum())
     return existing + extra_edge_counts.get(key, 0) + multiplicity > 2
+
+
+def _patch_overlaps_surface(
+    vertices: np.ndarray,
+    mesh_faces: np.ndarray,
+    boundary_faces: np.ndarray,
+    loop: list[int],
+    triangles: list[tuple[int, int, int]],
+    patch_faces: np.ndarray,
+) -> bool:
+    """Return whether a candidate patch folds back over the existing boundary surface."""
+    loop_len = len(loop)
+    patch_edge_face = np.empty(loop_len, dtype=np.int64)
+    for face_index, (a, b, c) in enumerate(triangles):
+        for start, end in ((a, b), (b, c), (c, a)):
+            if (end - start) % loop_len == 1:
+                # fill_loop[start] == loop[loop_len - 1 - start], so edge (start -> start+1)
+                # is the reverse of loop edge (i -> (i+1) % loop_len) for i = (loop_len - 2 - start) % loop_len.
+                patch_edge_face[(loop_len - 2 - start) % loop_len] = face_index
+    _, rim_normals = _face_geometry_arrays(vertices, mesh_faces[boundary_faces[loop]])
+    _, patch_normals = _face_geometry_arrays(vertices, patch_faces)
+    edge_dots = np.sum(rim_normals * patch_normals[patch_edge_face], axis=1)
+    loop_array = np.asarray(loop, dtype=np.int64)
+    edge_lengths = np.linalg.norm(vertices[np.roll(loop_array, -1)] - vertices[loop_array], axis=1)
+    total_length = float(edge_lengths.sum())
+    if total_length <= 0.0:
+        return False
+    weighted_dot = float(np.dot(edge_dots, edge_lengths) / total_length)
+    return weighted_dot < HOLE_OVERLAP_NORMAL_DOT_THRESHOLD
 
 
 def _hole_reject(summary: dict, reason: str) -> None:
@@ -368,11 +398,11 @@ def fill_holes(
             record["reason"] = "duplicate_faces"
             _hole_reject(summary, record["reason"])
             continue
-        # A planar outer rim would be capped with faces opposite to the sheet.
-        _, rim_normals = _face_geometry_arrays(vertices, mesh.faces[boundary_faces[loop]])
-        patch_normal = _triangle_crosses(patch_points).sum(axis=0)
-        if np.all(rim_normals @ patch_normal < -(1 - 1e-6) * np.linalg.norm(patch_normal)):
-            log("Hole filling rejected: patch overlaps a flat sheet")
+        # An open sheet rim would be capped with faces folded back over the existing surface.
+        if _patch_overlaps_surface(
+            vertices, mesh.faces, boundary_faces, loop, triangles, patch_faces
+        ):
+            log("Hole filling rejected: patch overlaps an existing surface")
             record["reason"] = "overlapping_surface"
             _hole_reject(summary, record["reason"])
             continue
