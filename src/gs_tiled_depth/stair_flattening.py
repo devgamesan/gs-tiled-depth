@@ -110,13 +110,36 @@ def _verify_regular_flight(
     return best if len(best) >= min_steps else []
 
 
-def _build_face_adjacency_list(mesh: trimesh.Trimesh) -> list[list[int]]:
-    adj: list[list[int]] = [[] for _ in range(len(mesh.faces))]
-    for a, b in mesh.face_adjacency:
+def _build_local_face_adjacency(local_faces: np.ndarray) -> list[list[int]]:
+    adj: list[list[int]] = [[] for _ in range(len(local_faces))]
+    if len(local_faces) < 2:
+        return adj
+    pairs = trimesh.graph.face_adjacency(faces=local_faces)
+    for a, b in pairs:
         ia, ib = int(a), int(b)
         adj[ia].append(ib)
         adj[ib].append(ia)
     return adj
+
+
+def _subset_face_geometry(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    face_indices: np.ndarray,
+    origin: np.ndarray,
+    order: list[int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute work-space (centroids, normals, areas) only for the indexed faces."""
+    f_sub = faces[face_indices]
+    v0 = (np.asarray(vertices[f_sub[:, 0]], dtype=np.float64) - origin)[:, order]
+    v1 = (np.asarray(vertices[f_sub[:, 1]], dtype=np.float64) - origin)[:, order]
+    v2 = (np.asarray(vertices[f_sub[:, 2]], dtype=np.float64) - origin)[:, order]
+    centroids = (v0 + v1 + v2) / 3.0
+    cross = np.cross(v1 - v0, v2 - v0)
+    twice_area = np.linalg.norm(cross, axis=1)
+    areas = 0.5 * twice_area
+    normals = np.divide(cross, np.maximum(twice_area[:, None], 1e-30))
+    return centroids, normals, areas
 
 
 def _grow_tread(
@@ -190,6 +213,9 @@ def _face_normals_and_areas(
     return normals, areas
 
 
+_FACE_BATCH_SIZE = 500_000
+
+
 def flatten_stairs(
     mesh: trimesh.Trimesh,
     labels: np.ndarray,
@@ -223,48 +249,55 @@ def flatten_stairs(
             metrics.update(flights=0, step_counts=[], tread_faces=0, moved_vertices=0)
         return mesh, empty_mask
 
-    order = [1, 2, 0] if up_axis == "Z" else [0, 1, 2]
-    restore = np.argsort(order)
-    origin = np.asarray(mesh.bounds, dtype=np.float64).mean(axis=0)
-    vertices_orig = (np.asarray(mesh.vertices, dtype=np.float64) - origin)[:, order].copy()
-    faces = np.asarray(mesh.faces, dtype=np.int64).copy()
-    work_mesh = trimesh.Trimesh(vertices=vertices_orig, faces=faces, process=False)
-    centroids = np.asarray(work_mesh.triangles_center, dtype=np.float64)
-    normals_orig, areas_orig = _face_normals_and_areas(vertices_orig, faces)
+    def _empty_metrics(seed_count: int = 0) -> dict[str, Any]:
+        return {
+            "flights": 0,
+            "step_counts": [],
+            "seed_faces": seed_count,
+            "tread_faces": 0,
+            "moved_vertices": 0,
+            "backoff_vertices": 0,
+            "rolled_back_vertices": 0,
+            "flipped_faces": 0,
+            "new_degenerate_faces": 0,
+        }
 
-    seed_mask = (
-        (labels == STAIRS_ID) & (confidences >= min_conf) & (normals_orig[:, 1] >= seed_ny_min)
-    )
-    seed_indices = np.flatnonzero(seed_mask)
-    if not len(seed_indices):
+    # Pass 1: evaluate geometry only on candidate semantic stair seeds.
+    cand_seed_indices = np.flatnonzero((labels == STAIRS_ID) & (confidences >= min_conf))
+    if not len(cand_seed_indices):
         if metrics is not None:
-            metrics.update(
-                flights=0,
-                step_counts=[],
-                seed_faces=0,
-                tread_faces=0,
-                moved_vertices=0,
-                backoff_vertices=0,
-                rolled_back_vertices=0,
-                flipped_faces=0,
-                new_degenerate_faces=0,
-            )
+            metrics.update(_empty_metrics(0))
         return mesh, empty_mask
 
-    claimed = np.zeros(n_faces, dtype=bool)
-    adj = _build_face_adjacency_list(work_mesh)
-    clusters = _cluster_seed_faces(centroids[seed_indices], cluster_radius)
-    clusters.sort(key=lambda cl: float(centroids[seed_indices[cl], 1].min()))
+    vertices = mesh.vertices
+    faces = mesh.faces
+    order = [1, 2, 0] if up_axis == "Z" else [0, 1, 2]
+    up_idx = 2 if up_axis == "Z" else 1
+    origin = np.asarray(mesh.bounds, dtype=np.float64).mean(axis=0)
 
-    vert_target_sum = np.zeros(len(vertices_orig), dtype=np.float64)
-    vert_target_w = np.zeros(len(vertices_orig), dtype=np.float64)
-    step_counts: list[int] = []
+    cand_seed_centroids, cand_seed_normals, cand_seed_areas = _subset_face_geometry(
+        vertices, faces, cand_seed_indices, origin, order
+    )
+    seed_ok = cand_seed_normals[:, 1] >= seed_ny_min
+    seed_indices = cand_seed_indices[seed_ok]
+    if not len(seed_indices):
+        if metrics is not None:
+            metrics.update(_empty_metrics(0))
+        return mesh, empty_mask
 
+    seed_centroids = cand_seed_centroids[seed_ok]
+    seed_areas = cand_seed_areas[seed_ok]
+    clusters = _cluster_seed_faces(seed_centroids, cluster_radius)
+    clusters.sort(key=lambda cl: float(seed_centroids[cl, 1].min()))
+
+    # Pass 2: verify regular stair flights and compute tight work-space AABBs.
+    verified_clusters: list[
+        tuple[np.ndarray, np.ndarray, list[tuple[float, float]], np.ndarray, np.ndarray]
+    ] = []
     for local_cl in clusters:
-        cl_faces = seed_indices[local_cl]
         peaks = _detect_height_peaks(
-            centroids[cl_faces, 1],
-            areas_orig[cl_faces],
+            seed_centroids[local_cl, 1],
+            seed_areas[local_cl],
             min_peak_area=min_peak_area,
             min_rise=min_rise,
         )
@@ -276,100 +309,188 @@ def flatten_stairs(
         )
         if not verified_peaks:
             continue
+        cl_faces = seed_indices[local_cl]
+        cl_centroids = seed_centroids[local_cl]
+        y_min = min(p[0] for p in verified_peaks) - band_half - 1e-4
+        y_max = max(p[0] for p in verified_peaks) + band_half + 1e-4
+        if max_seed_xy_dist > 0:
+            pad = max_seed_xy_dist + 1e-4
+            x_min = float(cl_centroids[:, 0].min()) - pad
+            x_max = float(cl_centroids[:, 0].max()) + pad
+            z_min = float(cl_centroids[:, 2].min()) - pad
+            z_max = float(cl_centroids[:, 2].max()) + pad
+        else:
+            x_min = z_min = -np.inf
+            x_max = z_max = np.inf
+        lo = np.asarray((x_min, y_min, z_min), dtype=np.float64)
+        hi = np.asarray((x_max, y_max, z_max), dtype=np.float64)
+        verified_clusters.append((cl_faces, cl_centroids, verified_peaks, lo, hi))
 
+    if not verified_clusters:
+        if metrics is not None:
+            metrics.update(_empty_metrics(int(len(seed_indices))))
+        return mesh, empty_mask
+
+    # Pass 3: stream faces in batches to collect only local candidates around verified flights.
+    local_cand_parts: list[np.ndarray] = [vc[0] for vc in verified_clusters]
+    aabbs = [(vc[3], vc[4]) for vc in verified_clusters]
+    for start in range(0, n_faces, _FACE_BATCH_SIZE):
+        end = min(start + _FACE_BATCH_SIZE, n_faces)
+        f_batch = faces[start:end]
+        non_obs = labels[start:end] != OBSTACLE_ID
+        if not np.any(non_obs):
+            continue
+        f_sub = f_batch[non_obs]
+        c_batch = (
+            (
+                np.asarray(vertices[f_sub[:, 0]], dtype=np.float64)
+                + np.asarray(vertices[f_sub[:, 1]], dtype=np.float64)
+                + np.asarray(vertices[f_sub[:, 2]], dtype=np.float64)
+            )
+            / 3.0
+            - origin
+        )[:, order]
+        in_any = np.zeros(len(c_batch), dtype=bool)
+        for lo, hi in aabbs:
+            in_any |= np.all((c_batch >= lo) & (c_batch <= hi), axis=1)
+        if np.any(in_any):
+            batch_ids = np.flatnonzero(non_obs)[in_any] + start
+            local_cand_parts.append(batch_ids.astype(np.int64, copy=False))
+
+    cand_face_ids = np.unique(np.concatenate(local_cand_parts)).astype(np.int64, copy=False)
+    del local_cand_parts
+    verified_seed_ids = np.unique(np.concatenate([vc[0] for vc in verified_clusters]))
+
+    cand_centroids, cand_normals, cand_areas = _subset_face_geometry(
+        vertices, faces, cand_face_ids, origin, order
+    )
+    min_keep_ny = min(0.70, seed_ny_min, grow_ny_min)
+    is_verified_seed = np.isin(cand_face_ids, verified_seed_ids, assume_unique=True)
+    keep_cand = (cand_normals[:, 1] >= min_keep_ny) | is_verified_seed
+    cand_face_ids = cand_face_ids[keep_cand]
+    cand_centroids = cand_centroids[keep_cand]
+    cand_normals = cand_normals[keep_cand]
+    cand_areas = cand_areas[keep_cand]
+    cand_labels = labels[cand_face_ids]
+    cand_faces_local = np.asarray(faces[cand_face_ids], dtype=np.int64)
+    adj = _build_local_face_adjacency(cand_faces_local)
+
+    local_claimed = np.zeros(len(cand_face_ids), dtype=bool)
+    claimed = np.zeros(n_faces, dtype=bool)
+    vert_target_sum: dict[int, float] = {}
+    vert_target_w: dict[int, float] = {}
+    step_counts: list[int] = []
+
+    for cl_faces, _, verified_peaks, _, _ in verified_clusters:
+        cl_local = np.searchsorted(cand_face_ids, cl_faces)
         flight_treads: list[np.ndarray] = []
         for y_peak, _ in verified_peaks:
-            tread_faces = _grow_tread(
-                cl_faces,
+            tread_local = _grow_tread(
+                cl_local,
                 y_peak,
                 adj,
-                centroids,
-                normals_orig,
-                areas_orig,
-                labels,
-                claimed,
+                cand_centroids,
+                cand_normals,
+                cand_areas,
+                cand_labels,
+                local_claimed,
                 band_half=band_half,
                 grow_ny_min=grow_ny_min,
                 max_tread_area=max_tread_area,
                 max_seed_xy_dist=max_seed_xy_dist,
             )
-            if len(tread_faces) < 3:
+            if len(tread_local) < 3:
                 continue
-            claimed[tread_faces] = True
-            t_verts = faces[tread_faces]
-            t_y_target = _weighted_median(centroids[tread_faces, 1], areas_orig[tread_faces])
-            t_area_per_face = areas_orig[tread_faces] / 3.0
-            for corner in range(3):
-                np.add.at(vert_target_sum, t_verts[:, corner], t_y_target * t_area_per_face)
-                np.add.at(vert_target_w, t_verts[:, corner], t_area_per_face)
-            flight_treads.append(tread_faces)
+            local_claimed[tread_local] = True
+            tread_global = cand_face_ids[tread_local]
+            claimed[tread_global] = True
+            t_verts = cand_faces_local[tread_local]
+            t_y_target = _weighted_median(cand_centroids[tread_local, 1], cand_areas[tread_local])
+            t_area_per_face = cand_areas[tread_local] / 3.0
+            for fi_verts, w in zip(t_verts, t_area_per_face, strict=True):
+                wf = float(w)
+                for v_raw in fi_verts:
+                    vi = int(v_raw)
+                    vert_target_sum[vi] = vert_target_sum.get(vi, 0.0) + t_y_target * wf
+                    vert_target_w[vi] = vert_target_w.get(vi, 0.0) + wf
+            flight_treads.append(tread_global)
 
         if len(flight_treads) >= min_steps:
             step_counts.append(len(flight_treads))
 
-    if not step_counts:
+    del adj, cand_face_ids, cand_centroids, cand_normals, cand_areas, cand_labels, cand_faces_local
+    if not step_counts or not vert_target_w:
         if metrics is not None:
-            metrics.update(
-                flights=0,
-                step_counts=[],
-                seed_faces=int(len(seed_indices)),
-                tread_faces=0,
-                moved_vertices=0,
-                backoff_vertices=0,
-                rolled_back_vertices=0,
-                flipped_faces=0,
-                new_degenerate_faces=0,
-            )
+            metrics.update(_empty_metrics(int(len(seed_indices))))
         return mesh, empty_mask
 
-    has_non_tread = np.zeros(len(vertices_orig), dtype=bool)
-    has_non_tread[faces[~claimed].ravel()] = True
-    moved_verts = np.flatnonzero(vert_target_w > 0)
-    vert_is_interior = ~has_non_tread[moved_verts]
+    # Pass 4: local backoff check only on faces incident to moved vertices.
+    moved_verts = np.asarray(sorted(vert_target_w), dtype=np.int64)
+    moved_set = np.zeros(len(vertices), dtype=bool)
+    moved_set[moved_verts] = True
 
-    desired_delta = np.zeros(len(vertices_orig), dtype=np.float64)
-    for vi, is_int in zip(moved_verts, vert_is_interior, strict=True):
+    touch_parts: list[np.ndarray] = []
+    for start in range(0, n_faces, _FACE_BATCH_SIZE):
+        end = min(start + _FACE_BATCH_SIZE, n_faces)
+        hit = moved_set[faces[start:end]].any(axis=1)
+        if np.any(hit):
+            touch_parts.append(np.flatnonzero(hit).astype(np.int64) + start)
+    touch_faces = np.concatenate(touch_parts)
+    touch_face_verts = np.asarray(faces[touch_faces], dtype=np.int64)
+
+    has_non_tread = np.zeros(len(vertices), dtype=bool)
+    non_tread_mask = ~claimed[touch_faces]
+    if np.any(non_tread_mask):
+        has_non_tread[touch_face_verts[non_tread_mask].ravel()] = True
+
+    touch_verts, inv_touch = np.unique(touch_face_verts, return_inverse=True)
+    local_touch_faces = inv_touch.reshape(-1, 3)
+    touch_verts_orig = (np.asarray(vertices[touch_verts], dtype=np.float64) - origin)[:, order]
+    normals_orig_t, areas_orig_t = _face_normals_and_areas(touch_verts_orig, local_touch_faces)
+
+    local_moved_set = moved_set[touch_verts]
+    local_moved_idx = np.flatnonzero(local_moved_set)
+    local_desired_delta = np.zeros(len(touch_verts), dtype=np.float64)
+    for li in local_moved_idx:
+        vi = int(touch_verts[li])
         target_y = vert_target_sum[vi] / vert_target_w[vi]
-        weight = 1.0 if is_int else boundary_weight
-        desired_delta[vi] = float(
-            np.clip((target_y - vertices_orig[vi, 1]) * weight, -max_disp, max_disp)
+        weight = boundary_weight if has_non_tread[vi] else 1.0
+        local_desired_delta[li] = float(
+            np.clip((target_y - touch_verts_orig[li, 1]) * weight, -max_disp, max_disp)
         )
 
-    vertices_new = vertices_orig.copy()
-    factor_idx = np.zeros(len(vertices_orig), dtype=np.int8)
-    moved_set = np.zeros(len(vertices_orig), dtype=bool)
-    moved_set[moved_verts] = True
-    touch_faces = np.flatnonzero(moved_set[faces].any(axis=1))
-    vertices_new[moved_verts, 1] = vertices_orig[moved_verts, 1] + desired_delta[moved_verts]
+    touch_verts_new = touch_verts_orig.copy()
+    local_factor_idx = np.zeros(len(touch_verts), dtype=np.int8)
+    touch_verts_new[local_moved_idx, 1] = (
+        touch_verts_orig[local_moved_idx, 1] + local_desired_delta[local_moved_idx]
+    )
 
     max_step_idx = len(BACKOFF_FACTORS) - 1
     for _ in range(max_step_idx * 4):
-        n_after, a_after = _face_normals_and_areas(vertices_new, faces[touch_faces])
-        dots = np.sum(normals_orig[touch_faces] * n_after, axis=1)
+        n_after, a_after = _face_normals_and_areas(touch_verts_new, local_touch_faces)
+        dots = np.sum(normals_orig_t * n_after, axis=1)
         bad_local = (dots <= min_normal_dot) | (a_after <= 1e-12)
         if not np.any(bad_local):
             break
-        bad_verts = np.unique(faces[touch_faces[bad_local]])
+        bad_verts = np.unique(local_touch_faces[bad_local])
         changed = False
         for iv in bad_verts:
-            if moved_set[iv] and factor_idx[iv] < max_step_idx:
-                factor_idx[iv] += 1
-                f = BACKOFF_FACTORS[int(factor_idx[iv])]
-                vertices_new[iv, 1] = vertices_orig[iv, 1] + desired_delta[iv] * f
+            if local_moved_set[iv] and local_factor_idx[iv] < max_step_idx:
+                local_factor_idx[iv] += 1
+                f = BACKOFF_FACTORS[int(local_factor_idx[iv])]
+                touch_verts_new[iv, 1] = touch_verts_orig[iv, 1] + local_desired_delta[iv] * f
                 changed = True
         if not changed:
             break
 
-    n_after_t, a_after_t = _face_normals_and_areas(vertices_new, faces[touch_faces])
-    dots_t = np.sum(normals_orig[touch_faces] * n_after_t, axis=1)
+    n_after_t, a_after_t = _face_normals_and_areas(touch_verts_new, local_touch_faces)
+    dots_t = np.sum(normals_orig_t * n_after_t, axis=1)
     flipped_faces = int(np.count_nonzero(dots_t <= 0.0))
-    new_degen_faces = int(
-        np.count_nonzero((a_after_t <= 1e-12) & (areas_orig[touch_faces] > 1e-12))
-    )
-    disps = np.abs(vertices_new[moved_verts, 1] - vertices_orig[moved_verts, 1])
-    moved_count = int(np.count_nonzero(disps > 0))
-    backoff_verts = int(np.count_nonzero(factor_idx[moved_verts] > 0))
-    rolled_back_verts = int(np.count_nonzero(factor_idx[moved_verts] == max_step_idx))
+    new_degen_faces = int(np.count_nonzero((a_after_t <= 1e-12) & (areas_orig_t > 1e-12)))
+    final_deltas = touch_verts_new[local_moved_idx, 1] - touch_verts_orig[local_moved_idx, 1]
+    moved_count = int(np.count_nonzero(np.abs(final_deltas) > 0))
+    backoff_verts = int(np.count_nonzero(local_factor_idx[local_moved_idx] > 0))
+    rolled_back_verts = int(np.count_nonzero(local_factor_idx[local_moved_idx] == max_step_idx))
 
     if metrics is not None:
         metrics.update(
@@ -388,5 +509,6 @@ def flatten_stairs(
         f"tread_faces={int(claimed.sum()):,} moved_vertices={moved_count:,} "
         f"flipped={flipped_faces} new_degenerate={new_degen_faces}"
     )
-    restored = vertices_new[:, restore] + origin
-    return mesh_from_arrays(restored, faces), claimed
+    vertices_out = np.array(vertices, dtype=np.float64, copy=True)
+    vertices_out[touch_verts[local_moved_idx], up_idx] += final_deltas
+    return mesh_from_arrays(vertices_out, np.asarray(faces, dtype=np.int64)), claimed

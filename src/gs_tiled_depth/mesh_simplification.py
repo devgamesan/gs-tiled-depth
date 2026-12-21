@@ -98,6 +98,7 @@ def _simplify_attempt(
     points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
     # Keep the native signed index width through validation and replay.
     triangles = np.asarray(triangles).reshape(-1, 3)
+    _trim_free_heap_pages()
     restored = 0
 
     boundary, edges, non_manifold, duplicate = topology(triangles, len(points))
@@ -117,6 +118,7 @@ def _simplify_attempt(
         if restored:
             boundary, edges, non_manifold, duplicate = topology(triangles, len(points))
     del collapses
+    _trim_free_heap_pages()
     if duplicate:
         return None, triangles, restored, "duplicate faces"
     if not len(triangles):
@@ -209,6 +211,7 @@ def _guarded_simplify(
             break
         log(f"[simplification] rejected {target_count:,}-face target: {reason}")
         del points, triangles
+        _trim_free_heap_pages()
     if metrics is not None:
         kept_input = accepted is None
         output_faces = face_count if kept_input else len(accepted[1])
@@ -324,7 +327,7 @@ def simplify_mesh(
             metrics,
             log=log,
             partitioned=(
-                settings.get("partitioned", False)
+                settings.get("partitioned", True)
                 and preserve_border
                 and face_count >= _PARTITION_MIN_FACES
             ),
@@ -338,6 +341,8 @@ def simplify_mesh(
         else:
             points, triangles = outcome
         del mapped_vertices, mapped_faces
+    gc.collect()
+    _trim_free_heap_pages()
     if outcome is None:
         log("[simplification] kept the input mesh: no candidate preserved topology")
     return trimesh.Trimesh(vertices=points, faces=triangles, process=False)

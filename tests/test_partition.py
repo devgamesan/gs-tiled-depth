@@ -20,7 +20,10 @@ def _border(mesh):
     return {tuple(sorted(map(tuple, pair))) for pair in mesh.vertices[pairs[counts == 1]]}
 
 
-def test_partition_preserves_external_edges_and_closes_cut(monkeypatch, tmp_path):
+@pytest.mark.parametrize("partitioned_setting", [None, True])
+def test_partition_preserves_external_edges_and_closes_cut(
+    monkeypatch, tmp_path, partitioned_setting
+):
     mesh = _grid()
     border = _border(mesh)
     count = len(mesh.faces)
@@ -34,9 +37,12 @@ def test_partition_preserves_external_edges_and_closes_cut(monkeypatch, tmp_path
 
     monkeypatch.setattr(mesh_simplification, "_simplify_attempt", capture)
     metrics = {}
+    settings = {"target_face_ratio": 0.25}
+    if partitioned_setting is not None:
+        settings["partitioned"] = partitioned_setting
     result = mesh_simplification.simplify_mesh(
         mesh,
-        {"target_face_ratio": 0.25, "partitioned": True},
+        settings,
         scratch_dir=tmp_path,
         metrics=metrics,
     )
@@ -51,7 +57,7 @@ def test_partition_preserves_external_edges_and_closes_cut(monkeypatch, tmp_path
 
 
 @pytest.mark.parametrize(
-    "reason", ["omitted", "disabled", "no_scratch", "below_threshold", "unprotected", "rejected"]
+    "reason", ["disabled", "no_scratch", "below_threshold", "unprotected", "rejected"]
 )
 def test_global_simplification_paths(reason, monkeypatch, tmp_path):
     mesh = _grid()
@@ -210,3 +216,35 @@ def test_edge_incidence_does_not_wrap_at_256():
     mask, edges, non_manifold, duplicate = topology_with_boundary(faces, 3)
     assert not mask.any() and not len(edges)
     assert non_manifold == 3 and duplicate
+
+
+def test_recursive_partitioning_preserves_boundary_and_topology(monkeypatch, tmp_path):
+    from gs_tiled_depth import _partition
+
+    mesh = _grid()
+    border = _border(mesh)
+    count = len(mesh.faces)
+    monkeypatch.setattr(mesh_simplification, "_PARTITION_MIN_FACES", count)
+    monkeypatch.setattr(_partition, "_MAX_PART_FACES", count // 4)
+    attempt = mesh_simplification._simplify_attempt
+    sizes = []
+
+    def capture(vertices, faces, *args, **kwargs):
+        sizes.append(len(faces))
+        return attempt(vertices, faces, *args, **kwargs)
+
+    monkeypatch.setattr(mesh_simplification, "_simplify_attempt", capture)
+    metrics = {}
+    result = mesh_simplification.simplify_mesh(
+        mesh,
+        {"target_face_ratio": 0.25, "partitioned": True},
+        scratch_dir=tmp_path,
+        metrics=metrics,
+    )
+    assert len(sizes) >= 4
+    assert max(sizes) < count // 2
+    assert len(result.faces) < count
+    assert _border(result) == border
+    assert topology(np.asarray(result.faces), len(result.vertices))[1:] == (len(border), 0, False)
+    assert result.area == pytest.approx(32**2)
+    assert not list(tmp_path.iterdir())

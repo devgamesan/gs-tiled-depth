@@ -296,13 +296,22 @@ def test_tensor_tsdf_backend_settings_are_loaded(tmp_path):
 def test_partitioned_simplification_is_optional_and_boolean(tmp_path):
     config = sample_config()
     settings = config["pipelines"]["mesh_postprocess"]["simplification"]
-    assert settings.pop("partitioned") is False
+    assert settings.pop("partitioned") is True
     path = tmp_path / "partition.yaml"
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    load_config(path)
+    assert (
+        load_config(path)["pipelines"]["mesh_postprocess"]["simplification"]["partitioned"] is True
+    )
+    settings["partitioned"] = False
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert (
+        load_config(path)["pipelines"]["mesh_postprocess"]["simplification"]["partitioned"] is False
+    )
     settings["partitioned"] = True
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    assert load_config(path)["pipelines"]["mesh_postprocess"]["simplification"]["partitioned"]
+    assert (
+        load_config(path)["pipelines"]["mesh_postprocess"]["simplification"]["partitioned"] is True
+    )
     settings["partitioned"] = "false"
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
     with pytest.raises(ValueError, match="simplification.partitioned"):

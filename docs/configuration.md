@@ -79,11 +79,12 @@ targets and the reason each rejected candidate was dropped.
 
 ### Final simplification
 
-Both `reconstruct` and `simplify` process the whole mesh by default.
-Set `pipelines.mesh_postprocess.simplification.partitioned: true` to reduce
-peak memory by processing two spatial regions in sequence. This option only
-applies to meshes with at least 5 million triangles and `preserve_border: true`.
-Smaller meshes and meshes with unprotected borders use the whole mesh.
+`pipelines.mesh_postprocess.simplification.partitioned` defaults to `true`
+to reduce peak memory by processing spatial regions in sequence (set it to
+`false` to process the whole mesh in one pass). This option only applies to
+meshes with at least 5 million triangles and `preserve_border: true`; partitions
+above 25 million triangles split recursively up to 4 regions. Smaller meshes
+and meshes with unprotected borders use the whole mesh.
 
 The split follows the longest sampled axis and assigns whole
 triangles by their centers. The conservative target rule above considers
