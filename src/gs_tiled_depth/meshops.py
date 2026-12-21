@@ -175,6 +175,13 @@ def _simplify_with_protected_faces(
             )
         else:
             other_simp = simplify_mesh(other_sub, other_stage, metrics=other_metrics)
+        if (
+            other_simp is other_sub
+            or other_metrics.get("kept_input")
+            or len(other_simp.faces) == other_count
+        ):
+            del other_sub, other_simp
+            return keep_input("unprotected region was not simplified")
         del other_sub
 
         points = np.asarray(other_simp.vertices)
@@ -236,6 +243,7 @@ def apply_pipeline(
     semantic_enabled = bool(semantic_settings.get("enabled", False))
     stairs_enabled = bool(pf_settings.get("stairs", False))
     semantic_sidecar: dict[str, Any] | None = None
+    semantic_face_order_valid = False
     tread_face_mask: np.ndarray | None = None
     if mesh_source is None:
         if mesh is None:
@@ -286,6 +294,7 @@ def apply_pipeline(
                     semantic_sidecar = run_semantic_inference(
                         result, semantic_settings, semantic_context, log=log
                     )
+                    semantic_face_order_valid = True
                     metrics = {
                         "model": semantic_sidecar.get("model"),
                         "commit": semantic_sidecar.get("commit"),
@@ -300,6 +309,7 @@ def apply_pipeline(
                             semantic_sidecar["labels"],
                             semantic_sidecar["confidences"],
                             config["scene"]["up_axis"],
+                            source_origin=source_origin,
                             log=log,
                             metrics=stair_metrics,
                         )
@@ -308,6 +318,7 @@ def apply_pipeline(
                         stage_metrics[name] = metrics
                     if not (pf_settings["floor"] or pf_settings["walls"] or pf_settings["ceiling"]):
                         semantic_sidecar = None
+                        semantic_face_order_valid = False
                 elif name == "hole_filling":
                     metrics = {}
                     result = operation(result, stage, log=log, evidence=evidence, metrics=metrics)
@@ -321,7 +332,9 @@ def apply_pipeline(
                     previous_vertex_count = len(result.vertices)
                     plane_semantic = None
                     if semantic_sidecar is not None:
-                        if len(result.faces) == len(semantic_sidecar["labels"]):
+                        if semantic_face_order_valid and len(result.faces) == len(
+                            semantic_sidecar["labels"]
+                        ):
                             plane_semantic = semantic_sidecar
                         else:
                             from .semantic_inference import reproject_semantic_labels
@@ -345,6 +358,7 @@ def apply_pipeline(
                     )
                     plane_semantic = None
                     semantic_sidecar = None
+                    semantic_face_order_valid = False
                     if source_origin is not None and "floor_replacement" in metrics:
                         for plane in metrics["floor_replacement"]["planes"]:
                             plane["offset"] -= float(np.dot(source_origin, plane["normal"]))
@@ -373,6 +387,8 @@ def apply_pipeline(
                         )
                     else:
                         result = operation(result, stage, metrics=metrics)
+                    if result is not previous:
+                        semantic_face_order_valid = False
                     if stage_metrics is not None:
                         stage_metrics[name] = metrics
                 else:

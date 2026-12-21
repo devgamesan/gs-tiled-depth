@@ -236,6 +236,7 @@ def flatten_stairs(
     max_disp: float = 0.06,
     boundary_weight: float = 1.0,
     min_normal_dot: float = 0.05,
+    source_origin: np.ndarray | None = None,
     log=log_message,
     metrics: dict[str, Any] | None = None,
 ) -> tuple[trimesh.Trimesh, np.ndarray]:
@@ -383,7 +384,8 @@ def flatten_stairs(
 
     for cl_faces, _, verified_peaks, _, _ in verified_clusters:
         cl_local = np.searchsorted(cand_face_ids, cl_faces)
-        flight_treads: list[np.ndarray] = []
+        cluster_claimed = local_claimed.copy()
+        cluster_treads_local: list[np.ndarray] = []
         for y_peak, _ in verified_peaks:
             tread_local = _grow_tread(
                 cl_local,
@@ -393,7 +395,7 @@ def flatten_stairs(
                 cand_normals,
                 cand_areas,
                 cand_labels,
-                local_claimed,
+                cluster_claimed,
                 band_half=band_half,
                 grow_ny_min=grow_ny_min,
                 max_tread_area=max_tread_area,
@@ -401,9 +403,15 @@ def flatten_stairs(
             )
             if len(tread_local) < 3:
                 continue
+            cluster_claimed[tread_local] = True
+            cluster_treads_local.append(tread_local)
+
+        if len(cluster_treads_local) < min_steps:
+            continue
+
+        for tread_local in cluster_treads_local:
             local_claimed[tread_local] = True
-            tread_global = cand_face_ids[tread_local]
-            claimed[tread_global] = True
+            claimed[cand_face_ids[tread_local]] = True
             t_verts = cand_faces_local[tread_local]
             t_y_target = _weighted_median(cand_centroids[tread_local, 1], cand_areas[tread_local])
             t_area_per_face = cand_areas[tread_local] / 3.0
@@ -413,10 +421,7 @@ def flatten_stairs(
                     vi = int(v_raw)
                     vert_target_sum[vi] = vert_target_sum.get(vi, 0.0) + t_y_target * wf
                     vert_target_w[vi] = vert_target_w.get(vi, 0.0) + wf
-            flight_treads.append(tread_global)
-
-        if len(flight_treads) >= min_steps:
-            step_counts.append(len(flight_treads))
+        step_counts.append(len(cluster_treads_local))
 
     del adj, cand_face_ids, cand_centroids, cand_normals, cand_areas, cand_labels, cand_faces_local
     if not step_counts or not vert_target_w:
@@ -447,6 +452,45 @@ def flatten_stairs(
     local_touch_faces = inv_touch.reshape(-1, 3)
     touch_verts_orig = (np.asarray(vertices[touch_verts], dtype=np.float64) - origin)[:, order]
     normals_orig_t, areas_orig_t = _face_normals_and_areas(touch_verts_orig, local_touch_faces)
+    origin_offset = (
+        np.zeros(3, dtype=np.float64)
+        if source_origin is None
+        else np.asarray(source_origin, dtype=np.float64)
+    )
+    export_offset = (origin + origin_offset)[order]
+    touch_verts_orig_f32 = (touch_verts_orig + export_offset).astype(np.float32).astype(np.float64)
+    normals_orig_f32, areas_orig_f32 = _face_normals_and_areas(
+        touch_verts_orig_f32, local_touch_faces
+    )
+    valid_orig_t = areas_orig_t > 1e-12
+    valid_orig_f32 = areas_orig_f32 > 1e-12
+
+    def _assess_touch_faces(
+        verts_work: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        n_after, a_after = _face_normals_and_areas(verts_work, local_touch_faces)
+        dots = np.sum(normals_orig_t * n_after, axis=1)
+        bad_f64 = valid_orig_t & (
+            ~np.isfinite(dots)
+            | ~np.isfinite(a_after)
+            | (dots <= min_normal_dot)
+            | (a_after <= 1e-12)
+        )
+        flipped_f64 = valid_orig_t & (~np.isfinite(dots) | (dots <= 0.0))
+        new_degen_f64 = valid_orig_t & (~np.isfinite(a_after) | (a_after <= 1e-12))
+
+        verts_f32 = (verts_work + export_offset).astype(np.float32).astype(np.float64)
+        n_after_f32, a_after_f32 = _face_normals_and_areas(verts_f32, local_touch_faces)
+        dots_f32 = np.sum(normals_orig_f32 * n_after_f32, axis=1)
+        bad_f32 = valid_orig_f32 & (
+            ~np.isfinite(dots_f32)
+            | ~np.isfinite(a_after_f32)
+            | (dots_f32 <= min_normal_dot)
+            | (a_after_f32 <= 1e-12)
+        )
+        flipped_f32 = valid_orig_f32 & (~np.isfinite(dots_f32) | (dots_f32 <= 0.0))
+        new_degen_f32 = valid_orig_f32 & (~np.isfinite(a_after_f32) | (a_after_f32 <= 1e-12))
+        return bad_f64 | bad_f32, flipped_f64 | flipped_f32, new_degen_f64 | new_degen_f32
 
     local_moved_set = moved_set[touch_verts]
     local_moved_idx = np.flatnonzero(local_moved_set)
@@ -467,9 +511,7 @@ def flatten_stairs(
 
     max_step_idx = len(BACKOFF_FACTORS) - 1
     for _ in range(max_step_idx * 4):
-        n_after, a_after = _face_normals_and_areas(touch_verts_new, local_touch_faces)
-        dots = np.sum(normals_orig_t * n_after, axis=1)
-        bad_local = (dots <= min_normal_dot) | (a_after <= 1e-12)
+        bad_local, _, _ = _assess_touch_faces(touch_verts_new)
         if not np.any(bad_local):
             break
         bad_verts = np.unique(local_touch_faces[bad_local])
@@ -483,10 +525,32 @@ def flatten_stairs(
         if not changed:
             break
 
-    n_after_t, a_after_t = _face_normals_and_areas(touch_verts_new, local_touch_faces)
-    dots_t = np.sum(normals_orig_t * n_after_t, axis=1)
-    flipped_faces = int(np.count_nonzero(dots_t <= 0.0))
-    new_degen_faces = int(np.count_nonzero((a_after_t <= 1e-12) & (areas_orig_t > 1e-12)))
+    while True:
+        _, flipped_mask, new_degen_mask = _assess_touch_faces(touch_verts_new)
+        critical = flipped_mask | new_degen_mask
+        if not np.any(critical):
+            break
+        bad_verts = np.unique(local_touch_faces[critical])
+        rolled_any = False
+        for iv in bad_verts:
+            if local_moved_set[iv] and local_factor_idx[iv] < max_step_idx:
+                local_factor_idx[iv] = max_step_idx
+                touch_verts_new[iv, 1] = touch_verts_orig[iv, 1]
+                rolled_any = True
+        if not rolled_any:
+            break
+
+    _, flipped_mask, new_degen_mask = _assess_touch_faces(touch_verts_new)
+    flipped_faces = int(np.count_nonzero(flipped_mask))
+    new_degen_faces = int(np.count_nonzero(new_degen_mask))
+    if flipped_faces > 0 or new_degen_faces > 0:
+        log(
+            f"[stair_flattening] rejected edit: flipped={flipped_faces} "
+            f"new_degenerate={new_degen_faces}"
+        )
+        if metrics is not None:
+            metrics.update(_empty_metrics(int(len(seed_indices))))
+        return mesh, empty_mask
     final_deltas = touch_verts_new[local_moved_idx, 1] - touch_verts_orig[local_moved_idx, 1]
     moved_count = int(np.count_nonzero(np.abs(final_deltas) > 0))
     backoff_verts = int(np.count_nonzero(local_factor_idx[local_moved_idx] > 0))
