@@ -254,14 +254,24 @@ def _focal_for_fov(height: int, fov_degrees: float) -> float:
     return height / (2.0 * math.tan(math.radians(fov_degrees) / 2.0))
 
 
-def _tile_interior_box(points: np.ndarray, tile_lower, tile_upper, scale: float):
+def _tile_interior_box(
+    points: np.ndarray,
+    tile_lower,
+    tile_upper,
+    scale: float,
+    *,
+    meters_per_unit: float = 1.0,
+):
     """Return a 3D bounding box for sampling interior cameras on 2D or 3D tiles."""
     if tile_lower is None:
         return points.min(axis=0).astype(np.float64), points.max(axis=0).astype(np.float64)
     if len(tile_lower) == 2:
+        meter_scale = scale / meters_per_unit
         bottom, top = np.percentile(points[:, 2], [2, 98])
         lo = np.r_[tile_lower, bottom].astype(np.float64)
-        hi = np.r_[tile_upper, max(float(top), float(bottom) + 3.0 * scale)].astype(np.float64)
+        hi = np.r_[tile_upper, max(float(top), float(bottom) + 3.0 * meter_scale)].astype(
+            np.float64
+        )
         return lo, hi
     return np.asarray(tile_lower, dtype=np.float64), np.asarray(tile_upper, dtype=np.float64)
 
@@ -370,21 +380,24 @@ def _build_nbv_candidate_pool(
     voxel_size: float,
     seed: int = 156,
     max_candidates: int = 256,
+    *,
+    meters_per_unit: float = 1.0,
 ):
     """Build an enclosure-filtered interior free-space candidate pool for NBV scoring."""
     rng = np.random.default_rng(seed)
+    meter_scale = scale / meters_per_unit
     span = np.maximum(hi - lo, 1e-5)
     min_clearance = 2.0 * voxel_size
     tree_mask = opacity >= 0.25
     tree_pts = points[tree_mask] if int(tree_mask.sum()) >= 500 else points
     tree = cKDTree(tree_pts)
     grid, cell_size, dims, occ_pts = _build_occupancy_grid(
-        points, opacity, lo, hi, max(voxel_size * 4.0, 0.1 * scale)
+        points, opacity, lo, hi, max(voxel_size * 4.0, 0.1 * meter_scale)
     )
     in_tile = np.all((occ_pts >= lo) & (occ_pts <= hi), axis=1)
     local_pts = occ_pts[in_tile] if int(in_tile.sum()) >= 200 else occ_pts
     z_lo, z_hi = np.percentile(local_pts[:, 2], [2, 98])
-    z_span = max(float(z_hi - z_lo), 0.5 * scale)
+    z_span = max(float(z_hi - z_lo), 0.5 * meter_scale)
     z_min = max(float(lo[2]), float(z_lo) + 0.10 * z_span)
     z_max = min(float(hi[2]), float(z_hi) - 0.10 * z_span)
     if z_max <= z_min:
@@ -392,7 +405,7 @@ def _build_nbv_candidate_pool(
         z_max = float(hi[2]) - 0.15 * float(span[2])
     xy_lo = np.maximum(lo[:2], np.percentile(local_pts[:, :2], 2, axis=0))
     xy_hi = np.minimum(hi[:2], np.percentile(local_pts[:, :2], 98, axis=0))
-    xy_span = np.maximum(xy_hi - xy_lo, 0.5 * scale)
+    xy_span = np.maximum(xy_hi - xy_lo, 0.5 * meter_scale)
 
     n_pool = 3000
     cand_xy = xy_lo + rng.uniform(0.04, 0.96, (n_pool, 2)) * xy_span
@@ -413,7 +426,7 @@ def _build_nbv_candidate_pool(
     enc6 = hits6.sum(axis=1)
     # Horizontal cardinal rays: +x(0), +y(1), -x(3), -y(4).
     enc4h = hits6[:, [0, 1, 3, 4]].sum(axis=1)
-    max_clearance = 3.5 * scale
+    max_clearance = 3.5 * meter_scale
 
     for mask in (
         (enc4h >= 3) & (enc6 >= 5) & (distances <= max_clearance),
@@ -478,12 +491,15 @@ def _score_nbv_candidates_los(
     dims: np.ndarray,
     scale: float,
     max_range: float = 6.0,
+    *,
+    meters_per_unit: float = 1.0,
 ) -> np.ndarray:
     """Score each candidate by count of LOS-visible uncovered probes within range."""
     if len(candidates) == 0 or len(uncovered_points) == 0:
         return np.zeros(len(candidates), dtype=np.int32)
-    min_dist = 0.20 * scale
-    max_dist = max_range * scale
+    meter_scale = scale / meters_per_unit
+    min_dist = 0.20 * meter_scale
+    max_dist = max_range * meter_scale
     scores = np.zeros(len(candidates), dtype=np.int32)
     cand_f = np.asarray(candidates, dtype=np.float32)
     uncov_f = np.asarray(uncovered_points, dtype=np.float32)
@@ -514,14 +530,17 @@ def _nbv_visible_directions(
     dims: np.ndarray,
     scale: float,
     max_range: float = 6.0,
+    *,
+    meters_per_unit: float = 1.0,
 ) -> np.ndarray:
     """Count LOS-visible uncovered probes inside each axial direction frustum."""
     if len(uncovered_points) == 0:
         return np.zeros(len(directions), dtype=np.int32)
+    meter_scale = scale / meters_per_unit
     pos_f = np.asarray(position, dtype=np.float32)
     diff = np.asarray(uncovered_points, dtype=np.float32) - pos_f
     dist = np.linalg.norm(diff, axis=1)
-    keep = (dist >= 0.15 * scale) & (dist <= max_range * scale)
+    keep = (dist >= 0.15 * meter_scale) & (dist <= max_range * meter_scale)
     if not keep.any():
         return np.zeros(len(directions), dtype=np.int32)
     diff = diff[keep]

@@ -86,6 +86,7 @@ def _render_tile_mesh(
     tile_upper=None,
     camera_layout="orbit",
     nbv_settings=None,
+    meters_per_unit: float = 1.0,
 ):
     import open3d as o3d
     from gsplat import rasterization
@@ -435,12 +436,24 @@ def _render_tile_mesh(
         interior_near = float(nbv["interior_near_units"]) * normalization_scale
 
         if len(probes_np) > 0 and c2 < target_cov:
-            lo, hi = _tile_interior_box(points, tile_lower, tile_upper, normalization_scale)
+            lo, hi = _tile_interior_box(
+                points,
+                tile_lower,
+                tile_upper,
+                normalization_scale,
+                meters_per_unit=meters_per_unit,
+            )
             candidates, grid, cell_size, dims = _build_nbv_candidate_pool(
-                points, opacity, lo, hi, normalization_scale, voxel_size
+                points,
+                opacity,
+                lo,
+                hi,
+                normalization_scale,
+                voxel_size,
+                meters_per_unit=meters_per_unit,
             )
             chosen_positions: list[np.ndarray] = []
-            min_sep = 1.0 * normalization_scale
+            min_sep = 1.0 * normalization_scale / meters_per_unit
             low_gain_streak = 0
             rng = np.random.default_rng(156)
 
@@ -462,7 +475,14 @@ def _render_tile_mesh(
                     break
                 avail_idx = np.nonzero(available)[0]
                 scores = _score_nbv_candidates_los(
-                    candidates[avail_idx], uncov_sub, grid, lo, cell_size, dims, normalization_scale
+                    candidates[avail_idx],
+                    uncov_sub,
+                    grid,
+                    lo,
+                    cell_size,
+                    dims,
+                    normalization_scale,
+                    meters_per_unit=meters_per_unit,
                 )
                 if int(scores.max()) <= 0:
                     break
@@ -479,6 +499,7 @@ def _render_tile_mesh(
                     cell_size,
                     dims,
                     normalization_scale,
+                    meters_per_unit=meters_per_unit,
                 )
                 min_dir = max(30, int(0.005 * len(probes_np)))
                 chosen_dirs = [i for i, cnt in enumerate(dir_counts) if cnt >= min_dir]

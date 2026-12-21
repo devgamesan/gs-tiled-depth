@@ -21,8 +21,11 @@ from gs_tiled_depth.semantic_inference import (
     UNKNOWN_ID,
     WALL_ID,
     _aggregate_multiview_voxel_field,
+    _auto_surface_cameras,
     _import_semantic_dependencies,
+    _indoor_freespace_cameras,
     _load_sidecar,
+    _occupied_surface_cells,
     _save_sidecar,
     _sidecar_cache_key,
     _transfer_multiview,
@@ -919,3 +922,112 @@ def test_flatten_stairs_float32_export_safety():
     assert abs(out.vertices[v_id, 1] - target_y) > 1e-4
     # Confirm backoff moved v_id partway back toward vy (still strictly inside [min, max]).
     assert abs(out.vertices[v_id, 1] - vy) < abs(target_y - vy)
+
+
+def _make_closed_room_mesh(width: float = 6.0, height: float = 3.0) -> trimesh.Trimesh:
+    """Create an inward-facing hollow box mesh in Y-up coordinates centered at (0, height/2, 0)."""
+    box = trimesh.creation.box(extents=(width, height, width))
+    box.apply_translation((0.0, height / 2.0, 0.0))
+    box.invert()
+    return box.subdivide().subdivide().subdivide().subdivide()
+
+
+def test_semantic_cameras_consistent_across_meter_and_cm_scales():
+    # Multi-region horizontal scene (> 24 m span) to exercise _occupied_surface_cells
+    # and the multi-region branch of _auto_surface_cameras.
+    floor_m = _make_grid_plane(nx=35, nz=35, step=1.0, y_val=0.0, up_normal=True)
+    origin_m = np.array([2.0, 0.0, -3.0], dtype=np.float64)
+    ctx_m = {
+        "up_axis": "Y",
+        "meters_per_unit": 1.0,
+        "normalization_center": np.zeros(3, dtype=np.float64),
+        "normalization_scale": 0.05,
+        "coordinate_transform": np.eye(3, dtype=np.float64),
+    }
+    floor_cm = floor_m.copy()
+    floor_cm.vertices = floor_cm.vertices * 100.0
+    origin_cm = origin_m * 100.0
+    ctx_cm = {
+        **ctx_m,
+        "meters_per_unit": 0.01,
+        "normalization_scale": ctx_m["normalization_scale"] / 100.0,
+    }
+
+    cells_m = _occupied_surface_cells(floor_m, origin_m, ctx_m)
+    cells_cm = _occupied_surface_cells(floor_cm, origin_cm, ctx_cm)
+    assert len(cells_m) > 1
+    assert len(cells_cm) == len(cells_m)
+    for cm, ccm in zip(cells_m, cells_cm, strict=True):
+        np.testing.assert_array_equal(ccm["bin"], cm["bin"])
+        np.testing.assert_allclose(ccm["center_xy"], cm["center_xy"], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(ccm["target"], cm["target"], rtol=1e-5, atol=1e-5)
+        assert ccm["z_max_cam"] == pytest.approx(cm["z_max_cam"], rel=1e-5, abs=1e-5)
+
+    # Multi-region _auto_surface_cameras.
+    pts_norm = (np.asarray(floor_m.vertices) + origin_m) * ctx_m["normalization_scale"]
+    core_lo, core_hi = pts_norm.min(axis=0), pts_norm.max(axis=0)
+    cams_m, focal_m, near_m, far_m = _auto_surface_cameras(
+        pts_norm, core_lo, core_hi, ctx_m, 16, (512, 512), 60.0, occupied_cells=cells_m
+    )
+    cams_cm, focal_cm, near_cm, far_cm = _auto_surface_cameras(
+        pts_norm, core_lo, core_hi, ctx_cm, 16, (512, 512), 60.0, occupied_cells=cells_cm
+    )
+    assert len(cams_cm) == len(cams_m) > 0
+    assert focal_cm == pytest.approx(focal_m)
+    assert near_cm == pytest.approx(near_m, rel=1e-5, abs=1e-5)
+    assert far_cm == pytest.approx(far_m, rel=1e-5, abs=1e-5)
+    for (c2w_m, _), (c2w_cm, _) in zip(cams_m, cams_cm, strict=True):
+        np.testing.assert_allclose(c2w_cm, c2w_m, rtol=1e-5, atol=1e-5)
+
+    # Single-region _auto_surface_cameras.
+    scams_m, sfocal_m, snear_m, sfar_m = _auto_surface_cameras(
+        pts_norm, core_lo, core_hi, ctx_m, 16, (512, 512), 60.0, occupied_cells=None
+    )
+    scams_cm, sfocal_cm, snear_cm, sfar_cm = _auto_surface_cameras(
+        pts_norm, core_lo, core_hi, ctx_cm, 16, (512, 512), 60.0, occupied_cells=None
+    )
+    assert len(scams_cm) == len(scams_m) > 0
+    assert sfocal_cm == pytest.approx(sfocal_m)
+    assert snear_cm == pytest.approx(snear_m, rel=1e-5, abs=1e-5)
+    assert sfar_cm == pytest.approx(sfar_m, rel=1e-5, abs=1e-5)
+    for (c2w_m, _), (c2w_cm, _) in zip(scams_m, scams_cm, strict=True):
+        np.testing.assert_allclose(c2w_cm, c2w_m, rtol=1e-5, atol=1e-5)
+
+    # _indoor_freespace_cameras on a closed room mesh.
+    room_m = _make_closed_room_mesh(width=6.0, height=3.0)
+    room_cm = room_m.copy()
+    room_cm.vertices = room_cm.vertices * 100.0
+    room_origin_m = np.array([1.0, 0.0, 2.0], dtype=np.float64)
+    room_origin_cm = room_origin_m * 100.0
+    icams_m, ifocal_m, inear_m, ifar_m = _indoor_freespace_cameras(
+        room_m, room_origin_m, ctx_m, 16, (512, 512), 60.0, n_occupied_cells=1
+    )
+    icams_cm, ifocal_cm, inear_cm, ifar_cm = _indoor_freespace_cameras(
+        room_cm, room_origin_cm, ctx_cm, 16, (512, 512), 60.0, n_occupied_cells=1
+    )
+    assert len(icams_m) > 0
+    assert len(icams_cm) == len(icams_m)
+    assert ifocal_cm == pytest.approx(ifocal_m)
+    assert inear_cm == pytest.approx(inear_m, rel=1e-4, abs=1e-4)
+    assert ifar_cm == pytest.approx(ifar_m, rel=1e-4, abs=1e-4)
+    for (c2w_m, _), (c2w_cm, _) in zip(icams_m, icams_cm, strict=True):
+        np.testing.assert_allclose(c2w_cm, c2w_m, rtol=1e-4, atol=1e-4)
+
+
+def test_sidecar_cache_key_isolates_non_meter_units():
+    mesh = _make_grid_plane(nx=4, nz=4, step=0.5)
+    ctx_base = {
+        "source_sha256": "abc123",
+        "up_axis": "Y",
+        "voxel_size": 0.05,
+        "vertical_fov_degrees": 60.0,
+        "min_alpha": 0.5,
+    }
+    sem = {"model": "mock-model", "camera_mode": "combined"}
+
+    key_omitted = _sidecar_cache_key(ctx_base, sem, mesh)
+    key_meter = _sidecar_cache_key({**ctx_base, "meters_per_unit": 1.0}, sem, mesh)
+    key_cm = _sidecar_cache_key({**ctx_base, "meters_per_unit": 0.01}, sem, mesh)
+
+    assert key_omitted == key_meter
+    assert key_cm != key_meter
