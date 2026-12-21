@@ -29,7 +29,9 @@ def replay(folder, truncation=None):
         with np.load(folder / f"view_{i:03}.npz") as frame:
             d = frame["depth"]
             h, w = d.shape
-            intrinsic = o3d.camera.PinholeCameraIntrinsic(w, h, k[0, 0], k[1, 1], k[0, 2], k[1, 2])
+            intrinsic = o3d.camera.PinholeCameraIntrinsic(
+                w, h, k[0, 0], k[1, 1], k[0, 2] - 0.5, k[1, 2] - 0.5
+            )
             image = o3d.geometry.Image
             rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
                 image(np.zeros((h, w, 3), np.uint8)),
