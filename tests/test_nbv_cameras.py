@@ -54,6 +54,8 @@ def test_config_defaults_and_nbv_validation(tmp_path: Path):
     assert vd["camera_layout"] == "nbv"
     assert vd["method"] == "median"
     assert vd["nbv"]["orbit_views"] == 24
+    assert vd["nbv"]["patience"] == 3
+    assert virtual_depth.DEFAULT_NBV_SETTINGS["patience"] == 3
     assert cfg["pipelines"]["reconstruction"]["tiling"]["mode"] == "2d"
 
     # Omitting camera_layout and method defaults to nbv + median.
@@ -289,6 +291,11 @@ def test_nbv_checkpoint_keys_invalidate_and_preserve_orbit(tmp_path: Path):
     gen_nbv6 = run_hash_for(cfg_nbv6)
     assert gen_nbv6["virtual_depth_camera_layout"] == "nbv"
     assert gen_nbv6["virtual_depth_nbv_settings"]["orbit_views"] == 24
+    assert gen_nbv6["virtual_depth_nbv_settings"]["patience"] == 3
+
+    cfg_nbv_p2 = _base_config()
+    cfg_nbv_p2["pipelines"]["reconstruction"]["virtual_depth"]["nbv"]["patience"] = 2
+    gen_nbv_p2 = run_hash_for(cfg_nbv_p2)
 
     cfg_nbv12 = _base_config()
     cfg_nbv12["pipelines"]["reconstruction"]["virtual_depth"]["nbv"]["orbit_views"] = 12
@@ -296,9 +303,9 @@ def test_nbv_checkpoint_keys_invalidate_and_preserve_orbit(tmp_path: Path):
 
     hashes = {
         hashlib.sha256(json.dumps(g, sort_keys=True).encode()).hexdigest()
-        for g in (gen_orbit, gen_nbv6, gen_nbv12)
+        for g in (gen_orbit, gen_nbv6, gen_nbv_p2, gen_nbv12)
     }
-    assert len(hashes) == 3
+    assert len(hashes) == 4
     assert (
         cfg_mod.load_config(PROJECT_ROOT / "pipeline_config.indoor.sample.yaml")["pipelines"][
             "reconstruction"
