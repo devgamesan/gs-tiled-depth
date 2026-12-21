@@ -296,8 +296,38 @@ def _select_fps_indices(points: np.ndarray, max_count: int) -> list[int]:
     return selected
 
 
+_FACE_BATCH_SIZE = 500_000
+
+
+def _iter_face_geometry(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    batch_size: int = _FACE_BATCH_SIZE,
+):
+    """Yield (start, end, centroids_f64, normals_f64) per batch without full mesh copies."""
+    n_faces = len(faces)
+    step = max(1, int(batch_size))
+    for start in range(0, n_faces, step):
+        end = min(start + step, n_faces)
+        f_batch = faces[start:end]
+        v0 = np.asarray(vertices[f_batch[:, 0]], dtype=np.float64)
+        v1 = np.asarray(vertices[f_batch[:, 1]], dtype=np.float64)
+        v2 = np.asarray(vertices[f_batch[:, 2]], dtype=np.float64)
+        centroids = (v0 + v1 + v2) / 3.0
+        cross = np.cross(v1 - v0, v2 - v0)
+        lengths = np.linalg.norm(cross, axis=1, keepdims=True)
+        normals = np.divide(
+            cross,
+            lengths,
+            out=np.zeros_like(cross),
+            where=lengths > 1e-12,
+        )
+        yield start, end, centroids, normals
+
+
 def _occupied_surface_cells(
-    mesh_src: trimesh.Trimesh,
+    mesh: trimesh.Trimesh,
+    source_origin: np.ndarray,
     context: dict[str, Any],
     *,
     region_size: float = 16.0,
@@ -305,28 +335,42 @@ def _occupied_surface_cells(
     max_camera_height_frac: float = 0.78,
 ) -> list[dict[str, Any]]:
     """Find occupied horizontal scene cells for region-scaled semantic camera placement."""
-    if not len(mesh_src.faces):
+    if not len(mesh.faces):
         return []
-    bounds = np.asarray(mesh_src.bounds, dtype=np.float64)
+    origin = np.asarray(source_origin, dtype=np.float64)
+    bounds = np.asarray(mesh.bounds, dtype=np.float64) + origin
     up_idx = 1 if context["up_axis"] == "Y" else 2
     horiz_idx = [i for i in range(3) if i != up_idx]
     span = float(np.max(bounds[1, horiz_idx] - bounds[0, horiz_idx]))
     if span <= 24.0:
         return []
 
-    normals = np.asarray(mesh_src.face_normals, dtype=np.float64)
-    upward = normals[:, up_idx] >= 0.7
-    if int(np.count_nonzero(upward)) < min_faces:
+    cell_points: dict[tuple[int, int], list[np.ndarray]] = {}
+    upward_count = 0
+    for _, _, centroids, normals in _iter_face_geometry(mesh.vertices, mesh.faces):
+        upward = normals[:, up_idx] >= 0.7
+        if not np.any(upward):
+            continue
+        c_src = centroids[upward] + origin
+        upward_count += len(c_src)
+        bins = np.floor(c_src[:, horiz_idx] / region_size).astype(np.int64)
+        c_norm = _source_to_normalized(c_src, context).astype(np.float32)
+        unique_bins, inv = np.unique(bins, axis=0, return_inverse=True)
+        inv = inv.ravel()
+        for idx, b in enumerate(unique_bins):
+            key = (int(b[0]), int(b[1]))
+            cell_points.setdefault(key, []).append(c_norm[inv == idx])
+
+    if upward_count < min_faces:
         return []
-    centroids = np.asarray(mesh_src.triangles_center, dtype=np.float64)[upward]
-    bins = np.floor(centroids[:, horiz_idx] / region_size).astype(np.int64)
-    unique_bins, inv, counts = np.unique(bins, axis=0, return_inverse=True, return_counts=True)
-    inv = inv.ravel()
+
     scale = float(context["normalization_scale"])
     cells: list[dict[str, Any]] = []
-    for cid in np.flatnonzero(counts >= min_faces):
-        c_pts = centroids[inv == cid]
-        c_norm = _source_to_normalized(c_pts, context)
+    for key in sorted(cell_points):
+        chunks = cell_points[key]
+        if sum(len(chunk) for chunk in chunks) < min_faces:
+            continue
+        c_norm = np.concatenate(chunks, axis=0).astype(np.float64, copy=False)
         pmin, pmax = c_norm.min(axis=0), c_norm.max(axis=0)
         z_low = float(np.percentile(c_norm[:, 2], 15)) + 0.35 * scale
         z_high = float(np.percentile(c_norm[:, 2], 90))
@@ -336,7 +380,7 @@ def _occupied_surface_cells(
         cy = float(0.5 * (pmin[1] + pmax[1]))
         cells.append(
             {
-                "bin": unique_bins[cid],
+                "bin": np.asarray(key, dtype=np.int64),
                 "center_xy": np.asarray((cx, cy), dtype=np.float64),
                 "target": np.asarray((cx, cy, z_low), dtype=np.float64),
                 "z_max_cam": z_max_cam,
@@ -463,7 +507,8 @@ def _auto_surface_cameras(
 
 
 def _indoor_freespace_cameras(
-    mesh_src: trimesh.Trimesh,
+    mesh: trimesh.Trimesh,
+    source_origin: np.ndarray,
     context: dict[str, Any],
     count: int,
     resolution: tuple[int, int],
@@ -474,44 +519,53 @@ def _indoor_freespace_cameras(
     n_occupied_cells: int = 1,
 ):
     """Place eye-level cameras in mesh-verified free space, preferring finite surface hits."""
+    if not len(mesh.faces):
+        return [], 0.0, 0.0, 0.0
     if n_occupied_cells > 1:
         count = min(96, max(16, 4 * n_occupied_cells))
         cell_size = 2.0
-    verts = np.asarray(mesh_src.vertices, dtype=np.float64)
-    faces = np.asarray(mesh_src.faces, dtype=np.int32)
-    t_mesh = o3d.t.geometry.TriangleMesh.from_legacy(
-        o3d.geometry.TriangleMesh(
-            o3d.utility.Vector3dVector(verts),
-            o3d.utility.Vector3iVector(faces),
-        )
-    )
+    origin = np.asarray(source_origin, dtype=np.float64)
+    verts_f32 = np.ascontiguousarray(mesh.vertices, dtype=np.float32)
+    faces_i32 = np.ascontiguousarray(mesh.faces, dtype=np.int32)
+    t_mesh = o3d.t.geometry.TriangleMesh()
+    t_mesh.vertex.positions = o3d.core.Tensor(verts_f32)
+    t_mesh.triangle.indices = o3d.core.Tensor(faces_i32)
     scene = o3d.t.geometry.RaycastingScene()
     scene.add_triangles(t_mesh)
+    del verts_f32, faces_i32, t_mesh
 
     up_idx = 1 if context["up_axis"] == "Y" else 2
     horiz_idx = [i for i in range(3) if i != up_idx]
     up_vec = np.zeros(3, dtype=np.float64)
     up_vec[up_idx] = 1.0
 
-    centroids = np.asarray(mesh_src.triangles_center, dtype=np.float64)
-    normals = np.asarray(mesh_src.face_normals, dtype=np.float64)
-    upward = normals[:, up_idx] >= 0.7
-    if not np.any(upward):
+    cell_points: dict[tuple[int, int], list[np.ndarray]] = {}
+    for _, _, centroids, normals in _iter_face_geometry(mesh.vertices, mesh.faces):
+        upward = normals[:, up_idx] >= 0.7
+        if not np.any(upward):
+            continue
+        up_pts = centroids[upward]
+        bins = np.floor((up_pts[:, horiz_idx] + origin[horiz_idx]) / cell_size).astype(np.int64)
+        up_pts_f32 = up_pts.astype(np.float32)
+        unique_bins, inv = np.unique(bins, axis=0, return_inverse=True)
+        inv = inv.ravel()
+        for idx, b in enumerate(unique_bins):
+            key = (int(b[0]), int(b[1]))
+            cell_points.setdefault(key, []).append(up_pts_f32[inv == idx])
+
+    if not cell_points:
         return [], 0.0, 0.0, 0.0
 
-    up_pts = centroids[upward]
-    bins = np.floor(up_pts[:, horiz_idx] / cell_size).astype(np.int64)
-    _, inv = np.unique(bins, axis=0, return_inverse=True)
-    inv = inv.ravel()
-    n_cells = int(inv.max()) + 1
     rep_points = []
-    for cid in range(n_cells):
-        c_pts = up_pts[inv == cid]
-        if len(c_pts) < 5:
+    for key in sorted(cell_points):
+        chunks = cell_points[key]
+        if sum(len(chunk) for chunk in chunks) < 5:
             continue
+        c_pts = np.concatenate(chunks, axis=0)
         target_h = float(np.percentile(c_pts[:, up_idx], 20))
         pick = int(np.argmin(np.abs(c_pts[:, up_idx] - target_h)))
-        rep_points.append(c_pts[pick])
+        rep_points.append(c_pts[pick].astype(np.float64))
+    cell_points.clear()
 
     def _find_stations(clearance_thresh: float) -> list[np.ndarray]:
         stations_out: list[np.ndarray] = []
@@ -549,7 +603,7 @@ def _indoor_freespace_cameras(
     pitch = math.radians(-22.0)
     cos_p, sin_p = math.cos(pitch), math.sin(pitch)
     h0, h1 = horiz_idx
-    diag_src = float(np.linalg.norm(mesh_src.bounds[1] - mesh_src.bounds[0]))
+    diag_src = float(np.linalg.norm(mesh.bounds[1] - mesh.bounds[0]))
     max_hit = max(diag_src * 1.5, 4.0)
 
     def _collect_candidates(clearance_floor: float):
@@ -595,7 +649,9 @@ def _indoor_freespace_cameras(
             break
 
     cameras = []
-    for _, _, pos_src, tgt_src in chosen:
+    for _, _, pos_centered, tgt_centered in chosen:
+        pos_src = pos_centered + origin
+        tgt_src = tgt_centered + origin
         pos_norm = _source_to_normalized(pos_src[None, :], context)[0]
         tgt_norm = _source_to_normalized(tgt_src[None, :], context)[0]
         cameras.append(_camera_matrices(pos_norm, tgt_norm))
@@ -608,51 +664,71 @@ def _indoor_freespace_cameras(
     return cameras, focal, near, far
 
 
-def _aggregate_multiview_voxel_field(
-    view_records: list[dict[str, Any]],
-    context: dict[str, Any],
-    pixel_offset: float = 0.5,
-    stride: int = 1,
-    voxel_multiplier: float = 2.0,
-) -> dict[str, np.ndarray]:
-    """Aggregate valid per-pixel coarse probabilities into a sparse source-frame voxel grid."""
-    voxel_size = float(context["voxel_size"]) * voxel_multiplier
-    num_coarse = len(CLASS_NAMES)
-    all_keys: list[np.ndarray] = []
-    all_scores: list[np.ndarray] = []
-    all_weights: list[np.ndarray] = []
-    all_normals: list[np.ndarray] = []
+class _VoxelFieldAccumulator:
+    """Incrementally aggregate per-view semantic predictions into a sparse voxel grid."""
 
-    for rec in view_records:
-        depth = rec["depth"]
-        alpha = rec["alpha"]
-        valid = rec["valid"] & rec["edge_ok"]
-        coarse_probs = rec["coarse_probs"]
-        conf = rec["conf"]
-        cam_normals = rec["cam_normals"]
-        intrinsic = rec["intrinsic"]
-        c2w = np.linalg.inv(rec["w2c"])
+    def __init__(
+        self,
+        context: dict[str, Any],
+        *,
+        pixel_offset: float = 0.5,
+        stride: int = 1,
+        voxel_multiplier: float = 2.0,
+        compact_threshold: int = 2_000_000,
+    ) -> None:
+        self.context = context
+        self.voxel_size = float(context["voxel_size"]) * voxel_multiplier
+        self.pixel_offset = float(pixel_offset)
+        self.stride = int(stride)
+        self.compact_threshold = max(1, int(compact_threshold))
+        self.num_coarse = len(CLASS_NAMES)
+        self._keys: np.ndarray | None = None
+        self._scores: np.ndarray | None = None
+        self._weights: np.ndarray | None = None
+        self._normals: np.ndarray | None = None
+        self._counts: np.ndarray | None = None
+        self._pending_keys: list[np.ndarray] = []
+        self._pending_scores: list[np.ndarray] = []
+        self._pending_weights: list[np.ndarray] = []
+        self._pending_normals: list[np.ndarray] = []
+        self._pending_counts: list[np.ndarray] = []
+        self._pending_voxel_count = 0
 
-        if stride > 1:
-            sub = np.zeros_like(valid, dtype=bool)
-            sub[::stride, ::stride] = True
-            ys, xs = np.nonzero(valid & sub)
+    def add_view(
+        self,
+        *,
+        intrinsic: np.ndarray,
+        w2c: np.ndarray,
+        depth: np.ndarray,
+        alpha: np.ndarray,
+        valid: np.ndarray,
+        edge_ok: np.ndarray,
+        cam_normals: np.ndarray,
+        coarse_probs: np.ndarray,
+        conf: np.ndarray,
+    ) -> None:
+        mask = valid & edge_ok
+        if self.stride > 1:
+            sub = np.zeros_like(mask, dtype=bool)
+            sub[:: self.stride, :: self.stride] = True
+            ys, xs = np.nonzero(mask & sub)
         else:
-            ys, xs = np.nonzero(valid)
+            ys, xs = np.nonzero(mask)
         if not len(ys):
-            continue
+            return
 
+        c2w = np.linalg.inv(w2c)
         ds = depth[ys, xs]
         cam_pts = np.column_stack(
             (
-                (xs + pixel_offset - intrinsic[0, 2]) * ds / intrinsic[0, 0],
-                (ys + pixel_offset - intrinsic[1, 2]) * ds / intrinsic[1, 1],
+                (xs + self.pixel_offset - intrinsic[0, 2]) * ds / intrinsic[0, 0],
+                (ys + self.pixel_offset - intrinsic[1, 2]) * ds / intrinsic[1, 1],
                 ds,
                 np.ones(len(ds)),
             )
         )
         pts_norm = (cam_pts @ c2w.T)[:, :3]
-        pts_src = _normalized_to_source(pts_norm, context)
+        pts_src = _normalized_to_source(pts_norm, self.context)
 
         ray = cam_pts[:, :3]
         ray_norm = np.linalg.norm(ray, axis=1, keepdims=True)
@@ -660,15 +736,15 @@ def _aggregate_multiview_voxel_field(
         cn = cam_normals[ys, xs]
         cos_angle = np.clip(np.sum(cn * ray_dir, axis=1), 0.05, 1.0)
         n_norm = cn @ c2w[:3, :3].T
-        n_src = n_norm @ context["coordinate_transform"]
+        n_src = n_norm @ self.context["coordinate_transform"]
 
         w = (alpha[ys, xs] * conf[ys, xs] * cos_angle).astype(np.float32)
         p = coarse_probs[:, ys, xs].T.astype(np.float32)
         keep = w > 1e-4
         if not np.any(keep):
-            continue
+            return
 
-        ijk = np.floor(pts_src[keep] / voxel_size).astype(np.int32)
+        ijk = np.floor(pts_src[keep] / self.voxel_size).astype(np.int32)
         sc = p[keep] * w[keep, None]
         wt = w[keep]
         nr = n_src[keep].astype(np.float32) * w[keep, None]
@@ -688,141 +764,253 @@ def _aggregate_multiview_voxel_field(
         )
         vid = np.cumsum(new_v) - 1
         nv = int(vid[-1]) + 1
-        v_scores = np.zeros((nv, num_coarse), dtype=np.float32)
+        v_scores = np.zeros((nv, self.num_coarse), dtype=np.float32)
         np.add.at(v_scores, vid, sc[perm_v])
         v_weights = np.bincount(vid, weights=wt[perm_v], minlength=nv).astype(np.float32)
         v_normals = np.zeros((nv, 3), dtype=np.float32)
         np.add.at(v_normals, vid, nr[perm_v])
 
-        all_keys.append(ijk_s[new_v])
-        all_scores.append(v_scores)
-        all_weights.append(v_weights)
-        all_normals.append(v_normals)
+        self._pending_keys.append(ijk_s[new_v])
+        self._pending_scores.append(v_scores)
+        self._pending_weights.append(v_weights)
+        self._pending_normals.append(v_normals)
+        self._pending_counts.append(np.ones(nv, dtype=np.int32))
+        self._pending_voxel_count += nv
+        if self._pending_voxel_count >= self.compact_threshold:
+            self._compact()
 
-    if not all_keys:
+    def _compact(self) -> None:
+        if not self._pending_keys:
+            return
+        keys_parts = self._pending_keys if self._keys is None else [self._keys, *self._pending_keys]
+        scores_parts = (
+            self._pending_scores if self._scores is None else [self._scores, *self._pending_scores]
+        )
+        weights_parts = (
+            self._pending_weights
+            if self._weights is None
+            else [self._weights, *self._pending_weights]
+        )
+        normals_parts = (
+            self._pending_normals
+            if self._normals is None
+            else [self._normals, *self._pending_normals]
+        )
+        counts_parts = (
+            self._pending_counts if self._counts is None else [self._counts, *self._pending_counts]
+        )
+        keys_arr = np.concatenate(keys_parts, axis=0)
+        scores_arr = np.concatenate(scores_parts, axis=0)
+        weights_arr = np.concatenate(weights_parts, axis=0)
+        normals_arr = np.concatenate(normals_parts, axis=0)
+        counts_arr = np.concatenate(counts_parts, axis=0)
+        self._pending_keys.clear()
+        self._pending_scores.clear()
+        self._pending_weights.clear()
+        self._pending_normals.clear()
+        self._pending_counts.clear()
+        self._pending_voxel_count = 0
+        del keys_parts, scores_parts, weights_parts, normals_parts, counts_parts
+
+        order_all = (
+            np.ascontiguousarray(keys_arr, dtype=np.int32)
+            .view([("i", np.int32), ("j", np.int32), ("k", np.int32)])
+            .ravel()
+        )
+        perm = np.argsort(order_all, kind="mergesort")
+        keys_s = keys_arr[perm]
+        new_voxel = (
+            np.r_[True, np.any(keys_s[1:] != keys_s[:-1], axis=1)]
+            if len(keys_s) > 1
+            else np.asarray([True])
+        )
+        vox_id = np.cumsum(new_voxel) - 1
+        num_vox = int(vox_id[-1]) + 1
+
+        self._keys = np.ascontiguousarray(keys_s[new_voxel])
+        agg_scores = np.zeros((num_vox, self.num_coarse), dtype=np.float32)
+        np.add.at(agg_scores, vox_id, scores_arr[perm])
+        self._scores = agg_scores
+        self._weights = np.bincount(vox_id, weights=weights_arr[perm], minlength=num_vox).astype(
+            np.float32
+        )
+        agg_normals = np.zeros((num_vox, 3), dtype=np.float32)
+        np.add.at(agg_normals, vox_id, normals_arr[perm])
+        self._normals = agg_normals
+        agg_counts = np.zeros(num_vox, dtype=np.int32)
+        np.add.at(agg_counts, vox_id, counts_arr[perm])
+        self._counts = agg_counts
+
+    def finalize(self, *, source_origin: np.ndarray | None = None) -> dict[str, np.ndarray]:
+        self._compact()
+        if self._keys is None or not len(self._keys):
+            return {
+                "centers": np.empty((0, 3), dtype=np.float32),
+                "scores": np.empty((0, self.num_coarse), dtype=np.float32),
+                "weights": np.empty(0, dtype=np.float32),
+                "normals": np.empty((0, 3), dtype=np.float32),
+                "view_counts": np.empty(0, dtype=np.int32),
+            }
+        assert self._scores is not None
+        assert self._weights is not None
+        assert self._normals is not None
+        assert self._counts is not None
+        nlen = np.linalg.norm(self._normals, axis=1, keepdims=True)
+        agg_normals = np.where(nlen > 1e-6, self._normals / np.maximum(nlen, 1e-6), 0.0).astype(
+            np.float32
+        )
+        centers_f64 = (self._keys.astype(np.float64) + 0.5) * self.voxel_size
+        if source_origin is not None:
+            centers_f64 -= np.asarray(source_origin, dtype=np.float64)
         return {
-            "centers": np.empty((0, 3), dtype=np.float32),
-            "scores": np.empty((0, num_coarse), dtype=np.float32),
-            "weights": np.empty(0, dtype=np.float32),
-            "normals": np.empty((0, 3), dtype=np.float32),
-            "view_counts": np.empty(0, dtype=np.int32),
+            "centers": centers_f64.astype(np.float32),
+            "scores": self._scores,
+            "weights": self._weights,
+            "normals": agg_normals,
+            "view_counts": self._counts,
         }
 
-    keys_arr = np.concatenate(all_keys, axis=0)
-    scores_arr = np.concatenate(all_scores, axis=0)
-    weights_arr = np.concatenate(all_weights, axis=0)
-    normals_arr = np.concatenate(all_normals, axis=0)
 
-    order_all = (
-        np.ascontiguousarray(keys_arr, dtype=np.int32)
-        .view([("i", np.int32), ("j", np.int32), ("k", np.int32)])
-        .ravel()
+def _aggregate_multiview_voxel_field(
+    view_records: list[dict[str, Any]],
+    context: dict[str, Any],
+    pixel_offset: float = 0.5,
+    stride: int = 1,
+    voxel_multiplier: float = 2.0,
+) -> dict[str, np.ndarray]:
+    """Aggregate valid per-pixel coarse probabilities into a sparse source-frame voxel grid."""
+    accumulator = _VoxelFieldAccumulator(
+        context,
+        pixel_offset=pixel_offset,
+        stride=stride,
+        voxel_multiplier=voxel_multiplier,
     )
-    perm = np.argsort(order_all, kind="mergesort")
-    keys_s = keys_arr[perm]
-    scores_s = scores_arr[perm]
-    weights_s = weights_arr[perm]
-    normals_s = normals_arr[perm]
-
-    new_voxel = (
-        np.r_[True, np.any(keys_s[1:] != keys_s[:-1], axis=1)]
-        if len(keys_s) > 1
-        else np.asarray([True])
-    )
-    vox_id = np.cumsum(new_voxel) - 1
-    num_vox = int(vox_id[-1]) + 1
-    unique_ijk = keys_s[new_voxel]
-
-    agg_scores = np.zeros((num_vox, num_coarse), dtype=np.float32)
-    np.add.at(agg_scores, vox_id, scores_s)
-    agg_weights = np.bincount(vox_id, weights=weights_s, minlength=num_vox).astype(np.float32)
-    agg_normals = np.zeros((num_vox, 3), dtype=np.float32)
-    np.add.at(agg_normals, vox_id, normals_s)
-    nlen = np.linalg.norm(agg_normals, axis=1, keepdims=True)
-    agg_normals = np.where(nlen > 1e-6, agg_normals / np.maximum(nlen, 1e-6), 0.0).astype(
-        np.float32
-    )
-    view_counts = np.bincount(vox_id, minlength=num_vox).astype(np.int32)
-    centers = ((unique_ijk.astype(np.float64) + 0.5) * voxel_size).astype(np.float32)
-
-    return {
-        "centers": centers,
-        "scores": agg_scores,
-        "weights": agg_weights,
-        "normals": agg_normals,
-        "view_counts": view_counts,
-    }
+    for rec in view_records:
+        accumulator.add_view(
+            intrinsic=rec["intrinsic"],
+            w2c=rec["w2c"],
+            depth=rec["depth"],
+            alpha=rec["alpha"],
+            valid=rec["valid"],
+            edge_ok=rec["edge_ok"],
+            cam_normals=rec["cam_normals"],
+            coarse_probs=rec["coarse_probs"],
+            conf=rec["conf"],
+        )
+    return accumulator.finalize(source_origin=None)
 
 
 def _transfer_multiview(
-    mesh_src: trimesh.Trimesh,
+    mesh: trimesh.Trimesh,
     field: dict[str, np.ndarray],
     voxel_size: float,
     *,
+    source_origin: np.ndarray | None = None,
     radius_voxels: float = 1.5,
     normal_dot_min: float = 0.3,
     normal_weight_power: float = 0.0,
+    batch_size: int = _FACE_BATCH_SIZE,
+    include_probs: bool = False,
 ) -> dict[str, np.ndarray]:
-    """Transfer sparse voxel semantic field to mesh faces using surface-compatible queries."""
-    n_faces = len(mesh_src.faces)
+    """Transfer sparse voxel semantic field to mesh faces in bounded-memory batches."""
+    n_faces = len(mesh.faces)
     num_coarse = len(CLASS_NAMES)
-    probs = np.zeros((n_faces, num_coarse), dtype=np.float32)
     labels = np.zeros(n_faces, dtype=np.int32)
     confs = np.zeros(n_faces, dtype=np.float32)
     views = np.zeros(n_faces, dtype=np.int32)
-    centroids = np.asarray(mesh_src.triangles_center, dtype=np.float32)
+    probs = np.zeros((n_faces, num_coarse), dtype=np.float32) if include_probs else None
+    centroids_out = np.zeros((n_faces, 3), dtype=np.float32) if include_probs else None
 
     if not len(field["centers"]) or not n_faces:
-        return {
+        result: dict[str, np.ndarray] = {
             "labels": labels,
             "confidences": confs,
-            "probs": probs,
             "views": views,
-            "face_centroids": centroids,
         }
+        if include_probs:
+            assert probs is not None and centroids_out is not None
+            if source_origin is not None and n_faces:
+                origin = np.asarray(source_origin, dtype=np.float64)
+                for start, end, c_batch, _ in _iter_face_geometry(
+                    mesh.vertices, mesh.faces, batch_size=batch_size
+                ):
+                    centroids_out[start:end] = (c_batch + origin).astype(np.float32)
+            elif n_faces:
+                for start, end, c_batch, _ in _iter_face_geometry(
+                    mesh.vertices, mesh.faces, batch_size=batch_size
+                ):
+                    centroids_out[start:end] = c_batch.astype(np.float32)
+            result["probs"] = probs
+            result["face_centroids"] = centroids_out
+        return result
 
-    fnormals = np.asarray(mesh_src.face_normals, dtype=np.float32)
     tree = cKDTree(field["centers"])
     radius = radius_voxels * voxel_size
-    dists, idxs = tree.query(centroids, k=8, distance_upper_bound=radius)
     n_vox = len(field["centers"])
+    origin = np.asarray(source_origin, dtype=np.float64) if source_origin is not None else None
+    f_normals_field = field["normals"]
+    f_scores = field["scores"]
+    f_view_counts = field["view_counts"]
+    inv_voxel = 1.0 / max(voxel_size, 1e-6)
 
-    valid_hit = idxs < n_vox
-    safe_idx = np.where(valid_hit, idxs, 0)
-    v_normals = field["normals"][safe_idx]
-    dot = np.abs(np.sum(v_normals * fnormals[:, None, :], axis=-1))
-    n_len = np.linalg.norm(v_normals, axis=-1)
-    normal_ok = (n_len < 0.2) | (dot >= normal_dot_min)
-    use = valid_hit & normal_ok
-    dist_w = np.exp(-0.5 * (np.where(use, dists, 0.0) / max(voxel_size, 1e-6)) ** 2).astype(
-        np.float32
-    )
-    if normal_weight_power > 0.0:
-        ang_w = np.where(n_len < 0.2, 1.0, np.power(np.clip(dot, 0.0, 1.0), normal_weight_power))
-        dist_w *= ang_w.astype(np.float32)
-    dist_w *= use.astype(np.float32)
+    for start, end, c_batch, n_batch in _iter_face_geometry(
+        mesh.vertices, mesh.faces, batch_size=batch_size
+    ):
+        if origin is not None:
+            c_batch = c_batch + origin
+        c_f32 = c_batch.astype(np.float32, copy=False)
+        n_f32 = n_batch.astype(np.float32, copy=False)
+        if centroids_out is not None:
+            centroids_out[start:end] = c_f32
 
-    face_scores = np.einsum("fk,fkc->fc", dist_w, field["scores"][safe_idx])
-    views = np.max(np.where(use, field["view_counts"][safe_idx], 0), axis=1).astype(np.int32)
+        dists, idxs = tree.query(c_f32, k=8, distance_upper_bound=radius)
+        valid_hit = idxs < n_vox
+        safe_idx = np.where(valid_hit, idxs, 0)
+        v_normals = f_normals_field[safe_idx]
+        dot = np.abs(np.sum(v_normals * n_f32[:, None, :], axis=-1))
+        n_len = np.linalg.norm(v_normals, axis=-1)
+        normal_ok = (n_len < 0.2) | (dot >= normal_dot_min)
+        use = valid_hit & normal_ok
+        dist_w = np.exp(-0.5 * (np.where(use, dists, 0.0) * inv_voxel) ** 2).astype(np.float32)
+        if normal_weight_power > 0.0:
+            ang_w = np.where(
+                n_len < 0.2, 1.0, np.power(np.clip(dot, 0.0, 1.0), normal_weight_power)
+            )
+            dist_w *= ang_w.astype(np.float32)
+        dist_w *= use.astype(np.float32)
 
-    total = face_scores.sum(axis=1)
-    has_score = total > 1e-6
-    probs[has_score] = face_scores[has_score] / total[has_score, None]
-    valid_probs = probs[:, 1:]
-    valid_sum = valid_probs.sum(axis=1)
-    best_cls = np.argmax(valid_probs, axis=1) + 1
-    best_conf = np.where(
-        valid_sum > 1e-6, valid_probs.max(axis=1) / np.maximum(valid_sum, 1e-6), 0.0
-    )
-    effective_conf = (best_conf * valid_sum).astype(np.float32)
-    labels = np.where(has_score & (valid_sum > 1e-6), best_cls, UNKNOWN_ID).astype(np.int32)
-    return {
+        face_scores = np.einsum("fk,fkc->fc", dist_w, f_scores[safe_idx])
+        views[start:end] = np.max(np.where(use, f_view_counts[safe_idx], 0), axis=1).astype(
+            np.int32
+        )
+
+        total = face_scores.sum(axis=1)
+        has_score = total > 1e-6
+        batch_probs = np.zeros_like(face_scores)
+        batch_probs[has_score] = face_scores[has_score] / total[has_score, None]
+        if probs is not None:
+            probs[start:end] = batch_probs
+        valid_probs = batch_probs[:, 1:]
+        valid_sum = valid_probs.sum(axis=1)
+        best_cls = np.argmax(valid_probs, axis=1) + 1
+        best_conf = np.where(
+            valid_sum > 1e-6, valid_probs.max(axis=1) / np.maximum(valid_sum, 1e-6), 0.0
+        )
+        confs[start:end] = (best_conf * valid_sum).astype(np.float32)
+        labels[start:end] = np.where(has_score & (valid_sum > 1e-6), best_cls, UNKNOWN_ID).astype(
+            np.int32
+        )
+
+    result = {
         "labels": labels,
-        "confidences": effective_conf,
-        "probs": probs,
+        "confidences": confs,
         "views": views,
-        "face_centroids": centroids,
     }
+    if include_probs:
+        assert probs is not None and centroids_out is not None
+        result["probs"] = probs
+        result["face_centroids"] = centroids_out
+    return result
 
 
 def _sidecar_cache_key(
@@ -834,7 +1022,7 @@ def _sidecar_cache_key(
         np.round(np.asarray(mesh.bounds, dtype=np.float64), 6).tolist() if len(mesh.faces) else []
     )
     payload = {
-        "schema_version": 3,
+        "schema_version": 4,
         "source_sha256": context["source_sha256"],
         "model": semantic_settings["model"],
         "camera_mode": semantic_settings["camera_mode"],
@@ -861,18 +1049,43 @@ def _save_sidecar(path: Path, key: str, sidecar: dict[str, Any]) -> None:
         "camera_count": int(sidecar.get("camera_count", 0)),
         "inference_seconds": float(sidecar.get("inference_seconds", 0.0)),
     }
+    voxel_field = sidecar.get("voxel_field")
     try:
         with temporary.open("wb") as stream:
-            np.savez(
-                stream,
-                cache_key=np.asarray(key),
-                labels=np.asarray(sidecar["labels"], dtype=np.int32),
-                confidences=np.asarray(sidecar["confidences"], dtype=np.float32),
-                views=np.asarray(sidecar["views"], dtype=np.int32),
-                probs=np.asarray(sidecar["probs"], dtype=np.float32),
-                face_centroids=np.asarray(sidecar["face_centroids"], dtype=np.float32),
-                metadata=np.asarray(json.dumps(metadata, ensure_ascii=False)),
-            )
+            if voxel_field is not None:
+                np.savez(
+                    stream,
+                    cache_key=np.asarray(key),
+                    labels=np.asarray(sidecar["labels"], dtype=np.int32),
+                    confidences=np.asarray(sidecar["confidences"], dtype=np.float32),
+                    views=np.asarray(sidecar["views"], dtype=np.int32),
+                    voxel_centers=np.asarray(voxel_field["centers"], dtype=np.float32),
+                    voxel_scores=np.asarray(voxel_field["scores"], dtype=np.float32),
+                    voxel_normals=np.asarray(voxel_field["normals"], dtype=np.float32),
+                    voxel_view_counts=np.asarray(voxel_field["view_counts"], dtype=np.int32),
+                    voxel_size=np.asarray(float(voxel_field["voxel_size"]), dtype=np.float64),
+                    metadata=np.asarray(json.dumps(metadata, ensure_ascii=False)),
+                )
+            elif "probs" in sidecar and "face_centroids" in sidecar:
+                np.savez(
+                    stream,
+                    cache_key=np.asarray(key),
+                    labels=np.asarray(sidecar["labels"], dtype=np.int32),
+                    confidences=np.asarray(sidecar["confidences"], dtype=np.float32),
+                    views=np.asarray(sidecar["views"], dtype=np.int32),
+                    probs=np.asarray(sidecar["probs"], dtype=np.float32),
+                    face_centroids=np.asarray(sidecar["face_centroids"], dtype=np.float32),
+                    metadata=np.asarray(json.dumps(metadata, ensure_ascii=False)),
+                )
+            else:
+                np.savez(
+                    stream,
+                    cache_key=np.asarray(key),
+                    labels=np.asarray(sidecar["labels"], dtype=np.int32),
+                    confidences=np.asarray(sidecar["confidences"], dtype=np.float32),
+                    views=np.asarray(sidecar["views"], dtype=np.int32),
+                    metadata=np.asarray(json.dumps(metadata, ensure_ascii=False)),
+                )
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -886,18 +1099,28 @@ def _load_sidecar(path: Path, key: str) -> dict[str, Any] | None:
             if str(archive["cache_key"].item()) != key:
                 return None
             metadata = json.loads(str(archive["metadata"].item()))
-            return {
+            result: dict[str, Any] = {
                 "labels": np.asarray(archive["labels"], dtype=np.int32),
                 "confidences": np.asarray(archive["confidences"], dtype=np.float32),
                 "views": np.asarray(archive["views"], dtype=np.int32),
-                "probs": np.asarray(archive["probs"], dtype=np.float32),
-                "face_centroids": np.asarray(archive["face_centroids"], dtype=np.float32),
                 "model": metadata.get("model"),
                 "commit": metadata.get("commit"),
                 "camera_count": int(metadata.get("camera_count", 0)),
                 "inference_seconds": float(metadata.get("inference_seconds", 0.0)),
                 "cache_reused": True,
             }
+            if "voxel_centers" in archive.files:
+                result["voxel_field"] = {
+                    "centers": np.asarray(archive["voxel_centers"], dtype=np.float32),
+                    "scores": np.asarray(archive["voxel_scores"], dtype=np.float32),
+                    "normals": np.asarray(archive["voxel_normals"], dtype=np.float32),
+                    "view_counts": np.asarray(archive["voxel_view_counts"], dtype=np.int32),
+                    "voxel_size": float(archive["voxel_size"].item()),
+                }
+            elif "probs" in archive.files and "face_centroids" in archive.files:
+                result["probs"] = np.asarray(archive["probs"], dtype=np.float32)
+                result["face_centroids"] = np.asarray(archive["face_centroids"], dtype=np.float32)
+            return result
     except (OSError, ValueError, KeyError, json.JSONDecodeError):
         return None
 
@@ -986,11 +1209,6 @@ def run_semantic_inference(
     _import_semantic_dependencies()
     from gsplat import rasterization
 
-    mesh_src = trimesh.Trimesh(
-        vertices=np.asarray(mesh.vertices, dtype=np.float64) + source_origin,
-        faces=np.asarray(mesh.faces, dtype=np.int64),
-        process=False,
-    )
     device = context.get("device")
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1004,6 +1222,24 @@ def run_semantic_inference(
     alpha_threshold = float(context.get("min_alpha", 0.5))
     voxel_size = float(context["voxel_size"])
     norm_voxel = voxel_size * float(context["normalization_scale"])
+
+    # Compute mesh-based regions and indoor freespace cameras before loading PLY/EoMT
+    # so the Embree BVH is released prior to Gaussian and model allocations.
+    occupied_cells = _occupied_surface_cells(mesh, source_origin, context)
+    n_cells = max(1, len(occupied_cells))
+    cameras_groups: list[tuple[list[tuple[np.ndarray, np.ndarray]], float, float, float]] = []
+    if camera_mode in ("indoor_freespace", "combined"):
+        cams_f, focal_f, near_f, far_f = _indoor_freespace_cameras(
+            mesh,
+            source_origin,
+            context,
+            16,
+            (width, height),
+            fov_degrees,
+            n_occupied_cells=n_cells,
+        )
+        if cams_f:
+            cameras_groups.append((cams_f, focal_f, near_f, far_f))
 
     log(f"[semantic] loading model={model_id} camera_mode={camera_mode} device={device}")
     processor, model, image_cls, dtype, commit, id2label = _load_eomt(model_id, device)
@@ -1038,9 +1274,8 @@ def run_semantic_inference(
 
     core_lower = pts_norm.min(axis=0)
     core_upper = pts_norm.max(axis=0)
-    occupied_cells = _occupied_surface_cells(mesh_src, context)
-    n_cells = max(1, len(occupied_cells))
-    cameras_groups: list[tuple[list[tuple[np.ndarray, np.ndarray]], float, float, float]] = []
+    del data, indices, src_pts, scales_log, scales, quats, opacity, sh_dc
+
     if camera_mode in ("auto_surface", "combined"):
         cams_a, focal_a, near_a, far_a = _auto_surface_cameras(
             pts_norm,
@@ -1053,25 +1288,15 @@ def run_semantic_inference(
             occupied_cells=occupied_cells,
         )
         if cams_a:
-            cameras_groups.append((cams_a, focal_a, near_a, far_a))
-    if camera_mode in ("indoor_freespace", "combined"):
-        cams_f, focal_f, near_f, far_f = _indoor_freespace_cameras(
-            mesh_src,
-            context,
-            16,
-            (width, height),
-            fov_degrees,
-            n_occupied_cells=n_cells,
-        )
-        if cams_f:
-            cameras_groups.append((cams_f, focal_f, near_f, far_f))
+            cameras_groups.insert(0, (cams_a, focal_a, near_a, far_a))
     if not cameras_groups:
         cams_a, focal_a, near_a, far_a = _auto_surface_cameras(
             pts_norm, core_lower, core_upper, context, 16, (width, height), fov_degrees
         )
         cameras_groups.append((cams_a, focal_a, near_a, far_a))
+    del pts_norm
 
-    view_records: list[dict[str, Any]] = []
+    accumulator = _VoxelFieldAccumulator(context, pixel_offset=0.5, stride=1, voxel_multiplier=2.0)
     infer_seconds = 0.0
     total_cams = sum(len(group[0]) for group in cameras_groups)
     log(
@@ -1132,18 +1357,16 @@ def run_semantic_inference(
                 alpha_np < alpha_threshold,
             )
             infer_seconds += dt_inf
-            view_records.append(
-                {
-                    "intrinsic": intrinsic_matrix,
-                    "w2c": w2c,
-                    "depth": depth_np,
-                    "alpha": alpha_np,
-                    "valid": valid_np,
-                    "edge_ok": edge_ok,
-                    "cam_normals": cam_normals,
-                    "coarse_probs": coarse_probs,
-                    "conf": conf,
-                }
+            accumulator.add_view(
+                intrinsic=intrinsic_matrix,
+                w2c=w2c,
+                depth=depth_np,
+                alpha=alpha_np,
+                valid=valid_np,
+                edge_ok=edge_ok,
+                cam_normals=cam_normals,
+                coarse_probs=coarse_probs,
+                conf=conf,
             )
 
     del means_gpu, quats_gpu, scales_gpu, opacities_gpu, colors_gpu, model, processor
@@ -1151,23 +1374,27 @@ def run_semantic_inference(
         torch.cuda.empty_cache()
 
     semantic_voxel_size = voxel_size * 2.0
-    field = _aggregate_multiview_voxel_field(
-        view_records, context, pixel_offset=0.5, stride=1, voxel_multiplier=2.0
-    )
+    field = accumulator.finalize(source_origin=source_origin)
+    del accumulator
     transferred = _transfer_multiview(
-        mesh_src,
+        mesh,
         field,
         semantic_voxel_size,
         radius_voxels=1.5,
         normal_dot_min=0.3,
         normal_weight_power=0.0,
     )
-    # Shift centroids into the working mesh coordinate frame (minus source_origin).
-    transferred["face_centroids"] = (
-        transferred["face_centroids"].astype(np.float64) - source_origin
-    ).astype(np.float32)
+    voxel_field = {
+        "centers": field["centers"],
+        "scores": field["scores"],
+        "normals": field["normals"],
+        "view_counts": field["view_counts"],
+        "voxel_size": semantic_voxel_size,
+    }
+    del field
     sidecar: dict[str, Any] = {
         **transferred,
+        "voxel_field": voxel_field,
         "model": model_id,
         "commit": commit,
         "camera_count": total_cams,
@@ -1178,6 +1405,7 @@ def run_semantic_inference(
         _save_sidecar(cache_path, cache_key, sidecar)
     log(
         f"[semantic] completed views={total_cams} inference_seconds={infer_seconds:.2f} "
+        f"voxels={len(voxel_field['centers']):,} "
         f"labeled_faces={int(np.count_nonzero(sidecar['labels'] > UNKNOWN_ID)):,}/{len(mesh.faces):,}"
     )
     return sidecar
@@ -1187,47 +1415,67 @@ def reproject_semantic_labels(
     sidecar: dict[str, Any],
     target_mesh: trimesh.Trimesh,
     voxel_size: float,
+    *,
+    batch_size: int = _FACE_BATCH_SIZE,
 ) -> dict[str, Any]:
-    """Reproject semantic probabilities and view counts onto a modified target mesh."""
+    """Reproject semantic predictions onto a modified target mesh in bounded-memory batches."""
+    voxel_field = sidecar.get("voxel_field")
+    if voxel_field is not None:
+        return _transfer_multiview(
+            target_mesh,
+            voxel_field,
+            float(voxel_field.get("voxel_size", voxel_size * 2.0)),
+            radius_voxels=1.5,
+            normal_dot_min=0.3,
+            normal_weight_power=0.0,
+            batch_size=batch_size,
+        )
+
     src_centroids = np.asarray(sidecar["face_centroids"], dtype=np.float32)
     src_probs = np.asarray(sidecar["probs"], dtype=np.float32)
     src_views = np.asarray(sidecar["views"], dtype=np.int32)
-    dst_centroids = np.asarray(target_mesh.triangles_center, dtype=np.float32)
-    n_dst = len(dst_centroids)
+    n_dst = len(target_mesh.faces)
+    labels = np.zeros(n_dst, dtype=np.int32)
+    confs = np.zeros(n_dst, dtype=np.float32)
+    views = np.zeros(n_dst, dtype=np.int32)
     if not len(src_centroids) or not n_dst:
         return {
-            "labels": np.zeros(n_dst, dtype=np.int32),
-            "confidences": np.zeros(n_dst, dtype=np.float32),
-            "views": np.zeros(n_dst, dtype=np.int32),
-            "probs": np.zeros((n_dst, len(CLASS_NAMES)), dtype=np.float32),
-            "face_centroids": dst_centroids,
+            "labels": labels,
+            "confidences": confs,
+            "views": views,
         }
 
     tree = cKDTree(src_centroids)
     radius = 3.0 * voxel_size
-    dists, idxs = tree.query(dst_centroids, k=16, distance_upper_bound=radius)
     n_src = len(src_centroids)
-    hit = idxs < n_src
-    safe_idx = np.where(hit, idxs, 0)
-    w = np.exp(-0.5 * (np.where(hit, dists, 0.0) / max(voxel_size, 1e-6)) ** 2).astype(np.float32)
-    w *= hit.astype(np.float32)
-    dst_probs = np.einsum("fk,fkc->fc", w, src_probs[safe_idx])
-    w_sum = dst_probs.sum(axis=1)
-    valid_dst = w_sum > 1e-6
-    norm_probs = np.zeros_like(dst_probs)
-    norm_probs[valid_dst] = dst_probs[valid_dst] / w_sum[valid_dst, None]
-    valid_cls = norm_probs[:, 1:]
-    v_sum = valid_cls.sum(axis=1)
-    best_cls = np.argmax(valid_cls, axis=1) + 1
-    confs = np.where(v_sum > 1e-6, valid_cls.max(axis=1), 0.0).astype(np.float32)
-    views = np.max(np.where(hit, src_views[safe_idx], 0), axis=1).astype(np.int32)
-    labels = np.where(valid_dst & (v_sum > 1e-6), best_cls, UNKNOWN_ID).astype(np.int32)
+    inv_voxel = 1.0 / max(voxel_size, 1e-6)
+    for start, end, c_batch, _ in _iter_face_geometry(
+        target_mesh.vertices, target_mesh.faces, batch_size=batch_size
+    ):
+        dists, idxs = tree.query(
+            c_batch.astype(np.float32, copy=False), k=16, distance_upper_bound=radius
+        )
+        hit = idxs < n_src
+        safe_idx = np.where(hit, idxs, 0)
+        w = np.exp(-0.5 * (np.where(hit, dists, 0.0) * inv_voxel) ** 2).astype(np.float32)
+        w *= hit.astype(np.float32)
+        dst_probs = np.einsum("fk,fkc->fc", w, src_probs[safe_idx])
+        w_sum = dst_probs.sum(axis=1)
+        valid_dst = w_sum > 1e-6
+        norm_probs = np.zeros_like(dst_probs)
+        norm_probs[valid_dst] = dst_probs[valid_dst] / w_sum[valid_dst, None]
+        valid_cls = norm_probs[:, 1:]
+        v_sum = valid_cls.sum(axis=1)
+        best_cls = np.argmax(valid_cls, axis=1) + 1
+        confs[start:end] = np.where(v_sum > 1e-6, valid_cls.max(axis=1), 0.0).astype(np.float32)
+        views[start:end] = np.max(np.where(hit, src_views[safe_idx], 0), axis=1).astype(np.int32)
+        labels[start:end] = np.where(valid_dst & (v_sum > 1e-6), best_cls, UNKNOWN_ID).astype(
+            np.int32
+        )
     return {
         "labels": labels,
         "confidences": confs,
         "views": views,
-        "probs": norm_probs,
-        "face_centroids": dst_centroids,
     }
 
 
