@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +29,28 @@ from .virtual_depth import (
     _update_probe_coverage_gpu,
     _valid_depth,
 )
+
+_experiment: ContextVar[tuple[dict | None, dict] | None] = ContextVar(
+    "nbv_experiment", default=None
+)
+
+
+@contextmanager
+def _nbv_experiment(control: dict | None = None):
+    """Record NBV controls or evaluate disagreement within their per-tile frame budgets."""
+    tiles = {}
+    token = _experiment.set((control, tiles))
+    try:
+        yield tiles
+    finally:
+        _experiment.reset(token)
+
+
+def _uncovered_probes(agree: torch.Tensor, flagged: torch.Tensor | None):
+    uncovered = agree < 2
+    if flagged is not None:
+        uncovered |= flagged & (agree < 3)
+    return uncovered
 
 
 def _open3d_depth_image(depth: torch.Tensor, device: torch.device):
@@ -208,6 +232,22 @@ def _render_tile_mesh(
     transfer_seconds = 0.0
     integration_seconds = 0.0
     view_index = 0
+    experiment = _experiment.get()
+    flagged_gpu = None
+    rendered_cameras = []
+    reference = None
+    budget = None
+    if experiment is not None:
+        if not use_nbv or depth_method != "median":
+            raise ValueError("NBV experiments require median depth and NBV cameras")
+        tile_id = "_".join(map(str, tile_key))
+        control, tiles = experiment
+        if control is not None:
+            reference = control[tile_id]
+            budget = int(reference["frames"])
+            if reference["orbit_frames"] != len(cameras) or budget < len(cameras):
+                raise ValueError("Control orbit camera budget mismatch")
+
     intrinsic_cache: dict[float, tuple[np.ndarray, object, torch.Tensor, object]] = {}
 
     def _intrinsic_bundle(view_focal: float):
@@ -262,7 +302,7 @@ def _render_tile_mesh(
             cuda_end = torch.cuda.Event(enable_timing=True)
             cuda_start.record()
         camera_tensor = torch.as_tensor(world_to_camera, dtype=torch.float32, device=target_device)
-        depth, alpha_image = _render_depth_view(
+        depth, alpha_image, expected = _render_depth_view(
             rasterization,
             gpu_state["points"],
             gpu_state["quaternions"],
@@ -299,7 +339,12 @@ def _render_tile_mesh(
                 view_far,
                 voxel_size,
                 target_device,
+                expected,
+                flagged_gpu,
             )
+        del expected
+        if experiment is not None:
+            rendered_cameras.append(world_to_camera.tolist())
         if profiler is not None:
             profiler.set_stage("device_to_host_transfer_and_wait")
         transfer_started = time.perf_counter()
@@ -415,6 +460,8 @@ def _render_tile_mesh(
         probes_np = _build_nbv_probes(points, opacity, tile_lower, tile_upper, voxel_size)
         probes_gpu = torch.as_tensor(probes_np, dtype=torch.float32, device=target_device)
         agree_gpu = torch.zeros(len(probes_np), dtype=torch.int32, device=target_device)
+        if experiment is not None:
+            flagged_gpu = torch.zeros_like(agree_gpu, dtype=torch.bool)
         for _, world_to_camera in cameras:
             _integrate_view(world_to_camera, focal, near, far, probes_gpu, agree_gpu)
 
@@ -434,7 +481,17 @@ def _render_tile_mesh(
         interior_focal = _focal_for_fov(height, interior_fov)
         interior_near = float(nbv["interior_near_units"]) * normalization_scale
 
-        if len(probes_np) > 0 and c2 < target_cov:
+        def _target_fraction() -> float:
+            if reference is None or not len(probes_np):
+                return c2
+            return float((~_uncovered_probes(agree_gpu, flagged_gpu)).float().mean().item())
+
+        target_fraction = _target_fraction()
+
+        def _needs_views() -> bool:
+            return target_fraction < target_cov and (budget is None or view_index < budget)
+
+        if len(probes_np) > 0 and _needs_views():
             lo, hi = _tile_interior_box(points, tile_lower, tile_upper, normalization_scale)
             candidates, grid, cell_size, dims = _build_nbv_candidate_pool(
                 points, opacity, lo, hi, normalization_scale, voxel_size
@@ -445,9 +502,13 @@ def _render_tile_mesh(
             rng = np.random.default_rng(156)
 
             for _ in range(max_positions):
-                if c2 >= target_cov or len(candidates) == 0:
+                if not _needs_views() or len(candidates) == 0:
                     break
-                uncovered_mask = (agree_gpu < 2).cpu().numpy()
+                uncovered_mask = (
+                    _uncovered_probes(agree_gpu, flagged_gpu if reference is not None else None)
+                    .cpu()
+                    .numpy()
+                )
                 uncovered_pts = probes_np[uncovered_mask]
                 if len(uncovered_pts) == 0:
                     break
@@ -485,7 +546,9 @@ def _render_tile_mesh(
                 if not chosen_dirs:
                     chosen_dirs = [int(np.argmax(dir_counts))]
 
-                prev_c0, prev_c2 = c0, c2
+                prev_c0, prev_fraction = c0, target_fraction
+                if budget is not None:
+                    chosen_dirs = chosen_dirs[: budget - view_index]
                 for di in chosen_dirs:
                     _, world_to_camera = _camera_matrices(pos, pos + _AXIAL_6_DIRECTIONS[di])
                     _integrate_view(
@@ -497,7 +560,8 @@ def _render_tile_mesh(
                         agree_gpu,
                     )
                 c0, c2 = _coverage_snapshot()
-                gain = 0.5 * ((prev_c0 - c0) + (c2 - prev_c2))
+                target_fraction = _target_fraction()
+                gain = 0.5 * ((prev_c0 - c0) + (target_fraction - prev_fraction))
                 if gain < min_gain:
                     low_gain_streak += 1
                     if low_gain_streak >= patience:
@@ -505,7 +569,38 @@ def _render_tile_mesh(
                 else:
                     low_gain_streak = 0
 
-        del probes_gpu, agree_gpu
+        fallback_frames = 0
+        if reference is not None:
+            # All interior views share the same intrinsics and clip planes.
+            used = {np.asarray(camera).tobytes() for camera in rendered_cameras}
+            for camera in reference["cameras"][len(cameras) :]:
+                if view_index >= reference["frames"]:
+                    break
+                pose = np.asarray(camera, dtype=np.float64)
+                if pose.tobytes() in used:
+                    continue
+                _integrate_view(pose, interior_focal, interior_near, far, probes_gpu, agree_gpu)
+                used.add(pose.tobytes())
+                fallback_frames += 1
+            c0, c2 = _coverage_snapshot()
+
+        if flagged_gpu is not None:
+            pixels = view_index * width * height
+            tiles[tile_id] = {
+                "frames": view_index,
+                "pixels": pixels,
+                "orbit_frames": len(cameras),
+                "cameras": rendered_cameras,
+                "fallback_frames": fallback_frames,
+                "matched": reference is None
+                or (view_index == budget and pixels == reference["pixels"]),
+                "probes": len(probes_np),
+                "flagged": int(flagged_gpu.sum().item()),
+                "flagged_unresolved": int((flagged_gpu & (agree_gpu < 3)).sum().item()),
+                "c0": c0,
+                "c2": c2,
+            }
+        del probes_gpu, agree_gpu, flagged_gpu
     intrinsic_cache.clear()
     gpu_state.clear()
     del points_gpu, scales_gpu, quaternions_gpu, opacity_gpu, colors_gpu

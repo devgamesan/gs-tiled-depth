@@ -380,7 +380,8 @@ def test_tensor_tsdf_rejects_block_capacity_over_vram_budget():
     stitched._check_tensor_vram_budget(128 * 1024**2, 256 * 1024**2, 1024 * 1024**2)
 
 
-def test_tensor_tsdf_renders_multiple_views(monkeypatch):
+@pytest.fixture
+def fake_tile_renderer(monkeypatch):
     import sys
 
     class FakeTensor:
@@ -449,7 +450,7 @@ def test_tensor_tsdf_renders_multiple_views(monkeypatch):
     monkeypatch.setattr(
         tile_render,
         "_render_depth_view",
-        lambda *args: (torch.full((2, 2), 2e-5), torch.ones((2, 2))),
+        lambda *args: (torch.full((2, 2), 2e-5), torch.ones((2, 2)), torch.full((2, 2), 2e-5)),
     )
 
     class GaussianData:
@@ -464,24 +465,31 @@ def test_tensor_tsdf_renders_multiple_views(monkeypatch):
         def positions_at(indices):
             return np.zeros((1, 3))
 
-    result = stitched._render_tile_mesh(
-        GaussianData(),
-        np.array([0]),
-        np.zeros(3),
-        1.0,
-        0.1,
-        3.0,
-        2,
-        (2, 2),
-        60.0,
-        0.0,
-        1.2,
-        3.0,
-        "cpu",
-        "Z",
-        tsdf_settings={"backend": "open3d_tensor", "open3d_tensor": {"block_count": 1}},
-    )
+    def render(**kwargs):
+        return stitched._render_tile_mesh(
+            GaussianData(),
+            np.array([0]),
+            np.zeros(3),
+            1.0,
+            0.1,
+            3.0,
+            2,
+            (2, 2),
+            60.0,
+            0.0,
+            1.2,
+            3.0,
+            "cpu",
+            "Z",
+            tsdf_settings={"backend": "open3d_tensor", "open3d_tensor": {"block_count": 1}},
+            **kwargs,
+        )
 
+    return render
+
+
+def test_tensor_tsdf_renders_multiple_views(fake_tile_renderer):
+    result = fake_tile_renderer()
     assert result[2] == 8
 
 
@@ -2754,3 +2762,79 @@ def test_split_rejects_duplicate_face_and_non_manifold_edge():
     owners = {i: {(0, 0), (1, 0)} for i in (0, 1)}
     result = _split_seams(points, faces.copy(), owners, 1e-4, 0.1)
     np.testing.assert_array_equal(result, faces)
+
+
+def test_nbv_experiment_matches_direction_budget_and_replays_unused_views(
+    fake_tile_renderer, monkeypatch
+):
+    def render():
+        return fake_tile_renderer(
+            depth_method="median",
+            camera_layout="nbv",
+            tile_key=(1, 2),
+            nbv_settings={"orbit_views": 2, "max_positions": 1, "interior_near_units": 1e-5},
+        )
+
+    monkeypatch.setattr(
+        tile_render, "_build_nbv_candidate_pool", lambda *args: (np.zeros((1, 3)), None, None, None)
+    )
+    monkeypatch.setattr(tile_render, "_score_nbv_candidates_los", lambda *args: np.array([1]))
+    # No covered probes, so the control requests two interior directions.
+    monkeypatch.setattr(tile_render, "_build_nbv_probes", lambda *args: np.array([[0, 0, 1.0]]))
+    monkeypatch.setattr(
+        tile_render, "_nbv_visible_directions", lambda *args: np.array([32, 32, 0, 0, 0, 0])
+    )
+    default = render()
+    with tile_render._nbv_experiment() as control:
+        assert render()[2] == default[2] == 16
+    assert control["1_2"]["frames"] == 4
+    assert control["1_2"]["c0"] == 1
+    for count, fallback in [(6, 0), (1, 1)]:
+        monkeypatch.setattr(
+            tile_render, "_nbv_visible_directions", lambda *args, n=count: np.full(n, 32)
+        )
+        with tile_render._nbv_experiment(control) as tiles:
+            assert render()[2] == 16
+        tile = tiles["1_2"]
+        assert tile["matched"]
+        assert tile["pixels"] == 16
+        assert tile["fallback_frames"] == fallback
+        assert tile["cameras"] == control["1_2"]["cameras"]
+    assert tile_render._experiment.get() is None
+
+
+def test_nbv_third_hit_counts_toward_patience_without_changing_c2(fake_tile_renderer, monkeypatch):
+    def update(agree, *args):
+        flagged = args[-1]
+        flagged[:] = True
+        agree[0 if agree[0] < 3 else 1] += 1
+        if agree[0] <= 2:
+            agree[1] += 1
+
+    candidates = np.array([[0, 0, 0], [2, 0, 0]], dtype=float)
+    monkeypatch.setattr(tile_render, "_build_nbv_probes", lambda *args: candidates)
+    monkeypatch.setattr(tile_render, "_update_probe_coverage_gpu", update)
+    monkeypatch.setattr(
+        tile_render, "_build_nbv_candidate_pool", lambda *args: (candidates, None, None, None)
+    )
+    monkeypatch.setattr(tile_render, "_score_nbv_candidates_los", lambda *args: np.array([1]))
+    monkeypatch.setattr(tile_render, "_nbv_visible_directions", lambda *args: np.array([32]))
+    # Both probes already have two hits after orbit. Each interior position adds a third
+    # hit to just one probe. Using raw c2 for gain would stop after the first position.
+    control = {"1_2": {"orbit_frames": 2, "frames": 4, "pixels": 16, "cameras": []}}
+    with tile_render._nbv_experiment(control) as tiles:
+        fake_tile_renderer(
+            depth_method="median",
+            camera_layout="nbv",
+            tile_key=(1, 2),
+            nbv_settings={
+                "orbit_views": 2,
+                "max_positions": 2,
+                "patience": 1,
+                "interior_near_units": 1e-5,
+            },
+        )
+    assert tiles["1_2"]["matched"]
+    assert tiles["1_2"]["flagged"] == 2
+    assert tiles["1_2"]["flagged_unresolved"] == 0
+    assert tiles["1_2"]["c2"] == 1

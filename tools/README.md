@@ -389,3 +389,71 @@ Opposing pairs have negatively aligned incident normals within a quarter voxel.
 Vertex distance is the P95 nearest-vertex distance from the previous stage's
 band boundary, so it also reflects vertex removal. Use the same X for a shifted
 grid to check the original location, then repeat at the moved interface.
+
+## Evaluate depth disagreement for NBV
+
+[`eval_nbv_uncertainty.py`](eval_nbv_uncertainty.py) runs an experimental
+comparison of NBV view selection using the difference between expected and median
+3DGS depth. It requires the four real, Y-up meter-scale PLY scenes used in the
+NBV evaluation (cafe, trieste, tucson and trogir) and a frozen reference
+directory containing `_heldout/<scene>_views.npz` (12 median-depth images and
+their cameras) and `control_matched/<scene>/report.json` (the input SHA-256).
+The runner checks each PLY against the corresponding reference report and
+records hashes of the input and frozen views. The expected input paths relative
+to `--ply-root` are listed in the script's `SCENES` mapping.
+
+From the repository root, with a CUDA GPU selected:
+
+```bash
+CUDA_VISIBLE_DEVICES=1 uv run python tools/eval_nbv_uncertainty.py \
+  --ply-root /path/to/ply \
+  --reference-dir /path/to/frozen-reference \
+  --output /path/to/experiment
+```
+
+Use `--scenes cafe trieste` to evaluate a subset. Each scene runs four
+separate reconstructions (patience 3 and 5, with ordinary and
+uncertainty-guided view selection). The experiment uses 24 orbit views,
+768 × 768 images and a 0.05 m TSDF voxel size. It requests a third agreeing
+observation for a probe when a valid matching median depth differs from expected
+depth by more than one voxel. The per-tile control frame budget limits the
+uncertainty run, and unused control cameras can fill any remaining budget.
+The TSDF receives the usual median-depth samples.
+
+Each case retains its configuration, input manifest, reconstruction log,
+mesh, report, camera/probe telemetry and quality measurements. The runner
+reuses completed reconstruction and scoring results on repeat invocations.
+An interrupted reconstruction restarts its tile rendering to produce complete
+telemetry and valid runtime measurements. Use a new output directory when
+changing the implementation or the evaluation inputs. Case output directories
+are independent and GPU reconstructions execute sequentially. Warm up the
+gsplat CUDA extension with the same GPU before timing the experiment, and
+exclude compilation from timed comparisons by starting a fresh evaluation
+after compilation completes.
+
+The scene-level `summary.json` contains these quality and cost metrics:
+
+- `W05` and `B10` are the percentages of high-opacity Gaussian probes
+  (opacity ≥ 0.8, one per 0.05 m cell) within 0.05 m and farther than 0.10 m
+  of the mesh.
+- `unsup` is the percentage of 100,000 seeded, area-weighted mesh samples
+  farther than 0.10 m from any input Gaussian center.
+- `bndLen` is total boundary edge length in meters. `ge05` counts connected
+  boundary components with at least three vertices and a bounding-box
+  diagonal of at least 0.5 m. Non-manifold edges are also counted.
+- `floor_rms` is the median plane-fit RMS residual in meters across supported
+  low-height 2 m × 2 m cells with sufficient floor ray hits.
+- Held-out overlap and missed percentages use reference-valid pixels. Median
+  and P90 absolute optical-axis reprojection errors use common valid hits,
+  expressed in meters.
+- `c0` and `c2` are probe-weighted fractions with zero and at least two
+  agreeing views, respectively. Counts include flagged probes, flagged probes
+  still requiring observations, flagged probes with at least three agreeing
+  views (`flagged_satisfied`), and fallback frames.
+- Frame/pixel counts refer to virtual-depth reconstruction. Elapsed seconds,
+  peak RSS, sampled process VRAM and tile peak VRAM come from the reconstruction
+  report, excluding quality scoring. Process VRAM can be null if the profiler
+  cannot obtain measurements.
+- `budget_matched` checks per-tile frame and pixel counts against the
+  corresponding patience control. Numeric deltas are reported for matched
+  comparisons only.

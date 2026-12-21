@@ -164,10 +164,9 @@ def _render_depth_view(
         render_mode="ED",
         packed=True,
     )
-    depth = rendered[0, ..., 0]
-    if method == "median":
-        depth = _render_opacity_median(meta, alpha)
-    return depth, alpha[0, ..., 0]
+    expected = rendered[0, ..., 0]
+    depth = _render_opacity_median(meta, alpha) if method == "median" else expected
+    return depth, alpha[0, ..., 0], expected
 
 
 def _fibonacci_directions(count: int) -> np.ndarray:
@@ -553,6 +552,8 @@ def _update_probe_coverage_gpu(
     far: float,
     voxel_size: float,
     device: torch.device,
+    expected: torch.Tensor | None = None,
+    flagged: torch.Tensor | None = None,
 ) -> None:
     """Increment agreeing view counts for probes matched within one voxel on GPU."""
     if probes_gpu.numel() == 0:
@@ -579,4 +580,11 @@ def _update_probe_coverage_gpu(
     if vidx.numel() == 0:
         return
     hit = torch.abs(depth[v[vidx], u[vidx]] - z[vidx]) <= voxel_size
-    agree[vidx[hit]] += 1
+    matched = vidx[hit]
+    agree[matched] += 1
+    if flagged is not None and expected is not None:
+        # All depths and the voxel size are already in normalized tile coordinates.
+        ed = expected[v[matched], u[matched]]
+        median = depth[v[matched], u[matched]]
+        uncertain = torch.isfinite(ed) & (ed > 0) & (torch.abs(ed - median) > voxel_size)
+        flagged[matched[uncertain]] = True

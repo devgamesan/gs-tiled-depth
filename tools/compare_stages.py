@@ -61,7 +61,7 @@ def held_out(report, views, radius, alpha):
     opacity = gpu(_sigmoid(data.columns["opacity"]))
     result = []
     for k, view, _ in views:
-        depth, mask = _render_depth_view(
+        depth, mask, _ = _render_depth_view(
             rasterization,
             xyz,
             quat,

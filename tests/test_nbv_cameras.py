@@ -312,3 +312,55 @@ def test_nbv_checkpoint_keys_invalidate_and_preserve_orbit(tmp_path: Path):
         ]["tiling"]["mode"]
         == "2d"
     )
+
+
+@pytest.mark.parametrize("method", ["expected", "median"])
+def test_render_reuses_expected_depth(method, monkeypatch):
+    from unittest.mock import Mock
+
+    ed = torch.full((1, 2, 2, 1), 1.25)
+    alpha = torch.ones_like(ed)
+    raster = Mock(return_value=(ed, alpha, {}))
+    median = Mock(return_value=torch.ones((2, 2)))
+    monkeypatch.setattr(virtual_depth, "_render_opacity_median", median)
+    depth, opacity, expected = virtual_depth._render_depth_view(
+        raster, None, None, None, None, None, torch.eye(4), None, 2, 2, 0.1, 10, method
+    )
+    raster.assert_called_once()
+    assert raster.call_args.kwargs["render_mode"] == "ED"
+    assert expected.data_ptr() == ed.data_ptr()
+    assert opacity.data_ptr() == alpha.data_ptr()
+    assert depth is (median.return_value if method == "median" else expected)
+    assert median.call_count == int(method == "median")
+
+
+def test_disagreement_requires_valid_matching_probe_and_persists():
+    from gs_tiled_depth.tile_render import _uncovered_probes
+
+    ed = torch.tensor([[1.5, 1.25, float("nan"), float("inf"), 0, -1, 2, 2]])
+    depth = torch.ones_like(ed)
+    depth[0, -1] = 2  # No probe hit.
+    valid = torch.ones_like(depth, dtype=torch.bool)
+    valid[0, -2] = False
+    probes = torch.tensor([[float(i), 0, 1] for i in range(ed.numel())])
+    agree = torch.zeros(len(probes), dtype=torch.int32)
+    flagged = torch.zeros_like(agree, dtype=torch.bool)
+    for observation in range(1, 4):
+        virtual_depth._update_probe_coverage_gpu(
+            agree,
+            probes,
+            depth,
+            valid,
+            np.eye(3),
+            np.eye(4),
+            0.1,
+            3,
+            0.25,
+            torch.device("cpu"),
+            ed if observation == 1 else depth,
+            flagged,
+        )
+        assert flagged.tolist() == [True] + [False] * 7
+        assert agree.tolist() == [observation] * 6 + [0, 0]
+        assert _uncovered_probes(agree, flagged)[0].item() == (observation < 3)
+        assert _uncovered_probes(agree, None)[0].item() == (observation < 2)
