@@ -394,7 +394,7 @@ def _reconstruct_stitched(
         generation["tsdf_projection_algorithm"] = 2
     if tsdf_backend != "shared_grid":
         # Version 3 also changed tile simplification in the experimental branch.
-        generation["seam_algorithm"] = 4
+        generation["seam_algorithm"] = 5
     run_hash = hashlib.sha256(json.dumps(generation, sort_keys=True).encode()).hexdigest()
     cache_root = (
         Path(work_dir).resolve()
