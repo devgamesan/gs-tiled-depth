@@ -312,3 +312,194 @@ def test_nbv_checkpoint_keys_invalidate_and_preserve_orbit(tmp_path: Path):
         ]["tiling"]["mode"]
         == "2d"
     )
+
+
+def test_nbv_helpers_consistent_across_meter_and_cm_scales():
+    points, opacity = _hollow_box_points(half=0.2, n_per_face=21)
+    # Represent a 4 m hollow box normalized by scale=0.1 (meter) vs scale=0.001 (cm).
+    lo_2d = np.array([-0.4, -0.4], dtype=np.float64)
+    hi_2d = np.array([0.4, 0.4], dtype=np.float64)
+    lo_m, hi_m = virtual_depth._tile_interior_box(
+        points, lo_2d, hi_2d, scale=0.1, meters_per_unit=1.0
+    )
+    lo_cm, hi_cm = virtual_depth._tile_interior_box(
+        points, lo_2d, hi_2d, scale=0.001, meters_per_unit=0.01
+    )
+    np.testing.assert_allclose(lo_cm, lo_m)
+    np.testing.assert_allclose(hi_cm, hi_m)
+
+    lo_3d = np.array([-0.4, -0.4, -0.4], dtype=np.float64)
+    hi_3d = np.array([0.4, 0.4, 0.4], dtype=np.float64)
+    voxel_norm = 0.005  # 5 cm voxel normalized by 0.1 (m) or 0.001 (cm)
+
+    cands_m, grid_m, cell_m, dims_m = virtual_depth._build_nbv_candidate_pool(
+        points,
+        opacity,
+        lo_3d,
+        hi_3d,
+        scale=0.1,
+        voxel_size=voxel_norm,
+        seed=156,
+        meters_per_unit=1.0,
+    )
+    cands_cm, grid_cm, cell_cm, dims_cm = virtual_depth._build_nbv_candidate_pool(
+        points,
+        opacity,
+        lo_3d,
+        hi_3d,
+        scale=0.001,
+        voxel_size=voxel_norm,
+        seed=156,
+        meters_per_unit=0.01,
+    )
+    assert len(cands_m) > 0
+    np.testing.assert_allclose(cands_cm, cands_m)
+    np.testing.assert_array_equal(grid_cm, grid_m)
+    assert cell_cm == pytest.approx(cell_m)
+    np.testing.assert_array_equal(dims_cm, dims_m)
+
+    uncov = np.array([[0.12, 0.0, 0.0], [-0.18, 0.0, 0.0]], dtype=np.float32)
+    scores_m = virtual_depth._score_nbv_candidates_los(
+        cands_m, uncov, grid_m, lo_3d, cell_m, dims_m, scale=0.1, meters_per_unit=1.0
+    )
+    scores_cm = virtual_depth._score_nbv_candidates_los(
+        cands_cm, uncov, grid_cm, lo_3d, cell_cm, dims_cm, scale=0.001, meters_per_unit=0.01
+    )
+    assert int(scores_cm.max()) > 0
+    np.testing.assert_array_equal(scores_cm, scores_m)
+
+    pos = np.array([-0.1, 0.0, 0.0], dtype=np.float64)
+    dirs_m = virtual_depth._nbv_visible_directions(
+        pos,
+        uncov,
+        virtual_depth._AXIAL_6_DIRECTIONS,
+        90.0,
+        grid_m,
+        lo_3d,
+        cell_m,
+        dims_m,
+        scale=0.1,
+        meters_per_unit=1.0,
+    )
+    dirs_cm = virtual_depth._nbv_visible_directions(
+        pos,
+        uncov,
+        virtual_depth._AXIAL_6_DIRECTIONS,
+        90.0,
+        grid_cm,
+        lo_3d,
+        cell_cm,
+        dims_cm,
+        scale=0.001,
+        meters_per_unit=0.01,
+    )
+    assert int(dirs_cm.sum()) > 0
+    np.testing.assert_array_equal(dirs_cm, dirs_m)
+
+
+def test_nbv_cm_scale_without_meters_per_unit_fails_but_with_it_succeeds():
+    # 4 m room encoded in cm (half = 200 cm, voxel = 5 cm) normalized to [-0.5, 0.5] (scale=0.0025).
+    points, opacity = _hollow_box_points(half=0.5, n_per_face=21)
+    lo = np.array([-0.6, -0.6, -0.6], dtype=np.float64)
+    hi = np.array([0.6, 0.6, 0.6], dtype=np.float64)
+    scale = 0.0025
+    voxel_norm = 5.0 * scale
+
+    cands, grid, cell, dims = virtual_depth._build_nbv_candidate_pool(
+        points, opacity, lo, hi, scale=scale, voxel_size=voxel_norm, seed=156, meters_per_unit=0.01
+    )
+    assert len(cands) > 0
+    uncov = np.array([[0.45, 0.0, 0.0], [-0.45, 0.0, 0.0]], dtype=np.float32)
+
+    # Without meters_per_unit (defaults to 1.0), max_dist = 6.0 * 0.0025 = 0.015 < min clearance.
+    scores_unscaled = virtual_depth._score_nbv_candidates_los(
+        cands, uncov, grid, lo, cell, dims, scale=scale, meters_per_unit=1.0
+    )
+    assert int(scores_unscaled.max()) == 0
+
+    # With meters_per_unit=0.01, candidates see the interior probes.
+    scores_scaled = virtual_depth._score_nbv_candidates_los(
+        cands, uncov, grid, lo, cell, dims, scale=scale, meters_per_unit=0.01
+    )
+    assert int(scores_scaled.max()) > 0
+
+
+def test_reconstruct_stitched_passes_meters_per_unit_and_separates_checkpoints(tmp_path: Path):
+    import struct
+
+    ply = tmp_path / "scene.ply"
+    header = (
+        "ply\nformat binary_little_endian 1.0\nelement vertex 4\n"
+        + "".join(
+            f"property float {p}\n"
+            for p in (
+                "x",
+                "y",
+                "z",
+                "scale_0",
+                "scale_1",
+                "scale_2",
+                "rot_0",
+                "rot_1",
+                "rot_2",
+                "rot_3",
+                "opacity",
+            )
+        )
+        + "end_header\n"
+    ).encode("ascii")
+    rows = b"".join(
+        struct.pack("<11f", x, y, z, -3.0, -3.0, -3.0, 1.0, 0.0, 0.0, 0.0, 2.0)
+        for x, y, z in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 1))
+    )
+    ply.write_bytes(header + rows)
+
+    def run_with_mpu(mpu: float) -> tuple[dict, list[float]]:
+        cfg = _base_config()
+        cfg["scene"]["meters_per_unit"] = mpu
+        cfg["pipelines"]["mesh_postprocess"]["cleaning"]["enabled"] = False
+        cfg["pipelines"]["mesh_postprocess"]["hole_filling"]["enabled"] = False
+        cfg["pipelines"]["mesh_postprocess"]["smoothing"]["enabled"] = False
+        cfg["pipelines"]["mesh_postprocess"]["plane_flattening"]["floor"] = False
+        cfg["pipelines"]["mesh_postprocess"]["plane_flattening"]["stairs"] = False
+        cfg["pipelines"]["mesh_postprocess"]["plane_flattening"]["semantic"]["enabled"] = False
+        cfg["pipelines"]["mesh_postprocess"]["simplification"]["enabled"] = False
+        seen_mpu: list[float] = []
+
+        def fake_render(*args, **kwargs):
+            seen_mpu.append(kwargs["meters_per_unit"])
+            verts = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0]])
+            faces = np.array([[0, 1, 2]], dtype=np.int64)
+            return verts, faces, 100
+
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "device_count", return_value=1),
+            patch.object(torch.cuda, "set_device", return_value=None),
+            patch.object(torch.cuda, "reset_peak_memory_stats", return_value=None),
+            patch.object(torch.cuda, "max_memory_allocated", return_value=0),
+            patch.object(torch.cuda, "empty_cache", return_value=None),
+            patch.object(stitched, "_render_tile_mesh", fake_render),
+        ):
+            report = stitched._reconstruct_stitched(
+                ply,
+                tmp_path / f"out_{mpu}.usdc",
+                cfg,
+                "cuda:0",
+                tmp_path / "work",
+                None,
+                True,
+                None,
+            )
+        return report["reconstruction_settings"], seen_mpu
+
+    gen_m, seen_m = run_with_mpu(1.0)
+    gen_cm, seen_cm = run_with_mpu(0.01)
+
+    assert seen_m and all(v == 1.0 for v in seen_m)
+    assert seen_cm and all(v == 0.01 for v in seen_cm)
+    assert "meters_per_unit" not in gen_m
+    assert gen_cm["meters_per_unit"] == 0.01
+    hash_m = hashlib.sha256(json.dumps(gen_m, sort_keys=True).encode()).hexdigest()
+    hash_cm = hashlib.sha256(json.dumps(gen_cm, sort_keys=True).encode()).hexdigest()
+    assert hash_m != hash_cm

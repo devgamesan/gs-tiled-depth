@@ -118,6 +118,7 @@ def _reconstruct_stitched(
     if output.suffix.lower() not in MESH_EXTENSIONS:
         raise ValueError(f"unsupported output format: {output.suffix}")
     up_axis = config["scene"]["up_axis"]
+    meters_per_unit = float(config["scene"]["meters_per_unit"])
     if output.exists() and not overwrite:
         raise FileExistsError(f"output exists (pass --overwrite): {output}")
     if not source.is_file():
@@ -347,6 +348,8 @@ def _reconstruct_stitched(
         generation["virtual_depth_camera_layout"] = camera_layout
         generation["virtual_depth_nbv_algorithm"] = 1
         generation["virtual_depth_nbv_settings"] = nbv_settings
+        if meters_per_unit != 1.0:
+            generation["meters_per_unit"] = meters_per_unit
         report["virtual_depth_nbv_settings"] = nbv_settings
     artifact_dir = output.with_name(f"{output.stem}_artifacts") if depth.get("save_maps") else None
     if tsdf_backend == "open3d_tensor":
@@ -573,6 +576,7 @@ def _reconstruct_stitched(
                         depth_method=depth_method,
                         camera_layout=camera_layout,
                         nbv_settings=nbv_settings,
+                        meters_per_unit=meters_per_unit,
                         artifact_dir=artifact_dir,
                         tile_key=key,
                         tile_lower=render_lower,
@@ -846,6 +850,7 @@ def _reconstruct_stitched(
                 "normalization_scale": normalization_scale,
                 "coordinate_transform": coordinate_transform,
                 "up_axis": up_axis,
+                "meters_per_unit": meters_per_unit,
                 "voxel_size": voxel_size,
                 "resolution": list(vdepth["resolution"]),
                 "vertical_fov_degrees": float(vdepth["vertical_fov_degrees"]),

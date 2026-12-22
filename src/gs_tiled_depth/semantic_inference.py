@@ -341,8 +341,10 @@ def _occupied_surface_cells(
     bounds = np.asarray(mesh.bounds, dtype=np.float64) + origin
     up_idx = 1 if context["up_axis"] == "Y" else 2
     horiz_idx = [i for i in range(3) if i != up_idx]
+    units_per_meter = 1.0 / float(context.get("meters_per_unit", 1.0))
+    region_size_units = region_size * units_per_meter
     span = float(np.max(bounds[1, horiz_idx] - bounds[0, horiz_idx]))
-    if span <= 24.0:
+    if span <= 24.0 * units_per_meter:
         return []
 
     cell_points: dict[tuple[int, int], list[np.ndarray]] = {}
@@ -353,7 +355,7 @@ def _occupied_surface_cells(
             continue
         c_src = centroids[upward] + origin
         upward_count += len(c_src)
-        bins = np.floor(c_src[:, horiz_idx] / region_size).astype(np.int64)
+        bins = np.floor(c_src[:, horiz_idx] / region_size_units).astype(np.int64)
         c_norm = _source_to_normalized(c_src, context).astype(np.float32)
         unique_bins, inv = np.unique(bins, axis=0, return_inverse=True)
         inv = inv.ravel()
@@ -364,7 +366,7 @@ def _occupied_surface_cells(
     if upward_count < min_faces:
         return []
 
-    scale = float(context["normalization_scale"])
+    meter_scale = float(context["normalization_scale"]) * units_per_meter
     cells: list[dict[str, Any]] = []
     for key in sorted(cell_points):
         chunks = cell_points[key]
@@ -372,10 +374,12 @@ def _occupied_surface_cells(
             continue
         c_norm = np.concatenate(chunks, axis=0).astype(np.float64, copy=False)
         pmin, pmax = c_norm.min(axis=0), c_norm.max(axis=0)
-        z_low = float(np.percentile(c_norm[:, 2], 15)) + 0.35 * scale
+        z_low = float(np.percentile(c_norm[:, 2], 15)) + 0.35 * meter_scale
         z_high = float(np.percentile(c_norm[:, 2], 90))
-        z_max_cam = float(pmin[2]) + max_camera_height_frac * max(z_high - float(pmin[2]), scale)
-        z_max_cam = max(z_max_cam, z_low + 0.5 * scale)
+        z_max_cam = float(pmin[2]) + max_camera_height_frac * max(
+            z_high - float(pmin[2]), meter_scale
+        )
+        z_max_cam = max(z_max_cam, z_low + 0.5 * meter_scale)
         cx = float(0.5 * (pmin[0] + pmax[0]))
         cy = float(0.5 * (pmin[1] + pmax[1]))
         cells.append(
@@ -402,7 +406,9 @@ def _auto_surface_cameras(
     region_size: float = 16.0,
 ):
     """Place oblique cameras covering the scene/region core with ceiling-height clamping."""
+    units_per_meter = 1.0 / float(context.get("meters_per_unit", 1.0))
     scale = float(context["normalization_scale"])
+    meter_scale = scale * units_per_meter
     pmin, pmax = points_norm.min(axis=0), points_norm.max(axis=0)
     diag = float(np.linalg.norm(pmax - pmin))
     height = int(resolution[1])
@@ -413,7 +419,7 @@ def _auto_surface_cameras(
         sel_idx = _select_fps_indices(centers, 24)
         chosen_cells = [occupied_cells[i] for i in sel_idx]
         views_per_cell = 4
-        radius = max(region_size * 0.55, 6.0) * scale
+        radius = max(region_size * 0.55, 6.0) * meter_scale
         elev = math.radians(28.0)
         cameras = []
         for ci, cell in enumerate(chosen_cells):
@@ -432,7 +438,7 @@ def _auto_surface_cameras(
                 )
                 cam_pos[2] = min(cam_pos[2], z_max_cam)
                 cameras.append(_camera_matrices(cam_pos, target))
-        near = max(0.1 * scale, 1e-4)
+        near = max(0.1 * meter_scale, 1e-4)
         far = max(diag * 2.0, radius * 4.0)
         return cameras, focal, near, far
 
@@ -443,13 +449,15 @@ def _auto_surface_cameras(
 
     in_core = np.all((points_norm >= core_lo) & (points_norm <= core_hi), axis=1)
     sample_z = points_norm[in_core, 2] if np.count_nonzero(in_core) >= 100 else points_norm[:, 2]
-    z_low = float(np.percentile(sample_z, 15)) + 0.35 * scale
+    z_low = float(np.percentile(sample_z, 15)) + 0.35 * meter_scale
     z_high = float(np.percentile(sample_z, 90))
-    z_max_cam = float(core_lo[2]) + max_camera_height_frac * max(z_high - float(core_lo[2]), scale)
-    z_max_cam = max(z_max_cam, z_low + 0.5 * scale)
+    z_max_cam = float(core_lo[2]) + max_camera_height_frac * max(
+        z_high - float(core_lo[2]), meter_scale
+    )
+    z_max_cam = max(z_max_cam, z_low + 0.5 * meter_scale)
     cx, cy = float((core_lo[0] + core_hi[0]) / 2.0), float((core_lo[1] + core_hi[1]) / 2.0)
     dx, dy = float(core_hi[0] - core_lo[0]), float(core_hi[1] - core_lo[1])
-    span_src = max(dx, dy) / scale
+    span_m = max(dx, dy) / meter_scale
     target = np.asarray((cx, cy, z_low), dtype=np.float64)
 
     total = max(12, count)
@@ -459,9 +467,9 @@ def _auto_surface_cameras(
     n_inner = n_rings // 2
     n_outer = n_rings - n_inner
 
-    r_inner = max(span_src * 0.45, 3.5) * scale
-    r_outer = max(span_src * 0.70, 5.2) * scale
-    r_quad = max(span_src * 0.35, 2.8) * scale
+    r_inner = max(span_m * 0.45, 3.5) * meter_scale
+    r_outer = max(span_m * 0.70, 5.2) * meter_scale
+    r_quad = max(span_m * 0.35, 2.8) * meter_scale
 
     def _clamped_cam(pos: np.ndarray, look_at: np.ndarray):
         cam_pos = pos.copy()
@@ -501,7 +509,7 @@ def _auto_surface_cameras(
             )
             cameras.append(_clamped_cam(q_target + offset, q_target))
 
-    near = max(0.1 * scale, 1e-4)
+    near = max(0.1 * meter_scale, 1e-4)
     far = max(diag * 2.0, r_outer * 4.0)
     return cameras, focal, near, far
 
@@ -521,9 +529,13 @@ def _indoor_freespace_cameras(
     """Place eye-level cameras in mesh-verified free space, preferring finite surface hits."""
     if not len(mesh.faces):
         return [], 0.0, 0.0, 0.0
+    units_per_meter = 1.0 / float(context.get("meters_per_unit", 1.0))
     if n_occupied_cells > 1:
         count = min(96, max(16, 4 * n_occupied_cells))
         cell_size = 2.0
+    cell_size_units = cell_size * units_per_meter
+    min_clearance_units = min_clearance * units_per_meter
+    min_ray_clearance_units = min_ray_clearance * units_per_meter
     origin = np.asarray(source_origin, dtype=np.float64)
     verts_f32 = np.ascontiguousarray(mesh.vertices, dtype=np.float32)
     faces_i32 = np.ascontiguousarray(mesh.faces, dtype=np.int32)
@@ -545,7 +557,9 @@ def _indoor_freespace_cameras(
         if not np.any(upward):
             continue
         up_pts = centroids[upward]
-        bins = np.floor((up_pts[:, horiz_idx] + origin[horiz_idx]) / cell_size).astype(np.int64)
+        bins = np.floor((up_pts[:, horiz_idx] + origin[horiz_idx]) / cell_size_units).astype(
+            np.int64
+        )
         up_pts_f32 = up_pts.astype(np.float32)
         unique_bins, inv = np.unique(bins, axis=0, return_inverse=True)
         inv = inv.ravel()
@@ -569,22 +583,23 @@ def _indoor_freespace_cameras(
 
     def _find_stations(clearance_thresh: float) -> list[np.ndarray]:
         stations_out: list[np.ndarray] = []
-        for h in (1.35, 1.85):
+        for h_m in (1.35, 1.85):
             if not rep_points:
                 break
-            starts = np.asarray(rep_points, dtype=np.float64) + up_vec * 0.1
+            h = h_m * units_per_meter
+            starts = np.asarray(rep_points, dtype=np.float64) + up_vec * (0.1 * units_per_meter)
             cand = np.asarray(rep_points, dtype=np.float64) + up_vec * h
             dists = scene.compute_distance(o3d.core.Tensor(cand.astype(np.float32))).numpy()
             rays = np.hstack((starts, np.broadcast_to(up_vec, starts.shape))).astype(np.float32)
             t_hit = scene.cast_rays(o3d.core.Tensor(rays))["t_hit"].numpy()
-            ok = (dists >= clearance_thresh) & (t_hit > (h - 0.05))
+            ok = (dists >= clearance_thresh) & (t_hit > (h - 0.05 * units_per_meter))
             if np.any(ok):
                 stations_out.extend(cand[ok])
         return stations_out
 
-    valid_cands = _find_stations(min_clearance)
+    valid_cands = _find_stations(min_clearance_units)
     if len(valid_cands) < 4:
-        valid_cands = _find_stations(0.25)
+        valid_cands = _find_stations(0.25 * units_per_meter)
     if not valid_cands:
         return [], 0.0, 0.0, 0.0
 
@@ -594,7 +609,7 @@ def _indoor_freespace_cameras(
     min_dists = np.linalg.norm(cand_arr - cand_arr[0], axis=1)
     while len(selected_idx) < min(max_stations, len(cand_arr)):
         nxt = int(np.argmax(min_dists))
-        if min_dists[nxt] < 0.4:
+        if min_dists[nxt] < 0.4 * units_per_meter:
             break
         selected_idx.append(nxt)
         min_dists = np.minimum(min_dists, np.linalg.norm(cand_arr - cand_arr[nxt], axis=1))
@@ -604,7 +619,7 @@ def _indoor_freespace_cameras(
     cos_p, sin_p = math.cos(pitch), math.sin(pitch)
     h0, h1 = horiz_idx
     diag_src = float(np.linalg.norm(mesh.bounds[1] - mesh.bounds[0]))
-    max_hit = max(diag_src * 1.5, 4.0)
+    max_hit = max(diag_src * 1.5, 4.0 * units_per_meter)
 
     def _collect_candidates(clearance_floor: float):
         found = []
@@ -621,12 +636,14 @@ def _indoor_freespace_cameras(
                 if not math.isfinite(t_hit) or t_hit > max_hit:
                     continue
                 if t_hit >= clearance_floor:
-                    found.append((s_idx, t_hit, pos, pos + direction * min(t_hit, 2.0)))
+                    found.append(
+                        (s_idx, t_hit, pos, pos + direction * min(t_hit, 2.0 * units_per_meter))
+                    )
         return found
 
-    candidates = _collect_candidates(min_ray_clearance)
+    candidates = _collect_candidates(min_ray_clearance_units)
     if len(candidates) < 8:
-        candidates = _collect_candidates(0.35)
+        candidates = _collect_candidates(0.35 * units_per_meter)
     if not candidates:
         return [], 0.0, 0.0, 0.0
 
@@ -657,7 +674,8 @@ def _indoor_freespace_cameras(
         cameras.append(_camera_matrices(pos_norm, tgt_norm))
 
     scale = float(context["normalization_scale"])
-    near = max(0.08 * scale, 1e-4)
+    meter_scale = scale * units_per_meter
+    near = max(0.08 * meter_scale, 1e-4)
     far = max(diag_src * 1.5 * scale, near * 20.0)
     height = int(resolution[1])
     focal = height / (2.0 * math.tan(math.radians(fov_degrees) / 2.0))
@@ -1037,6 +1055,9 @@ def _sidecar_cache_key(
         "mesh_faces": int(len(mesh.faces)),
         "mesh_bounds": bounds,
     }
+    meters_per_unit = float(context.get("meters_per_unit", 1.0))
+    if meters_per_unit != 1.0:
+        payload["meters_per_unit"] = meters_per_unit
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
