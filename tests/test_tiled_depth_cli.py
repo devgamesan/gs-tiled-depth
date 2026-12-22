@@ -2403,7 +2403,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
         assert report["retained_gaussians"] == count
         assert report["reconstruction_settings"]["floater_removal"]["algorithm"] == 6
         assert report["reconstruction_settings"]["tsdf_projection_algorithm"] == 2
-        assert report["reconstruction_settings"]["seam_algorithm"] == 4
+        assert report["reconstruction_settings"]["seam_algorithm"] == 5
         settings = json.dumps(report["reconstruction_settings"], sort_keys=True).encode()
         assert (checkpoint_dir / hashlib.sha256(settings).hexdigest() / "stitched.npz").is_file()
     assert len(render_calls) > floater_call_count
@@ -2690,7 +2690,7 @@ def test_offset_parallel_sheets_stay_separate(dimension, reverse):
     from gs_tiled_depth.tile_mesh import join_tiles
 
     left = np.array([[1, 0, 0], [1, 1, 0], [0, 0, 0]], float)
-    right = np.array([[1, 0, 0.02], [1, 1, 0.02], [2, 0, 0.02]], float)
+    right = np.array([[1, 0, 0.2], [1, 1, 0.2], [2, 0, 0.2]], float)
     faces = np.array([[0, 1, 2]])
     low = np.full(dimension, -np.inf)
     high = np.full(dimension, np.inf)
@@ -2699,6 +2699,54 @@ def test_offset_parallel_sheets_stay_separate(dimension, reverse):
         (1,) + (0,) * (dimension - 1): (
             right,
             faces[:, ::-1] if reverse else faces,
+            np.r_[1, low[1:]],
+            high,
+        ),
+    }
+    points, _, stats = join_tiles(parts, 1.0)
+    assert len(points) == 6
+    assert stats["welded_pairs"] == 0
+
+
+@pytest.mark.parametrize("dimension", [2, 3])
+def test_flat_planar_seam_with_small_height_offset_welds(dimension):
+    from gs_tiled_depth.tile_mesh import join_tiles
+
+    left = np.array([[1, 0, 0], [1, 1, 0], [0, 0, 0]], float)
+    right = np.array([[1, 0, 0.02], [1, 1, 0.02], [2, 0, 0.02]], float)
+    faces = np.array([[0, 1, 2]])
+    low = np.full(dimension, -np.inf)
+    high = np.full(dimension, np.inf)
+    parts = {
+        (0,) * dimension: (left, faces, low, np.r_[1, high[1:]]),
+        (1,) + (0,) * (dimension - 1): (
+            right,
+            faces[:, ::-1],  # Match left's +Z normal across the x=1 seam.
+            np.r_[1, low[1:]],
+            high,
+        ),
+    }
+    points, _, stats = join_tiles(parts, 1.0)
+    assert len(points) == 4
+    assert stats["welded_pairs"] == 2
+    assert stats["seam_boundary_edges"] == 0
+    assert stats["mesh_topology"]["stitched"]["non_manifold_edges"] == 0
+
+
+@pytest.mark.parametrize("dimension", [2, 3])
+def test_opposing_sheets_with_small_offset_stay_separate(dimension):
+    from gs_tiled_depth.tile_mesh import join_tiles
+
+    left = np.array([[1, 0, 0], [1, 1, 0], [0, 0, 0]], float)
+    right = np.array([[1, 0, 0.02], [1, 1, 0.02], [2, 0, 0.02]], float)
+    faces = np.array([[0, 1, 2]])
+    low = np.full(dimension, -np.inf)
+    high = np.full(dimension, np.inf)
+    parts = {
+        (0,) * dimension: (left, faces, low, np.r_[1, high[1:]]),
+        (1,) + (0,) * (dimension - 1): (
+            right,
+            faces,  # Opposite -Z normal relative to left across the x=1 seam.
             np.r_[1, low[1:]],
             high,
         ),

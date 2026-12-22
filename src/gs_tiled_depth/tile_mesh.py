@@ -431,10 +431,16 @@ def _join_tiles_from_loader(
                     vectors.append(normals[key][np.searchsorted(boundary_vertices[key], indices)])
                 delta = points[left[matches[:, 0]]] - points[right[matches[:, 1]]]
                 cosine = np.sum(vectors[0] * vectors[1], axis=1)
-                # Two offset, parallel sheets must not collapse onto one another.
-                offset_normal = np.abs(np.sum(delta * vectors[0], axis=1))
+                # Two offset, parallel sheets must not collapse onto one another,
+                # while small sub-voxel planar seam disagreements should still weld.
+                normal_offset_tolerance = 0.5 * match_tolerance
+                offset_normal = 0.5 * (
+                    np.abs(np.sum(delta * vectors[0], axis=1))
+                    + np.abs(np.sum(delta * vectors[1], axis=1))
+                )
                 matches = matches[
-                    (cosine > -0.99) & ~((cosine > 0.99999) & (offset_normal > epsilon))
+                    (cosine > -0.99)
+                    & ~((cosine > 0.99999) & (offset_normal > normal_offset_tolerance))
                 ]
             for other_axis, low, upper in face_bounds:
                 for crossing in (low, upper):
