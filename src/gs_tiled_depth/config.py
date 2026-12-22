@@ -248,6 +248,8 @@ def _validate(config: dict[str, Any]) -> None:
                 "target_coverage",
                 "min_gain",
                 "patience",
+                "preview_shortlist_size",
+                "preview_resolution",
             },
         )
         if "orbit_views" in nbv:
@@ -282,6 +284,10 @@ def _validate(config: dict[str, Any]) -> None:
             _finite_number(nbv["min_gain"], "virtual_depth.nbv.min_gain", 0, maximum=1.0)
         if "patience" in nbv:
             _integer(nbv["patience"], "virtual_depth.nbv.patience", 1)
+        if "preview_shortlist_size" in nbv:
+            _integer(nbv["preview_shortlist_size"], "virtual_depth.nbv.preview_shortlist_size", 0)
+        if "preview_resolution" in nbv:
+            _integer(nbv["preview_resolution"], "virtual_depth.nbv.preview_resolution", 32)
     default_method = "median" if camera_layout == "nbv" else "expected"
     method = depth.setdefault("method", default_method)
     if not isinstance(method, str) or method not in {"expected", "median"}:

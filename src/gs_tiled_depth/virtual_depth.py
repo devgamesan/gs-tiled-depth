@@ -16,6 +16,8 @@ DEFAULT_NBV_SETTINGS: dict[str, int | float] = {
     "target_coverage": 0.88,
     "min_gain": 0.008,
     "patience": 3,
+    "preview_shortlist_size": 6,
+    "preview_resolution": 96,
 }
 _AXIAL_6_DIRECTIONS = np.vstack((np.eye(3, dtype=np.float64), -np.eye(3, dtype=np.float64)))
 _MEDIAN_CHUNK_INTERSECTIONS = 1_000_000
@@ -561,8 +563,14 @@ def _nbv_visible_directions(
     return counts
 
 
-def _update_probe_coverage_gpu(
-    agree: torch.Tensor,
+def _preview_dimensions(width: int, height: int, target_resolution: int) -> tuple[int, int]:
+    """Return aspect-preserving preview (width, height) bounded by target_resolution."""
+    prev_h = min(int(target_resolution), int(height))
+    prev_w = max(32, min(int(width), round(prev_h * width / height)))
+    return prev_w, prev_h
+
+
+def _probe_hit_mask_gpu(
     probes_gpu: torch.Tensor,
     depth: torch.Tensor,
     valid: torch.Tensor,
@@ -572,10 +580,12 @@ def _update_probe_coverage_gpu(
     far: float,
     voxel_size: float,
     device: torch.device,
-) -> None:
-    """Increment agreeing view counts for probes matched within one voxel on GPU."""
-    if probes_gpu.numel() == 0:
-        return
+) -> torch.Tensor:
+    """Return a boolean mask of probes matched within one voxel on GPU."""
+    count = int(probes_gpu.shape[0])
+    hit_mask = torch.zeros(count, dtype=torch.bool, device=device)
+    if count == 0:
+        return hit_mask
     height, width = depth.shape
     rotation = torch.as_tensor(world_to_camera[:3, :3], dtype=torch.float32, device=device)
     translation = torch.as_tensor(world_to_camera[:3, 3], dtype=torch.float32, device=device)
@@ -592,10 +602,140 @@ def _update_probe_coverage_gpu(
     inside = in_z & (u >= 0) & (u < width) & (v >= 0) & (v < height)
     idx = torch.nonzero(inside, as_tuple=False).squeeze(-1)
     if idx.numel() == 0:
-        return
+        return hit_mask
     valid_mask = valid[v[idx], u[idx]]
     vidx = idx[valid_mask]
     if vidx.numel() == 0:
+        return hit_mask
+    matched = torch.abs(depth[v[vidx], u[vidx]] - z[vidx]) <= voxel_size
+    hit_mask[vidx[matched]] = True
+    return hit_mask
+
+
+def _update_probe_coverage_gpu(
+    agree: torch.Tensor,
+    probes_gpu: torch.Tensor,
+    depth: torch.Tensor,
+    valid: torch.Tensor,
+    intrinsic_matrix: np.ndarray,
+    world_to_camera: np.ndarray,
+    near: float,
+    far: float,
+    voxel_size: float,
+    device: torch.device,
+) -> None:
+    """Increment agreeing view counts for probes matched within one voxel on GPU."""
+    if probes_gpu.numel() == 0:
         return
-    hit = torch.abs(depth[v[vidx], u[vidx]] - z[vidx]) <= voxel_size
-    agree[vidx[hit]] += 1
+    hit_mask = _probe_hit_mask_gpu(
+        probes_gpu,
+        depth,
+        valid,
+        intrinsic_matrix,
+        world_to_camera,
+        near,
+        far,
+        voxel_size,
+        device,
+    )
+    agree[hit_mask] += 1
+
+
+def _rerank_nbv_shortlist_preview(
+    shortlist_cids: list[int],
+    candidates: np.ndarray,
+    shortlist_dirs: list[list[int]],
+    uncov_probes_gpu: torch.Tensor,
+    rasterization,
+    points_gpu: torch.Tensor,
+    quaternions_gpu: torch.Tensor,
+    scales_gpu: torch.Tensor,
+    opacity_gpu: torch.Tensor,
+    colors_gpu: torch.Tensor,
+    preview_width: int,
+    preview_height: int,
+    interior_fov: float,
+    interior_near: float,
+    far: float,
+    alpha_threshold: float,
+    voxel_size: float,
+    device: torch.device,
+) -> tuple[int, list[int], int, bool]:
+    """Re-rank shortlisted NBV candidates using low-resolution expected depth previews.
+
+    Counts each uncovered probe at most once per candidate origin and scores each
+    (position, direction set) by new matches per rendered preview pixel. Falls back
+    to the coarse top-1 candidate when no preview yields any valid probe match.
+    """
+    n_uncov = int(uncov_probes_gpu.shape[0])
+    if n_uncov == 0 or not shortlist_cids:
+        return shortlist_cids[0], shortlist_dirs[0], 0, True
+    prev_focal = _focal_for_fov(preview_height, interior_fov)
+    prev_intr_np = np.asarray(
+        (
+            (prev_focal, 0.0, preview_width / 2.0),
+            (0.0, prev_focal, preview_height / 2.0),
+            (0.0, 0.0, 1.0),
+        ),
+        dtype=np.float64,
+    )
+    prev_intr_gpu = torch.as_tensor(prev_intr_np, dtype=torch.float32, device=device).unsqueeze(0)
+    pixels_per_view = float(preview_width * preview_height)
+    best_key: tuple[float, int, int] | None = None
+    best_cid = shortlist_cids[0]
+    best_dirs = shortlist_dirs[0]
+    best_new_total = 0
+    preview_views = 0
+
+    for cid, edirs in zip(shortlist_cids, shortlist_dirs, strict=True):
+        if not edirs:
+            continue
+        pos = candidates[cid]
+        any_hit = torch.zeros(n_uncov, dtype=torch.bool, device=device)
+        for di in edirs:
+            _, w2c = _camera_matrices(pos, pos + _AXIAL_6_DIRECTIONS[di])
+            cam_t = torch.as_tensor(w2c, dtype=torch.float32, device=device)
+            depth_p, alpha_p = _render_depth_view(
+                rasterization,
+                points_gpu,
+                quaternions_gpu,
+                scales_gpu,
+                opacity_gpu,
+                colors_gpu,
+                cam_t,
+                prev_intr_gpu,
+                preview_width,
+                preview_height,
+                interior_near,
+                far,
+                "expected",
+            )
+            valid_p = _valid_depth(depth_p, alpha_p, interior_near, far, alpha_threshold)
+            hit_mask = _probe_hit_mask_gpu(
+                uncov_probes_gpu,
+                depth_p,
+                valid_p,
+                prev_intr_np,
+                w2c,
+                interior_near,
+                far,
+                voxel_size,
+                device,
+            )
+            any_hit |= hit_mask
+            preview_views += 1
+            del depth_p, alpha_p, valid_p, hit_mask, cam_t
+
+        new_total = int(any_hit.sum().item())
+        score_val = new_total / (len(edirs) * pixels_per_view)
+        tie_key = (score_val, -len(edirs), -cid)
+        if best_key is None or tie_key > best_key:
+            best_key = tie_key
+            best_cid = cid
+            best_dirs = edirs
+            best_new_total = new_total
+        del any_hit
+
+    if best_new_total <= 0:
+        return shortlist_cids[0], shortlist_dirs[0], preview_views, True
+    return best_cid, best_dirs, preview_views, False

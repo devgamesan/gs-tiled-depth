@@ -52,6 +52,8 @@ pipelines:
         target_coverage: 0.88     # Stop adding interior views once >= target fraction of tile probes match 2+ views.
         min_gain: 0.008           # Minimum combined (1+ and 2+) coverage gain per interior position.
         patience: 3               # Consecutive low-gain interior positions allowed before stopping.
+        preview_shortlist_size: 6 # Integer >= 0. Re-rank top-K coarse candidates with low-res expected depth previews (0/1 disables).
+        preview_resolution: 96    # Integer >= 32. Target height in pixels for aspect-preserving NBV preview renders.
       save_maps: false            # Save per-tile depth, opacity, and validity arrays for evaluation.
       # views is used when camera_layout is orbit.
       # TSDF integration uses valid depths within the clipping range that meet min_alpha.
