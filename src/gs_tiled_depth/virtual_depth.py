@@ -21,6 +21,10 @@ DEFAULT_NBV_SETTINGS: dict[str, int | float] = {
 }
 _AXIAL_6_DIRECTIONS = np.vstack((np.eye(3, dtype=np.float64), -np.eye(3, dtype=np.float64)))
 _MEDIAN_CHUNK_INTERSECTIONS = 1_000_000
+_MULTIBAND_ASPECT_TRIGGER = 1.25
+_MULTIBAND_MAX_BANDS = 4
+_MULTIBAND_MIN_VIEWS_PER_BAND = 8
+_MULTIBAND_OVERLAP_FRACTION = 0.10
 
 
 def _render_opacity_median(meta, final_alpha):
@@ -243,6 +247,52 @@ def _tile_core_bounds(
     return core_min, core_max
 
 
+def _band_directions(count: int, band_index: int) -> np.ndarray:
+    """Return Fibonacci directions with a per-band azimuth stagger for multi-band tiles."""
+    directions = _fibonacci_directions(count)
+    if band_index > 0:
+        angle = band_index * math.pi / count
+        cos_a = math.cos(angle)
+        sin_a = math.sin(angle)
+        x = directions[:, 0].copy()
+        y = directions[:, 1].copy()
+        directions[:, 0] = cos_a * x - sin_a * y
+        directions[:, 1] = sin_a * x + cos_a * y
+    return directions
+
+
+def _vertical_framing_bands(
+    core_min: np.ndarray,
+    core_max: np.ndarray,
+    tile_dimensions: int | None,
+    views: int,
+) -> list[tuple[np.ndarray, np.ndarray, int]]:
+    """Split tall 2D tile cores into overlapping vertical framing bands."""
+    if tile_dimensions == 2 and views >= _MULTIBAND_MIN_VIEWS_PER_BAND:
+        xy_span = float(max(core_max[0] - core_min[0], core_max[1] - core_min[1]))
+        z_span = float(core_max[2] - core_min[2])
+        if xy_span > 1e-5 and z_span > xy_span * _MULTIBAND_ASPECT_TRIGGER:
+            n_bands = min(
+                _MULTIBAND_MAX_BANDS,
+                int(math.ceil(z_span / (xy_span * _MULTIBAND_ASPECT_TRIGGER))),
+            )
+            if n_bands > 1:
+                total_views = max(views, n_bands * _MULTIBAND_MIN_VIEWS_PER_BAND)
+                base_views, remainder = divmod(total_views, n_bands)
+                edges = np.linspace(float(core_min[2]), float(core_max[2]), n_bands + 1)
+                overlap = _MULTIBAND_OVERLAP_FRACTION * z_span / n_bands
+                bands: list[tuple[np.ndarray, np.ndarray, int]] = []
+                for band_index in range(n_bands):
+                    band_views = base_views + (1 if band_index < remainder else 0)
+                    z_lo = max(float(core_min[2]), float(edges[band_index]) - overlap)
+                    z_hi = min(float(core_max[2]), float(edges[band_index + 1]) + overlap)
+                    band_min = np.array((core_min[0], core_min[1], z_lo), dtype=np.float64)
+                    band_max = np.array((core_max[0], core_max[1], z_hi), dtype=np.float64)
+                    bands.append((band_min, band_max, band_views))
+                return bands
+    return [(core_min, core_max, views)]
+
+
 def _tile_cameras_with_clips(
     points,
     tile_lower,
@@ -253,66 +303,69 @@ def _tile_cameras_with_clips(
     camera_margin,
     clip_radius_factor,
 ):
-    """Fit per-direction exterior cameras to the projected tile core with occluder-safe clips."""
+    """Fit per-direction exterior cameras to projected tile-core band(s) with occluder-safe clips."""
     pts = np.asarray(points, dtype=np.float64)
     core_min, core_max = _tile_core_bounds(pts, tile_lower, tile_upper)
-    target = (core_min + core_max) / 2.0
-    corners = (
-        np.array(
-            [
-                (x, y, z)
-                for x in (core_min[0], core_max[0])
-                for y in (core_min[1], core_max[1])
-                for z in (core_min[2], core_max[2])
-            ],
-            dtype=np.float64,
-        )
-        - target
-    )
-    core_radius = max(float(np.linalg.norm(core_max - core_min)) / 2.0, 1e-5)
+    tile_dims = len(tile_lower) if tile_lower is not None and tile_upper is not None else None
+    bands = _vertical_framing_bands(core_min, core_max, tile_dims, int(views))
     width, height = int(resolution[0]), int(resolution[1])
     tan_half_y = math.tan(math.radians(fov_degrees) / 2.0)
     tan_half_x = tan_half_y * (width / height)
     focal = height / (2.0 * tan_half_y)
 
-    directions = _fibonacci_directions(views)
     cameras = []
     view_clips: list[tuple[float, float]] = []
-    pad = core_radius * max(float(clip_radius_factor) - 1.0, 0.0)
-    for direction in directions:
-        c2w, _ = _camera_matrices(target + direction, target)
-        right = c2w[:3, 0]
-        down = c2w[:3, 1]
-        forward = c2w[:3, 2]
-        rx = corners @ right
-        ry = corners @ down
-        rz = corners @ forward
-        dist_x = float(np.max(np.abs(rx) * camera_margin / tan_half_x - rz))
-        dist_y = float(np.max(np.abs(ry) * camera_margin / tan_half_y - rz))
-        min_front = max(float(-rz.min()) + 1e-5, 1e-5)
-        camera_distance = max(dist_x, dist_y, min_front)
-        position = target + direction * camera_distance
-        cameras.append(_camera_matrices(position, target))
+    for band_index, (band_min, band_max, band_views) in enumerate(bands):
+        target = (band_min + band_max) / 2.0
+        corners = (
+            np.array(
+                [
+                    (x, y, z)
+                    for x in (band_min[0], band_max[0])
+                    for y in (band_min[1], band_max[1])
+                    for z in (band_min[2], band_max[2])
+                ],
+                dtype=np.float64,
+            )
+            - target
+        )
+        band_radius = max(float(np.linalg.norm(band_max - band_min)) / 2.0, 1e-5)
+        pad = band_radius * max(float(clip_radius_factor) - 1.0, 0.0)
+        directions = _band_directions(band_views, band_index)
+        for direction in directions:
+            c2w, _ = _camera_matrices(target + direction, target)
+            right = c2w[:3, 0]
+            down = c2w[:3, 1]
+            forward = c2w[:3, 2]
+            rx = corners @ right
+            ry = corners @ down
+            rz = corners @ forward
+            dist_x = float(np.max(np.abs(rx) * camera_margin / tan_half_x - rz))
+            dist_y = float(np.max(np.abs(ry) * camera_margin / tan_half_y - rz))
+            min_front = max(float(-rz.min()) + 1e-5, 1e-5)
+            camera_distance = max(dist_x, dist_y, min_front)
+            position = target + direction * camera_distance
+            cameras.append(_camera_matrices(position, target))
 
-        core_z = camera_distance + rz
-        v_near = max(float(core_z.min()) - pad, 1e-5)
-        v_far = float(core_z.max()) + pad
-        if len(pts) > 0:
-            rel = pts - position
-            z_all = rel @ forward
-            in_front = z_all > 1e-5
-            if np.any(in_front):
-                rel_f = rel[in_front]
-                zf = z_all[in_front]
-                xf = rel_f @ right
-                yf = rel_f @ down
-                in_frustum = (np.abs(xf) <= zf * tan_half_x) & (np.abs(yf) <= zf * tan_half_y)
-                if np.any(in_frustum):
-                    zv = zf[in_frustum]
-                    v_near = max(min(v_near, float(zv.min()) * 0.99), 1e-5)
-                    v_far = max(v_far, float(zv.max()) * 1.01)
-        v_far = max(v_far, v_near + 1e-4)
-        view_clips.append((v_near, v_far))
+            core_z = camera_distance + rz
+            v_near = max(float(core_z.min()) - pad, 1e-5)
+            v_far = float(core_z.max()) + pad
+            if len(pts) > 0:
+                rel = pts - position
+                z_all = rel @ forward
+                in_front = z_all > 1e-5
+                if np.any(in_front):
+                    rel_f = rel[in_front]
+                    zf = z_all[in_front]
+                    xf = rel_f @ right
+                    yf = rel_f @ down
+                    in_frustum = (np.abs(xf) <= zf * tan_half_x) & (np.abs(yf) <= zf * tan_half_y)
+                    if np.any(in_frustum):
+                        zv = zf[in_frustum]
+                        v_near = max(min(v_near, float(zv.min()) * 0.99), 1e-5)
+                        v_far = max(v_far, float(zv.max()) * 1.01)
+            v_far = max(v_far, v_near + 1e-4)
+            view_clips.append((v_near, v_far))
 
     near = min(clip[0] for clip in view_clips)
     far = max(clip[1] for clip in view_clips)
