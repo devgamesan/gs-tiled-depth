@@ -95,12 +95,19 @@ def build_parser() -> argparse.ArgumentParser:
                 "--source",
                 type=Path,
                 help=(
-                    "Gaussian PLY required to fill small gaps on fitted planes"
+                    "Gaussian PLY for gap filling and required when semantic postprocessing "
+                    "or stair flattening is enabled"
                     if name == "flatten-planes"
                     else "Gaussian PLY that provides surface evidence for hole filling; "
                     "without it, fills are only guarded against non-manifold edges "
                     "and duplicate faces"
                 ),
+            )
+        if name == "flatten-planes":
+            stage_parser.add_argument(
+                "--device",
+                default="cuda:0",
+                help="CUDA device for semantic inference, for example cuda:0",
             )
 
     merge_parser = commands.add_parser(
@@ -138,11 +145,32 @@ def _run_stage(args, config: dict) -> None:
         raise FileExistsError(f"output exists (pass --overwrite): {output}")
     if output.suffix.lower() not in MESH_EXTENSIONS:
         raise ValueError(f"unsupported output format: {output.suffix}")
-    _log(f"[input] {source}")
-    mesh = load_mesh(source)
     stage_name, operation = STAGE_OPERATIONS[args.command]
     settings = config["pipelines"]["mesh_postprocess"][stage_name]
+    semantic_settings = settings.get("semantic", {"enabled": False})
+    semantic_enabled = bool(semantic_settings.get("enabled", False))
+    stairs_enabled = bool(settings.get("stairs", False))
+    if (
+        args.command == "flatten-planes"
+        and (semantic_enabled or stairs_enabled)
+        and getattr(args, "source", None) is None
+    ):
+        raise ValueError(
+            "flatten-planes requires --source <gaussian.ply> when "
+            "plane_flattening.semantic.enabled or plane_flattening.stairs is true"
+        )
+    usd_metadata = (
+        usd_scene_settings(source) if source.suffix.lower() in {".usd", ".usda", ".usdc"} else {}
+    )
+    scene_up_axis = str(usd_metadata.get("up_axis", config["scene"]["up_axis"]))
+    scene_meters_per_unit = float(
+        usd_metadata.get("meters_per_unit", config["scene"]["meters_per_unit"])
+    )
+    _log(f"[input] {source}")
+    mesh = load_mesh(source)
     _log(f"[{stage_name}] started vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
+    source_path: Path | None = None
+    source_ply = None
     if args.command in ("fill-holes", "flatten-planes"):
         metrics = {}
         evidence = None
@@ -165,19 +193,80 @@ def _run_stage(args, config: dict) -> None:
         mesh = operation(mesh, settings, log=_log, evidence=evidence, metrics=metrics)
         _log(f"[hole_filling] metrics={json.dumps(metrics, sort_keys=True)}")
     elif args.command == "flatten-planes":
-        tsdf_settings = config["pipelines"]["reconstruction"]["tsdf"]
-        mesh = operation(
-            mesh,
-            settings,
-            usd_scene_settings(source)["up_axis"]
-            if source.suffix.lower() in {".usd", ".usda", ".usdc"}
-            else config["scene"]["up_axis"],
-            tsdf_settings["voxel_size"],
-            evidence=evidence,
-            log=_log,
-            metrics=metrics,
-        )
-        _log(f"[plane_flattening] metrics={json.dumps(metrics, sort_keys=True)}")
+        voxel_size = float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"])
+        semantic_sidecar = None
+        reproject_semantic_labels = None
+        if semantic_enabled:
+            from .gaussian_geometry import _UP_Y_TO_Z, _normalize_scene_bounds
+            from .semantic_inference import reproject_semantic_labels, run_semantic_inference
+
+            assert source_path is not None and source_ply is not None
+            normalization_center, normalization_scale, _, _ = _normalize_scene_bounds(
+                source_ply.minimum, source_ply.maximum, scene_up_axis
+            )
+            coordinate_transform = _UP_Y_TO_Z if scene_up_axis == "Y" else np.eye(3)
+            vdepth = config["pipelines"]["reconstruction"]["virtual_depth"]
+            semantic_context = {
+                "ply_path": source_path,
+                "source_sha256": source_ply.source_sha256,
+                "active_indices": None,
+                "normalization_center": normalization_center,
+                "normalization_scale": normalization_scale,
+                "coordinate_transform": coordinate_transform,
+                "up_axis": scene_up_axis,
+                "meters_per_unit": scene_meters_per_unit,
+                "voxel_size": voxel_size,
+                "resolution": list(vdepth["resolution"]),
+                "vertical_fov_degrees": float(vdepth["vertical_fov_degrees"]),
+                "min_alpha": float(vdepth["min_alpha"]),
+                "work_dir": None,
+                "source_origin": np.zeros(3, dtype=np.float64),
+                "device": args.device,
+            }
+            semantic_sidecar = run_semantic_inference(
+                mesh, semantic_settings, semantic_context, log=_log
+            )
+            semantic_metrics = {
+                "model": semantic_sidecar.get("model"),
+                "commit": semantic_sidecar.get("commit"),
+                "camera_count": semantic_sidecar.get("camera_count"),
+                "inference_seconds": semantic_sidecar.get("inference_seconds"),
+                "cache_reused": bool(semantic_sidecar.get("cache_reused", False)),
+            }
+            _log(f"[semantic] metrics={json.dumps(semantic_metrics, sort_keys=True)}")
+            if stairs_enabled:
+                from .stair_flattening import flatten_stairs
+
+                stair_metrics: dict[str, Any] = {}
+                mesh, _ = flatten_stairs(
+                    mesh,
+                    semantic_sidecar["labels"],
+                    semantic_sidecar["confidences"],
+                    scene_up_axis,
+                    log=_log,
+                    metrics=stair_metrics,
+                )
+                _log(f"[stair_flattening] metrics={json.dumps(stair_metrics, sort_keys=True)}")
+        if settings["floor"] or settings["walls"] or settings["ceiling"]:
+            plane_semantic = None
+            if semantic_sidecar is not None:
+                if len(mesh.faces) == len(semantic_sidecar["labels"]):
+                    plane_semantic = semantic_sidecar
+                else:
+                    assert reproject_semantic_labels is not None
+                    plane_semantic = reproject_semantic_labels(semantic_sidecar, mesh, voxel_size)
+            mesh = operation(
+                mesh,
+                settings,
+                scene_up_axis,
+                voxel_size,
+                evidence=evidence,
+                log=_log,
+                metrics=metrics,
+                semantic_data=plane_semantic,
+                semantic_settings=semantic_settings if plane_semantic is not None else None,
+            )
+            _log(f"[plane_flattening] metrics={json.dumps(metrics, sort_keys=True)}")
     elif args.command == "simplify":
         output.parent.mkdir(parents=True, exist_ok=True)
         metrics = {}
@@ -190,13 +279,9 @@ def _run_stage(args, config: dict) -> None:
         mesh = operation(mesh, settings)
     _log(f"[{stage_name}] completed vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
     save_config = config
-    if source.suffix.lower() in {".usd", ".usda", ".usdc"} and output.suffix.lower() in {
-        ".usd",
-        ".usda",
-        ".usdc",
-    }:
+    if usd_metadata and output.suffix.lower() in {".usd", ".usda", ".usdc"}:
         save_config = copy.deepcopy(config)
-        save_config["scene"].update(usd_scene_settings(source))
+        save_config["scene"].update(usd_metadata)
     save_mesh_atomic(mesh, output, save_config, overwrite=args.overwrite)
     _log(f"[done] {output}")
 

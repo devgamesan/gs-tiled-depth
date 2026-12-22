@@ -176,7 +176,13 @@ tied to their settings and Open3D version.
 ## Plane flattening
 
 All enabled surfaces are corrected after final simplification. The standalone
-`flatten-planes` command performs the same corrections on its input mesh.
+`flatten-planes` command performs the same corrections on its input mesh. When
+`plane_flattening.semantic.enabled` or `plane_flattening.stairs` is `true`,
+standalone `flatten-planes` requires `--source <gaussian.ply>` (and accepts
+`--device`, defaulting to `cuda:0`) to run semantic veto and stair flattening;
+omitting `--source` exits with an error. For USD inputs, standalone stage
+commands only override `scene.up_axis` and `scene.meters_per_unit` when those
+metadata fields are authored on the input stage.
 Walls and ceilings are processed first, followed by floors. Each surface uses
 its own detection rules. The correction groups nearby fragments, blends
 toward fixed edges, limits new height changes and checks for flipped or
@@ -206,7 +212,8 @@ diagonal of four voxels) are eligible for filling only when Gaussian positions
 support the proposed triangles and no nearby layer is detected on either side.
 Reconstruction supplies this evidence automatically. For standalone processing,
 pass `flatten-planes --source <gaussian.ply>` in the mesh coordinate frame.
-Without a source this stage leaves holes open.
+Without a source, geometry-only mode leaves holes open (and errors if
+`semantic.enabled` or `stairs` is enabled).
 
 Wall detection scores vertical planes and refines the fitted orientation.
 Ceiling detection requires at least 80% of the near-horizontal face area to

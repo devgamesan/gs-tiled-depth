@@ -123,6 +123,37 @@ def test_non_usd_mesh_defaults_to_meters(tmp_path):
     assert unit_info["source"] == "default meters"
 
 
+def test_usd_without_authored_meters_per_unit_defaults_to_meters(tmp_path):
+    usd_path = tmp_path / "unauthored.usda"
+    stage = Usd.Stage.CreateNew(str(usd_path))
+    points = [
+        Gf.Vec3f(x, y, z)
+        for x, y, z in (
+            (0, 0, 0),
+            (1, 0, 0),
+            (1, 1, 0),
+            (0, 1, 0),
+            (0, 0, 1),
+            (1, 0, 1),
+            (1, 1, 1),
+            (0, 1, 1),
+        )
+    ]
+    mesh = UsdGeom.Mesh.Define(stage, "/Box")
+    mesh.CreatePointsAttr(Vt.Vec3fArray(points))
+    mesh.CreateFaceVertexCountsAttr(Vt.IntArray([4] * 6))
+    mesh.CreateFaceVertexIndicesAttr(
+        Vt.IntArray([0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4, 1, 2, 6, 5, 2, 3, 7, 6, 3, 0, 4, 7])
+    )
+    mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+    stage.GetRootLayer().Save()
+
+    _, _, _, _, _, unit_info = compare_mesh_quality._load_scene(usd_path)
+
+    assert unit_info["meters_per_unit"] == 1.0
+    assert unit_info["source"] == "default meters"
+
+
 def test_empty_common_hit_mask_renders_depth_difference(monkeypatch):
     monkeypatch.setattr(compare_mesh_quality, "WIDTH", 2)
     monkeypatch.setattr(compare_mesh_quality, "HEIGHT", 2)

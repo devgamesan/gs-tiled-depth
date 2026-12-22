@@ -78,10 +78,13 @@ def usd_scene_settings(path: str | Path) -> dict[str, float | str]:
     stage = Usd.Stage.Open(str(path))
     if stage is None:
         raise ValueError(f"cannot open USD file: {path}")
-    return {
-        "up_axis": UsdGeom.GetStageUpAxis(stage),
-        "meters_per_unit": float(UsdGeom.GetStageMetersPerUnit(stage)),
-    }
+    pseudo_root = stage.GetPseudoRoot()
+    settings: dict[str, float | str] = {}
+    if pseudo_root.HasAuthoredMetadata("upAxis"):
+        settings["up_axis"] = str(UsdGeom.GetStageUpAxis(stage))
+    if pseudo_root.HasAuthoredMetadata("metersPerUnit"):
+        settings["meters_per_unit"] = float(UsdGeom.GetStageMetersPerUnit(stage))
+    return settings
 
 
 def _write_usd(mesh: trimesh.Trimesh, target: Path, config: dict) -> None:

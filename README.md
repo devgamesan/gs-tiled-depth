@@ -183,7 +183,10 @@ uv run gs-tiled-depth simplify mesh.usdc --config pipeline_config.outdoor.sample
 For `flatten-planes`, select surfaces under
 `pipelines.mesh_postprocess.plane_flattening`. Pass `--source <gaussian.ply>`
 to `flatten-planes` or `fill-holes` to use the original scene as evidence for
-filling gaps. See the [configuration guide](docs/configuration.md#adjust-reconstruction-and-postprocessing)
+filling gaps; `flatten-planes` also requires `--source` when
+`semantic.enabled` or `stairs` is `true`, and accepts `--device` (default
+`cuda:0`) for semantic inference. See the
+[configuration guide](docs/configuration.md#adjust-reconstruction-and-postprocessing)
 for stage settings and limitations.
 
 ## Merge splats and a mesh into one USD file
