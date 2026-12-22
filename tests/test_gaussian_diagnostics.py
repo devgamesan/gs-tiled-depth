@@ -129,3 +129,49 @@ def test_trogir_low_opacity_rejections():
     )
     kept, *_ = s._filter_floater_gaussians(data, {"floater_removal": rule}, 0.05)
     np.testing.assert_array_equal(kept, [2, 3])
+
+
+def test_coverage_reports_angle_adjusted_sampling_and_z_stats():
+    from gs_tiled_depth.virtual_depth import _camera_matrices
+
+    # Flat plane of 16 points at z=0 with normal (0, 0, 1).
+    xs, ys = np.meshgrid(np.linspace(-0.5, 0.5, 4), np.linspace(-0.5, 0.5, 4))
+    pts = np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)])
+    ext = np.full_like(pts, 0.01)
+    opacity = np.full(len(pts), 0.9, dtype=np.float32)
+    target = np.zeros(3)
+    # One near-normal view from above, one oblique view from below.
+    cams = [
+        _camera_matrices(np.array([0.0, 0.0, 5.0]), target),
+        _camera_matrices(np.array([0.0, 4.33, -2.5]), target),
+    ]
+    depth = {
+        "resolution": [400, 400],
+        "views": 2,
+        "vertical_fov_degrees": 60.0,
+        "camera_margin": 1.0,
+        "clip_radius_factor": 1.0,
+    }
+    focal = 400 / (2.0 * np.tan(np.radians(30.0)))
+    report = coverage(
+        pts,
+        ext,
+        np.array([-1.0, -1.0, -1.0]),
+        np.array([1.0, 1.0, 1.0]),
+        0.05,
+        depth,
+        opacity=opacity,
+        cameras_override=(cams, focal, 0.1, 20.0),
+    )
+    assert report["core_z_stats"]["xy_span"] == pytest.approx(2.0)
+    assert report["exterior_elevation_stats"]["negative_z_view_count"] == 1
+    assert report["exterior_elevation_stats"]["negative_z_view_fraction"] == pytest.approx(0.5)
+    cp = report["core_probes"]
+    assert cp["count"] == 16
+    assert cp["effective_pixels_per_voxel"]["count"] > 0
+    assert cp["near_normal_fraction_le_45deg"] > 0.4
+    assert cp["grazing_fraction_gt_60deg"] is not None
+    assert len(cp["camera_distance_p05_p50_p95"]) == 3
+    assert len(cp["incidence_angle_deg_p05_p50_p95"]) == 3
+    assert cp["fraction_good_views_ge_1"] == pytest.approx(1.0)
+    assert cp["fraction_visible_only_poor"] == pytest.approx(0.0)

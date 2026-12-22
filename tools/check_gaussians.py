@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 from gs_tiled_depth import stitched as s
 from gs_tiled_depth.config import load_config
@@ -107,6 +108,80 @@ def _sampling_stats(values: np.ndarray) -> dict[str, object]:
     )
 
 
+def _estimate_probe_normals(probes: np.ndarray, k: int = 16, chunk_size: int = 8192) -> np.ndarray:
+    """Estimate unoriented unit surface normals via local kNN PCA."""
+    count = len(probes)
+    normals = np.zeros((count, 3), dtype=np.float32)
+    normals[:, 2] = 1.0
+    if count < 4:
+        return normals
+    k_eff = min(k, count)
+    pts = np.asarray(probes, dtype=np.float64)
+    tree = cKDTree(pts)
+    for start in range(0, count, chunk_size):
+        stop = min(start + chunk_size, count)
+        _, idx = tree.query(pts[start:stop], k=k_eff)
+        if idx.ndim == 1:
+            idx = idx[:, None]
+        neighbors = pts[idx]
+        centered = neighbors - neighbors.mean(axis=1, keepdims=True)
+        cov = np.einsum("nki,nkj->nij", centered, centered)
+        _, eigvecs = np.linalg.eigh(cov)
+        n = eigvecs[:, :, 0]
+        norms = np.linalg.norm(n, axis=1, keepdims=True)
+        valid = norms[:, 0] > 1e-12
+        n[valid] /= norms[valid]
+        n[~valid] = (0.0, 0.0, 1.0)
+        normals[start:stop] = n.astype(np.float32)
+    return normals
+
+
+def _core_z_stats(points: np.ndarray, lower, upper) -> dict[str, float]:
+    """Summarize full vs robust (p1/p99) Z span inside a tile core relative to XY span."""
+    pts = np.asarray(points, dtype=np.float64)
+    if lower is not None and upper is not None:
+        dim = len(lower)
+        mask = np.ones(len(pts), dtype=bool)
+        for axis in range(dim):
+            mask &= (pts[:, axis] >= lower[axis]) & (pts[:, axis] < upper[axis])
+        core_pts = pts[mask] if np.any(mask) else pts
+        xy_span = float(max(upper[0] - lower[0], upper[1] - lower[1])) if dim >= 2 else 0.0
+    else:
+        core_pts = pts
+        xy_span = (
+            float(
+                max(
+                    core_pts[:, 0].max() - core_pts[:, 0].min(),
+                    core_pts[:, 1].max() - core_pts[:, 1].min(),
+                )
+            )
+            if len(core_pts)
+            else 0.0
+        )
+    if len(core_pts) == 0:
+        return dict(
+            full_z_min=0.0,
+            full_z_max=0.0,
+            full_z_span=0.0,
+            p01_p99_z_min=0.0,
+            p01_p99_z_max=0.0,
+            p01_p99_z_span=0.0,
+            xy_span=xy_span,
+        )
+    z = core_pts[:, 2]
+    z_min, z_max = float(z.min()), float(z.max())
+    p01, p99 = (float(v) for v in np.percentile(z, [1, 99]))
+    return dict(
+        full_z_min=z_min,
+        full_z_max=z_max,
+        full_z_span=z_max - z_min,
+        p01_p99_z_min=p01,
+        p01_p99_z_max=p99,
+        p01_p99_z_span=p99 - p01,
+        xy_span=xy_span,
+    )
+
+
 def _sphere_distance_metrics(points, lower, upper, fov_degrees, camera_margin, extents=None):
     """Report bounding-sphere camera distance and the effect of distant/broad splats."""
     import math
@@ -195,7 +270,11 @@ def coverage(
     spacing = []
     near_planes = []
     far_planes = []
-    for idx, (_c2w, view) in enumerate(cameras):
+    neg_elev_flags = []
+    for idx, (c2w, view) in enumerate(cameras):
+        forward = c2w[:3, 2] if c2w is not None else view[2, :3]
+        # Positive forward.z means the camera looks upward from below its target.
+        neg_elev_flags.append(bool(forward[2] > 0.0))
         v_near, v_far = (
             _clip_for_view(per_view_clips[idx], near, far)
             if per_view_clips is not None
@@ -219,6 +298,7 @@ def coverage(
         partial += int(outside.sum())
         edge_lost += int(outside_edge.sum())
         clipped += int(outside_clip.sum())
+    neg_z_views = sum(neg_elev_flags)
     result = dict(
         candidates=len(points),
         never_fully_inside=int((~ever).sum()),
@@ -228,6 +308,17 @@ def coverage(
         near_min_max=[min(near_planes), max(near_planes)],
         far_min_max=[min(far_planes), max(far_planes)],
         mean_view_pixels_per_voxel_p05_p50_p95=np.mean(spacing, axis=0).tolist() if spacing else [],
+        core_z_stats=_core_z_stats(
+            points,
+            lower if core_lower is None else core_lower,
+            upper if core_upper is None else core_upper,
+        ),
+        exterior_elevation_stats=dict(
+            negative_z_view_count=int(neg_z_views),
+            negative_z_view_fraction=float(neg_z_views / len(cameras)) if cameras else 0.0,
+            negative_z_visible_hit_fraction=None,
+            non_negative_z_visible_hit_fraction=None,
+        ),
     )
     if lower is not None or core_lower is not None:
         result["sphere_distance"] = _sphere_distance_metrics(
@@ -257,6 +348,15 @@ def coverage(
             vis_samples = []
             occ_samples = []
             all_samples = []
+            eff_samples = []
+            dist_samples = []
+            angle_samples = []
+            probe_normals = _estimate_probe_normals(probes)
+            visible_counts = np.zeros(len(probes), dtype=np.int32)
+            good_counts = np.zeros(len(probes), dtype=np.int32)
+            near_normal_hr_counts = np.zeros(len(probes), dtype=np.int32)
+            neg_z_vis_hits = 0
+            non_neg_z_vis_hits = 0
             probe_edge_outside = 0
             probe_clipped = 0
             probe_ever = np.zeros(len(probes), dtype=bool)
@@ -295,9 +395,43 @@ def coverage(
                     )
                     all_samples.append(ppv)
                     if np.any(vis):
-                        vis_samples.append(ppv[vis])
+                        vis_idx = in_idx[vis]
+                        vis_ppv = ppv[vis]
+                        vis_samples.append(vis_ppv)
+                        ray = cam_origin - probes[vis_idx]
+                        ray_dist = np.linalg.norm(ray, axis=1)
+                        ray_dir = ray / np.maximum(ray_dist[:, None], 1e-8)
+                        cos_theta = np.clip(
+                            np.abs(np.einsum("ij,ij->i", ray_dir, probe_normals[vis_idx])),
+                            0.0,
+                            1.0,
+                        )
+                        theta_deg = np.degrees(np.arccos(cos_theta))
+                        eff_ppv = vis_ppv * cos_theta
+                        eff_samples.append(eff_ppv)
+                        dist_samples.append(ray_dist)
+                        angle_samples.append(theta_deg)
+                        visible_counts[vis_idx] += 1
+                        good_mask = (vis_ppv >= 1.0) & (cos_theta >= 0.5)
+                        hr_nn_mask = (vis_ppv >= 1.0) & (cos_theta >= 0.70710678)
+                        good_counts[vis_idx[good_mask]] += 1
+                        near_normal_hr_counts[vis_idx[hr_nn_mask]] += 1
+                        if neg_elev_flags[idx]:
+                            neg_z_vis_hits += int(vis.sum())
+                        else:
+                            non_neg_z_vis_hits += int(vis.sum())
                     if np.any(~vis):
                         occ_samples.append(ppv[~vis])
+            total_vis_hits = neg_z_vis_hits + non_neg_z_vis_hits
+            if total_vis_hits > 0:
+                result["exterior_elevation_stats"]["negative_z_visible_hit_fraction"] = float(
+                    neg_z_vis_hits / total_vis_hits
+                )
+                result["exterior_elevation_stats"]["non_negative_z_visible_hit_fraction"] = float(
+                    non_neg_z_vis_hits / total_vis_hits
+                )
+            all_angles = np.concatenate(angle_samples) if angle_samples else np.empty(0)
+            all_dists = np.concatenate(dist_samples) if dist_samples else np.empty(0)
             result["core_probes"] = dict(
                 count=int(len(probes)),
                 never_inside=int((~probe_ever).sum()),
@@ -311,6 +445,27 @@ def coverage(
                 ),
                 occluded_pixels_per_voxel=_sampling_stats(
                     np.concatenate(occ_samples) if occ_samples else np.empty(0)
+                ),
+                effective_pixels_per_voxel=_sampling_stats(
+                    np.concatenate(eff_samples) if eff_samples else np.empty(0)
+                ),
+                camera_distance_p05_p50_p95=(
+                    np.percentile(all_dists, [5, 50, 95]).tolist() if all_dists.size else []
+                ),
+                incidence_angle_deg_p05_p50_p95=(
+                    np.percentile(all_angles, [5, 50, 95]).tolist() if all_angles.size else []
+                ),
+                grazing_fraction_gt_60deg=(
+                    float((all_angles > 60.0).mean()) if all_angles.size else None
+                ),
+                near_normal_fraction_le_45deg=(
+                    float((all_angles <= 45.0).mean()) if all_angles.size else None
+                ),
+                fraction_good_views_ge_1=float((good_counts >= 1).mean()),
+                fraction_good_views_ge_2=float((good_counts >= 2).mean()),
+                fraction_high_res_near_normal_ge_2=float((near_normal_hr_counts >= 2).mean()),
+                fraction_visible_only_poor=float(
+                    ((visible_counts >= 1) & (good_counts == 0)).mean()
                 ),
             )
         else:

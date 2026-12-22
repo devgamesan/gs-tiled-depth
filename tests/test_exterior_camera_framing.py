@@ -138,4 +138,74 @@ def test_stitched_generation_includes_framing_algorithm_key():
     stitched_src = (
         Path(__file__).parents[1] / "src" / "gs_tiled_depth" / "stitched.py"
     ).read_text()
-    assert '"virtual_depth_framing_algorithm": 2' in stitched_src
+    assert '"virtual_depth_framing_algorithm": 3' in stitched_src
+
+
+def test_tall_2d_tile_splits_into_overlapping_multiband_cameras():
+    lo2 = np.array([0.0, 0.0])
+    hi2 = np.array([10.0, 10.0])
+    pts = np.array(
+        [[1.0, 1.0, 0.0], [9.0, 9.0, 0.0], [1.0, 1.0, 46.0], [9.0, 9.0, 46.0]],
+        dtype=np.float64,
+    )
+    core_min = np.array([0.0, 0.0, 0.0])
+    core_max = np.array([10.0, 10.0, 46.0])
+    bands = virtual_depth._vertical_framing_bands(core_min, core_max, 2, 24)
+    assert len(bands) == 4
+    assert sum(cnt for _, _, cnt in bands) == 32
+    assert all(cnt == 8 for _, _, cnt in bands)
+    for (_, bmax0, _), (bmin1, _, _) in zip(bands, bands[1:], strict=False):
+        assert bmax0[2] > bmin1[2]
+    assert bands[0][0][2] == pytest.approx(0.0)
+    assert bands[-1][1][2] == pytest.approx(46.0)
+
+    cameras, focal, near, far, clips = virtual_depth._tile_cameras_with_clips(
+        pts, lo2, hi2, 24, (768, 768), 60.0, 1.35, 1.15
+    )
+    assert len(cameras) == 32
+    assert near == min(c[0] for c in clips)
+    assert far == max(c[1] for c in clips)
+    # Every view remains closer than a single full-height box camera.
+    full_dist = float(
+        np.max([np.linalg.norm(c2w[:3, 3] - np.array([5.0, 5.0, 23.0])) for c2w, _ in cameras])
+    )
+    assert focal > 0
+    assert all(vn > 0 and vf > vn for vn, vf in clips)
+    assert full_dist < 80.0
+    # Median camera-to-band distance should be well below single-band framing (~60m).
+    band_targets = [((bmin + bmax) / 2.0) for bmin, bmax, cnt in bands for _ in range(cnt)]
+    dists = [
+        np.linalg.norm(c2w[:3, 3] - t) for (c2w, _), t in zip(cameras, band_targets, strict=True)
+    ]
+    assert float(np.median(dists)) < 35.0
+
+
+def test_2d_tile_within_aspect_threshold_and_3d_tile_stay_single_band():
+    lo2 = np.array([0.0, 0.0])
+    hi2 = np.array([10.0, 10.0])
+    pts_short = np.array([[1.0, 1.0, 0.0], [9.0, 9.0, 10.0]], dtype=np.float64)
+    cams_short, _, _, _, _ = virtual_depth._tile_cameras_with_clips(
+        pts_short, lo2, hi2, 24, (768, 768), 60.0, 1.35, 1.15
+    )
+    assert len(cams_short) == 24
+
+    lo3 = np.array([0.0, 0.0, 0.0])
+    hi3 = np.array([10.0, 10.0, 46.0])
+    pts_tall = np.array([[1.0, 1.0, 0.0], [9.0, 9.0, 46.0]], dtype=np.float64)
+    cams_3d, _, _, _, _ = virtual_depth._tile_cameras_with_clips(
+        pts_tall, lo3, hi3, 24, (768, 768), 60.0, 1.35, 1.15
+    )
+    assert len(cams_3d) == 24
+
+    cams_small, _, _, _, _ = virtual_depth._tile_cameras_with_clips(
+        pts_tall, lo2, hi2, 6, (768, 768), 60.0, 1.35, 1.15
+    )
+    assert len(cams_small) == 6
+
+
+def test_band_directions_stagger_azimuth_without_changing_elevation():
+    d0 = virtual_depth._band_directions(8, 0)
+    d1 = virtual_depth._band_directions(8, 1)
+    np.testing.assert_allclose(np.linalg.norm(d1, axis=1), 1.0, atol=1e-12)
+    np.testing.assert_allclose(d0[:, 2], d1[:, 2], atol=1e-12)
+    assert not np.allclose(d0[:, :2], d1[:, :2])
