@@ -2923,3 +2923,327 @@ def test_tsdf_projection_algorithm_omitted_for_open3d_tensor(tmp_path, monkeypat
     tensor_settings = run_for_backend("open3d_tensor")
     assert scalable_settings["tsdf_projection_algorithm"] == 2
     assert "tsdf_projection_algorithm" not in tensor_settings
+
+
+def _write_minimal_usd_mesh(
+    path: Path,
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    *,
+    up_axis: str | None = None,
+    meters_per_unit: float | None = None,
+) -> None:
+    from pxr import Usd, UsdGeom, Vt
+
+    stage = Usd.Stage.CreateNew(str(path))
+    if up_axis is not None:
+        UsdGeom.SetStageUpAxis(stage, up_axis)
+    if meters_per_unit is not None:
+        UsdGeom.SetStageMetersPerUnit(stage, meters_per_unit)
+    mesh = UsdGeom.Mesh.Define(stage, "/Mesh")
+    mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(vertices, dtype=np.float32)))
+    mesh.CreateFaceVertexCountsAttr(Vt.IntArray(len(faces), 3))
+    mesh.CreateFaceVertexIndicesAttr(
+        Vt.IntArray.FromNumpy(np.ascontiguousarray(faces.reshape(-1), dtype=np.int32))
+    )
+    mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+    stage.GetRootLayer().Save()
+
+
+def _write_minimal_gaussian_ply(path: Path) -> None:
+    import struct
+
+    header = (
+        "ply\nformat binary_little_endian 1.0\nelement vertex 4\n"
+        + "\n".join(
+            f"property float {name}"
+            for name in (
+                "x",
+                "y",
+                "z",
+                "scale_0",
+                "scale_1",
+                "scale_2",
+                "rot_0",
+                "rot_1",
+                "rot_2",
+                "rot_3",
+                "opacity",
+            )
+        )
+        + "\nend_header\n"
+    ).encode("ascii")
+    rows = b"".join(
+        struct.pack("<11f", x, y, z, -3.0, -3.0, -3.0, 1.0, 0.0, 0.0, 0.0, 2.0)
+        for x, y, z in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 1))
+    )
+    path.write_bytes(header + rows)
+
+
+@pytest.mark.parametrize(
+    ("up_axis", "meters_per_unit", "expected"),
+    [
+        (None, None, {}),
+        ("Z", None, {"up_axis": "Z"}),
+        (None, 0.5, {"meters_per_unit": 0.5}),
+        ("Y", 0.01, {"up_axis": "Y", "meters_per_unit": 0.01}),
+    ],
+)
+def test_usd_scene_settings_returns_only_authored_metadata(
+    tmp_path, up_axis, meters_per_unit, expected
+):
+    pytest.importorskip("pxr")
+    box = trimesh.creation.box()
+    usd_path = tmp_path / "scene.usdc"
+    _write_minimal_usd_mesh(
+        usd_path, box.vertices, box.faces, up_axis=up_axis, meters_per_unit=meters_per_unit
+    )
+    assert usd_scene_settings(usd_path) == expected
+
+
+def test_cli_unauthored_usd_preserves_config_scene_metadata(tmp_path, monkeypatch):
+    pytest.importorskip("pxr")
+    from gs_tiled_depth import cli
+
+    x, y = np.meshgrid(np.linspace(-1, 1, 15), np.linspace(-1, 1, 15))
+    z = 0.03 * np.sin(x * np.pi) * np.sin(y * np.pi)
+    vertices = np.column_stack((x.ravel(), y.ravel(), z.ravel()))
+    faces = []
+    for row in range(14):
+        for column in range(14):
+            first = row * 15 + column
+            faces.extend(([first, first + 1, first + 15], [first + 1, first + 16, first + 15]))
+    source = tmp_path / "z_up_unauthored.usdc"
+    _write_minimal_usd_mesh(source, vertices, np.asarray(faces, dtype=np.int64))
+    assert usd_scene_settings(source) == {}
+
+    config = sample_config()
+    config["scene"].update({"up_axis": "Z", "meters_per_unit": 1.0})
+    config["pipelines"]["mesh_postprocess"]["plane_flattening"] = {
+        "floor": True,
+        "stairs": False,
+        "walls": False,
+        "ceiling": False,
+        "semantic": {"enabled": False},
+    }
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    cleaned = tmp_path / "cleaned.usdc"
+    assert main(["clean", str(source), "--config", str(config_path), "--output", str(cleaned)]) == 0
+    assert usd_scene_settings(cleaned) == {"up_axis": "Z", "meters_per_unit": 1.0}
+
+    seen_up_axes = []
+    real_flatten = cli.STAGE_OPERATIONS["flatten-planes"][1]
+
+    def spy_flatten(mesh, settings, up_axis, voxel_size, **kwargs):
+        seen_up_axes.append(up_axis)
+        return real_flatten(mesh, settings, up_axis, voxel_size, **kwargs)
+
+    monkeypatch.setitem(cli.STAGE_OPERATIONS, "flatten-planes", ("plane_flattening", spy_flatten))
+    flattened = tmp_path / "flattened.usdc"
+    assert (
+        main(
+            [
+                "flatten-planes",
+                str(source),
+                "--config",
+                str(config_path),
+                "--output",
+                str(flattened),
+            ]
+        )
+        == 0
+    )
+    assert seen_up_axes == ["Z"]
+    assert usd_scene_settings(flattened) == {"up_axis": "Z", "meters_per_unit": 1.0}
+
+
+@pytest.mark.parametrize("stairs", [False, True])
+def test_cli_flatten_planes_errors_without_source_when_semantic_or_stairs_enabled(
+    tmp_path, monkeypatch, capsys, stairs
+):
+    from gs_tiled_depth import cli
+
+    called = False
+
+    def fail_flatten(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("flatten_mesh_planes should not be called")
+
+    monkeypatch.setitem(cli.STAGE_OPERATIONS, "flatten-planes", ("plane_flattening", fail_flatten))
+    source = tmp_path / "mesh.ply"
+    trimesh.creation.box().export(source)
+    config = sample_config()
+    config["pipelines"]["mesh_postprocess"]["plane_flattening"].update(
+        {
+            "floor": True,
+            "stairs": stairs,
+            "walls": False,
+            "ceiling": False,
+            "semantic": {"enabled": True},
+        }
+    )
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    output = tmp_path / "out.ply"
+
+    code = main(
+        ["flatten-planes", str(source), "--config", str(config_path), "--output", str(output)]
+    )
+
+    assert code == 2
+    assert not called
+    assert "--source" in capsys.readouterr().err
+
+
+def test_cli_flatten_planes_runs_semantic_and_stairs_with_source(tmp_path, monkeypatch):
+    from gs_tiled_depth import cli, semantic_inference, stair_flattening
+
+    source_mesh = tmp_path / "mesh.usdc"
+    box = trimesh.creation.box()
+    _write_minimal_usd_mesh(source_mesh, box.vertices, box.faces, up_axis="Z", meters_per_unit=0.5)
+    source_ply = tmp_path / "scene.ply"
+    _write_minimal_gaussian_ply(source_ply)
+
+    config = sample_config()
+    config["scene"].update({"up_axis": "Y", "meters_per_unit": 1.0})
+    config["pipelines"]["mesh_postprocess"]["plane_flattening"] = {
+        "floor": True,
+        "stairs": True,
+        "walls": False,
+        "ceiling": False,
+        "semantic": {"enabled": True, "floor_veto": True, "ceiling_veto": True},
+    }
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    order: list[str] = []
+    captured_context: dict = {}
+    captured_flatten_kwargs: dict = {}
+    fake_sidecar = {
+        "labels": np.zeros(len(box.faces), dtype=np.uint8),
+        "confidences": np.ones(len(box.faces), dtype=np.float32),
+        "model": "fake-model",
+        "commit": "abc123",
+        "camera_count": 4,
+        "inference_seconds": 0.1,
+        "cache_reused": False,
+    }
+
+    def fake_semantic(mesh, settings, context, *, log=None):
+        order.append("semantic")
+        captured_context.update(context)
+        return fake_sidecar
+
+    def fake_stairs(mesh, labels, confidences, up_axis, *, log=None, metrics=None):
+        order.append("stairs")
+        assert up_axis == "Z"
+        assert np.array_equal(labels, fake_sidecar["labels"])
+        if metrics is not None:
+            metrics["flights_detected"] = 0
+        return mesh, np.zeros(len(mesh.faces), dtype=bool)
+
+    def fake_flatten(mesh, settings, up_axis, voxel_size, **kwargs):
+        order.append("flatten")
+        assert up_axis == "Z"
+        captured_flatten_kwargs.update(kwargs)
+        return mesh
+
+    monkeypatch.setattr(semantic_inference, "run_semantic_inference", fake_semantic)
+    monkeypatch.setattr(stair_flattening, "flatten_stairs", fake_stairs)
+    monkeypatch.setitem(cli.STAGE_OPERATIONS, "flatten-planes", ("plane_flattening", fake_flatten))
+
+    output = tmp_path / "out.usdc"
+    assert (
+        main(
+            [
+                "flatten-planes",
+                str(source_mesh),
+                "--source",
+                str(source_ply),
+                "--device",
+                "cuda:1",
+                "--config",
+                str(config_path),
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+
+    assert order == ["semantic", "stairs", "flatten"]
+    assert captured_context["ply_path"] == source_ply.resolve()
+    assert captured_context["up_axis"] == "Z"
+    assert captured_context["meters_per_unit"] == 0.5
+    assert captured_context["device"] == "cuda:1"
+    assert captured_flatten_kwargs["semantic_data"] is fake_sidecar
+    assert captured_flatten_kwargs["semantic_settings"]["enabled"] is True
+
+
+def test_cli_flatten_planes_stairs_only_skips_plane_flattening(tmp_path, monkeypatch):
+    from gs_tiled_depth import cli, semantic_inference, stair_flattening
+
+    source_mesh = tmp_path / "mesh.ply"
+    box = trimesh.creation.box()
+    box.export(source_mesh)
+    source_ply = tmp_path / "scene.ply"
+    _write_minimal_gaussian_ply(source_ply)
+
+    config = sample_config()
+    config["pipelines"]["mesh_postprocess"]["plane_flattening"] = {
+        "floor": False,
+        "stairs": True,
+        "walls": False,
+        "ceiling": False,
+        "semantic": {"enabled": True},
+    }
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    order: list[str] = []
+    fake_sidecar = {
+        "labels": np.zeros(len(box.faces), dtype=np.uint8),
+        "confidences": np.ones(len(box.faces), dtype=np.float32),
+        "model": "fake-model",
+        "commit": "abc123",
+        "camera_count": 2,
+        "inference_seconds": 0.05,
+        "cache_reused": False,
+    }
+
+    def fake_semantic(mesh, settings, context, *, log=None):
+        order.append("semantic")
+        return fake_sidecar
+
+    def fake_stairs(mesh, labels, confidences, up_axis, *, log=None, metrics=None):
+        order.append("stairs")
+        return mesh, np.zeros(len(mesh.faces), dtype=bool)
+
+    def fail_flatten(*args, **kwargs):
+        raise AssertionError("flatten_mesh_planes should not be called")
+
+    monkeypatch.setattr(semantic_inference, "run_semantic_inference", fake_semantic)
+    monkeypatch.setattr(stair_flattening, "flatten_stairs", fake_stairs)
+    monkeypatch.setitem(cli.STAGE_OPERATIONS, "flatten-planes", ("plane_flattening", fail_flatten))
+
+    output = tmp_path / "out.ply"
+    assert (
+        main(
+            [
+                "flatten-planes",
+                str(source_mesh),
+                "--source",
+                str(source_ply),
+                "--config",
+                str(config_path),
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    assert order == ["semantic", "stairs"]
+    assert output.is_file()
