@@ -20,7 +20,9 @@ from .virtual_depth import (
     _focal_for_fov,
     _mask_depth_to_tile_core,
     _nbv_visible_directions,
+    _preview_dimensions,
     _render_depth_view,
+    _rerank_nbv_shortlist_preview,
     _score_nbv_candidates_los,
     _tile_cameras,
     _tile_interior_box,
@@ -434,6 +436,9 @@ def _render_tile_mesh(
         interior_fov = float(nbv["interior_fov_degrees"])
         interior_focal = _focal_for_fov(height, interior_fov)
         interior_near = float(nbv["interior_near_units"]) * normalization_scale
+        preview_shortlist_size = int(nbv["preview_shortlist_size"])
+        preview_resolution = int(nbv["preview_resolution"])
+        preview_width, preview_height = _preview_dimensions(width, height, preview_resolution)
 
         if len(probes_np) > 0 and c2 < target_cov:
             lo, hi = _tile_interior_box(
@@ -460,7 +465,8 @@ def _render_tile_mesh(
             for _ in range(max_positions):
                 if c2 >= target_cov or len(candidates) == 0:
                     break
-                uncovered_mask = (agree_gpu < 2).cpu().numpy()
+                uncovered_mask_gpu = agree_gpu < 2
+                uncovered_mask = uncovered_mask_gpu.cpu().numpy()
                 uncovered_pts = probes_np[uncovered_mask]
                 if len(uncovered_pts) == 0:
                     break
@@ -486,25 +492,75 @@ def _render_tile_mesh(
                 )
                 if int(scores.max()) <= 0:
                     break
-                pos = candidates[int(avail_idx[int(np.argmax(scores))])]
-                chosen_positions.append(pos)
-
-                dir_counts = _nbv_visible_directions(
-                    pos,
-                    uncovered_pts,
-                    _AXIAL_6_DIRECTIONS,
-                    interior_fov,
-                    grid,
-                    lo,
-                    cell_size,
-                    dims,
-                    normalization_scale,
-                    meters_per_unit=meters_per_unit,
-                )
                 min_dir = max(30, int(0.005 * len(probes_np)))
-                chosen_dirs = [i for i, cnt in enumerate(dir_counts) if cnt >= min_dir]
-                if not chosen_dirs:
-                    chosen_dirs = [int(np.argmax(dir_counts))]
+                if preview_shortlist_size > 1 and len(avail_idx) > 1:
+                    order_local = sorted(
+                        range(len(avail_idx)),
+                        key=lambda li: (-int(scores[li]), int(avail_idx[li])),
+                    )
+                    shortlist_cids = [
+                        int(avail_idx[li])
+                        for li in order_local[: min(preview_shortlist_size, len(order_local))]
+                    ]
+                    shortlist_dirs: list[list[int]] = []
+                    for cid in shortlist_cids:
+                        dc = _nbv_visible_directions(
+                            candidates[cid],
+                            uncovered_pts,
+                            _AXIAL_6_DIRECTIONS,
+                            interior_fov,
+                            grid,
+                            lo,
+                            cell_size,
+                            dims,
+                            normalization_scale,
+                            meters_per_unit=meters_per_unit,
+                        )
+                        edirs = [i for i, cnt in enumerate(dc) if cnt >= min_dir]
+                        if not edirs:
+                            edirs = [int(np.argmax(dc))]
+                        shortlist_dirs.append(edirs)
+                    uncov_probes_gpu = probes_gpu[uncovered_mask_gpu]
+                    chosen_cid, chosen_dirs, _, _ = _rerank_nbv_shortlist_preview(
+                        shortlist_cids,
+                        candidates,
+                        shortlist_dirs,
+                        uncov_probes_gpu,
+                        rasterization,
+                        gpu_state["points"],
+                        gpu_state["quaternions"],
+                        gpu_state["scales"],
+                        gpu_state["opacity"],
+                        gpu_state["colors"],
+                        preview_width,
+                        preview_height,
+                        interior_fov,
+                        interior_near,
+                        far,
+                        alpha_threshold,
+                        voxel_size,
+                        target_device,
+                    )
+                    del uncov_probes_gpu
+                    pos = candidates[chosen_cid]
+                else:
+                    pos = candidates[int(avail_idx[int(np.argmax(scores))])]
+                    dir_counts = _nbv_visible_directions(
+                        pos,
+                        uncovered_pts,
+                        _AXIAL_6_DIRECTIONS,
+                        interior_fov,
+                        grid,
+                        lo,
+                        cell_size,
+                        dims,
+                        normalization_scale,
+                        meters_per_unit=meters_per_unit,
+                    )
+                    chosen_dirs = [i for i, cnt in enumerate(dir_counts) if cnt >= min_dir]
+                    if not chosen_dirs:
+                        chosen_dirs = [int(np.argmax(dir_counts))]
+                chosen_positions.append(pos)
 
                 prev_c0, prev_c2 = c0, c2
                 for di in chosen_dirs:

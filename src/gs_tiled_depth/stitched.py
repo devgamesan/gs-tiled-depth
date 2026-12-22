@@ -346,7 +346,7 @@ def _reconstruct_stitched(
         generation["virtual_depth_algorithm"] = 2
     if camera_layout != "orbit":
         generation["virtual_depth_camera_layout"] = camera_layout
-        generation["virtual_depth_nbv_algorithm"] = 1
+        generation["virtual_depth_nbv_algorithm"] = 2
         generation["virtual_depth_nbv_settings"] = nbv_settings
         if meters_per_unit != 1.0:
             generation["meters_per_unit"] = meters_per_unit

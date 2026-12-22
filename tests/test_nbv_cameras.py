@@ -55,7 +55,11 @@ def test_config_defaults_and_nbv_validation(tmp_path: Path):
     assert vd["method"] == "median"
     assert vd["nbv"]["orbit_views"] == 24
     assert vd["nbv"]["patience"] == 3
+    assert vd["nbv"]["preview_shortlist_size"] == 6
+    assert vd["nbv"]["preview_resolution"] == 96
     assert virtual_depth.DEFAULT_NBV_SETTINGS["patience"] == 3
+    assert virtual_depth.DEFAULT_NBV_SETTINGS["preview_shortlist_size"] == 6
+    assert virtual_depth.DEFAULT_NBV_SETTINGS["preview_resolution"] == 96
     assert cfg["pipelines"]["reconstruction"]["tiling"]["mode"] == "2d"
 
     # Omitting camera_layout and method defaults to nbv + median.
@@ -95,6 +99,16 @@ def test_config_defaults_and_nbv_validation(tmp_path: Path):
         ("target_coverage", 1.1, r"nbv\.target_coverage"),
         ("min_gain", -0.01, r"nbv\.min_gain"),
         ("patience", 0, r"nbv\.patience must be an integer ≥ 1"),
+        (
+            "preview_shortlist_size",
+            -1,
+            r"nbv\.preview_shortlist_size must be an integer ≥ 0",
+        ),
+        (
+            "preview_resolution",
+            31,
+            r"nbv\.preview_resolution must be an integer ≥ 32",
+        ),
     ]:
         invalid = _base_config()
         invalid["pipelines"]["reconstruction"]["virtual_depth"]["nbv"][key] = value
@@ -290,8 +304,11 @@ def test_nbv_checkpoint_keys_invalidate_and_preserve_orbit(tmp_path: Path):
     cfg_nbv6 = _base_config()
     gen_nbv6 = run_hash_for(cfg_nbv6)
     assert gen_nbv6["virtual_depth_camera_layout"] == "nbv"
+    assert gen_nbv6["virtual_depth_nbv_algorithm"] == 2
     assert gen_nbv6["virtual_depth_nbv_settings"]["orbit_views"] == 24
     assert gen_nbv6["virtual_depth_nbv_settings"]["patience"] == 3
+    assert gen_nbv6["virtual_depth_nbv_settings"]["preview_shortlist_size"] == 6
+    assert gen_nbv6["virtual_depth_nbv_settings"]["preview_resolution"] == 96
 
     cfg_nbv_p2 = _base_config()
     cfg_nbv_p2["pipelines"]["reconstruction"]["virtual_depth"]["nbv"]["patience"] = 2
@@ -301,11 +318,19 @@ def test_nbv_checkpoint_keys_invalidate_and_preserve_orbit(tmp_path: Path):
     cfg_nbv12["pipelines"]["reconstruction"]["virtual_depth"]["nbv"]["orbit_views"] = 12
     gen_nbv12 = run_hash_for(cfg_nbv12)
 
+    cfg_nbv_k4 = _base_config()
+    cfg_nbv_k4["pipelines"]["reconstruction"]["virtual_depth"]["nbv"]["preview_shortlist_size"] = 4
+    gen_nbv_k4 = run_hash_for(cfg_nbv_k4)
+
+    cfg_nbv_r128 = _base_config()
+    cfg_nbv_r128["pipelines"]["reconstruction"]["virtual_depth"]["nbv"]["preview_resolution"] = 128
+    gen_nbv_r128 = run_hash_for(cfg_nbv_r128)
+
     hashes = {
         hashlib.sha256(json.dumps(g, sort_keys=True).encode()).hexdigest()
-        for g in (gen_orbit, gen_nbv6, gen_nbv_p2, gen_nbv12)
+        for g in (gen_orbit, gen_nbv6, gen_nbv_p2, gen_nbv12, gen_nbv_k4, gen_nbv_r128)
     }
-    assert len(hashes) == 4
+    assert len(hashes) == 6
     assert (
         cfg_mod.load_config(PROJECT_ROOT / "pipeline_config.indoor.sample.yaml")["pipelines"][
             "reconstruction"
@@ -503,3 +528,145 @@ def test_reconstruct_stitched_passes_meters_per_unit_and_separates_checkpoints(t
     hash_m = hashlib.sha256(json.dumps(gen_m, sort_keys=True).encode()).hexdigest()
     hash_cm = hashlib.sha256(json.dumps(gen_cm, sort_keys=True).encode()).hexdigest()
     assert hash_m != hash_cm
+
+
+def test_preview_dimensions_preserves_aspect_ratio_and_bounds():
+    assert virtual_depth._preview_dimensions(768, 768, 96) == (96, 96)
+    assert virtual_depth._preview_dimensions(1024, 512, 96) == (192, 96)
+    assert virtual_depth._preview_dimensions(128, 768, 96) == (32, 96)
+    assert virtual_depth._preview_dimensions(64, 64, 96) == (64, 64)
+
+
+def test_rerank_nbv_shortlist_preview_counts_once_ties_and_falls_back(monkeypatch):
+    device = torch.device("cpu")
+    candidates = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+        dtype=np.float64,
+    )
+    # 2 probes placed along +x from candidate 0/1/2 (1.0 m in front when looking +x).
+    probes = torch.tensor(
+        [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]],
+        dtype=torch.float32,
+        device=device,
+    )
+    agree_ref = torch.tensor([0, 0, 1], dtype=torch.int32, device=device)
+    agree_before = agree_ref.clone()
+    dummy = torch.zeros((1, 3), dtype=torch.float32, device=device)
+    render_calls: list[tuple[int, int, str]] = []
+
+    def _make_fake_render(depth_by_view: dict[tuple[int, int], float]):
+        call_idx = 0
+
+        def _fake(
+            _rasterization,
+            _pts,
+            _quats,
+            _scales,
+            _op,
+            _col,
+            cam_t,
+            intr,
+            w,
+            h,
+            _near,
+            _far,
+            method,
+        ):
+            nonlocal call_idx
+            render_calls.append((w, h, method))
+            # Recover camera world position from inverse w2c.
+            c2w = torch.linalg.inv(cam_t)
+            cid = round(float(c2w[0, 3].item()))
+            forward = c2w[:3, 2].numpy()
+            # Map forward vector to axial direction index.
+            di = int(np.argmax(virtual_depth._AXIAL_6_DIRECTIONS @ forward))
+            val = depth_by_view.get((cid, di), 0.0)
+            depth = torch.full((h, w), val, dtype=torch.float32, device=device)
+            alpha = torch.full((h, w), 1.0 if val > 0 else 0.0, dtype=torch.float32, device=device)
+            call_idx += 1
+            return depth, alpha
+
+        return _fake
+
+    # Candidate 0 (2 dirs) hits probe[0] twice (same depth 1.0 from +x), so once-per-origin = 1 / 2 dirs = 0.5/view.
+    # Candidate 1 (1 dir) hits probe[1] once (depth 1.0 from +x), so once-per-origin = 1 / 1 dir = 1.0/view -> MUST WIN.
+    monkeypatch.setattr(
+        virtual_depth,
+        "_render_depth_view",
+        _make_fake_render({(0, 0): 1.0, (0, 1): 1.0, (1, 0): 1.0}),
+    )
+    cid, dirs, n_prev, used_fb = virtual_depth._rerank_nbv_shortlist_preview(
+        shortlist_cids=[0, 1],
+        candidates=candidates,
+        shortlist_dirs=[[0, 1], [0]],
+        uncov_probes_gpu=probes,
+        rasterization=None,
+        points_gpu=dummy,
+        quaternions_gpu=dummy,
+        scales_gpu=dummy,
+        opacity_gpu=dummy,
+        colors_gpu=dummy,
+        preview_width=96,
+        preview_height=96,
+        interior_fov=90.0,
+        interior_near=0.05,
+        far=10.0,
+        alpha_threshold=0.5,
+        voxel_size=0.05,
+        device=device,
+    )
+    assert (cid, dirs, n_prev, used_fb) == (1, [0], 3, False)
+    assert all(call == (96, 96, "expected") for call in render_calls)
+    torch.testing.assert_close(agree_ref, agree_before)
+
+    # Exact tie on matches/pixel and dir count -> smaller candidate index wins deterministically.
+    monkeypatch.setattr(
+        virtual_depth,
+        "_render_depth_view",
+        _make_fake_render({(2, 0): 1.0, (1, 0): 1.0}),
+    )
+    cid_tie, dirs_tie, _, fb_tie = virtual_depth._rerank_nbv_shortlist_preview(
+        shortlist_cids=[2, 1],
+        candidates=candidates,
+        shortlist_dirs=[[0], [0]],
+        uncov_probes_gpu=probes,
+        rasterization=None,
+        points_gpu=dummy,
+        quaternions_gpu=dummy,
+        scales_gpu=dummy,
+        opacity_gpu=dummy,
+        colors_gpu=dummy,
+        preview_width=96,
+        preview_height=96,
+        interior_fov=90.0,
+        interior_near=0.05,
+        far=10.0,
+        alpha_threshold=0.5,
+        voxel_size=0.05,
+        device=device,
+    )
+    assert (cid_tie, dirs_tie, fb_tie) == (1, [0], False)
+
+    # Zero valid preview hits -> fallback to coarse top-1 (shortlist_cids[0], shortlist_dirs[0]).
+    monkeypatch.setattr(virtual_depth, "_render_depth_view", _make_fake_render({}))
+    cid_fb, dirs_fb, n_prev_fb, used_fb2 = virtual_depth._rerank_nbv_shortlist_preview(
+        shortlist_cids=[2, 1],
+        candidates=candidates,
+        shortlist_dirs=[[0, 1], [0]],
+        uncov_probes_gpu=probes,
+        rasterization=None,
+        points_gpu=dummy,
+        quaternions_gpu=dummy,
+        scales_gpu=dummy,
+        opacity_gpu=dummy,
+        colors_gpu=dummy,
+        preview_width=96,
+        preview_height=96,
+        interior_fov=90.0,
+        interior_near=0.05,
+        far=10.0,
+        alpha_threshold=0.5,
+        voxel_size=0.05,
+        device=device,
+    )
+    assert (cid_fb, dirs_fb, n_prev_fb, used_fb2) == (2, [0, 1], 3, True)
