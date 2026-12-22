@@ -221,6 +221,104 @@ def _mask_depth_to_tile_core(depth, intrinsic, world_to_camera, lower, upper, di
     return masked
 
 
+def _tile_core_bounds(
+    points: np.ndarray,
+    tile_lower,
+    tile_upper,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the 3D bounding box of the tile core for exterior camera framing."""
+    pts = np.asarray(points, dtype=np.float64)
+    if tile_lower is None or tile_upper is None:
+        return pts.min(axis=0), pts.max(axis=0)
+    if len(tile_lower) == 3:
+        return np.asarray(tile_lower, dtype=np.float64), np.asarray(tile_upper, dtype=np.float64)
+    lo2 = np.asarray(tile_lower, dtype=np.float64)
+    hi2 = np.asarray(tile_upper, dtype=np.float64)
+    in_core = (
+        (pts[:, 0] >= lo2[0]) & (pts[:, 0] < hi2[0]) & (pts[:, 1] >= lo2[1]) & (pts[:, 1] < hi2[1])
+    )
+    z_pts = pts[in_core, 2] if np.any(in_core) else pts[:, 2]
+    core_min = np.array((lo2[0], lo2[1], float(z_pts.min())), dtype=np.float64)
+    core_max = np.array((hi2[0], hi2[1], float(z_pts.max())), dtype=np.float64)
+    return core_min, core_max
+
+
+def _tile_cameras_with_clips(
+    points,
+    tile_lower,
+    tile_upper,
+    views,
+    resolution,
+    fov_degrees,
+    camera_margin,
+    clip_radius_factor,
+):
+    """Fit per-direction exterior cameras to the projected tile core with occluder-safe clips."""
+    pts = np.asarray(points, dtype=np.float64)
+    core_min, core_max = _tile_core_bounds(pts, tile_lower, tile_upper)
+    target = (core_min + core_max) / 2.0
+    corners = (
+        np.array(
+            [
+                (x, y, z)
+                for x in (core_min[0], core_max[0])
+                for y in (core_min[1], core_max[1])
+                for z in (core_min[2], core_max[2])
+            ],
+            dtype=np.float64,
+        )
+        - target
+    )
+    core_radius = max(float(np.linalg.norm(core_max - core_min)) / 2.0, 1e-5)
+    width, height = int(resolution[0]), int(resolution[1])
+    tan_half_y = math.tan(math.radians(fov_degrees) / 2.0)
+    tan_half_x = tan_half_y * (width / height)
+    focal = height / (2.0 * tan_half_y)
+
+    directions = _fibonacci_directions(views)
+    cameras = []
+    view_clips: list[tuple[float, float]] = []
+    pad = core_radius * max(float(clip_radius_factor) - 1.0, 0.0)
+    for direction in directions:
+        c2w, _ = _camera_matrices(target + direction, target)
+        right = c2w[:3, 0]
+        down = c2w[:3, 1]
+        forward = c2w[:3, 2]
+        rx = corners @ right
+        ry = corners @ down
+        rz = corners @ forward
+        dist_x = float(np.max(np.abs(rx) * camera_margin / tan_half_x - rz))
+        dist_y = float(np.max(np.abs(ry) * camera_margin / tan_half_y - rz))
+        min_front = max(float(-rz.min()) + 1e-5, 1e-5)
+        camera_distance = max(dist_x, dist_y, min_front)
+        position = target + direction * camera_distance
+        cameras.append(_camera_matrices(position, target))
+
+        core_z = camera_distance + rz
+        v_near = max(float(core_z.min()) - pad, 1e-5)
+        v_far = float(core_z.max()) + pad
+        if len(pts) > 0:
+            rel = pts - position
+            z_all = rel @ forward
+            in_front = z_all > 1e-5
+            if np.any(in_front):
+                rel_f = rel[in_front]
+                zf = z_all[in_front]
+                xf = rel_f @ right
+                yf = rel_f @ down
+                in_frustum = (np.abs(xf) <= zf * tan_half_x) & (np.abs(yf) <= zf * tan_half_y)
+                if np.any(in_frustum):
+                    zv = zf[in_frustum]
+                    v_near = max(min(v_near, float(zv.min()) * 0.99), 1e-5)
+                    v_far = max(v_far, float(zv.max()) * 1.01)
+        v_far = max(v_far, v_near + 1e-4)
+        view_clips.append((v_near, v_far))
+
+    near = min(clip[0] for clip in view_clips)
+    far = max(clip[1] for clip in view_clips)
+    return cameras, focal, near, far, view_clips
+
+
 def _tile_cameras(
     points,
     tile_lower,
@@ -232,23 +330,16 @@ def _tile_cameras(
     clip_radius_factor,
 ):
     """Share the renderer's framing and clip planes with coverage diagnostics."""
-    bounds_minimum = points.min(axis=0)
-    bounds_maximum = points.max(axis=0)
-    if tile_lower is not None:
-        dimensions = len(tile_lower)
-        bounds_minimum[:dimensions] = np.minimum(bounds_minimum[:dimensions], tile_lower)
-        bounds_maximum[:dimensions] = np.maximum(bounds_maximum[:dimensions], tile_upper)
-    target = (bounds_minimum + bounds_maximum) / 2.0
-    scene_radius = max(float(np.linalg.norm(bounds_maximum - bounds_minimum)) / 2.0, 1e-5)
-    camera_distance = scene_radius * camera_margin / math.sin(math.radians(fov_degrees) / 2.0)
-    near = max(camera_distance - scene_radius * clip_radius_factor, 1e-5)
-    far = camera_distance + scene_radius * clip_radius_factor
-    height = int(resolution[1])
-    focal = height / (2.0 * math.tan(math.radians(fov_degrees) / 2.0))
-    directions = _fibonacci_directions(views)
-    cameras = [
-        _camera_matrices(target + direction * camera_distance, target) for direction in directions
-    ]
+    cameras, focal, near, far, _ = _tile_cameras_with_clips(
+        points,
+        tile_lower,
+        tile_upper,
+        views,
+        resolution,
+        fov_degrees,
+        camera_margin,
+        clip_radius_factor,
+    )
     return cameras, focal, near, far
 
 

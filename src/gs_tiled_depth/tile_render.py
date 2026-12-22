@@ -25,6 +25,7 @@ from .virtual_depth import (
     _rerank_nbv_shortlist_preview,
     _score_nbv_candidates_los,
     _tile_cameras,
+    _tile_cameras_with_clips,
     _tile_interior_box,
     _update_probe_coverage_gpu,
     _valid_depth,
@@ -113,11 +114,12 @@ def _render_tile_mesh(
     nbv = {**DEFAULT_NBV_SETTINGS, **(nbv_settings or {})}
     orbit_views = int(nbv["orbit_views"]) if use_nbv else views
     cameras = []
+    view_clips: list[tuple[float, float]] = []
     focal = _focal_for_fov(height, fov_degrees)
     near = 1e-5
     far = 1.0
     if orbit_views > 0:
-        cameras, focal, near, far = _tile_cameras(
+        cameras, focal, near, far, view_clips = _tile_cameras_with_clips(
             points,
             tile_lower,
             tile_upper,
@@ -412,14 +414,14 @@ def _render_tile_mesh(
         del camera_tensor, depth, alpha_image, valid, masked_depth
 
     if not use_nbv:
-        for _, world_to_camera in cameras:
-            _integrate_view(world_to_camera, focal, near, far)
+        for (_, world_to_camera), (view_near, view_far) in zip(cameras, view_clips, strict=True):
+            _integrate_view(world_to_camera, focal, view_near, view_far)
     else:
         probes_np = _build_nbv_probes(points, opacity, tile_lower, tile_upper, voxel_size)
         probes_gpu = torch.as_tensor(probes_np, dtype=torch.float32, device=target_device)
         agree_gpu = torch.zeros(len(probes_np), dtype=torch.int32, device=target_device)
-        for _, world_to_camera in cameras:
-            _integrate_view(world_to_camera, focal, near, far, probes_gpu, agree_gpu)
+        for (_, world_to_camera), (view_near, view_far) in zip(cameras, view_clips, strict=True):
+            _integrate_view(world_to_camera, focal, view_near, view_far, probes_gpu, agree_gpu)
 
         def _coverage_snapshot() -> tuple[float, float]:
             if len(probes_np) == 0:

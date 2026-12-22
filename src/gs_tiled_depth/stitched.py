@@ -340,6 +340,7 @@ def _reconstruct_stitched(
         "normalized_tile_size": normalized_tile_size,
         "normalized_overlap": normalized_overlap,
         "normalized_voxel_size": normalized_voxel_size,
+        "virtual_depth_framing_algorithm": 2,
     }
     if depth_method != "expected":
         generation["virtual_depth_method"] = depth_method

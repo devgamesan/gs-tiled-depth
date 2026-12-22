@@ -8,7 +8,13 @@ import numpy as np
 
 from gs_tiled_depth import stitched as s
 from gs_tiled_depth.config import load_config
+from gs_tiled_depth.gaussian_geometry import _activated_opacity
 from gs_tiled_depth.plyio import _header, read_gaussian_ply
+from gs_tiled_depth.virtual_depth import (
+    _build_nbv_probes,
+    _build_occupancy_grid,
+    _los_visible_mask,
+)
 
 
 def summary(values):
@@ -85,49 +91,236 @@ def input_metrics(data, axis, voxel, center, scale, points):
     return result
 
 
-def coverage(points, extents, lower, upper, voxel, depth):
-    """Test full support boxes against the six camera planes, including near/far."""
+def _clip_for_view(view_clip, default_near, default_far):
+    if view_clip is None:
+        return default_near, default_far
+    return view_clip
+
+
+def _sampling_stats(values: np.ndarray) -> dict[str, object]:
+    if values.size == 0:
+        return dict(count=0, p05_p50_p95=[], below_1px_fraction=None)
+    return dict(
+        count=int(values.size),
+        p05_p50_p95=np.percentile(values, [5, 50, 95]).tolist(),
+        below_1px_fraction=float((values < 1.0).mean()),
+    )
+
+
+def _sphere_distance_metrics(points, lower, upper, fov_degrees, camera_margin, extents=None):
+    """Report bounding-sphere camera distance and the effect of distant/broad splats."""
+    import math
+
+    def _radius(pts):
+        lo = pts.min(axis=0)
+        hi = pts.max(axis=0)
+        if lower is not None:
+            dim = len(lower)
+            lo[:dim] = np.minimum(lo[:dim], lower)
+            hi[:dim] = np.maximum(hi[:dim], upper)
+        return max(float(np.linalg.norm(hi - lo)) / 2.0, 1e-5)
+
+    sin_half = math.sin(math.radians(fov_degrees) / 2.0)
+    full_r = _radius(points)
+    result = dict(
+        full_radius=full_r,
+        full_camera_distance=full_r * camera_margin / sin_half,
+    )
+    if lower is not None:
+        dim = len(lower)
+        in_core = np.ones(len(points), dtype=bool)
+        for axis in range(dim):
+            in_core &= (points[:, axis] >= lower[axis]) & (points[:, axis] < upper[axis])
+        if np.any(in_core):
+            core_r = _radius(points[in_core])
+            result["core_only_radius"] = core_r
+            result["core_only_camera_distance"] = core_r * camera_margin / sin_half
+            result["distance_inflation_ratio"] = float(
+                (full_r * camera_margin / sin_half) / (core_r * camera_margin / sin_half)
+            )
+    if extents is not None and len(points) >= 100:
+        max_ext = extents.max(axis=1)
+        cutoff = np.percentile(max_ext, 99.0)
+        keep = max_ext <= cutoff
+        if np.any(keep):
+            trim_r = _radius(points[keep])
+            result["drop_broadest_1pct_radius"] = trim_r
+            result["drop_broadest_1pct_distance"] = trim_r * camera_margin / sin_half
+    return result
+
+
+def coverage(
+    points,
+    extents,
+    lower,
+    upper,
+    voxel,
+    depth,
+    opacity=None,
+    core_lower=None,
+    core_upper=None,
+    per_view_clips=None,
+    cameras_override=None,
+):
+    """Test full support boxes and optional core probes against the six camera planes."""
     width, height = depth["resolution"]
-    if width != height:
-        raise ValueError("Use a square render size")
-    cameras, focal, near, far = s._tile_cameras(
-        points.astype(np.float32),
-        lower,
-        upper,
-        depth["views"],
-        depth["resolution"],
-        depth["vertical_fov_degrees"],
-        depth["camera_margin"],
-        depth["clip_radius_factor"],
-    )
-    slope = width / (2 * focal)
+    if cameras_override is None:
+        cameras, focal, near, far = s._tile_cameras(
+            points.astype(np.float32),
+            lower,
+            upper,
+            depth["views"],
+            depth["resolution"],
+            depth["vertical_fov_degrees"],
+            depth["camera_margin"],
+            depth["clip_radius_factor"],
+        )
+    else:
+        cameras, focal, near, far = cameras_override
+    slope_x = width / (2 * focal)
+    slope_y = height / (2 * focal)
     planes = np.array(
-        [[1, 0, slope], [-1, 0, slope], [0, 1, slope], [0, -1, slope], [0, 0, 1], [0, 0, -1]]
+        [
+            [1, 0, slope_x],
+            [-1, 0, slope_x],
+            [0, 1, slope_y],
+            [0, -1, slope_y],
+            [0, 0, 1],
+            [0, 0, -1],
+        ]
     )
-    limits = np.array([0, 0, 0, 0, near, -far])
     ever = np.zeros(len(points), bool)
     partial = clipped = 0
+    edge_lost = 0
     spacing = []
-    for _, view in cameras:
+    near_planes = []
+    far_planes = []
+    for idx, (_c2w, view) in enumerate(cameras):
+        v_near, v_far = (
+            _clip_for_view(per_view_clips[idx], near, far)
+            if per_view_clips is not None
+            else (near, far)
+        )
+        near_planes.append(float(v_near))
+        far_planes.append(float(v_far))
+        limits = np.array([0, 0, 0, 0, v_near, -v_far])
         normals = planes @ view[:3, :3]
         margin = points @ normals.T
         margin += planes @ view[:3, 3] - limits
-        spacing.append(np.percentile(focal * voxel / (margin[:, 4] + near), [5, 50, 95]))
+        z_cam = margin[:, 4] + v_near
+        valid_z = z_cam > 0
+        if np.any(valid_z):
+            spacing.append(np.percentile(focal * voxel / z_cam[valid_z], [5, 50, 95]))
         margin -= extents @ abs(normals.T)
-        outside = margin.min(axis=1) < 0
+        outside_edge = margin[:, :4].min(axis=1) < 0
+        outside_clip = margin[:, 4:].min(axis=1) < 0
+        outside = outside_edge | outside_clip
         ever |= ~outside
         partial += int(outside.sum())
-        clipped += int((margin[:, 4:].min(axis=1) < 0).sum())
-    return dict(
+        edge_lost += int(outside_edge.sum())
+        clipped += int(outside_clip.sum())
+    result = dict(
         candidates=len(points),
         never_fully_inside=int((~ever).sum()),
         partial_or_outside_views=partial,
+        edge_outside_views=edge_lost,
         depth_clipped_views=clipped,
-        mean_view_pixels_per_voxel_p05_p50_p95=np.mean(spacing, axis=0).tolist(),
+        near_min_max=[min(near_planes), max(near_planes)],
+        far_min_max=[min(far_planes), max(far_planes)],
+        mean_view_pixels_per_voxel_p05_p50_p95=np.mean(spacing, axis=0).tolist() if spacing else [],
     )
+    if lower is not None or core_lower is not None:
+        result["sphere_distance"] = _sphere_distance_metrics(
+            points,
+            lower,
+            upper,
+            depth["vertical_fov_degrees"],
+            depth["camera_margin"],
+            extents,
+        )
+    if opacity is not None:
+        c_lo = lower if core_lower is None else core_lower
+        c_hi = upper if core_upper is None else core_upper
+        probes = _build_nbv_probes(
+            points.astype(np.float32), opacity.astype(np.float32), c_lo, c_hi, voxel
+        )
+        if len(probes) > 0:
+            occ_lo = np.minimum(points.min(axis=0), probes.min(axis=0))
+            occ_hi = np.maximum(points.max(axis=0), probes.max(axis=0))
+            grid, cell_size, dims, _ = _build_occupancy_grid(
+                points,
+                opacity,
+                occ_lo,
+                occ_hi,
+                max(voxel * 4.0, float(np.max(occ_hi - occ_lo)) / 128.0),
+            )
+            vis_samples = []
+            occ_samples = []
+            all_samples = []
+            probe_edge_outside = 0
+            probe_clipped = 0
+            probe_ever = np.zeros(len(probes), dtype=bool)
+            for idx, (c2w, view) in enumerate(cameras):
+                v_near, v_far = (
+                    _clip_for_view(per_view_clips[idx], near, far)
+                    if per_view_clips is not None
+                    else (near, far)
+                )
+                limits = np.array([0, 0, 0, 0, v_near, -v_far])
+                normals = planes @ view[:3, :3]
+                margin = probes @ normals.T + planes @ view[:3, 3] - limits
+                z_cam = margin[:, 4] + v_near
+                edge_ok = margin[:, :4].min(axis=1) >= 0
+                clip_ok = margin[:, 4:].min(axis=1) >= 0
+                inside = edge_ok & clip_ok
+                probe_ever |= inside
+                probe_edge_outside += int((~edge_ok).sum())
+                probe_clipped += int((~clip_ok).sum())
+                if np.any(inside):
+                    cam_origin = (
+                        c2w[:3, 3].astype(np.float32)
+                        if c2w is not None
+                        else (-view[:3, :3].T @ view[:3, 3]).astype(np.float32)
+                    )
+                    in_idx = np.nonzero(inside)[0]
+                    in_probes = probes[in_idx]
+                    ppv = focal * voxel / z_cam[in_idx]
+                    vis = _los_visible_mask(
+                        cam_origin,
+                        in_probes - cam_origin,
+                        grid,
+                        occ_lo,
+                        cell_size,
+                        dims,
+                    )
+                    all_samples.append(ppv)
+                    if np.any(vis):
+                        vis_samples.append(ppv[vis])
+                    if np.any(~vis):
+                        occ_samples.append(ppv[~vis])
+            result["core_probes"] = dict(
+                count=int(len(probes)),
+                never_inside=int((~probe_ever).sum()),
+                edge_outside_views=probe_edge_outside,
+                depth_clipped_views=probe_clipped,
+                all_pixels_per_voxel=_sampling_stats(
+                    np.concatenate(all_samples) if all_samples else np.empty(0)
+                ),
+                visible_pixels_per_voxel=_sampling_stats(
+                    np.concatenate(vis_samples) if vis_samples else np.empty(0)
+                ),
+                occluded_pixels_per_voxel=_sampling_stats(
+                    np.concatenate(occ_samples) if occ_samples else np.empty(0)
+                ),
+            )
+        else:
+            result["core_probes"] = dict(count=0)
+    return result
 
 
-def audit_tiles(points, extents, visible, lo, hi, origin, size, overlap, voxel, depth):
+def audit_tiles(
+    points, extents, visible, lo, hi, origin, size, overlap, voxel, depth, opacity=None
+):
     dim = len(size)
     if dim == 2:
         tiles = s._tile_grid(lo, hi, size[0], voxel, None, None)
@@ -166,7 +359,15 @@ def audit_tiles(points, extents, visible, lo, hi, origin, size, overlap, voxel, 
         extra += int((~valid).sum())
         expected[indices] -= valid
         results[",".join(map(str, key))] = coverage(
-            p, e, np.maximum(lower, lo[:dim]), np.minimum(upper, hi[:dim]), voxel, depth
+            p,
+            e,
+            np.maximum(lower, lo[:dim]),
+            np.minimum(upper, hi[:dim]),
+            voxel,
+            depth,
+            opacity=None if opacity is None else opacity[indices],
+            core_lower=lower,
+            core_upper=upper,
         )
     return dict(missing=int(expected.clip(min=0).sum()), extra=extra, tiles=results)
 
@@ -225,6 +426,7 @@ def main():
         feature_radius=args.radius,
     )
     extents, visible = s._gaussian_support_half_extents(data, None, scale, axis)
+    opacity = _activated_opacity(data.columns)
     report["below_threshold"] = int((~visible).sum())
     size = np.array([grid["tile_size"]] * 2 + [grid["vertical_tile_size"]]) * scale
     origin = np.r_[
@@ -244,6 +446,7 @@ def main():
             overlap[:dim],
             voxel * scale,
             r["virtual_depth"],
+            opacity=opacity,
         )
         print(f"Checked {dim}D tiles", flush=True)
     report["filters"] = filters(data, r["floater_removal"], voxel, args.center, args.radius)
