@@ -475,6 +475,19 @@ def _reconstruct_stitched(
                 raise ValueError("Selected tiles must have Gaussian candidates")
             tile_keys = sorted(set(selected_tiles))
 
+        if artifact_dir is not None:
+            if (run_root / "stitched.npz").exists() or any(run_root.glob("tile-*.npz")):
+                raise ValueError(
+                    "save_maps requires a fresh work directory to avoid checkpoint reuse"
+                )
+            try:
+                artifact_dir.mkdir(parents=True)
+            except FileExistsError as exc:
+                raise ValueError(
+                    f"Depth artifact directory already exists: {artifact_dir}. "
+                    "Use a new output name for save_maps."
+                ) from exc
+
         def capture_tile(stage, key, vertices, faces):
             # Tiles are normalized Z-up. Postprocessing uses centered source units instead.
             points = (vertices / normalization_scale + normalization_center) @ coordinate_transform

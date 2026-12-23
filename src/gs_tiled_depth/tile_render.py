@@ -213,6 +213,12 @@ def _render_tile_mesh(
     transfer_seconds = 0.0
     integration_seconds = 0.0
     view_index = 0
+    tile_artifact_dir = None
+    first_view = {}
+    if artifact_dir is not None:
+        tile_name = "_".join(str(value) for value in tile_key)
+        tile_artifact_dir = Path(artifact_dir) / f"tile_{tile_name}"
+        tile_artifact_dir.mkdir(parents=True)
     intrinsic_cache: dict[float, tuple[np.ndarray, object, torch.Tensor, object]] = {}
 
     def _intrinsic_bundle(view_focal: float):
@@ -309,27 +315,9 @@ def _render_tile_mesh(
             profiler.set_stage("device_to_host_transfer_and_wait")
         transfer_started = time.perf_counter()
         masked_depth = torch.where(valid, depth, 0.0).to(torch.float32)
-        if artifact_dir is not None:
-            tile_name = "_".join(str(value) for value in tile_key)
-            tile_artifact_dir = Path(artifact_dir) / f"tile_{tile_name}"
-            tile_artifact_dir.mkdir(parents=True, exist_ok=True)
+        if tile_artifact_dir is not None:
             if view_index == 0:
-                np.savez(
-                    tile_artifact_dir / "params.npz",
-                    views=views,
-                    intrinsic_matrix=intrinsic_matrix,
-                    far=view_far,
-                    near=view_near,
-                    alpha_threshold=alpha_threshold,
-                    voxel_size=voxel_size,
-                    truncation_voxels=truncation_voxels,
-                    normalization_center=normalization_center,
-                    normalization_scale=normalization_scale,
-                    coordinate_transform=coordinate_transform,
-                    method=depth_method,
-                    camera_layout=camera_layout,
-                    backend=settings.get("backend", "open3d_scalable"),
-                )
+                first_view.update(intrinsic_matrix=intrinsic_matrix, far=view_far, near=view_near)
             artifact_path = tile_artifact_dir / f"view_{view_index:03d}.npz"
             np.savez_compressed(
                 artifact_path,
@@ -585,6 +573,27 @@ def _render_tile_mesh(
                     low_gain_streak = 0
 
         del probes_gpu, agree_gpu
+    if tile_artifact_dir is not None:
+        # Publish the manifest only after every selected view has been integrated.
+        pending = tile_artifact_dir / "params.tmp.npz"
+        np.savez(
+            pending,
+            format_version=1,
+            views=views,
+            actual_views=view_index,
+            orbit_views=len(cameras),
+            alpha_threshold=alpha_threshold,
+            voxel_size=voxel_size,
+            truncation_voxels=truncation_voxels,
+            normalization_center=normalization_center,
+            normalization_scale=normalization_scale,
+            coordinate_transform=coordinate_transform,
+            method=depth_method,
+            camera_layout=camera_layout,
+            backend=settings.get("backend", "open3d_scalable"),
+            **first_view,
+        )
+        pending.replace(tile_artifact_dir / "params.npz")
     intrinsic_cache.clear()
     gpu_state.clear()
     del points_gpu, scales_gpu, quaternions_gpu, opacity_gpu, colors_gpu

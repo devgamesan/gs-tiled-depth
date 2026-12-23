@@ -2370,6 +2370,36 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     assert cached_report["tiles"][0]["historical_gpu_peak_memory_scope"] == "tile"
     assert len(render_calls) == first_render_count
 
+    if up_axis == "Y" and tiling_mode == "2d":
+        virtual_depth = reconstruction["virtual_depth"]
+        virtual_depth["save_maps"] = True
+        with pytest.raises(ValueError, match="fresh work directory"):
+            stitched._reconstruct_stitched(
+                source,
+                tmp_path / "capture.usdc",
+                config,
+                "cuda:0",
+                checkpoint_dir,
+                None,
+                False,
+                None,
+            )
+        artifact_dir = tmp_path / "capture_artifacts"
+        artifact_dir.mkdir()
+        with pytest.raises(ValueError, match="artifact directory already exists"):
+            stitched._reconstruct_stitched(
+                source,
+                tmp_path / "capture.usdc",
+                config,
+                "cuda:0",
+                tmp_path / "fresh-checkpoints",
+                None,
+                False,
+                None,
+            )
+        assert len(render_calls) == first_render_count
+        virtual_depth.pop("save_maps")
+
     floater = config["pipelines"]["reconstruction"]["floater_removal"]
     floater["enabled"] = True
     floater_call_count = len(render_calls)
@@ -2805,13 +2835,15 @@ def test_split_rejects_duplicate_face_and_non_manifold_edge():
     np.testing.assert_array_equal(result, faces)
 
 
-def test_render_tile_mesh_aligns_open3d_scalable_principal_point(monkeypatch):
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_render_tile_mesh_aligns_open3d_scalable_principal_point(monkeypatch, tmp_path, interrupt):
     import sys
 
     from gs_tiled_depth import stitched, tile_render, virtual_depth
 
     captured_o3d_intrinsics = []
     captured_gsplat_ks = []
+    tile_dir = tmp_path / "tile_0_0"
 
     class FakeVolume:
         def integrate(self, rgbd, intrinsic, extrinsic):
@@ -2829,6 +2861,9 @@ def test_render_tile_mesh_aligns_open3d_scalable_principal_point(monkeypatch):
         return object()
 
     def fake_render_depth_view(rasterization, *args):
+        assert not (tile_dir / "params.npz").exists()
+        if interrupt and captured_gsplat_ks:
+            raise RuntimeError("Interrupted rendering")
         intrinsics_gpu = args[6]
         captured_gsplat_ks.append(intrinsics_gpu[0].cpu().numpy().copy())
         return torch.full((6, 8), 2e-5), torch.ones((6, 8))
@@ -2867,23 +2902,42 @@ def test_render_tile_mesh_aligns_open3d_scalable_principal_point(monkeypatch):
         def positions_at(indices):
             return np.zeros((1, 3))
 
-    stitched._render_tile_mesh(
-        GaussianData(),
-        np.array([0]),
-        np.zeros(3),
-        1.0,
-        0.1,
-        3.0,
-        1,
-        (8, 6),
-        60.0,
-        0.0,
-        1.2,
-        3.0,
-        "cpu",
-        "Z",
-        tsdf_settings={"backend": "open3d_scalable"},
-    )
+    def render():
+        stitched._render_tile_mesh(
+            GaussianData(),
+            np.array([0]),
+            np.zeros(3),
+            1.0,
+            0.1,
+            3.0,
+            2 if interrupt else 1,
+            (8, 6),
+            60.0,
+            0.0,
+            1.2,
+            3.0,
+            "cpu",
+            "Z",
+            tsdf_settings={"backend": "open3d_scalable"},
+            artifact_dir=tmp_path,
+            tile_key=(0, 0),
+        )
+
+    if interrupt:
+        with pytest.raises(RuntimeError, match="Interrupted rendering"):
+            render()
+        assert (tile_dir / "view_000.npz").is_file()
+        assert not (tile_dir / "params.npz").exists()
+        return
+
+    render()
+    with np.load(tile_dir / "params.npz") as params:
+        assert int(params["format_version"]) == 1
+        assert int(params["views"]) == 1
+        assert int(params["orbit_views"]) == 1
+        assert int(params["actual_views"]) == 1
+    with np.load(tile_dir / "view_000.npz") as frame:
+        np.testing.assert_allclose(frame["intrinsic_matrix"], captured_gsplat_ks[0])
 
     assert len(captured_o3d_intrinsics) == 1
     w, h, fx, fy, cx, cy = captured_o3d_intrinsics[0]

@@ -180,17 +180,28 @@ OPENBLAS_NUM_THREADS=1 uv run python tools/check_gaussians.py \
 ## Replay a scalable TSDF tile
 
 Set `pipelines.reconstruction.virtual_depth.save_maps` to `true` and use a
-fresh work directory and output name with `open3d_scalable`. Reused mesh
-checkpoints skip rendering. Keep each tile's `params.npz` and numbered
-`view_*.npz` together. Older maps without camera metadata require a new run.
+fresh work directory and output name with `open3d_scalable`. Capture rejects
+an existing artifact directory or a reused mesh checkpoint, since a checkpoint
+does not contain the rendered depth frames. Keep each tile's completed
+`params.npz` and numbered `view_*.npz` together. Tiles with no render candidates
+have no depth archive.
+
+The versioned metadata records the configured view count (`views`), completed
+frame count (`actual_views`) and initial orbit count (`orbit_views`). The
+remaining frames are NBV interior views. Both replay tools require this metadata
+and the exact contiguous set of frames. An interrupted capture or an older
+unversioned archive cannot establish completeness. Recapture with a fresh work
+directory and output name. Earlier fixed-orbit results are not invalidated by
+this change.
 
 ```bash
 uv run python tools/replay_depth.py scene_artifacts/tile_5_5 pipeline_config.outdoor.sample.yaml tile.usdc --truncation 3
 ```
 
 Use the original config for export settings. The tool integrates masked
-camera-Z depths in view order, using saved poses, intrinsics and normalized
-voxel length. Omit `--truncation` to reuse the captured band in voxels.
+camera-Z depths in view order, using each frame's saved pose, intrinsics and
+clip range, and the normalized voxel length. Mixed orbit/interior fields of
+view are supported. Omit `--truncation` to reuse the captured band in voxels.
 Output is the extracted mesh in input coordinates before clipping or
 simplification. Neighboring tiles overlap. No PLY or GPU is needed for replay.
 
