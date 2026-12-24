@@ -400,3 +400,38 @@ Opposing pairs have negatively aligned incident normals within a quarter voxel.
 Vertex distance is the P95 nearest-vertex distance from the previous stage's
 band boundary, so it also reflects vertex removal. Use the same X for a shifted
 grid to check the original location, then repeat at the moved interface.
+
+## Diagnose opacity depth spread
+
+Use a median reconstruction with saved virtual depth maps. Replaying the original
+PLY on CUDA is necessary because a median map alone cannot recover quartiles.
+Supply the matching configuration, report and tile directory. The last arguments
+are saved camera indices. Capture stops before integration and requires a new
+output directory.
+
+```bash
+tile=mesh_artifacts/tile_0_0
+uv run python tools/capture_opacity_quantiles.py scene.ply config.yaml report.json \
+  "$tile" captures/scene-a 0 3 6 9 12 15 18 21
+for i in 001 004 007 013 016 019; do
+  cp "$tile/view_$i.npz" "captures/scene-a/ref_$i.npz"
+done
+```
+
+Repeat for a different scene with its own references, then run
+
+```bash
+uv run python tools/eval_opacity_quantiles.py captures/scene-a captures/scene-b
+```
+
+Use distinct reference poses from the same tile in normalized coordinates.
+The evaluator treats agreement with any reference as support. It counts an
+error only when a farther surface contradicts the sample and no reference
+agrees within the tolerance. Occlusion alone stays unknown. These same-model
+comparisons are proxies for depth errors. Thin features and planes are inferred
+from local depth neighborhoods.
+
+Each scene is evaluated using cutoffs fitted on the other scenes. The tool
+prints distribution percentiles, precision, recall, F1 and false positives on
+supported thin features, and writes matched overlays to each capture directory.
+Spread is (D75 − D25) in normalized voxel units. No diagnostic changes fusion.

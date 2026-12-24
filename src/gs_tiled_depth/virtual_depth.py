@@ -27,8 +27,12 @@ _MULTIBAND_MIN_VIEWS_PER_BAND = 8
 _MULTIBAND_OVERLAP_FRACTION = 0.10
 
 
-def _render_opacity_median(meta, final_alpha):
-    """Render the first depth reaching half of gsplat's final pixel opacity."""
+def _render_opacity_median(meta, final_alpha, *, quartiles=None):
+    """Render the first depth reaching half of gsplat's final pixel opacity.
+
+    For diagnostics, pass a dict to also receive d25 and d75 from the same
+    compositing pass. A zero depth denotes an unknown crossing.
+    """
     from gsplat.cuda._wrapper import rasterize_to_indices_in_range
 
     means2d = meta["means2d"]
@@ -46,8 +50,12 @@ def _render_opacity_median(meta, final_alpha):
     precise_transmittance = torch.ones((height, width), dtype=torch.float64, device=means2d.device)
     median = torch.full((height, width), torch.inf, dtype=means2d.dtype, device=means2d.device)
     final_opacity = final_alpha.reshape(-1).to(torch.float64)
-    target_opacity = 0.5 * final_opacity
-    flat_median = median.reshape(-1)
+    targets = [(0.5 * final_opacity, median.reshape(-1))]
+    if quartiles is not None:
+        for key, fraction in (("d25", 0.25), ("d75", 0.75)):
+            quartiles[key] = torch.full_like(median, torch.inf)
+            target = torch.where(final_opacity > 0, fraction * final_opacity, torch.inf)
+            targets.append((target, quartiles[key].reshape(-1)))
     flat_precise = precise_transmittance.reshape(-1)
 
     for step in range(batches):
@@ -119,12 +127,16 @@ def _render_opacity_median(meta, final_alpha):
             del local_before_log
             after_transmittance = before_transmittance * (1.0 - alpha.to(torch.float64))
             del before_transmittance, alpha
-            crossed = (1.0 - after_transmittance) >= target_opacity[pixel_ids]
+            accumulated = 1.0 - after_transmittance
             del after_transmittance
-            candidates = torch.where(crossed, depths[gaussian_ids], torch.inf)
-            flat_median.scatter_reduce_(0, pixel_ids, candidates, reduce="amin", include_self=True)
-
-            del candidates, crossed, pixel_ids, gaussian_ids
+            for target_opacity, flat_depth in targets:
+                crossed = accumulated >= target_opacity[pixel_ids]
+                candidates = torch.where(crossed, depths[gaussian_ids], torch.inf)
+                flat_depth.scatter_reduce_(
+                    0, pixel_ids, candidates, reduce="amin", include_self=True
+                )
+                del candidates, crossed
+            del accumulated, pixel_ids, gaussian_ids
             touched = torch.nonzero(nonempty, as_tuple=False).squeeze(-1)
             del nonempty
             if touched.numel():
@@ -136,7 +148,8 @@ def _render_opacity_median(meta, final_alpha):
         del all_gaussian_ids, all_pixel_ids
         transmittance.copy_(precise_transmittance.to(transmittance.dtype))
 
-    median[~torch.isfinite(median)] = 0
+    for _, flat_depth in targets:
+        flat_depth[~torch.isfinite(flat_depth)] = 0
     return median
 
 
@@ -154,6 +167,8 @@ def _render_depth_view(
     near,
     far,
     method,
+    *,
+    diagnostics=None,
 ):
     rendered, alpha, meta = rasterization(
         means=points,
@@ -172,7 +187,9 @@ def _render_depth_view(
     )
     depth = rendered[0, ..., 0]
     if method == "median":
-        depth = _render_opacity_median(meta, alpha)
+        if diagnostics is not None:
+            diagnostics["expected"] = depth
+        depth = _render_opacity_median(meta, alpha, quartiles=diagnostics)
     return depth, alpha[0, ..., 0]
 
 
