@@ -207,6 +207,35 @@ def test_median_depth_matches_sequential_reference_across_pixels_and_batches(mon
     torch.testing.assert_close(result, torch.tensor([[2.0, 5.0]]))
 
 
+@pytest.mark.parametrize("chunk_size", [1, 1_000_000])
+def test_opacity_quartiles_share_median_compositing_across_batches(monkeypatch, chunk_size):
+    monkeypatch.setattr(virtual_depth, "_MEDIAN_CHUNK_INTERSECTIONS", chunk_size)
+    _patch_median_rasterizer(monkeypatch, [[0, 1, 2, 3], [4, 5]], [[0, 0, 0, 1], [1, 1]])
+    meta = _median_meta([0.25, 0.6, 0.3, 0.4, 0.2, 0.6], [1, 2, 3, 4, 5, 6], 2)
+    meta.update(width=3)
+    alpha = torch.tensor([[[[0.79], [0.808], [0.0]]]])
+    baseline = virtual_depth._render_opacity_median(meta, alpha)
+    quartiles = {}
+    median = virtual_depth._render_opacity_median(meta, alpha, quartiles=quartiles)
+
+    assert torch.equal(median, baseline)
+    torch.testing.assert_close(quartiles["d25"], torch.tensor([[1.0, 4.0, 0.0]]))
+    torch.testing.assert_close(median, torch.tensor([[2.0, 5.0, 0.0]]))
+    torch.testing.assert_close(quartiles["d75"], torch.tensor([[2.0, 6.0, 0.0]]))
+
+
+def test_opacity_quartiles_include_exact_crossings_and_leave_missing_depths_unknown(monkeypatch):
+    _patch_median_rasterizer(monkeypatch, [[0, 1, 2]], [[0, 1, 2]])
+    meta = _median_meta([0.125, 0.375, 0.5], [1.0, 2.0, 3.0], 2)
+    meta.update(width=3)
+    alpha = torch.tensor([[[[0.5], [0.5], [0.0]]]])
+    quartiles = {}
+    virtual_depth._render_opacity_median(meta, alpha, quartiles=quartiles)
+
+    torch.testing.assert_close(quartiles["d25"], torch.tensor([[1.0, 2.0, 0.0]]))
+    torch.testing.assert_close(quartiles["d75"], torch.tensor([[0.0, 2.0, 0.0]]))
+
+
 def test_median_depth_includes_contributor_at_exactly_half_opacity(monkeypatch):
     _patch_median_rasterizer(monkeypatch, [[0]])
     meta = _median_meta([0.5], [7.0], tile_size=1)
