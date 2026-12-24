@@ -160,3 +160,153 @@ def test_merge_refits_across_three_adjacent_regions():
     merged = merge_terrain_planes(points, faces, regions, VOXEL)
     assert len(merged) == 1
     np.testing.assert_array_equal(np.sort(merged[0][0]), np.arange(len(faces)))
+
+
+def _bumpy_ramp(height=0.03):
+    axis = np.linspace(-3, 3, 121)
+    x, z = np.meshgrid(axis, axis)
+    # 0.8 m wide Gaussian bumps of the requested height on a 6% sloped ramp.
+    bumps = height * (
+        np.exp(-((x - 0.8) ** 2 + (z - 0.6) ** 2) / (2 * 0.4**2))
+        - np.exp(-((x + 0.9) ** 2 + (z + 0.5) ** 2) / (2 * 0.4**2))
+    )
+    target = 0.06 * x
+    points = np.column_stack((x.ravel(), (target + bumps).ravel(), z.ravel()))
+    cells = np.arange(x.size).reshape(x.shape)[:-1, :-1]
+    width = len(axis)
+    faces = cells.reshape(-1, 1, 1) + np.array([[0, width, 1], [1, width, width + 1]])
+    return points, faces.reshape(-1, 3), target.ravel()
+
+
+def _ramp_normal_tilt(points, faces, grade):
+    a, b, c = points[faces].transpose(1, 0, 2)
+    normals = np.cross(b - a, c - a)
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    ref = np.array([-grade, 1.0, 0.0])
+    ref /= np.linalg.norm(ref)
+    return np.degrees(np.arccos(np.clip(normals @ ref, -1.0, 1.0)))
+
+
+def test_semantic_floor_support_flattens_broad_bumps_preserving_ramp_grade():
+    from gs_tiled_depth.floor_geometry import replace_patches
+
+    points, faces, target = _bumpy_ramp()
+    mask = np.ones(len(faces), dtype=bool)
+    base_pts, _, _ = replace_patches(points, faces, mask.copy(), None, None, VOXEL, origin=ORIGIN)
+    wide_pts, _, _ = replace_patches(
+        points,
+        faces,
+        mask.copy(),
+        None,
+        None,
+        VOXEL,
+        origin=ORIGIN,
+        floor_support=np.ones(len(faces), dtype=bool),
+    )
+    interior = (np.abs(points[:, 0]) < 2.2) & (np.abs(points[:, 2]) < 2.2)
+    err_before = np.percentile(np.abs(points[interior, 1] - target[interior]), 95)
+    err_base = np.percentile(np.abs(base_pts[interior, 1] - target[interior]), 95)
+    err_wide = np.percentile(np.abs(wide_pts[interior, 1] - target[interior]), 95)
+    assert err_wide < 0.5 * err_before
+    assert err_wide < err_base
+
+    centers = points[faces].mean(axis=1)
+    f_int = (np.abs(centers[:, 0]) < 2.2) & (np.abs(centers[:, 2]) < 2.2)
+    tilt_before = np.percentile(_ramp_normal_tilt(points, faces[f_int], 0.06), 95)
+    tilt_wide = np.percentile(_ramp_normal_tilt(wide_pts, faces[f_int], 0.06), 95)
+    assert tilt_wide < 0.5 * tilt_before
+
+    # Verify overall ramp slope is preserved.
+    design = np.column_stack(
+        [wide_pts[interior, 0], wide_pts[interior, 2], np.ones(interior.sum())]
+    )
+    coeff = np.linalg.lstsq(design, wide_pts[interior, 1], rcond=None)[0]
+    assert coeff[0] == pytest.approx(0.06, abs=0.005)
+    assert abs(coeff[1]) < 0.005
+
+
+def test_semantic_floor_support_preserves_fixed_boundaries():
+    from gs_tiled_depth.floor_geometry import replace_patches
+
+    points, faces, _ = _bumpy_ramp()
+    # Exclude the border strip so its vertices remain fixed via shared[ids].
+    centers = points[faces].mean(axis=1)
+    mask = (np.abs(centers[:, 0]) < 2.5) & (np.abs(centers[:, 2]) < 2.5)
+    fixed_verts = np.zeros(len(points), dtype=bool)
+    fixed_verts[faces[~mask]] = True
+    original = points.copy()
+    updated, _, _ = replace_patches(
+        points,
+        faces,
+        mask.copy(),
+        None,
+        None,
+        VOXEL,
+        origin=ORIGIN,
+        floor_support=np.ones(len(faces), dtype=bool),
+    )
+    np.testing.assert_array_equal(updated[fixed_verts], original[fixed_verts])
+
+
+def test_semantic_floor_support_flattens_bump_taller_than_one_voxel():
+    from gs_tiled_depth.floor_geometry import replace_patches
+
+    # A 9 cm bump exceeds the one-voxel limit of the base terrain path, so
+    # only the wider floor-supported correction is allowed to remove it.
+    points, faces, target = _bumpy_ramp(height=0.09)
+    mask = np.ones(len(faces), dtype=bool)
+    regions = []
+    updated, _, _ = replace_patches(
+        points,
+        faces,
+        mask.copy(),
+        None,
+        None,
+        VOXEL,
+        origin=ORIGIN,
+        terrain_regions=regions,
+        floor_support=np.ones(len(faces), dtype=bool),
+    )
+    # The preconditioned sheet must support a planar rebuild, as _correct_floor
+    # requests via terrain_regions.
+    assert regions
+    interior = (np.abs(points[:, 0]) < 2.2) & (np.abs(points[:, 2]) < 2.2)
+    err_before = np.percentile(np.abs(points[interior, 1] - target[interior]), 95)
+    err_wide = np.percentile(np.abs(updated[interior, 1] - target[interior]), 95)
+    assert err_wide < 0.15 * err_before
+    assert err_wide < 0.01
+    # Underlying ramp grade must survive the robust correction.
+    design = np.column_stack([updated[interior, 0], updated[interior, 2], np.ones(interior.sum())])
+    coeff = np.linalg.lstsq(design, updated[interior, 1], rcond=None)[0]
+    assert coeff[0] == pytest.approx(0.06, abs=0.005)
+    assert abs(coeff[1]) < 0.005
+
+
+def test_semantic_floor_support_partial_mask_has_no_boundary_crease():
+    from gs_tiled_depth.floor_geometry import replace_patches
+
+    points, faces, _ = _bumpy_ramp()
+    centers = points[faces].mean(axis=1)
+    mask = np.ones(len(faces), dtype=bool)
+    half_support = centers[:, 0] < 0.0
+    updated, _, _ = replace_patches(
+        points,
+        faces,
+        mask.copy(),
+        None,
+        None,
+        VOXEL,
+        origin=ORIGIN,
+        floor_support=half_support,
+    )
+    # Check adjacent vertical step across the semantic boundary x = 0 stays smooth.
+    seam_edges = np.abs(centers[:, 0]) <= 0.1
+    seam_faces = faces[seam_edges]
+    heights = updated[seam_faces, 1]
+    runs = np.hypot(
+        updated[seam_faces[:, 1], 0] - updated[seam_faces[:, 0], 0],
+        updated[seam_faces[:, 1], 2] - updated[seam_faces[:, 0], 2],
+    )
+    # Grid spacing is 0.05 m; a 6% slope gives 3 mm rise per step.
+    assert np.all(np.ptp(heights, axis=1) < 0.01)
+    assert np.all(runs > 0)

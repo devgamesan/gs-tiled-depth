@@ -28,8 +28,18 @@ def _unsafe_faces(vertices, selected):
     return unsafe
 
 
-def _terrain_delta(points, faces, voxel_size):
-    """Estimate local heights on a projected area-weighted grid for one sheet."""
+def _local_linear_delta(
+    points,
+    faces,
+    voxel_size,
+    sigma,
+    *,
+    iters=1,
+    huber_voxels=0.25,
+    max_displacement_voxels=1.0,
+    weight_scale=None,
+):
+    """Fit a smoothed local linear height field with optional robust IRLS."""
     from scipy.ndimage import gaussian_filter, map_coordinates
 
     # Fit a local linear surface using smoothed moments. This retains grades
@@ -39,33 +49,113 @@ def _terrain_delta(points, faces, voxel_size):
     shape = np.ceil(grid.max(axis=0)).astype(int) + 1
     if np.prod(shape) > 2_000_000:
         return np.zeros(len(points)), np.zeros(len(points), dtype=bool)
-    weights = np.bincount(faces.ravel(), weights=np.repeat(_upward(points, faces), 3))
+    base_weights = np.bincount(faces.ravel(), weights=np.repeat(_upward(points, faces), 3))
+    if weight_scale is not None:
+        base_weights = base_weights * weight_scale
     cells = np.ravel_multi_index(np.rint(grid).astype(int).T, shape)
-
-    def smooth(values):
-        sums = np.bincount(cells, weights=weights * values, minlength=np.prod(shape))
-        image = gaussian_filter(sums.reshape(shape), 2.25, mode="constant")
-        return map_coordinates(image, grid.T, order=1, mode="nearest")
-
-    mass = smooth(1.0)
+    cell_count = int(np.prod(shape))
     x, z = grid.T
     y = points[:, 1] - points[:, 1].mean()
-    mx, mz, my = [smooth(col) / mass for col in (x, z, y)]
-    xx = smooth(x * x) / mass - mx * mx
-    zz = smooth(z * z) / mass - mz * mz
-    xz = smooth(x * z) / mass - mx * mz
-    xy = smooth(x * y) / mass - mx * my
-    zy = smooth(z * y) / mass - mz * my
-    det = xx * zz - xz * xz
-    dx = (zz * xy - xz * zy) / np.maximum(det, 1e-10)
-    dz = (xx * zy - xz * xy) / np.maximum(det, 1e-10)
-    delta = my + dx * (x - mx) + dz * (z - mz) - y
-    valid = (det > 0.2) & (np.hypot(dx, dz) <= 4 * voxel_size * np.tan(np.deg2rad(15)))
-    return np.where(valid, np.clip(delta, -voxel_size, voxel_size), 0.0), valid
+    weights = base_weights
+    delta = np.zeros(len(points))
+    valid = np.zeros(len(points), dtype=bool)
+
+    def smooth(values, current_weights):
+        sums = np.bincount(cells, weights=current_weights * values, minlength=cell_count)
+        image = gaussian_filter(sums.reshape(shape), sigma, mode="constant")
+        return map_coordinates(image, grid.T, order=1, mode="nearest")
+
+    for step in range(iters):
+        mass = np.maximum(smooth(1.0, weights), 1e-12) if iters > 1 else smooth(1.0, weights)
+        mx, mz, my = [smooth(col, weights) / mass for col in (x, z, y)]
+        xx = smooth(x * x, weights) / mass - mx * mx
+        zz = smooth(z * z, weights) / mass - mz * mz
+        xz_m = smooth(x * z, weights) / mass - mx * mz
+        xy = smooth(x * y, weights) / mass - mx * my
+        zy = smooth(z * y, weights) / mass - mz * my
+        det = xx * zz - xz_m * xz_m
+        dx = (zz * xy - xz_m * zy) / np.maximum(det, 1e-10)
+        dz = (xx * zy - xz_m * xy) / np.maximum(det, 1e-10)
+        delta = my + dx * (x - mx) + dz * (z - mz) - y
+        valid = (det > 0.2) & (np.hypot(dx, dz) <= 4 * voxel_size * np.tan(np.deg2rad(15)))
+        if step + 1 < iters:
+            ratio = np.abs(delta) / (huber_voxels * voxel_size)
+            weights = base_weights * np.where(ratio <= 1.0, 1.0, 1.0 / (ratio * ratio))
+
+    limit = max_displacement_voxels * voxel_size
+    return np.where(valid, np.clip(delta, -limit, limit), 0.0), valid
+
+
+def _smooth_vertex_mask(points, faces, voxel_size, mask, sigma=2.25):
+    """Smooth a boolean vertex mask over the terrain grid to avoid hard seams."""
+    from scipy.ndimage import gaussian_filter, map_coordinates
+
+    xz = points[:, [0, 2]]
+    grid = (xz - xz.min(axis=0)) / (4 * voxel_size)
+    shape = np.ceil(grid.max(axis=0)).astype(int) + 1
+    if np.prod(shape) > 2_000_000:
+        return mask.astype(np.float64)
+    weights = np.bincount(faces.ravel(), weights=np.repeat(_upward(points, faces), 3))
+    cells = np.ravel_multi_index(np.rint(grid).astype(int).T, shape)
+    cell_count = int(np.prod(shape))
+    num = map_coordinates(
+        gaussian_filter(
+            np.bincount(cells, weights=weights * mask, minlength=cell_count).reshape(shape),
+            sigma,
+            mode="constant",
+        ),
+        grid.T,
+        order=1,
+        mode="nearest",
+    )
+    den = map_coordinates(
+        gaussian_filter(
+            np.bincount(cells, weights=weights, minlength=cell_count).reshape(shape),
+            sigma,
+            mode="constant",
+        ),
+        grid.T,
+        order=1,
+        mode="nearest",
+    )
+    return np.clip(num / np.maximum(den, 1e-12), 0.0, 1.0)
+
+
+def _terrain_delta(points, faces, voxel_size, *, floor_support=None):
+    """Estimate local heights on a projected area-weighted grid for one sheet."""
+    delta_base, valid_base = _local_linear_delta(points, faces, voxel_size, sigma=2.25)
+    if floor_support is None or not np.any(floor_support):
+        return delta_base, valid_base
+    # Verified multi-view floor regions use a wider robust IRLS linear fit.
+    # Outlier bumps are down-weighted instead of defining the fit, so broad
+    # low-amplitude floor noise up to two voxels (the surface correction
+    # ceiling) is removed while underlying plaza grades are preserved.
+    delta_floor, valid_floor = _local_linear_delta(
+        points,
+        faces,
+        voxel_size,
+        sigma=6.0,
+        iters=3,
+        huber_voxels=0.25,
+        max_displacement_voxels=2.0,
+        weight_scale=1.0 + floor_support.astype(np.float64),
+    )
+    alpha = _smooth_vertex_mask(points, faces, voxel_size, floor_support, sigma=2.25)
+    alpha = np.where(valid_floor, alpha, 0.0)
+    return alpha * delta_floor + (1.0 - alpha) * delta_base, (alpha > 0.0) | valid_base
 
 
 def replace_patches(
-    vertices, faces, mask, normal, offset, voxel_size, *, origin=0, terrain_regions=None
+    vertices,
+    faces,
+    mask,
+    normal,
+    offset,
+    voxel_size,
+    *,
+    origin=0,
+    terrain_regions=None,
+    floor_support=None,
 ):
     """Return vertices, selected replacement faces and diagnostics. The caller compacts unused vertices."""
 
@@ -116,7 +206,14 @@ def replace_patches(
         points = vertices[ids]
         # Vertical displacement preserves horizontal footprints even on a tilted plane.
         if normal is None and not fixed.all():
-            delta, supported = _terrain_delta(points, local, voxel_size)
+            v_floor = None
+            if floor_support is not None:
+                patch_floor = floor_support[selected_ids[indices]]
+                if patch_floor.any():
+                    v_floor = np.zeros(len(ids), dtype=bool)
+                    v_floor[local[patch_floor]] = True
+                    v_floor &= ~fixed
+            delta, supported = _terrain_delta(points, local, voxel_size, floor_support=v_floor)
             fixed |= ~supported
         if fixed.all():
             metrics["rejected_patches"] += 1

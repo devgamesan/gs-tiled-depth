@@ -344,21 +344,30 @@ def _correct_floor(
         and semantic_settings is not None
         and semantic_settings.get("floor_veto", True)
     )
+    floor_support = None
     non_floor_face_mask = None
     areas = None
     min_conf = 0.5
     min_views = 2
     if use_floor_veto:
-        from .semantic_inference import OBSTACLE_ID, STAIRS_ID, WALL_ID, semantic_breakdown
+        from .semantic_inference import (
+            FLOOR_ID,
+            OBSTACLE_ID,
+            STAIRS_ID,
+            WALL_ID,
+            semantic_breakdown,
+        )
 
         min_conf = float(semantic_settings["min_confidence"])
         min_views = int(semantic_settings["min_views"])
         areas, _ = _face_geometry_arrays(vertices, faces)
-        non_floor_face_mask = (
-            np.isin(semantic_data["labels"], (OBSTACLE_ID, WALL_ID, STAIRS_ID))
-            & (semantic_data["confidences"] >= min_conf)
-            & (semantic_data["views"] >= min_views)
+        reliable = (semantic_data["confidences"] >= min_conf) & (
+            semantic_data["views"] >= min_views
         )
+        non_floor_face_mask = reliable & np.isin(
+            semantic_data["labels"], (OBSTACLE_ID, WALL_ID, STAIRS_ID)
+        )
+        floor_support = reliable & (semantic_data["labels"] == FLOOR_ID)
     for mask, normal, offset in detect_floors(vertices, faces, voxel_size):
         use_mask = mask
         if use_floor_veto and areas is not None and non_floor_face_mask is not None:
@@ -395,6 +404,7 @@ def _correct_floor(
             voxel_size,
             origin=(origin + source_origin)[order],
             terrain_regions=fitted,
+            floor_support=floor_support if normal is None else None,
         )
         metrics["detected"] = True
         if normal is None:
