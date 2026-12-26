@@ -304,7 +304,7 @@ def test_nbv_checkpoint_keys_invalidate_and_preserve_orbit(tmp_path: Path):
     cfg_nbv6 = _base_config()
     gen_nbv6 = run_hash_for(cfg_nbv6)
     assert gen_nbv6["virtual_depth_camera_layout"] == "nbv"
-    assert gen_nbv6["virtual_depth_nbv_algorithm"] == 2
+    assert gen_nbv6["virtual_depth_nbv_algorithm"] == 3
     assert gen_nbv6["virtual_depth_nbv_settings"]["orbit_views"] == 24
     assert gen_nbv6["virtual_depth_nbv_settings"]["patience"] == 3
     assert gen_nbv6["virtual_depth_nbv_settings"]["preview_shortlist_size"] == 6
@@ -670,3 +670,257 @@ def test_rerank_nbv_shortlist_preview_counts_once_ties_and_falls_back(monkeypatc
         device=device,
     )
     assert (cid_fb, dirs_fb, n_prev_fb, used_fb2) == (2, [0, 1], 3, True)
+
+
+@pytest.mark.parametrize(
+    ("resolution", "expect_15", "expect_075"),
+    [
+        ((1024, 512), True, True),  # landscape 2:1
+        ((512, 1024), False, False),  # portrait 1:2
+        ((768, 768), False, True),  # square 1:1
+    ],
+)
+def test_nbv_visible_directions_matches_pixel_projection(
+    resolution: tuple[int, int],
+    expect_15: bool,
+    expect_075: bool,
+):
+    width, height = resolution
+    fov = 90.0
+    focal = virtual_depth._focal_for_fov(height, fov)
+    cx = width / 2.0
+    cy = height / 2.0
+    intrinsic = np.asarray(
+        (
+            (focal, 0.0, cx),
+            (0.0, focal, cy),
+            (0.0, 0.0, 1.0),
+        ),
+        dtype=np.float64,
+    )
+    position = np.zeros(3, dtype=np.float64)
+    direction = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    c2w, w2c = virtual_depth._camera_matrices(position, position + direction)
+
+    # Empty occupancy grid so LOS never blocks probes.
+    lo = np.array([-10.0, -10.0, -10.0], dtype=np.float64)
+    grid = np.zeros((4, 4, 4), dtype=bool)
+    cell_size = 5.0
+    dims = np.array([4, 4, 4], dtype=np.int64)
+
+    eps = 1e-3
+    cam_points = np.array(
+        [
+            [0.0, 0.0, 1.0],  # center
+            [1.5, 0.0, 1.0],  # inside 2:1 landscape only
+            [0.75, 0.0, 1.0],  # inside landscape and square, outside 1:2 portrait
+            [-cx / focal, 0.0, 1.0],  # left edge u = 0 (inside)
+            [(-eps - cx) / focal, 0.0, 1.0],  # just outside left edge
+            [(width - eps - cx) / focal, 0.0, 1.0],  # just inside right edge
+            [(width - cx) / focal, 0.0, 1.0],  # right edge u = width (outside)
+            [0.0, -cy / focal, 1.0],  # top edge v = 0 (inside)
+            [0.0, (-eps - cy) / focal, 1.0],  # just outside top edge
+            [0.0, (height - eps - cy) / focal, 1.0],  # just inside bottom edge
+            [0.0, (height - cy) / focal, 1.0],  # bottom edge v = height (outside)
+            [0.0, 0.0, -1.0],  # behind camera
+        ],
+        dtype=np.float32,
+    )
+    world_points = (cam_points @ c2w[:3, :3].T.astype(np.float32)) + position.astype(np.float32)
+
+    device = torch.device("cpu")
+    depth = torch.full((height, width), 1.0, dtype=torch.float32, device=device)
+    valid = torch.ones((height, width), dtype=torch.bool, device=device)
+    gpu_hits = (
+        virtual_depth._probe_hit_mask_gpu(
+            torch.as_tensor(world_points, dtype=torch.float32, device=device),
+            depth,
+            valid,
+            intrinsic,
+            w2c,
+            near=1e-4,
+            far=10.0,
+            voxel_size=0.05,
+            device=device,
+        )
+        .cpu()
+        .numpy()
+    )
+
+    assert bool(gpu_hits[1]) is expect_15
+    assert bool(gpu_hits[2]) is expect_075
+
+    # Compare per-probe and aggregate counts against _nbv_visible_directions.
+    for idx, probe in enumerate(world_points):
+        cnt = virtual_depth._nbv_visible_directions(
+            position,
+            probe[None, :],
+            direction[None, :],
+            fov,
+            grid,
+            lo,
+            cell_size,
+            dims,
+            scale=1.0,
+            max_range=10.0,
+            resolution=resolution,
+        )
+        assert int(cnt[0]) == int(gpu_hits[idx]), (
+            f"mismatch at resolution={resolution} probe[{idx}]={cam_points[idx].tolist()}"
+        )
+
+    all_counts = virtual_depth._nbv_visible_directions(
+        position,
+        world_points,
+        virtual_depth._AXIAL_6_DIRECTIONS,
+        fov,
+        grid,
+        lo,
+        cell_size,
+        dims,
+        scale=1.0,
+        max_range=10.0,
+        resolution=resolution,
+    )
+    for di, dvec in enumerate(virtual_depth._AXIAL_6_DIRECTIONS):
+        _, d_w2c = virtual_depth._camera_matrices(position, position + dvec)
+        d_hits = virtual_depth._probe_hit_mask_gpu(
+            torch.as_tensor(world_points, dtype=torch.float32, device=device),
+            depth,
+            valid,
+            intrinsic,
+            d_w2c,
+            near=1e-4,
+            far=10.0,
+            voxel_size=10.0,
+            device=device,
+        )
+        assert int(all_counts[di]) == int(d_hits.sum().item())
+
+
+@pytest.mark.parametrize("shortlist_size", [6, 0])
+def test_render_tile_mesh_passes_resolution_to_nbv_visible_directions(
+    monkeypatch, shortlist_size: int
+):
+    import sys
+    import types
+
+    from gs_tiled_depth import tile_render
+
+    class _FakeData:
+        def __init__(self):
+            pts = np.array(
+                [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 1.0]],
+                dtype=np.float32,
+            )
+            self._pts = pts
+            self.columns = {
+                "scale_0": np.full(4, -3.0, dtype=np.float32),
+                "scale_1": np.full(4, -3.0, dtype=np.float32),
+                "scale_2": np.full(4, -3.0, dtype=np.float32),
+                "rot_0": np.ones(4, dtype=np.float32),
+                "rot_1": np.zeros(4, dtype=np.float32),
+                "rot_2": np.zeros(4, dtype=np.float32),
+                "rot_3": np.zeros(4, dtype=np.float32),
+                "opacity": np.full(4, 2.0, dtype=np.float32),
+            }
+
+        def positions_at(self, idx):
+            return self._pts[idx]
+
+    class _FakeVolume:
+        def integrate(self, *args, **kwargs):
+            pass
+
+        def extract_triangle_mesh(self):
+            return types.SimpleNamespace(
+                has_triangles=lambda: False,
+                vertices=np.empty((0, 3)),
+                triangles=np.empty((0, 3), dtype=np.int64),
+            )
+
+    fake_o3d = types.SimpleNamespace(
+        pipelines=types.SimpleNamespace(
+            integration=types.SimpleNamespace(
+                ScalableTSDFVolume=lambda **kwargs: _FakeVolume(),
+                TSDFVolumeColorType=types.SimpleNamespace(NoColor=0),
+            )
+        ),
+        geometry=types.SimpleNamespace(
+            Image=lambda arr: arr,
+            RGBDImage=types.SimpleNamespace(create_from_color_and_depth=lambda *a, **k: object()),
+        ),
+        camera=types.SimpleNamespace(PinholeCameraIntrinsic=lambda *a, **k: object()),
+    )
+    fake_gsplat = types.SimpleNamespace(rasterization=lambda *a, **k: None)
+    monkeypatch.setitem(sys.modules, "open3d", fake_o3d)
+    monkeypatch.setitem(sys.modules, "gsplat", fake_gsplat)
+
+    recorded_resolutions: list[tuple[int, int] | None] = []
+
+    def _fake_visible_dirs(*args, **kwargs):
+        recorded_resolutions.append(kwargs.get("resolution"))
+        return np.array([10, 0, 0, 0, 0, 0], dtype=np.int32)
+
+    def _fake_render_depth(_rast, _pts, _q, _s, _op, _col, _cam, _intr, w, h, *_args, **_kwargs):
+        return (
+            torch.zeros((h, w), dtype=torch.float32),
+            torch.zeros((h, w), dtype=torch.float32),
+        )
+
+    monkeypatch.setattr(
+        tile_render,
+        "_build_nbv_probes",
+        lambda *a, **k: np.array([[0.5, 0.5, 0.5], [0.6, 0.5, 0.5]], dtype=np.float32),
+    )
+    monkeypatch.setattr(
+        tile_render,
+        "_build_nbv_candidate_pool",
+        lambda *a, **k: (
+            np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64),
+            np.zeros((2, 2, 2), dtype=bool),
+            1.0,
+            np.array([2, 2, 2], dtype=np.int64),
+        ),
+    )
+    monkeypatch.setattr(
+        tile_render,
+        "_score_nbv_candidates_los",
+        lambda cands, *a, **k: np.arange(len(cands), 0, -1, dtype=np.int32),
+    )
+    monkeypatch.setattr(tile_render, "_nbv_visible_directions", _fake_visible_dirs)
+    monkeypatch.setattr(
+        tile_render,
+        "_rerank_nbv_shortlist_preview",
+        lambda cids, _cands, sdirs, *a, **k: (cids[0], sdirs[0], 1, False),
+    )
+    monkeypatch.setattr(tile_render, "_render_depth_view", _fake_render_depth)
+
+    tile_render._render_tile_mesh(
+        _FakeData(),
+        np.arange(4),
+        np.zeros(3),
+        1.0,
+        0.05,
+        4.0,
+        4,
+        (1024, 512),
+        60.0,
+        0.5,
+        1.35,
+        1.15,
+        "cpu",
+        "Z",
+        tile_lower=np.array([-1.0, -1.0]),
+        tile_upper=np.array([2.0, 2.0]),
+        camera_layout="nbv",
+        nbv_settings={
+            "orbit_views": 0,
+            "max_positions": 1,
+            "preview_shortlist_size": shortlist_size,
+        },
+    )
+
+    expected_calls = 2 if shortlist_size > 1 else 1
+    assert len(recorded_resolutions) == expected_calls
+    assert recorded_resolutions == [(1024, 512)] * expected_calls

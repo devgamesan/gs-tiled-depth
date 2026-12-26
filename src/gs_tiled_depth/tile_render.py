@@ -505,6 +505,7 @@ def _render_tile_mesh(
                             dims,
                             normalization_scale,
                             meters_per_unit=meters_per_unit,
+                            resolution=(width, height),
                         )
                         edirs = [i for i, cnt in enumerate(dc) if cnt >= min_dir]
                         if not edirs:
@@ -546,6 +547,7 @@ def _render_tile_mesh(
                         dims,
                         normalization_scale,
                         meters_per_unit=meters_per_unit,
+                        resolution=(width, height),
                     )
                     chosen_dirs = [i for i, cnt in enumerate(dir_counts) if cnt >= min_dir]
                     if not chosen_dirs:
