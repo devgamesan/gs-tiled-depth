@@ -62,7 +62,8 @@ docker run --rm --gpus all -v "$PWD:/work" gs-tiled-depth \
 Copy the [indoor](pipeline_config.indoor.sample.yaml) or
 [outdoor](pipeline_config.outdoor.sample.yaml) sample to `scene-config.yaml`.
 Set `scene.up_axis` to `Y` or `Z` to match the input PLY. The exported mesh
-uses the source coordinate frame.
+uses the source coordinate frame. Both samples use a voxel size of 0.02 input
+units (2 cm for meter-based scenes).
 
 ```bash
 uv run gs-tiled-depth reconstruct /path/to/scene.ply \
@@ -94,10 +95,10 @@ options.
 
 Measurements were taken on Ubuntu 24.04.5 with an AMD Ryzen 5 7600,
 64 GiB RAM, and a GeForce RTX 3060 (12 GiB). The runs used the standard
-samples with fresh checkpoints and `--profile`. The Council Chamber run
-includes the initial CUDA extension compilation. Peak RSS is the process
-memory high-water mark, and PyTorch peak VRAM is the peak allocated GPU memory
-across all reconstruction and postprocessing stages. The mesh images show
+samples with 0.05-unit voxels, fresh checkpoints, and `--profile`. The Council
+Chamber run includes the initial CUDA extension compilation. Peak RSS is the
+process memory high-water mark, and PyTorch peak VRAM is the peak allocated GPU
+memory across all reconstruction and postprocessing stages. The mesh images show
 earlier reconstructions with camera poses matching the 3DGS captures.
 
 **Indoor scenes**

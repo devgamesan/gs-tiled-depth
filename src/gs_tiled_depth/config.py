@@ -428,7 +428,12 @@ def _validate(config: dict[str, Any]) -> None:
 
     for key, allowed in {
         "cleaning": {"enabled", "min_component_area", "min_triangle_area"},
-        "hole_filling": {"enabled", "max_boundary_edges", "max_diameter"},
+        "hole_filling": {
+            "enabled",
+            "max_boundary_edges",
+            "max_diameter",
+            "geometric_fill_max_diameter",
+        },
         "smoothing": {"enabled", "iterations", "lambda", "mu", "preserve_boundary"},
         "plane_flattening": {"floor", "stairs", "walls", "ceiling", "semantic"},
         "simplification": {
@@ -460,6 +465,9 @@ def _validate(config: dict[str, Any]) -> None:
     _integer(holes.get("max_boundary_edges"), "hole_filling.max_boundary_edges", 3)
     _finite_number(
         holes.get("max_diameter"), "hole_filling.max_diameter", 0, minimum_inclusive=False
+    )
+    _finite_number(
+        holes.get("geometric_fill_max_diameter", 0), "hole_filling.geometric_fill_max_diameter", 0
     )
     smoothing = mesh["smoothing"]
     _integer(smoothing.get("iterations"), "smoothing.iterations", 1)

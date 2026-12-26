@@ -100,16 +100,28 @@ clearance with the original mesh before using the partitioned result.
 
 ### Hole filling checks
 
-Hole filling accepts or rejects each boundary loop atomically. A patch is
-rejected when it would create a non-manifold edge or duplicate an existing
-face. During reconstruction, every fill-triangle centroid must also have a
-Gaussian surface point within `2 x tsdf.voxel_size`, so patches over regions
-without source evidence (for example ghost geometry or real openings) are
-skipped. `fill-holes` applies the same evidence check when given `--source`
-with the original Gaussian PLY. The report's
-`postprocess_stage_metrics.hole_filling` records every loop with its
-acceptance, rejection reason, edge count, triangle count, area, center and
-bounds in source coordinates, and nearest evidence distance.
+Hole filling accepts or rejects each boundary loop as a whole. It checks
+for self-intersecting boundaries, duplicate faces, non-manifold edges,
+and uses the boundary face normals to reject patches that fold back over
+the surrounding surface.
+
+During reconstruction and in `fill-holes --source`, each fill-triangle
+centroid is checked for a Gaussian within `2 x tsdf.voxel_size` and closer
+than the nearest boundary segment. If this check fails, a small loop can
+still qualify when the patch follows the surrounding surface. The
+edge-length-weighted mean normal dot product must be at least 0.8 and the
+dot product must be nonnegative at every boundary edge.
+
+`geometric_fill_max_diameter` limits this fallback in input-coordinate units,
+using the diagonal of the loop's bounding box. The standard edge-count
+and diameter caps still apply. Both samples set the fallback to 0.04
+(4 cm for meter-based scenes). Set it to 0 or omit it to disable the
+fallback. Running `fill-holes` without `--source` skips the Gaussian check.
+
+The report's `postprocess_stage_metrics.hole_filling` records the loop
+locations and outcomes. When the fallback is enabled,
+`accepted_by_geometry` reports its loop count, triangle count, and area,
+and each patch accepted this way has `method: geometry`.
 
 If an older YAML reports an unknown setting, start from a current sample and
 copy over the settings you use.

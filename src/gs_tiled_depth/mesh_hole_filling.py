@@ -154,15 +154,15 @@ def _hole_edge_over_limit_large(
     return existing + extra_edge_counts.get(key, 0) + multiplicity > 2
 
 
-def _patch_overlaps_surface(
+def _boundary_normal_alignment(
     vertices: np.ndarray,
     mesh_faces: np.ndarray,
     boundary_faces: np.ndarray,
     loop: list[int],
     triangles: list[tuple[int, int, int]],
     patch_faces: np.ndarray,
-) -> bool:
-    """Return whether a candidate patch folds back over the existing boundary surface."""
+) -> tuple[float, float]:
+    """Compare the patch and mesh face normals at the boundary edges."""
     loop_len = len(loop)
     patch_edge_face = np.empty(loop_len, dtype=np.int64)
     for face_index, (a, b, c) in enumerate(triangles):
@@ -178,9 +178,9 @@ def _patch_overlaps_surface(
     edge_lengths = np.linalg.norm(vertices[np.roll(loop_array, -1)] - vertices[loop_array], axis=1)
     total_length = float(edge_lengths.sum())
     if total_length <= 0.0:
-        return False
+        return 0.0, -1.0
     weighted_dot = float(np.dot(edge_dots, edge_lengths) / total_length)
-    return weighted_dot < HOLE_OVERLAP_NORMAL_DOT_THRESHOLD
+    return weighted_dot, float(edge_dots.min())
 
 
 def _hole_reject(summary: dict, reason: str) -> None:
@@ -221,14 +221,16 @@ def fill_holes(
     Each boundary loop is accepted or rejected atomically. A patch is rejected
     when it would create a non-manifold edge, duplicate an existing face, or,
     when evidence positions are provided, when any fill-triangle centroid has
-    no Gaussian within tolerance and strictly closer than the rim. Every loop is recorded
-    in the metrics with its location and rejection reason.
+    no Gaussian within tolerance and strictly closer than the rim. Small loops
+    can instead qualify through consistent patch and boundary face normals when
+    geometric filling is enabled. Metrics record the result of each loop.
     """
     result = mesh
     faces_to_add = []
     vertices = np.asarray(mesh.vertices)
     maximum_edges = int(settings["max_boundary_edges"])
     maximum_diameter = float(settings["max_diameter"])
+    geometry_diameter = float(settings.get("geometric_fill_max_diameter", 0.0))
     boundary_faces = np.zeros(len(vertices), dtype=np.int64)
     loops = _boundary_loops(mesh.faces, boundary_faces)
     summary: dict = {
@@ -237,6 +239,8 @@ def fill_holes(
         "rejected": {},
         "fills": [],
     }
+    if geometry_diameter > 0:
+        summary["accepted_by_geometry"] = {"loops": 0, "triangles": 0, "area": 0.0}
     if not loops:
         if metrics is not None:
             metrics.update(summary)
@@ -399,9 +403,10 @@ def fill_holes(
             _hole_reject(summary, record["reason"])
             continue
         # An open sheet rim would be capped with faces folded back over the existing surface.
-        if _patch_overlaps_surface(
+        mean_alignment, min_alignment = _boundary_normal_alignment(
             vertices, mesh.faces, boundary_faces, loop, triangles, patch_faces
-        ):
+        )
+        if mean_alignment < HOLE_OVERLAP_NORMAL_DOT_THRESHOLD:
             log("Hole filling rejected: patch overlaps an existing surface")
             record["reason"] = "overlapping_surface"
             _hole_reject(summary, record["reason"])
@@ -422,13 +427,20 @@ def fill_holes(
             record["evidence_tolerance"] = evidence_tolerance
             record["unsupported_centroids"] = int(unsupported.sum())
             if np.any(unsupported):
-                log(
-                    f"Hole filling rejected: a {len(loop)}-edge boundary loop patch "
-                    "lacks surface evidence"
-                )
-                record["reason"] = "no_surface_evidence"
-                _hole_reject(summary, record["reason"])
-                continue
+                if (
+                    0 < diameter <= geometry_diameter
+                    and mean_alignment >= 0.8
+                    and min_alignment >= 0.0
+                ):
+                    record["method"] = "geometry"
+                else:
+                    log(
+                        f"Hole filling rejected: a {len(loop)}-edge boundary loop patch "
+                        "lacks surface evidence"
+                    )
+                    record["reason"] = "no_surface_evidence"
+                    _hole_reject(summary, record["reason"])
+                    continue
         for key, multiplicity in zip(patch_keys, patch_multiplicity, strict=True):
             # numpy integers round-trip through int() at runtime; ty's stubs reject them.
             packed_key = int(key) if fits_packing else key  # ty: ignore[invalid-argument-type]
@@ -442,6 +454,11 @@ def fill_holes(
         summary["accepted"]["loops"] += 1
         summary["accepted"]["triangles"] += int(len(patch_faces))
         summary["accepted"]["area"] += float(record["area"])
+        if record.get("method") == "geometry":
+            accepted = summary["accepted_by_geometry"]
+            accepted["loops"] += 1
+            accepted["triangles"] += int(len(patch_faces))
+            accepted["area"] += float(record["area"])
     if faces_to_add:
         result = mesh.copy()
         result.faces = np.vstack((result.faces, np.asarray(faces_to_add, dtype=np.int64)))
