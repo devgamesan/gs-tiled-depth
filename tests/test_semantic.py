@@ -1031,3 +1031,31 @@ def test_sidecar_cache_key_isolates_non_meter_units():
 
     assert key_omitted == key_meter
     assert key_cm != key_meter
+
+
+def test_indoor_freespace_cameras_chunked_matches_full_mesh(monkeypatch):
+    import gs_tiled_depth.semantic_inference as sem_mod
+
+    room = _make_closed_room_mesh(width=6.0, height=3.0)
+    ctx = {
+        "up_axis": "Y",
+        "normalization_scale": 1.0,
+        "normalization_center": np.zeros(3, dtype=np.float64),
+        "coordinate_transform": np.eye(3, dtype=np.float64),
+        "meters_per_unit": 1.0,
+    }
+    full_cams, full_focal, full_near, full_far = _indoor_freespace_cameras(
+        room, np.zeros(3, dtype=np.float64), ctx, 16, (512, 512), 60.0, n_occupied_cells=1
+    )
+    monkeypatch.setattr(sem_mod, "_FREESPACE_RAYCAST_CHUNK_FACES", max(1, len(room.faces) // 3))
+    chunk_cams, chunk_focal, chunk_near, chunk_far = _indoor_freespace_cameras(
+        room, np.zeros(3, dtype=np.float64), ctx, 16, (512, 512), 60.0, n_occupied_cells=1
+    )
+    assert len(full_cams) > 0
+    assert len(chunk_cams) == len(full_cams)
+    assert chunk_focal == pytest.approx(full_focal)
+    assert chunk_near == pytest.approx(full_near)
+    assert chunk_far == pytest.approx(full_far)
+    for (c2w_c, w2c_c), (c2w_f, w2c_f) in zip(chunk_cams, full_cams, strict=True):
+        np.testing.assert_allclose(c2w_c, c2w_f, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(w2c_c, w2c_f, rtol=1e-6, atol=1e-6)

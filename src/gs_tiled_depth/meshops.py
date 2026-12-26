@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import gc
+import hashlib
+import json
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -11,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import trimesh
 
+from .checkpoints import _load_postprocess_stage, _save_postprocess_stage
 from .console import log as log_message
 from .mesh_cleaning import clean_mesh as clean_mesh
 from .mesh_hole_filling import HOLE_EVIDENCE_TOLERANCE_VOXELS as HOLE_EVIDENCE_TOLERANCE_VOXELS
@@ -98,55 +101,6 @@ def _simplify_with_protected_faces(
     if max(n_verts, n_faces) > np.iinfo(np.int32).max:
         return keep_input("protected mesh exceeds the index limit")
 
-    before_nm = edge_topology_counts(faces, n_verts)["non_manifold_edges"]
-    other_mask = ~prot_1ring
-    other_count = int(np.count_nonzero(other_mask))
-    used = np.zeros(n_verts, dtype=bool)
-    for start in range(0, n_faces, 250_000):
-        stop = min(start + 250_000, n_faces)
-        sel = other_mask[start:stop]
-        if np.any(sel):
-            used[faces[start:stop][sel]] = True
-    ids = np.flatnonzero(used)
-    mapping = np.cumsum(used, dtype=np.int32)
-    mapping -= 1
-    local_faces = np.empty((other_count, 3), dtype=np.int32)
-    cursor = 0
-    for start in range(0, n_faces, 250_000):
-        stop = min(start + 250_000, n_faces)
-        sel = faces[start:stop][other_mask[start:stop]]
-        if len(sel):
-            local_faces[cursor : cursor + len(sel)] = mapping[sel]
-            cursor += len(sel)
-    del mapping, other_mask, used, prot_1ring
-
-    before = topology_with_boundary(local_faces, len(ids))
-    # Border pins cannot preserve a vertex-only connection outside the boundary.
-    prot_verts[protected] = True
-    if np.any(prot_verts[ids] & ~before[0]):
-        return keep_input("shared vertex outside the protected boundary")
-    del prot_verts
-    boundary_ids = ids[before[0]]
-    before_boundary_points = np.asarray(vertices[boundary_ids], dtype=np.float64).copy()
-
-    # Keep only boundary and protected vertices for the final merge instead of the full mesh.
-    kept_mask = np.zeros(n_verts, dtype=bool)
-    kept_mask[boundary_ids] = True
-    kept_mask[protected] = True
-    kept_vertices = np.asarray(vertices[kept_mask], dtype=np.float64).copy()
-    kept_map = np.cumsum(kept_mask, dtype=np.int32) - 1
-    boundary_local = kept_map[boundary_ids]
-    protected_local = kept_map[protected]
-    del kept_mask, kept_map, boundary_ids
-
-    other_sub = trimesh.Trimesh(vertices=vertices[ids], faces=local_faces, process=False)
-    del local_faces, ids
-    other_stage = {**stage, "preserve_border": True}
-    target_count = stage.get("target_face_count")
-    if target_count is not None:
-        other_stage["target_face_count"] = max(4, int(target_count) - n_protected)
-
-    other_metrics: dict = {}
     temp_ctx = (
         tempfile.TemporaryDirectory(prefix=".protected-input-", dir=scratch_dir)
         if scratch_dir is not None and consume_input
@@ -163,12 +117,68 @@ def _simplify_with_protected_faces(
             )
             mesh.vertices = None
             mesh.faces = None
-            del vertices, faces, protected
+            del vertices, faces
             gc.collect()
             _trim_free_heap_pages()
+            active_vertices = mapped_v
+            active_faces = mapped_f
         else:
-            del protected
+            active_vertices = vertices
+            active_faces = faces
 
+        before_nm = edge_topology_counts(active_faces, n_verts)["non_manifold_edges"]
+        other_mask = ~prot_1ring
+        other_count = int(np.count_nonzero(other_mask))
+        used = np.zeros(n_verts, dtype=bool)
+        for start in range(0, n_faces, 250_000):
+            stop = min(start + 250_000, n_faces)
+            sel = other_mask[start:stop]
+            if np.any(sel):
+                used[active_faces[start:stop][sel]] = True
+        ids = np.flatnonzero(used)
+        mapping = np.cumsum(used, dtype=np.int32)
+        mapping -= 1
+        local_faces = np.empty((other_count, 3), dtype=np.int32)
+        cursor = 0
+        for start in range(0, n_faces, 250_000):
+            stop = min(start + 250_000, n_faces)
+            sel = active_faces[start:stop][other_mask[start:stop]]
+            if len(sel):
+                local_faces[cursor : cursor + len(sel)] = mapping[sel]
+                cursor += len(sel)
+        del mapping, other_mask, used, prot_1ring
+
+        before = topology_with_boundary(local_faces, len(ids))
+        # Border pins cannot preserve a vertex-only connection outside the boundary.
+        prot_verts[protected] = True
+        if np.any(prot_verts[ids] & ~before[0]):
+            return keep_input("shared vertex outside the protected boundary")
+        del prot_verts
+        boundary_ids = ids[before[0]]
+        before_boundary_points = np.asarray(active_vertices[boundary_ids], dtype=np.float64).copy()
+
+        # Keep only boundary and protected vertices for the final merge instead of the full mesh.
+        kept_mask = np.zeros(n_verts, dtype=bool)
+        kept_mask[boundary_ids] = True
+        kept_mask[protected] = True
+        kept_vertices = np.asarray(active_vertices[kept_mask], dtype=np.float64).copy()
+        kept_map = np.cumsum(kept_mask, dtype=np.int32) - 1
+        boundary_local = kept_map[boundary_ids]
+        protected_local = kept_map[protected]
+        del kept_mask, kept_map, boundary_ids, protected
+
+        other_sub = trimesh.Trimesh(
+            vertices=np.asarray(active_vertices[ids], dtype=np.float64),
+            faces=local_faces,
+            process=False,
+        )
+        del local_faces, ids
+        other_stage = {**stage, "preserve_border": True}
+        target_count = stage.get("target_face_count")
+        if target_count is not None:
+            other_stage["target_face_count"] = max(4, int(target_count) - n_protected)
+
+        other_metrics: dict = {}
         if scratch_dir is not None:
             other_simp = simplify_mesh(
                 other_sub, other_stage, scratch_dir=scratch_dir, log=log, metrics=other_metrics
@@ -219,6 +229,27 @@ def _simplify_with_protected_faces(
             temp_ctx.cleanup()
 
 
+def _postprocess_stage_key(
+    previous_key: str,
+    stage_name: str,
+    stage_settings: dict,
+    config: dict,
+    *,
+    stairs_enabled: bool,
+) -> str:
+    payload = {
+        "schema_version": 1,
+        "previous_key": previous_key,
+        "stage": stage_name,
+        "settings": stage_settings,
+        "up_axis": config["scene"]["up_axis"],
+        "voxel_size": float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"]),
+    }
+    if stage_name == "semantic":
+        payload["stairs_enabled"] = bool(stairs_enabled)
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def apply_pipeline(
     mesh: trimesh.Trimesh | None,
     config: dict,
@@ -227,6 +258,9 @@ def apply_pipeline(
     stage_changed: Callable[[str], None] | None = None,
     stage_completed: Callable[[str, trimesh.Trimesh], None] | None = None,
     scratch_dir: str | Path | None = None,
+    checkpoint_dir: str | Path | None = None,
+    checkpoint_base_key: str | None = None,
+    reused_stages: list[str] | None = None,
     stage_elapsed_seconds: dict[str, float] | None = None,
     stage_metrics: dict[str, dict] | None = None,
     stage_topology: dict[str, dict[str, int]] | None = None,
@@ -243,16 +277,13 @@ def apply_pipeline(
     semantic_enabled = bool(semantic_settings.get("enabled", False))
     stairs_enabled = bool(pf_settings.get("stairs", False))
     semantic_sidecar: dict[str, Any] | None = None
+    semantic_sidecar_ref: dict[str, str] | None = None
     semantic_face_order_valid = False
     tread_face_mask: np.ndarray | None = None
-    if mesh_source is None:
-        if mesh is None:
-            raise ValueError("mesh is required when mesh_source is not provided")
-        result = mesh
-    else:
-        if mesh is not None:
-            raise ValueError("mesh and mesh_source cannot both be provided")
-        result = mesh_source()
+    if mesh_source is None and mesh is None:
+        raise ValueError("mesh is required when mesh_source is not provided")
+    if mesh_source is not None and mesh is not None:
+        raise ValueError("mesh and mesh_source cannot both be provided")
     # シグネチャはステージごとに異なるため、呼び出し側で選択される。
     stages: list[tuple[str, Callable[..., Any]]] = [
         ("cleaning", clean_mesh),
@@ -263,171 +294,299 @@ def apply_pipeline(
     ]
     if semantic_enabled:
         stages.insert(3, ("semantic", lambda m, *a, **kw: m))
-    topology = stage_topology.get("stitched") if stage_topology is not None else None
+    enabled_stages: list[tuple[str, Callable[..., Any], dict]] = []
     for name, operation in stages:
         stage = semantic_settings if name == "semantic" else settings.get(name, {})
         if name == "plane_flattening":
-            enabled = stage["floor"] or stage["walls"] or stage["ceiling"]
+            enabled = bool(stage["floor"] or stage["walls"] or stage["ceiling"])
         else:
-            enabled = stage["enabled"]
+            enabled = bool(stage["enabled"])
         if enabled:
-            if stage_changed is not None:
-                stage_changed(name)
-            if profiler is not None:
-                profiler.set_stage(f"postprocess_{name}")
-                profiler.buffers(
-                    input_vertices=result.vertices.nbytes, input_faces=result.faces.nbytes
-                )
-            log(f"[{name}] started")
-            stage_started = time.perf_counter()
-            previous = result
-            connectivity_changed = False
-            try:
-                if name == "semantic":
-                    from .semantic_inference import run_semantic_inference
-                    from .stair_flattening import flatten_stairs
+            enabled_stages.append((name, operation, stage))
 
-                    if semantic_context is None:
-                        raise RuntimeError(
-                            "Semantic postprocessing requires semantic_context with input metadata"
-                        )
-                    semantic_sidecar = run_semantic_inference(
-                        result, semantic_settings, semantic_context, log=log
+    use_checkpoints = checkpoint_dir is not None and checkpoint_base_key is not None
+    checkpoint_root = (
+        Path(checkpoint_dir) if use_checkpoints and checkpoint_dir is not None else None
+    )
+    stage_keys: dict[str, str] = {}
+    if use_checkpoints and checkpoint_base_key is not None:
+        previous_key = checkpoint_base_key
+        for name, _, stage in enabled_stages:
+            stage_key = _postprocess_stage_key(
+                previous_key, name, stage, config, stairs_enabled=stairs_enabled
+            )
+            stage_keys[name] = stage_key
+            previous_key = stage_key
+
+    start_index = 0
+    result: trimesh.Trimesh | None = None
+    saved_metrics: dict[str, dict] = {}
+    saved_topology: dict[str, dict[str, int]] = {}
+    if use_checkpoints and checkpoint_root is not None and stage_completed is None:
+        for index in range(len(enabled_stages) - 1, -1, -1):
+            name = enabled_stages[index][0]
+            checkpoint_path = checkpoint_root / f"postprocess-{name}.npz"
+            if not checkpoint_path.exists():
+                continue
+            loaded = _load_postprocess_stage(checkpoint_path, stage_keys[name])
+            if loaded is None:
+                continue
+            vertices, faces, meta, extras = loaded
+            saved_metrics = dict(meta.get("stage_metrics", {}))
+            saved_topology = dict(meta.get("stage_topology", {}))
+            semantic_face_order_valid = bool(meta.get("semantic_face_order_valid", False))
+            raw_ref = meta.get("semantic_sidecar_ref")
+            if isinstance(raw_ref, dict) and "path" in raw_ref and "key" in raw_ref:
+                semantic_sidecar_ref = {"path": str(raw_ref["path"]), "key": str(raw_ref["key"])}
+            if "tread_face_mask" in extras:
+                tread_face_mask = np.asarray(extras["tread_face_mask"], dtype=bool)
+            if stage_metrics is not None:
+                stage_metrics.update(saved_metrics)
+            if stage_topology is not None:
+                stage_topology.update(saved_topology)
+            result = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+            if mesh_source is not None:
+                # Release the caller's stitched mesh reference when resuming past stitching.
+                mesh_source()
+            if reused_stages is not None:
+                reused_stages.extend(stage_name for stage_name, _, _ in enabled_stages[: index + 1])
+            log(
+                f"[{name}] checkpoint reused vertices={len(result.vertices)} faces={len(result.faces)}"
+            )
+            start_index = index + 1
+            break
+
+    if result is None:
+        result = mesh_source() if mesh_source is not None else mesh
+    assert result is not None
+
+    # Restore the semantic sidecar from cache if resuming after semantic before plane_flattening.
+    if (
+        start_index > 0
+        and semantic_sidecar_ref is not None
+        and any(name == "plane_flattening" for name, _, _ in enabled_stages[start_index:])
+    ):
+        from .semantic_inference import _load_sidecar
+
+        semantic_sidecar = _load_sidecar(
+            Path(semantic_sidecar_ref["path"]), semantic_sidecar_ref["key"]
+        )
+        if semantic_sidecar is None:
+            raise RuntimeError(
+                "Semantic sidecar cache missing for resumed plane_flattening checkpoint: "
+                f"{semantic_sidecar_ref['path']}"
+            )
+
+    topology = (
+        stage_topology.get(enabled_stages[start_index - 1][0])
+        if stage_topology is not None and start_index > 0
+        else (stage_topology.get("stitched") if stage_topology is not None else None)
+    )
+    for name, operation, stage in enabled_stages[start_index:]:
+        if stage_changed is not None:
+            stage_changed(name)
+        if profiler is not None:
+            profiler.set_stage(f"postprocess_{name}")
+            profiler.buffers(input_vertices=result.vertices.nbytes, input_faces=result.faces.nbytes)
+        log(f"[{name}] started")
+        stage_started = time.perf_counter()
+        previous = result
+        connectivity_changed = False
+        try:
+            if name == "semantic":
+                from .semantic_inference import _sidecar_cache_key, run_semantic_inference
+                from .stair_flattening import flatten_stairs
+
+                if semantic_context is None:
+                    raise RuntimeError(
+                        "Semantic postprocessing requires semantic_context with input metadata"
                     )
-                    semantic_face_order_valid = True
-                    metrics = {
-                        "model": semantic_sidecar.get("model"),
-                        "commit": semantic_sidecar.get("commit"),
-                        "camera_count": semantic_sidecar.get("camera_count"),
-                        "inference_seconds": semantic_sidecar.get("inference_seconds"),
-                        "cache_reused": bool(semantic_sidecar.get("cache_reused", False)),
+                sidecar_work_dir = semantic_context.get("work_dir")
+                sidecar_key = (
+                    _sidecar_cache_key(semantic_context, semantic_settings, result)
+                    if use_checkpoints
+                    and sidecar_work_dir is not None
+                    and "source_sha256" in semantic_context
+                    and "up_axis" in semantic_context
+                    and "voxel_size" in semantic_context
+                    else None
+                )
+                semantic_sidecar = run_semantic_inference(
+                    result, semantic_settings, semantic_context, log=log
+                )
+                if sidecar_work_dir is not None and sidecar_key is not None:
+                    semantic_sidecar_ref = {
+                        "path": str(
+                            Path(sidecar_work_dir) / f"semantic_sidecar_{sidecar_key[:12]}.npz"
+                        ),
+                        "key": sidecar_key,
                     }
-                    if stairs_enabled:
-                        stair_metrics: dict[str, Any] = {}
-                        result, tread_face_mask = flatten_stairs(
-                            result,
-                            semantic_sidecar["labels"],
-                            semantic_sidecar["confidences"],
-                            config["scene"]["up_axis"],
-                            source_origin=source_origin,
-                            log=log,
-                            metrics=stair_metrics,
-                        )
-                        metrics["stair_flattening"] = stair_metrics
-                    if stage_metrics is not None:
-                        stage_metrics[name] = metrics
-                    if not (pf_settings["floor"] or pf_settings["walls"] or pf_settings["ceiling"]):
-                        semantic_sidecar = None
-                        semantic_face_order_valid = False
-                elif name == "hole_filling":
-                    metrics = {}
-                    result = operation(result, stage, log=log, evidence=evidence, metrics=metrics)
-                    if stage_metrics is not None:
-                        stage_metrics[name] = _shift_hole_fill_locations(metrics, source_origin)
-                elif name == "smoothing":
-                    result = operation(result, stage, source_origin=source_origin)
-                elif name == "plane_flattening":
-                    metrics = {}
-                    previous_faces = result.faces
-                    previous_vertex_count = len(result.vertices)
-                    plane_semantic = None
-                    if semantic_sidecar is not None:
-                        if semantic_face_order_valid and len(result.faces) == len(
-                            semantic_sidecar["labels"]
-                        ):
-                            plane_semantic = semantic_sidecar
-                        else:
-                            from .semantic_inference import reproject_semantic_labels
+                semantic_face_order_valid = True
+                metrics = {
+                    "model": semantic_sidecar.get("model"),
+                    "commit": semantic_sidecar.get("commit"),
+                    "camera_count": semantic_sidecar.get("camera_count"),
+                    "inference_seconds": semantic_sidecar.get("inference_seconds"),
+                    "cache_reused": bool(semantic_sidecar.get("cache_reused", False)),
+                }
+                if stairs_enabled:
+                    stair_metrics: dict[str, Any] = {}
+                    result, tread_face_mask = flatten_stairs(
+                        result,
+                        semantic_sidecar["labels"],
+                        semantic_sidecar["confidences"],
+                        config["scene"]["up_axis"],
+                        source_origin=source_origin,
+                        log=log,
+                        metrics=stair_metrics,
+                    )
+                    metrics["stair_flattening"] = stair_metrics
+                saved_metrics[name] = metrics
+                if stage_metrics is not None:
+                    stage_metrics[name] = metrics
+                if not (pf_settings["floor"] or pf_settings["walls"] or pf_settings["ceiling"]):
+                    semantic_sidecar = None
+                    semantic_sidecar_ref = None
+                    semantic_face_order_valid = False
+            elif name == "hole_filling":
+                metrics = {}
+                result = operation(result, stage, log=log, evidence=evidence, metrics=metrics)
+                shifted_metrics = _shift_hole_fill_locations(metrics, source_origin)
+                saved_metrics[name] = shifted_metrics
+                if stage_metrics is not None:
+                    stage_metrics[name] = shifted_metrics
+            elif name == "smoothing":
+                result = operation(result, stage, source_origin=source_origin)
+            elif name == "plane_flattening":
+                metrics = {}
+                previous_faces = result.faces
+                previous_vertex_count = len(result.vertices)
+                plane_semantic = None
+                if semantic_sidecar is not None:
+                    if semantic_face_order_valid and len(result.faces) == len(
+                        semantic_sidecar["labels"]
+                    ):
+                        plane_semantic = semantic_sidecar
+                    else:
+                        from .semantic_inference import reproject_semantic_labels
 
-                            plane_semantic = reproject_semantic_labels(
-                                semantic_sidecar,
-                                result,
-                                config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
-                            )
-                    result = operation(
+                        plane_semantic = reproject_semantic_labels(
+                            semantic_sidecar,
+                            result,
+                            config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
+                        )
+                result = operation(
+                    result,
+                    stage,
+                    config["scene"]["up_axis"],
+                    config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
+                    log=log,
+                    metrics=metrics,
+                    evidence=evidence,
+                    source_origin=source_origin,
+                    semantic_data=plane_semantic,
+                    semantic_settings=semantic_settings if plane_semantic is not None else None,
+                )
+                plane_semantic = None
+                semantic_sidecar = None
+                semantic_sidecar_ref = None
+                semantic_face_order_valid = False
+                if source_origin is not None and "floor_replacement" in metrics:
+                    for plane in metrics["floor_replacement"]["planes"]:
+                        plane["offset"] -= float(np.dot(source_origin, plane["normal"]))
+                saved_metrics[name] = metrics
+                if stage_metrics is not None:
+                    stage_metrics[name] = metrics
+                connectivity_changed = (
+                    result.faces is not previous_faces
+                    or len(result.vertices) != previous_vertex_count
+                )
+                del previous_faces
+            elif name == "simplification":
+                metrics = {}
+                if tread_face_mask is not None and np.any(tread_face_mask):
+                    result = _simplify_with_protected_faces(
                         result,
                         stage,
-                        config["scene"]["up_axis"],
-                        config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
+                        tread_face_mask,
+                        scratch_dir=scratch_dir,
+                        consume_input=scratch_dir is not None,
                         log=log,
                         metrics=metrics,
-                        evidence=evidence,
-                        source_origin=source_origin,
-                        semantic_data=plane_semantic,
-                        semantic_settings=semantic_settings if plane_semantic is not None else None,
                     )
-                    plane_semantic = None
-                    semantic_sidecar = None
-                    semantic_face_order_valid = False
-                    if source_origin is not None and "floor_replacement" in metrics:
-                        for plane in metrics["floor_replacement"]["planes"]:
-                            plane["offset"] -= float(np.dot(source_origin, plane["normal"]))
-                    if stage_metrics is not None:
-                        stage_metrics[name] = metrics
-                    connectivity_changed = (
-                        result.faces is not previous_faces
-                        or len(result.vertices) != previous_vertex_count
+                elif scratch_dir is not None:
+                    result = operation(
+                        result, stage, scratch_dir=scratch_dir, log=log, metrics=metrics
                     )
-                    del previous_faces
-                elif name == "simplification":
-                    metrics = {}
-                    if tread_face_mask is not None and np.any(tread_face_mask):
-                        result = _simplify_with_protected_faces(
-                            result,
-                            stage,
-                            tread_face_mask,
-                            scratch_dir=scratch_dir,
-                            consume_input=scratch_dir is not None,
-                            log=log,
-                            metrics=metrics,
-                        )
-                    elif scratch_dir is not None:
-                        result = operation(
-                            result, stage, scratch_dir=scratch_dir, log=log, metrics=metrics
-                        )
-                    else:
-                        result = operation(result, stage, metrics=metrics)
-                    if result is not previous:
-                        semantic_face_order_valid = False
-                    if stage_metrics is not None:
-                        stage_metrics[name] = metrics
                 else:
-                    result = operation(result, stage)
-            finally:
-                if stage_elapsed_seconds is not None:
-                    stage_elapsed_seconds[name] = time.perf_counter() - stage_started
-            if stage_completed is not None:
-                stage_completed(name, result)
-            if profiler is not None and result is not previous:
-                profiler.buffers(
-                    retained_input_vertices=previous.vertices.nbytes,
-                    retained_input_faces=previous.faces.nbytes,
-                    output_vertices=result.vertices.nbytes,
-                    output_faces=result.faces.nbytes,
+                    result = operation(result, stage, metrics=metrics)
+                if result is not previous:
+                    semantic_face_order_valid = False
+                saved_metrics[name] = metrics
+                if stage_metrics is not None:
+                    stage_metrics[name] = metrics
+                tread_face_mask = None
+            else:
+                result = operation(result, stage)
+        finally:
+            if stage_elapsed_seconds is not None:
+                stage_elapsed_seconds[name] = time.perf_counter() - stage_started
+        if stage_completed is not None:
+            stage_completed(name, result)
+        if profiler is not None and result is not previous:
+            profiler.buffers(
+                retained_input_vertices=previous.vertices.nbytes,
+                retained_input_faces=previous.faces.nbytes,
+                output_vertices=result.vertices.nbytes,
+                output_faces=result.faces.nbytes,
+            )
+        replaced = result is not previous
+        if replaced:
+            if profiler is not None:
+                profiler.set_stage(f"postprocess_{name}_cleanup")
+            from .mesh_simplification import _trim_free_heap_pages
+
+            del previous
+            gc.collect()
+            _trim_free_heap_pages()
+        if name == "hole_filling" and not (
+            pf_settings["floor"] or pf_settings["walls"] or pf_settings["ceiling"]
+        ):
+            evidence = None
+        if stage_topology is not None:
+            if profiler is not None:
+                profiler.set_stage(f"postprocess_{name}_topology")
+            topology_started = time.perf_counter() if topology_elapsed_seconds is not None else 0.0
+            if (
+                topology is None
+                or connectivity_changed
+                or (replaced and name not in {"smoothing", "semantic"})
+            ):
+                topology = edge_topology_counts(result.faces, len(result.vertices))
+            saved_topology[name] = topology
+            stage_topology[name] = topology
+            if topology_elapsed_seconds is not None:
+                topology_elapsed_seconds[name] = (
+                    topology_elapsed_seconds.get(name, 0.0) + time.perf_counter() - topology_started
                 )
-            if stage_topology is not None:
-                if profiler is not None:
-                    profiler.set_stage(f"postprocess_{name}_topology")
-                topology_started = (
-                    time.perf_counter() if topology_elapsed_seconds is not None else 0.0
-                )
-                if (
-                    topology is None
-                    or connectivity_changed
-                    or (result is not previous and name not in {"smoothing", "semantic"})
-                ):
-                    topology = edge_topology_counts(result.faces, len(result.vertices))
-                stage_topology[name] = topology
-                if topology_elapsed_seconds is not None:
-                    topology_elapsed_seconds[name] = (
-                        topology_elapsed_seconds.get(name, 0.0)
-                        + time.perf_counter()
-                        - topology_started
-                    )
-            if result is not previous:
-                if profiler is not None:
-                    profiler.set_stage(f"postprocess_{name}_cleanup")
-                del previous
-                gc.collect()
-            log(f"[{name}] completed vertices={len(result.vertices)} faces={len(result.faces)}")
+        if use_checkpoints and checkpoint_root is not None:
+            checkpoint_root.mkdir(parents=True, exist_ok=True)
+            extra_arrays = (
+                {"tread_face_mask": tread_face_mask} if tread_face_mask is not None else None
+            )
+            checkpoint_meta = {
+                "stage_metrics": saved_metrics,
+                "stage_topology": saved_topology,
+                "semantic_face_order_valid": semantic_face_order_valid,
+                "semantic_sidecar_ref": semantic_sidecar_ref,
+            }
+            _save_postprocess_stage(
+                checkpoint_root / f"postprocess-{name}.npz",
+                stage_keys[name],
+                result.vertices,
+                result.faces,
+                checkpoint_meta,
+                extra_arrays=extra_arrays,
+            )
+        log(f"[{name}] completed vertices={len(result.vertices)} faces={len(result.faces)}")
     return result
