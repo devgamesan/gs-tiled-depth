@@ -739,6 +739,175 @@ def test_shared_grid_reports_open_edges_on_tile_planes():
     np.testing.assert_array_equal(masked, [[0, 1, 1], [0, 1, 1], [0, 1, 1]])
 
 
+def test_shared_grid_seam_length_uses_source_units_and_bumps_cache_key(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    import struct
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from gs_tiled_depth import stitched
+
+    ply = tmp_path / "scene.ply"
+    header = (
+        "ply\nformat binary_little_endian 1.0\nelement vertex 4\n"
+        + "\n".join(
+            f"property float {name}"
+            for name in (
+                "x",
+                "y",
+                "z",
+                "scale_0",
+                "scale_1",
+                "scale_2",
+                "rot_0",
+                "rot_1",
+                "rot_2",
+                "rot_3",
+                "opacity",
+            )
+        )
+        + "\nend_header\n"
+    ).encode("ascii")
+    rows = b"".join(
+        struct.pack("<11f", x, y, z, -3.0, -3.0, -3.0, 1.0, 0.0, 0.0, 0.0, 2.0)
+        for x, y, z in ((0, 0, 0), (10, 0, 0), (0, 10, 0), (10, 10, 10))
+    )
+    ply.write_bytes(header + rows)
+
+    cfg = sample_config()
+    cfg["pipelines"]["reconstruction"]["tiling"]["tile_size"] = 5.0
+    cfg["pipelines"]["reconstruction"]["tiling"]["overlap"] = 1.0
+    cfg["pipelines"]["reconstruction"]["tsdf"]["backend"] = "shared_grid"
+    cfg["pipelines"]["mesh_postprocess"]["cleaning"]["enabled"] = False
+    cfg["pipelines"]["mesh_postprocess"]["hole_filling"]["enabled"] = False
+    cfg["pipelines"]["mesh_postprocess"]["smoothing"]["enabled"] = False
+    cfg["pipelines"]["mesh_postprocess"]["plane_flattening"]["floor"] = False
+    cfg["pipelines"]["mesh_postprocess"]["plane_flattening"]["stairs"] = False
+    cfg["pipelines"]["mesh_postprocess"]["plane_flattening"]["semantic"]["enabled"] = False
+    cfg["pipelines"]["mesh_postprocess"]["simplification"]["enabled"] = False
+
+    captured_bounds: dict[tuple[int, ...], tuple[np.ndarray, np.ndarray]] = {}
+
+    class FakeSharedVolume:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def extract_triangle_mesh(self):
+            pair_key = next(
+                key for key in sorted(captured_bounds) if (key[0] + 1, key[1]) in captured_bounds
+            )
+            lower, upper = captured_bounds[pair_key]
+            plane_x = float(upper[0])
+            y0 = float(lower[1])
+            y1 = float(upper[1])
+            # Right triangle lying on the x = plane_x seam between pair_key and its +X neighbor.
+            side = (y1 - y0) * 0.5
+            verts = np.array(
+                [
+                    [plane_x, y0, 0.0],
+                    [plane_x, y0 + side, 0.0],
+                    [plane_x, y0, side],
+                ],
+                dtype=np.float64,
+            )
+            tris = np.array([[0, 1, 2]], dtype=np.int64)
+            return SimpleNamespace(vertices=verts, triangles=tris)
+
+    fake_open3d = SimpleNamespace(
+        pipelines=SimpleNamespace(
+            integration=SimpleNamespace(
+                ScalableTSDFVolume=FakeSharedVolume,
+                TSDFVolumeColorType=SimpleNamespace(NoColor=0),
+            )
+        )
+    )
+    monkeypatch.setitem(sys.modules, "open3d", fake_open3d)
+
+    def fake_render(*args, **kwargs):
+        key = kwargs["tile_key"]
+        captured_bounds[key] = (kwargs["shared_core_lower"], kwargs["shared_core_upper"])
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64), 10
+
+    work_dir = tmp_path / "work"
+    output = tmp_path / "shared.usdc"
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "device_count", return_value=1),
+        patch.object(torch.cuda, "set_device", return_value=None),
+        patch.object(torch.cuda, "reset_peak_memory_stats", return_value=None),
+        patch.object(torch.cuda, "max_memory_allocated", return_value=0),
+        patch.object(torch.cuda, "empty_cache", return_value=None),
+        patch.object(stitched, "_render_tile_mesh", fake_render),
+    ):
+        first = stitched._reconstruct_stitched(
+            ply, output, cfg, "cuda:0", work_dir, None, True, None
+        )
+
+    scale = first["reconstruction_settings"]["normalization_scale"]
+    assert scale != pytest.approx(1.0)
+    assert first["seam_boundary_edges"] == 3
+    pair_key = next(
+        key for key in sorted(captured_bounds) if (key[0] + 1, key[1]) in captured_bounds
+    )
+    lower0, upper0 = captured_bounds[pair_key]
+    norm_side = float(upper0[1] - lower0[1]) * 0.5
+    norm_length = norm_side * (2.0 + np.sqrt(2.0))
+    assert first["seam_boundary_length"] == pytest.approx(norm_length / scale)
+
+    # An older stitched_mesh=1 checkpoint must not be reused for shared_grid.
+    run_root = Path(first["tile_cache_directory"])
+    run_hash = run_root.name
+    stitched_path = run_root / "stitched.npz"
+    old_key = hashlib.sha256(
+        json.dumps({"run": run_hash, "stitched_mesh": 1}, sort_keys=True).encode()
+    ).hexdigest()
+    stitched._save_tile(
+        stitched_path,
+        old_key,
+        np.empty((0, 3), dtype=np.float64),
+        np.empty((0, 3), dtype=np.int64),
+        {
+            "welded_pairs": 0,
+            "seam_boundary_edges": 999,
+            "seam_boundary_length": 999.0,
+            "shared_grid": True,
+        },
+    )
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "device_count", return_value=1),
+        patch.object(torch.cuda, "set_device", return_value=None),
+        patch.object(torch.cuda, "reset_peak_memory_stats", return_value=None),
+        patch.object(torch.cuda, "max_memory_allocated", return_value=0),
+        patch.object(torch.cuda, "empty_cache", return_value=None),
+        patch.object(stitched, "_render_tile_mesh", fake_render),
+    ):
+        second = stitched._reconstruct_stitched(
+            ply, output, cfg, "cuda:0", work_dir, None, True, None
+        )
+    assert second["stitched_checkpoint_reused"] is False
+    assert second["seam_boundary_edges"] == 3
+    assert second["seam_boundary_length"] == pytest.approx(norm_length / scale)
+
+    # A subsequent run with the same config reuses the stitched_mesh=2 checkpoint.
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "device_count", return_value=1),
+        patch.object(torch.cuda, "set_device", return_value=None),
+        patch.object(torch.cuda, "reset_peak_memory_stats", return_value=None),
+        patch.object(torch.cuda, "max_memory_allocated", return_value=0),
+        patch.object(torch.cuda, "empty_cache", return_value=None),
+        patch.object(stitched, "_render_tile_mesh", fake_render),
+    ):
+        third = stitched._reconstruct_stitched(
+            ply, output, cfg, "cuda:0", work_dir, None, True, None
+        )
+    assert third["stitched_checkpoint_reused"] is True
+    assert third["seam_boundary_length"] == pytest.approx(norm_length / scale)
+
+
 def test_shared_grid_final_simplification_preserves_intentional_openings():
     import trimesh
 

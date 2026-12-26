@@ -731,7 +731,10 @@ def _reconstruct_stitched(
         stitch_started = time.perf_counter()
         stitched_path = run_root / "stitched.npz"
         stitched_key = hashlib.sha256(
-            json.dumps({"run": run_hash, "stitched_mesh": 1}, sort_keys=True).encode()
+            json.dumps(
+                {"run": run_hash, "stitched_mesh": 2 if tsdf_backend == "shared_grid" else 1},
+                sort_keys=True,
+            ).encode()
         ).hexdigest()
         stitched = _load_tile(stitched_path, stitched_key) if stitched_path.exists() else None
         report["stitched_checkpoint_reused"] = stitched is not None
@@ -772,7 +775,7 @@ def _reconstruct_stitched(
             seam_metrics = {
                 "welded_pairs": 0,
                 "seam_boundary_edges": shared_seam_edges,
-                "seam_boundary_length": shared_seam_length,
+                "seam_boundary_length": shared_seam_length / normalization_scale,
                 "shared_grid": True,
                 "mesh_topology": {"stitched": shared_grid_topology},
             }
