@@ -391,8 +391,7 @@ def _reconstruct_stitched(
         generation["up_axis"] = "Z"
     if selected_tiles is not None:
         generation["selected_tiles"] = sorted(selected_tiles)
-    if tsdf_backend != "open3d_tensor":
-        generation["tsdf_projection_algorithm"] = 2
+    generation["tsdf_projection_algorithm"] = 2
     if tsdf_backend != "shared_grid":
         # Version 3 also changed tile simplification in the experimental branch.
         generation["seam_algorithm"] = 5

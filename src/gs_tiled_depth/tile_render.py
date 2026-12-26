@@ -32,6 +32,13 @@ from .virtual_depth import (
 )
 
 
+def _pad_tensor_depth(depth: torch.Tensor) -> torch.Tensor:
+    # Open3D 0.19.0 CUDA integration checks u <= width - 1 and v <= height - 1
+    # before flooring, dropping gsplat half-open samples in the final row/column.
+    # Pad one zero-depth pixel on the right and bottom with unchanged intrinsics.
+    return torch.nn.functional.pad(depth.to(torch.float32), (0, 1, 0, 1), value=0.0)
+
+
 def _open3d_depth_image(depth: torch.Tensor, device: torch.device):
     import open3d as o3d
 
@@ -334,7 +341,7 @@ def _render_tile_mesh(
                 profiler.set_stage("tsdf_integration")
             integration_started = time.perf_counter()
             integration_volume = gpu_state["volume"]
-            depth_image = _open3d_depth_image(masked_depth, target_device)
+            depth_image = _open3d_depth_image(_pad_tensor_depth(masked_depth), target_device)
             depth_max = float(view_far)
             cam_o3d = o3d.core.Tensor(world_to_camera, o3d.core.float64)
             try:
