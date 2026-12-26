@@ -185,6 +185,16 @@ Other GPU allocations require additional VRAM. Reconstruction stops if a tile
 exceeds the block capacity or available GPU memory. Tensor checkpoints are
 tied to their settings and Open3D version.
 
+`open3d_tensor` integrates only blocks touched by each view's truncation band
+(unlike `open3d_scalable`, which also carves nearby previously allocated
+blocks in front of later views), so cluttered multi-view scenes can retain more
+uncarved extra surfaces and open boundary edges. In addition, CUDA Marching
+Cubes mesh extraction (`ExtractTriangleMeshCUDA`) allocates substantial
+temporary VRAM beyond the TSDF block estimate (`vram_budget_mib`). Dense tiles
+at fine voxel sizes (such as `0.02`) can fail extraction on 12 GiB GPUs even
+when active blocks stay below `block_count`; use `open3d_scalable`, a coarser
+voxel size, or a smaller tile size in that case.
+
 ### Truncation band limits
 
 `tsdf.truncation_voxels` sets the TSDF half-band distance in voxels
