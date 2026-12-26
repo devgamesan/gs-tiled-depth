@@ -247,12 +247,11 @@ def test_fill_holes_rejects_open_sheet_with_local_boundary_noise():
     assert len(result.faces) == 4
 
 
-def test_fill_holes_fills_legitimate_hole_on_curved_surface_with_evidence():
-    # Build a 3x3 curved grid missing the center quad:
-    # the inner 4-edge loop is a legitimate hole (accepted), while the outer loop is rejected.
-    xs = np.linspace(-0.15, 0.15, 4)
-    ys = np.linspace(-0.15, 0.15, 4)
-    vertices = np.asarray([[x, y, 0.5 * (x * x + y * y)] for y in ys for x in xs], dtype=np.float64)
+def _grid_with_center_hole(half_width, curvature):
+    points = np.linspace(-half_width, half_width, 4)
+    vertices = np.asarray(
+        [[x, y, curvature * (x * x + y * y)] for y in points for x in points], dtype=np.float64
+    )
     faces = []
     for row in range(3):
         for col in range(3):
@@ -264,7 +263,11 @@ def test_fill_holes_fills_legitimate_hole_on_curved_surface_with_evidence():
             i3 = i0 + 4
             faces.append([i0, i1, i2])
             faces.append([i0, i2, i3])
-    mesh = trimesh.Trimesh(vertices=vertices, faces=np.asarray(faces), process=False)
+    return trimesh.Trimesh(vertices=vertices, faces=np.asarray(faces), process=False)
+
+
+def test_fill_holes_fills_legitimate_hole_on_curved_surface_with_evidence():
+    mesh = _grid_with_center_hole(half_width=0.15, curvature=0.5)
     grid = np.linspace(-0.04, 0.04, 5)
     positions = np.asarray(
         [(x, y, 0.5 * (x * x + y * y)) for y in grid for x in grid], dtype=np.float32
@@ -279,6 +282,51 @@ def test_fill_holes_fills_legitimate_hole_on_curved_surface_with_evidence():
     assert "overlapping_surface" not in metrics["rejected"]
     assert metrics["rejected"] == {"non_manifold_edges": 1}
     assert len(result.faces) == len(mesh.faces) + 2
+
+
+@pytest.mark.parametrize(
+    ("half_width", "geometry_diameter", "should_fill"),
+    [(0.03, None, False), (0.03, 0.0, False), (0.06, 0.04, False), (0.03, 0.04, True)],
+)
+def test_fill_holes_geometry_requires_opt_in_and_small_diameter(
+    half_width, geometry_diameter, should_fill
+):
+    mesh = _grid_with_center_hole(half_width=half_width, curvature=0.0)
+    settings = {**_SETTINGS, "max_diameter": 0.1}
+    if geometry_diameter is not None:
+        settings["geometric_fill_max_diameter"] = geometry_diameter
+    # A single point on the rim cannot support a patch via Gaussian evidence.
+    evidence = {"positions": np.array([[0.01, 0.01, 0.0]], dtype=np.float32), "tolerance": 0.04}
+    metrics = {}
+    result = fill_holes(mesh, settings, evidence=evidence, metrics=metrics)
+    expected_delta = 2 if should_fill else 0
+    assert len(result.faces) == len(mesh.faces) + expected_delta
+    assert metrics["accepted"]["loops"] == int(should_fill)
+    topology = edge_topology_counts(result.faces, len(result.vertices))
+    assert topology["boundary_edges"] == 16 - 4 * int(should_fill)
+    assert topology["non_manifold_edges"] == 0
+    if should_fill:
+        assert metrics["accepted_by_geometry"] == {
+            "loops": 1,
+            "triangles": 2,
+            "area": pytest.approx(0.0004),
+        }
+        (accepted,) = [record for record in metrics["fills"] if record["accepted"]]
+        assert accepted["method"] == "geometry"
+    else:
+        assert metrics["rejected"]["no_surface_evidence"] == 1
+
+
+def test_fill_holes_geometry_rejects_sharp_open_rim():
+    mesh = _box_without_top()
+    mesh.apply_scale(0.02)
+    settings = {**_SETTINGS, "max_diameter": 0.1, "geometric_fill_max_diameter": 0.04}
+    evidence = {"positions": np.array([[0.01, 0.01, 0.01]], dtype=np.float32), "tolerance": 0.04}
+    metrics = {}
+    result = fill_holes(mesh, settings, evidence=evidence, metrics=metrics)
+    assert result is mesh
+    assert metrics["rejected"] == {"no_surface_evidence": 1}
+    assert metrics["accepted_by_geometry"]["loops"] == 0
 
 
 def test_fill_holes_records_cap_rejected_loops_with_locations():
