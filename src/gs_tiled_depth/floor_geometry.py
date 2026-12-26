@@ -4,6 +4,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
+from .mesh_topology import _boundary_edges
 from .surface_geometry import correct_surface, edge_height_limit
 
 _TERRAIN_PLANE_TOLERANCE = 0.06  # Fraction of a voxel.
@@ -113,6 +114,9 @@ def replace_patches(
         ids, inverse = np.unique(patch, return_inverse=True)
         local = inverse.reshape(-1, 3)
         fixed = shared[ids]
+        boundary = _boundary_edges(local)
+        if len(boundary):
+            fixed[boundary.ravel()] = True
         points = vertices[ids]
         # Vertical displacement preserves horizontal footprints even on a tilted plane.
         if normal is None and not fixed.all():
