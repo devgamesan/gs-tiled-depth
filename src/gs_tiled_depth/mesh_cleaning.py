@@ -39,29 +39,81 @@ def _find_root(parent: np.ndarray, node: np.int32) -> np.int32:
 
 
 @njit(cache=True)
-def _components_from_sorted_edge_records(
-    keys: np.ndarray, face_ids: np.ndarray, face_count: int
-) -> tuple[int, np.ndarray]:
-    """Label edge-connected face components in one pass over sorted packed edge records."""
+def _union_faces(parent: np.ndarray, face_a: np.int32, face_b: np.int32) -> None:
+    root_a = _find_root(parent, face_a)
+    root_b = _find_root(parent, face_b)
+    if root_a != root_b:
+        if root_a < root_b:
+            parent[root_b] = root_a
+        else:
+            parent[root_a] = root_b
+
+
+@njit(cache=True, nogil=True)
+def _components_from_faces(faces: np.ndarray, vertex_count: int) -> tuple[int, np.ndarray]:
+    """Label edge-connected face components in O(F + V) without sorting edge keys."""
+    face_count = len(faces)
+    first = np.full(vertex_count, -1, dtype=np.int32)
+    second = np.full(vertex_count, -1, dtype=np.int32)
+    # Canonical triangle a <= b <= c: bucket (a, b) and (a, c) under a, and (b, c) under b.
+    records = np.empty((face_count, 4), dtype=np.int32)
+    for i in range(face_count):
+        a = np.int32(faces[i, 0])
+        b = np.int32(faces[i, 1])
+        c = np.int32(faces[i, 2])
+        if a > b:
+            a, b = b, a
+        if b > c:
+            b, c = c, b
+        if a > b:
+            a, b = b, a
+        records[i, 0] = b
+        records[i, 1] = c
+        records[i, 2] = first[a]
+        records[i, 3] = second[b]
+        first[a] = np.int32(i)
+        second[b] = np.int32(i)
+
     parent = np.arange(face_count, dtype=np.int32)
-    record_count = len(keys)
-    if record_count > 1:
-        prev_key = keys[0]
-        prev_face = np.int32(face_ids[0])
-        for index in range(1, record_count):
-            key = keys[index]
-            face = np.int32(face_ids[index])
-            if key == prev_key:
-                root_a = _find_root(parent, prev_face)
-                root_b = _find_root(parent, face)
-                if root_a != root_b:
-                    if root_a < root_b:
-                        parent[root_b] = root_a
-                    else:
-                        parent[root_a] = root_b
+    owner = np.full(vertex_count, -1, dtype=np.int32)
+    for low in range(vertex_count):
+        if first[low] < 0 and second[low] < 0:
+            continue
+        i = second[low]
+        while i >= 0:
+            c = records[i, 1]
+            prev = owner[c]
+            if prev < 0:
+                owner[c] = i
             else:
-                prev_key = key
-                prev_face = face
+                _union_faces(parent, prev, i)
+            i = records[i, 3]
+        i = first[low]
+        while i >= 0:
+            b = records[i, 0]
+            prev = owner[b]
+            if prev < 0:
+                owner[b] = i
+            else:
+                _union_faces(parent, prev, i)
+            c = records[i, 1]
+            prev = owner[c]
+            if prev < 0:
+                owner[c] = i
+            else:
+                _union_faces(parent, prev, i)
+            i = records[i, 2]
+        # Clear only touched entries so we never allocate an extra neighbors buffer.
+        i = second[low]
+        while i >= 0:
+            owner[records[i, 1]] = -1
+            i = records[i, 3]
+        i = first[low]
+        while i >= 0:
+            owner[records[i, 0]] = -1
+            owner[records[i, 1]] = -1
+            i = records[i, 2]
+
     # Because unions always attach the larger root to the smaller root,
     # parent[i] <= i holds for every face, allowing in-place relabeling.
     next_id = np.int32(0)
@@ -74,31 +126,9 @@ def _components_from_sorted_edge_records(
     return int(next_id), parent
 
 
-def _packed_edge_component_labels(faces: np.ndarray) -> tuple[int, np.ndarray]:
-    """Compute edge-connected component IDs using 12-byte in-place sorted edge records."""
-    face_count = len(faces)
-    record_dtype = np.dtype([("key", np.uint64), ("face", np.uint32)])
-    records = np.empty(face_count * 3, dtype=record_dtype)
-    for edge_index, (first, second) in enumerate(((0, 1), (1, 2), (2, 0))):
-        edge_start = edge_index * face_count
-        for start in range(0, face_count, _FACE_BATCH_SIZE):
-            stop = min(start + _FACE_BATCH_SIZE, face_count)
-            first_vertices = faces[start:stop, first].astype(np.uint64, copy=False)
-            second_vertices = faces[start:stop, second].astype(np.uint64, copy=False)
-            low = np.minimum(first_vertices, second_vertices)
-            high = np.maximum(first_vertices, second_vertices)
-            # Structured-dtype field access is invisible to ty's numpy stubs.
-            records["key"][edge_start + start : edge_start + stop] = (low << 32) | high  # ty: ignore[invalid-argument-type]
-            records["face"][edge_start + start : edge_start + stop] = np.arange(  # ty: ignore[invalid-argument-type]
-                start, stop, dtype=np.uint32
-            )
-    records.sort(order="key", kind="quicksort")
-    component_count, component_ids = _components_from_sorted_edge_records(
-        records["key"],  # ty: ignore[invalid-argument-type]
-        records["face"],  # ty: ignore[invalid-argument-type]
-        face_count,
-    )
-    del records
+def _packed_edge_component_labels(faces: np.ndarray, vertex_count: int) -> tuple[int, np.ndarray]:
+    """Compute edge-connected component IDs with O(F + V) vertex buckets and union-find."""
+    component_count, component_ids = _components_from_faces(faces, vertex_count)
     _trim_free_heap_pages()
     return component_count, component_ids
 
@@ -164,7 +194,9 @@ def clean_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
 
     if needs_component_filter and len(filtered_faces):
         if fits_int32 and vertex_count <= _UINT32_MAX:
-            component_count, component_ids = _packed_edge_component_labels(filtered_faces)
+            component_count, component_ids = _packed_edge_component_labels(
+                filtered_faces, vertex_count
+            )
         else:
             adjacency = _face_adjacency_pairs(
                 filtered_faces, vertex_count, include_nonmanifold=True
