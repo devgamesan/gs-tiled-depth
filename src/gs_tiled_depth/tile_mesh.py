@@ -11,7 +11,7 @@ from scipy.spatial import cKDTree
 from trimesh import Trimesh
 from trimesh.intersections import slice_faces_plane
 
-from .mesh_simplification import simplify_mesh
+from .mesh_simplification import _trim_free_heap_pages, simplify_mesh
 from .mesh_topology import (
     _UINT32_MAX,
     _singleton_edges_from_keys,
@@ -473,18 +473,23 @@ def _join_tiles_from_loader(
             remapped_face_array=triangles.nbytes,
         )
     del boundary_vertices, normals, offsets, bounds
+    _trim_free_heap_pages()
     _remap_faces_in_place(triangles, parent)
     del parent
     triangles = _remove_degenerate_faces_in_place(points, triangles)
     triangles = _unique_faces(triangles)
+    _trim_free_heap_pages()
     triangles = _split_seams(points, triangles, owners, epsilon, match_tolerance)
     del owners
+    _trim_free_heap_pages()
     points = _compact_vertices_in_place(points, triangles)
+    _trim_free_heap_pages()
     if profiler is not None:
         profiler.set_stage("topology_aggregation")
         profiler.buffers(stitched_vertices=points.nbytes, stitched_faces=triangles.nbytes)
     topology_started = time.perf_counter() if stage_elapsed_seconds is not None else 0.0
     boundary_edges, topology = _boundary_edges(triangles, return_topology=True)
+    _trim_free_heap_pages()
     if stage_elapsed_seconds is not None:
         stage_elapsed_seconds["topology_aggregation"] = (
             stage_elapsed_seconds.get("topology_aggregation", 0.0)

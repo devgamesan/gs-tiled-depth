@@ -9,7 +9,12 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
 from .mesh_simplification import _trim_free_heap_pages
-from .mesh_topology import _FACE_BATCH_SIZE, _UINT32_MAX, _face_adjacency_pairs, _unique_face_keep_mask
+from .mesh_topology import (
+    _FACE_BATCH_SIZE,
+    _UINT32_MAX,
+    _face_adjacency_pairs,
+    _unique_face_keep_mask,
+)
 
 
 def _face_areas(vertices: np.ndarray, faces: np.ndarray):

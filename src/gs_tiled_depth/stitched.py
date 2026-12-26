@@ -33,6 +33,8 @@ from .gaussian_geometry import _activated_opacity as _activated_opacity
 from .gaussian_geometry import _covariance_support_half_extents as _covariance_support_half_extents
 from .gaussian_geometry import _sigmoid as _sigmoid
 from .gaussian_geometry import _transformed_quaternions as _transformed_quaternions
+from .mesh_simplification import _trim_free_heap_pages
+from .mesh_topology import _FACE_BATCH_SIZE
 from .meshio import MESH_EXTENSIONS, mesh_from_arrays, save_mesh_atomic
 from .meshops import (
     HOLE_EVIDENCE_TOLERANCE_VOXELS,
@@ -842,10 +844,16 @@ def _reconstruct_stitched(
         if profiler is not None:
             profiler.set_stage("scene_transform")
             profiler.buffers(vertices=vertices.nbytes, faces=faces.nbytes)
-        # Match the reference import transform, then restore the source PLY frame.
+        # Match the reference import transform in place, then restore the source PLY frame.
         source_origin = normalization_center @ coordinate_transform
-        source_vertices = (vertices / normalization_scale) @ coordinate_transform
-        mesh = mesh_from_arrays(source_vertices, faces)
+        vertices = np.array(vertices, dtype=np.float64, copy=False)
+        vertices /= normalization_scale
+        for start in range(0, len(vertices), _FACE_BATCH_SIZE):
+            stop = min(start + _FACE_BATCH_SIZE, len(vertices))
+            vertices[start:stop] = vertices[start:stop] @ coordinate_transform
+        mesh = mesh_from_arrays(vertices, faces)
+        del vertices, faces
+        _trim_free_heap_pages()
 
         def capture_mesh(stage, result):
             # capture_mesh is only invoked when capture is set; ty cannot narrow closure variables.
@@ -896,7 +904,8 @@ def _reconstruct_stitched(
                 "tolerance": HOLE_EVIDENCE_TOLERANCE_VOXELS * voxel_size,
             }
             del hole_positions
-        del vertices, faces, source_vertices, data, active_indices
+        del data, active_indices
+        _trim_free_heap_pages()
 
         stage_elapsed: dict[str, float] = {}
         stage_metrics: dict[str, dict] = {}

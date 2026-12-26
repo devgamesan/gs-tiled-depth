@@ -101,55 +101,6 @@ def _simplify_with_protected_faces(
     if max(n_verts, n_faces) > np.iinfo(np.int32).max:
         return keep_input("protected mesh exceeds the index limit")
 
-    before_nm = edge_topology_counts(faces, n_verts)["non_manifold_edges"]
-    other_mask = ~prot_1ring
-    other_count = int(np.count_nonzero(other_mask))
-    used = np.zeros(n_verts, dtype=bool)
-    for start in range(0, n_faces, 250_000):
-        stop = min(start + 250_000, n_faces)
-        sel = other_mask[start:stop]
-        if np.any(sel):
-            used[faces[start:stop][sel]] = True
-    ids = np.flatnonzero(used)
-    mapping = np.cumsum(used, dtype=np.int32)
-    mapping -= 1
-    local_faces = np.empty((other_count, 3), dtype=np.int32)
-    cursor = 0
-    for start in range(0, n_faces, 250_000):
-        stop = min(start + 250_000, n_faces)
-        sel = faces[start:stop][other_mask[start:stop]]
-        if len(sel):
-            local_faces[cursor : cursor + len(sel)] = mapping[sel]
-            cursor += len(sel)
-    del mapping, other_mask, used, prot_1ring
-
-    before = topology_with_boundary(local_faces, len(ids))
-    # Border pins cannot preserve a vertex-only connection outside the boundary.
-    prot_verts[protected] = True
-    if np.any(prot_verts[ids] & ~before[0]):
-        return keep_input("shared vertex outside the protected boundary")
-    del prot_verts
-    boundary_ids = ids[before[0]]
-    before_boundary_points = np.asarray(vertices[boundary_ids], dtype=np.float64).copy()
-
-    # Keep only boundary and protected vertices for the final merge instead of the full mesh.
-    kept_mask = np.zeros(n_verts, dtype=bool)
-    kept_mask[boundary_ids] = True
-    kept_mask[protected] = True
-    kept_vertices = np.asarray(vertices[kept_mask], dtype=np.float64).copy()
-    kept_map = np.cumsum(kept_mask, dtype=np.int32) - 1
-    boundary_local = kept_map[boundary_ids]
-    protected_local = kept_map[protected]
-    del kept_mask, kept_map, boundary_ids
-
-    other_sub = trimesh.Trimesh(vertices=vertices[ids], faces=local_faces, process=False)
-    del local_faces, ids
-    other_stage = {**stage, "preserve_border": True}
-    target_count = stage.get("target_face_count")
-    if target_count is not None:
-        other_stage["target_face_count"] = max(4, int(target_count) - n_protected)
-
-    other_metrics: dict = {}
     temp_ctx = (
         tempfile.TemporaryDirectory(prefix=".protected-input-", dir=scratch_dir)
         if scratch_dir is not None and consume_input
@@ -166,12 +117,68 @@ def _simplify_with_protected_faces(
             )
             mesh.vertices = None
             mesh.faces = None
-            del vertices, faces, protected
+            del vertices, faces
             gc.collect()
             _trim_free_heap_pages()
+            active_vertices = mapped_v
+            active_faces = mapped_f
         else:
-            del protected
+            active_vertices = vertices
+            active_faces = faces
 
+        before_nm = edge_topology_counts(active_faces, n_verts)["non_manifold_edges"]
+        other_mask = ~prot_1ring
+        other_count = int(np.count_nonzero(other_mask))
+        used = np.zeros(n_verts, dtype=bool)
+        for start in range(0, n_faces, 250_000):
+            stop = min(start + 250_000, n_faces)
+            sel = other_mask[start:stop]
+            if np.any(sel):
+                used[active_faces[start:stop][sel]] = True
+        ids = np.flatnonzero(used)
+        mapping = np.cumsum(used, dtype=np.int32)
+        mapping -= 1
+        local_faces = np.empty((other_count, 3), dtype=np.int32)
+        cursor = 0
+        for start in range(0, n_faces, 250_000):
+            stop = min(start + 250_000, n_faces)
+            sel = active_faces[start:stop][other_mask[start:stop]]
+            if len(sel):
+                local_faces[cursor : cursor + len(sel)] = mapping[sel]
+                cursor += len(sel)
+        del mapping, other_mask, used, prot_1ring
+
+        before = topology_with_boundary(local_faces, len(ids))
+        # Border pins cannot preserve a vertex-only connection outside the boundary.
+        prot_verts[protected] = True
+        if np.any(prot_verts[ids] & ~before[0]):
+            return keep_input("shared vertex outside the protected boundary")
+        del prot_verts
+        boundary_ids = ids[before[0]]
+        before_boundary_points = np.asarray(active_vertices[boundary_ids], dtype=np.float64).copy()
+
+        # Keep only boundary and protected vertices for the final merge instead of the full mesh.
+        kept_mask = np.zeros(n_verts, dtype=bool)
+        kept_mask[boundary_ids] = True
+        kept_mask[protected] = True
+        kept_vertices = np.asarray(active_vertices[kept_mask], dtype=np.float64).copy()
+        kept_map = np.cumsum(kept_mask, dtype=np.int32) - 1
+        boundary_local = kept_map[boundary_ids]
+        protected_local = kept_map[protected]
+        del kept_mask, kept_map, boundary_ids, protected
+
+        other_sub = trimesh.Trimesh(
+            vertices=np.asarray(active_vertices[ids], dtype=np.float64),
+            faces=local_faces,
+            process=False,
+        )
+        del local_faces, ids
+        other_stage = {**stage, "preserve_border": True}
+        target_count = stage.get("target_face_count")
+        if target_count is not None:
+            other_stage["target_face_count"] = max(4, int(target_count) - n_protected)
+
+        other_metrics: dict = {}
         if scratch_dir is not None:
             other_simp = simplify_mesh(
                 other_sub, other_stage, scratch_dir=scratch_dir, log=log, metrics=other_metrics
@@ -298,7 +305,9 @@ def apply_pipeline(
             enabled_stages.append((name, operation, stage))
 
     use_checkpoints = checkpoint_dir is not None and checkpoint_base_key is not None
-    checkpoint_root = Path(checkpoint_dir) if use_checkpoints and checkpoint_dir is not None else None
+    checkpoint_root = (
+        Path(checkpoint_dir) if use_checkpoints and checkpoint_dir is not None else None
+    )
     stage_keys: dict[str, str] = {}
     if use_checkpoints and checkpoint_base_key is not None:
         previous_key = checkpoint_base_key
@@ -341,7 +350,9 @@ def apply_pipeline(
                 mesh_source()
             if reused_stages is not None:
                 reused_stages.extend(stage_name for stage_name, _, _ in enabled_stages[: index + 1])
-            log(f"[{name}] checkpoint reused vertices={len(result.vertices)} faces={len(result.faces)}")
+            log(
+                f"[{name}] checkpoint reused vertices={len(result.vertices)} faces={len(result.faces)}"
+            )
             start_index = index + 1
             break
 
@@ -376,9 +387,7 @@ def apply_pipeline(
             stage_changed(name)
         if profiler is not None:
             profiler.set_stage(f"postprocess_{name}")
-            profiler.buffers(
-                input_vertices=result.vertices.nbytes, input_faces=result.faces.nbytes
-            )
+            profiler.buffers(input_vertices=result.vertices.nbytes, input_faces=result.faces.nbytes)
         log(f"[{name}] started")
         stage_started = time.perf_counter()
         previous = result
@@ -392,12 +401,20 @@ def apply_pipeline(
                     raise RuntimeError(
                         "Semantic postprocessing requires semantic_context with input metadata"
                     )
-                sidecar_key = _sidecar_cache_key(semantic_context, semantic_settings, result)
                 sidecar_work_dir = semantic_context.get("work_dir")
+                sidecar_key = (
+                    _sidecar_cache_key(semantic_context, semantic_settings, result)
+                    if use_checkpoints
+                    and sidecar_work_dir is not None
+                    and "source_sha256" in semantic_context
+                    and "up_axis" in semantic_context
+                    and "voxel_size" in semantic_context
+                    else None
+                )
                 semantic_sidecar = run_semantic_inference(
                     result, semantic_settings, semantic_context, log=log
                 )
-                if sidecar_work_dir is not None:
+                if sidecar_work_dir is not None and sidecar_key is not None:
                     semantic_sidecar_ref = {
                         "path": str(
                             Path(sidecar_work_dir) / f"semantic_sidecar_{sidecar_key[:12]}.npz"
@@ -523,31 +540,35 @@ def apply_pipeline(
                 output_vertices=result.vertices.nbytes,
                 output_faces=result.faces.nbytes,
             )
+        replaced = result is not previous
+        if replaced:
+            if profiler is not None:
+                profiler.set_stage(f"postprocess_{name}_cleanup")
+            from .mesh_simplification import _trim_free_heap_pages
+
+            del previous
+            gc.collect()
+            _trim_free_heap_pages()
+        if name == "hole_filling" and not (
+            pf_settings["floor"] or pf_settings["walls"] or pf_settings["ceiling"]
+        ):
+            evidence = None
         if stage_topology is not None:
             if profiler is not None:
                 profiler.set_stage(f"postprocess_{name}_topology")
-            topology_started = (
-                time.perf_counter() if topology_elapsed_seconds is not None else 0.0
-            )
+            topology_started = time.perf_counter() if topology_elapsed_seconds is not None else 0.0
             if (
                 topology is None
                 or connectivity_changed
-                or (result is not previous and name not in {"smoothing", "semantic"})
+                or (replaced and name not in {"smoothing", "semantic"})
             ):
                 topology = edge_topology_counts(result.faces, len(result.vertices))
             saved_topology[name] = topology
             stage_topology[name] = topology
             if topology_elapsed_seconds is not None:
                 topology_elapsed_seconds[name] = (
-                    topology_elapsed_seconds.get(name, 0.0)
-                    + time.perf_counter()
-                    - topology_started
+                    topology_elapsed_seconds.get(name, 0.0) + time.perf_counter() - topology_started
                 )
-        if result is not previous:
-            if profiler is not None:
-                profiler.set_stage(f"postprocess_{name}_cleanup")
-            del previous
-            gc.collect()
         if use_checkpoints and checkpoint_root is not None:
             checkpoint_root.mkdir(parents=True, exist_ok=True)
             extra_arrays = (

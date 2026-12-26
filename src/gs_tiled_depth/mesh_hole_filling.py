@@ -7,7 +7,14 @@ import trimesh
 from scipy.spatial import cKDTree
 
 from .mesh_geometry import _face_geometry_arrays
-from .mesh_topology import _UINT32_MAX, _boundary_loops, _edge_records, _sorted_edge_keys
+from .mesh_simplification import _trim_free_heap_pages
+from .mesh_topology import (
+    _FACE_BATCH_SIZE,
+    _UINT32_MAX,
+    _boundary_loops,
+    _edge_records,
+    _sorted_edge_keys,
+)
 from .surface_gaps import _clearance
 
 HOLE_EVIDENCE_TOLERANCE_VOXELS = 2.0
@@ -246,21 +253,8 @@ def fill_holes(
             metrics.update(summary)
         return result
 
-    fits_packing = len(mesh.vertices) <= _UINT32_MAX
-    if fits_packing:
-        edge_keys, edge_counts = _hole_edge_count_table(mesh.faces)
-        face_lows, face_highs = _hole_face_key_table(mesh.faces)
-    else:
-        edge_keys, edge_counts = _hole_edge_count_table_large(mesh.faces)
-        face_rows = np.unique(np.sort(np.asarray(mesh.faces, dtype=np.int64), axis=1), axis=0)
-        face_lows = None
-    extra_edge_counts: dict[int, int] = {}
-    accepted_face_triples: set[tuple[int, int, int]] = set()
-    evidence_tree = None
-    evidence_tolerance = 0.0
-    if evidence is not None:
-        evidence_tree = cKDTree(np.asarray(evidence["positions"], dtype=np.float32))
-        evidence_tolerance = float(evidence["tolerance"])
+    candidate_loops: list[tuple[list[int], dict]] = []
+    candidate_vertices = np.zeros(len(vertices), dtype=bool)
     for loop in loops:
         loop_points = vertices[loop]
         lower, upper = loop_points.min(axis=0), loop_points.max(axis=0)
@@ -300,6 +294,50 @@ def fill_holes(
             record["reason"] = "max_diameter"
             _hole_reject(summary, record["reason"])
             continue
+        candidate_loops.append((loop, record))
+        candidate_vertices[loop] = True
+
+    if not candidate_loops:
+        if metrics is not None:
+            metrics.update(summary)
+        return result
+
+    # Only faces with >= 2 vertices in candidate loops can share an edge or
+    # duplicate a triangle produced by ear-clipping those loops.
+    incident_chunks: list[np.ndarray] = []
+    mesh_faces = np.asarray(mesh.faces)
+    for start in range(0, len(mesh_faces), _FACE_BATCH_SIZE):
+        batch = mesh_faces[start : start + _FACE_BATCH_SIZE]
+        hit = candidate_vertices[batch].sum(axis=1) >= 2
+        if np.any(hit):
+            incident_chunks.append(batch[hit])
+    del candidate_vertices
+    incident_faces = (
+        np.concatenate(incident_chunks, axis=0)
+        if incident_chunks
+        else np.empty((0, 3), dtype=mesh_faces.dtype)
+    )
+    del incident_chunks
+
+    fits_packing = len(mesh.vertices) <= _UINT32_MAX
+    if fits_packing:
+        edge_keys, edge_counts = _hole_edge_count_table(incident_faces)
+        face_lows, face_highs = _hole_face_key_table(incident_faces)
+    else:
+        edge_keys, edge_counts = _hole_edge_count_table_large(incident_faces)
+        face_rows = np.unique(np.sort(np.asarray(incident_faces, dtype=np.int64), axis=1), axis=0)
+        face_lows = None
+    del incident_faces
+    extra_edge_counts: dict[int, int] = {}
+    accepted_face_triples: set[tuple[int, int, int]] = set()
+    evidence_tree = None
+    evidence_tolerance = 0.0
+    if evidence is not None:
+        evidence_tree = cKDTree(np.asarray(evidence["positions"], dtype=np.float32))
+        evidence_tolerance = float(evidence["tolerance"])
+    for loop, record in candidate_loops:
+        loop_points = vertices[loop]
+        diameter = record["diameter"]
         fill_loop = loop[::-1]
         points = vertices[fill_loop]
         triangles = _triangulate_simple_loop(_project_loop(points))
@@ -460,8 +498,10 @@ def fill_holes(
             accepted["triangles"] += int(len(patch_faces))
             accepted["area"] += float(record["area"])
     if faces_to_add:
-        result = mesh.copy()
-        result.faces = np.vstack((result.faces, np.asarray(faces_to_add, dtype=np.int64)))
+        new_faces = np.vstack((mesh.faces, np.asarray(faces_to_add, dtype=np.int64)))
+        result = trimesh.Trimesh(vertices=mesh.vertices, faces=new_faces, process=False)
+    del edge_keys, edge_counts, face_lows, evidence_tree
+    _trim_free_heap_pages()
     accepted = summary["accepted"]
     if accepted["loops"]:
         log(

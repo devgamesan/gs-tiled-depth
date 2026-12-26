@@ -7,6 +7,7 @@ import trimesh
 from scipy.sparse import coo_matrix
 
 from .mesh_geometry import _face_geometry_arrays
+from .mesh_simplification import _trim_free_heap_pages
 from .mesh_topology import (
     _FACE_BATCH_SIZE,
     _UINT32_MAX,
@@ -162,6 +163,7 @@ def smooth_mesh(
 
         indptr, indices = packed_neighbors(keys, vertex_count, fixed, settings["preserve_boundary"])
         del keys
+        _trim_free_heap_pages()
     isolated = indptr[1:] == indptr[:-1]
     fixed |= isolated
     if fixed.all():
@@ -196,6 +198,5 @@ def smooth_mesh(
         if np.array_equal(before, vertices):
             break
     del indptr, indices
-    result = mesh.copy()
-    result.vertices = vertices
-    return result
+    _trim_free_heap_pages()
+    return trimesh.Trimesh(vertices=vertices, faces=faces, process=False)

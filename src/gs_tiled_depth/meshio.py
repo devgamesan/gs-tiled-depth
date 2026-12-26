@@ -104,16 +104,28 @@ def _write_usd(mesh: trimesh.Trimesh, target: Path, config: dict) -> None:
     root.AddTranslateOp().Set(Gf.Vec3d(*(float(component) for component in origin)))
     stage.SetDefaultPrim(root.GetPrim())
     usd_mesh = UsdGeom.Mesh.Define(stage, "/MeshAsset/Mesh")
-    points = np.asarray(mesh.vertices - origin, dtype=np.float32)
-    faces = np.asarray(mesh.faces, dtype=np.int32)
-    point_array = Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(points))
-    face_indices = Vt.IntArray.FromNumpy(np.ascontiguousarray(faces.reshape(-1)))
+    vertices = np.asarray(mesh.vertices)
+    points = np.empty((len(vertices), 3), dtype=np.float32)
+    chunk_size = 250_000
+    for start in range(0, len(vertices), chunk_size):
+        stop = min(start + chunk_size, len(vertices))
+        points[start:stop] = vertices[start:stop] - origin
+    local_bounds = np.stack((points.min(axis=0), points.max(axis=0)))
+    point_array = Vt.Vec3fArray.FromNumpy(points)
     usd_mesh.CreatePointsAttr(point_array)
-    usd_mesh.CreateFaceVertexCountsAttr(Vt.IntArray(len(faces), 3))
+    del points, point_array
+    from .mesh_simplification import _trim_free_heap_pages
+
+    _trim_free_heap_pages()
+    faces = np.asarray(mesh.faces, dtype=np.int32)
+    face_count = len(faces)
+    face_indices = Vt.IntArray.FromNumpy(np.ascontiguousarray(faces.reshape(-1)))
+    del faces
+    usd_mesh.CreateFaceVertexCountsAttr(Vt.IntArray(face_count, 3))
     usd_mesh.CreateFaceVertexIndicesAttr(face_indices)
+    del face_indices
     usd_mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
     usd_mesh.CreateDoubleSidedAttr(True)
-    local_bounds = np.stack((points.min(axis=0), points.max(axis=0)))
     extent = Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(local_bounds, dtype=np.float32))
     usd_mesh.CreateExtentAttr(extent)
     srgb = np.asarray(config["pipelines"]["mesh_postprocess"]["appearance"]["color_srgb"])
