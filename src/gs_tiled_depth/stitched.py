@@ -901,6 +901,7 @@ def _reconstruct_stitched(
         stage_elapsed: dict[str, float] = {}
         stage_metrics: dict[str, dict] = {}
         stage_topology_elapsed: dict[str, float] = {}
+        postprocess_reused_stages: list[str] = []
         post_started = time.perf_counter()
         mesh_owner = [mesh]
         mesh = None
@@ -911,6 +912,9 @@ def _reconstruct_stitched(
             config,
             log=log_message,
             scratch_dir=run_root,
+            checkpoint_dir=run_root,
+            checkpoint_base_key=stitched_key,
+            reused_stages=postprocess_reused_stages,
             stage_elapsed_seconds=stage_elapsed,
             stage_metrics=stage_metrics,
             stage_topology=mesh_topology,
@@ -922,6 +926,7 @@ def _reconstruct_stitched(
             stage_completed=capture_mesh if capture is not None else None,
             semantic_context=semantic_context,
         )
+        report["postprocess_checkpoint_reused_stages"] = postprocess_reused_stages
         if profiler is not None:
             for stage_name, elapsed in stage_elapsed.items():
                 profiler.record(f"postprocess_{stage_name}", elapsed)
