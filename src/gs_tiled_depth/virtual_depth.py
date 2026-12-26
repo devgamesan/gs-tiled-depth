@@ -695,6 +695,7 @@ def _nbv_visible_directions(
     max_range: float = 6.0,
     *,
     meters_per_unit: float = 1.0,
+    resolution: tuple[int, int] = (768, 768),
 ) -> np.ndarray:
     """Count LOS-visible uncovered probes inside each axial direction frustum."""
     if len(uncovered_points) == 0:
@@ -712,14 +713,19 @@ def _nbv_visible_directions(
     if len(vis_diff) == 0:
         return np.zeros(len(directions), dtype=np.int32)
     counts = np.zeros(len(directions), dtype=np.int32)
-    tan_half = math.tan(math.radians(fov_degrees) / 2.0)
+    width, height = int(resolution[0]), int(resolution[1])
+    focal = _focal_for_fov(height, fov_degrees)
+    cx = width / 2.0
+    cy = height / 2.0
     for index, direction in enumerate(directions):
         _, world_to_camera = _camera_matrices(position, position + direction)
         cam = vis_diff @ world_to_camera[:3, :3].T.astype(np.float32)
         z = cam[:, 2]
-        in_frustum = (
-            (z > 0.0) & (np.abs(cam[:, 0]) <= z * tan_half) & (np.abs(cam[:, 1]) <= z * tan_half)
-        )
+        in_z = z > 0.0
+        z_safe = np.where(in_z, z, np.float32(1.0))
+        u = np.floor(focal * cam[:, 0] / z_safe + cx)
+        v = np.floor(focal * cam[:, 1] / z_safe + cy)
+        in_frustum = in_z & (u >= 0.0) & (u < width) & (v >= 0.0) & (v < height)
         counts[index] = int(in_frustum.sum())
     return counts
 
