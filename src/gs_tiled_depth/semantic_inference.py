@@ -514,6 +514,9 @@ def _auto_surface_cameras(
     return cameras, focal, near, far
 
 
+_FREESPACE_RAYCAST_MAX_FACES = 2_000_000
+
+
 def _indoor_freespace_cameras(
     mesh: trimesh.Trimesh,
     source_origin: np.ndarray,
@@ -529,6 +532,8 @@ def _indoor_freespace_cameras(
     """Place eye-level cameras in mesh-verified free space, preferring finite surface hits."""
     if not len(mesh.faces):
         return [], 0.0, 0.0, 0.0
+    from .mesh_simplification import _trim_free_heap_pages
+
     units_per_meter = 1.0 / float(context.get("meters_per_unit", 1.0))
     if n_occupied_cells > 1:
         count = min(96, max(16, 4 * n_occupied_cells))
@@ -537,14 +542,28 @@ def _indoor_freespace_cameras(
     min_clearance_units = min_clearance * units_per_meter
     min_ray_clearance_units = min_ray_clearance * units_per_meter
     origin = np.asarray(source_origin, dtype=np.float64)
-    verts_f32 = np.ascontiguousarray(mesh.vertices, dtype=np.float32)
-    faces_i32 = np.ascontiguousarray(mesh.faces, dtype=np.int32)
+    if len(mesh.faces) > _FREESPACE_RAYCAST_MAX_FACES:
+        stride = (len(mesh.faces) + _FREESPACE_RAYCAST_MAX_FACES - 1) // (
+            _FREESPACE_RAYCAST_MAX_FACES
+        )
+        sub_faces = mesh.faces[::stride]
+        used = np.zeros(len(mesh.vertices), dtype=bool)
+        used[sub_faces] = True
+        remap = np.cumsum(used, dtype=np.int32)
+        remap -= 1
+        verts_f32 = np.ascontiguousarray(mesh.vertices[used], dtype=np.float32)
+        faces_i32 = np.ascontiguousarray(remap[sub_faces], dtype=np.int32)
+        del used, remap, sub_faces
+    else:
+        verts_f32 = np.ascontiguousarray(mesh.vertices, dtype=np.float32)
+        faces_i32 = np.ascontiguousarray(mesh.faces, dtype=np.int32)
     t_mesh = o3d.t.geometry.TriangleMesh()
     t_mesh.vertex.positions = o3d.core.Tensor(verts_f32)
     t_mesh.triangle.indices = o3d.core.Tensor(faces_i32)
     scene = o3d.t.geometry.RaycastingScene()
     scene.add_triangles(t_mesh)
     del verts_f32, faces_i32, t_mesh
+    _trim_free_heap_pages()
 
     up_idx = 1 if context["up_axis"] == "Y" else 2
     horiz_idx = [i for i in range(3) if i != up_idx]
@@ -1261,6 +1280,9 @@ def run_semantic_inference(
         )
         if cams_f:
             cameras_groups.append((cams_f, focal_f, near_f, far_f))
+        from .mesh_simplification import _trim_free_heap_pages
+
+        _trim_free_heap_pages()
 
     log(f"[semantic] loading model={model_id} camera_mode={camera_mode} device={device}")
     processor, model, image_cls, dtype, commit, id2label = _load_eomt(model_id, device)

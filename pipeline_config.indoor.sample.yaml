@@ -134,7 +134,7 @@ pipelines:
       target_face_ratio: 0.1       # Finite number > 0 and <= 1. Retain about 10% after preceding stages (about 90% reduction); 1.0 leaves the mesh unchanged.
       target_face_count: null      # null or integer >= 1. An integer target takes precedence over the face ratio; targets at or above the input face count leave it unchanged.
       preserve_border: true        # true / false. Keep open boundary vertices fixed so seams and openings survive; preserving borders can leave more faces than the target requests.
-      partitioned: true            # Simplify in spatial partitions (2, or up to 4 above 50M faces) at 5 million faces or more with preserve_border enabled.
+      partitioned: true            # Simplify in spatial partitions (2, or up to 16 above 50M faces) at 5 million faces or more with preserve_border enabled.
 
     appearance:
       # Set one display color for the whole output mesh.

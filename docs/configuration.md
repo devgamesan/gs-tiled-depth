@@ -83,7 +83,7 @@ targets and the reason each rejected candidate was dropped.
 to reduce peak memory by processing spatial regions in sequence (set it to
 `false` to process the whole mesh in one pass). This option only applies to
 meshes with at least 5 million triangles and `preserve_border: true`; partitions
-above 25 million triangles split recursively up to 4 regions. Smaller meshes
+above 25 million triangles split recursively up to 16 regions. Smaller meshes
 and meshes with unprotected borders use the whole mesh.
 
 The split follows the longest sampled axis and assigns whole
