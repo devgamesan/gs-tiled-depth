@@ -2984,7 +2984,7 @@ def test_render_tile_mesh_aligns_open3d_scalable_principal_point(monkeypatch, tm
     assert captured_gsplat_ks[0][1, 1] == pytest.approx(fy)
 
 
-def test_tsdf_projection_algorithm_omitted_for_open3d_tensor(tmp_path, monkeypatch):
+def test_tsdf_projection_algorithm_set_for_open3d_tensor(tmp_path, monkeypatch):
     import struct
     from unittest.mock import patch
 
@@ -3057,7 +3057,170 @@ def test_tsdf_projection_algorithm_omitted_for_open3d_tensor(tmp_path, monkeypat
     scalable_settings = run_for_backend("open3d_scalable")
     tensor_settings = run_for_backend("open3d_tensor")
     assert scalable_settings["tsdf_projection_algorithm"] == 2
-    assert "tsdf_projection_algorithm" not in tensor_settings
+    assert tensor_settings["tsdf_projection_algorithm"] == 2
+
+
+def test_open3d_depth_image_pads_right_and_bottom_with_zero(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from gs_tiled_depth import tile_render
+
+    captured: list[torch.Tensor] = []
+
+    def fake_from_dlpack(capsule):
+        tensor = torch.utils.dlpack.from_dlpack(capsule)
+        captured.append(tensor.clone())
+        return tensor
+
+    fake_open3d = SimpleNamespace(
+        core=SimpleNamespace(Tensor=SimpleNamespace(from_dlpack=fake_from_dlpack)),
+        t=SimpleNamespace(geometry=SimpleNamespace(Image=lambda tensor: tensor)),
+    )
+    monkeypatch.setitem(sys.modules, "open3d", fake_open3d)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda device: SimpleNamespace(synchronize=lambda: None),
+    )
+
+    depth = torch.tensor(
+        [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
+        dtype=torch.float64,
+    )
+    tile_render._open3d_depth_image(tile_render._pad_tensor_depth(depth), torch.device("cpu"))
+
+    assert len(captured) == 1
+    padded = captured[0]
+    assert padded.shape == (3, 4, 1)
+    assert padded.dtype == torch.float32
+    torch.testing.assert_close(padded[:2, :3, 0], depth.to(torch.float32))
+    assert torch.all(padded[:, 3, 0] == 0.0)
+    assert torch.all(padded[2, :, 0] == 0.0)
+
+
+def test_open3d_tensor_preserves_final_row_and_column_cuda():
+    import open3d as o3d
+
+    from gs_tiled_depth import tile_render
+
+    if not torch.cuda.is_available() or o3d.core.cuda.device_count() == 0:
+        pytest.skip("Requires CUDA and Open3D CUDA support")
+
+    device = torch.device("cuda:0")
+    o3d_dev = o3d.core.Device("CUDA:0")
+    height = width = 64
+    voxel_size = 0.005
+    trunc_voxels = 4.0
+    depth_max = 2.0
+    intrinsic = o3d.core.Tensor(
+        np.array([[50.0, 0.0, 32.0], [0.0, 50.0, 32.0], [0.0, 0.0, 1.0]], dtype=np.float64),
+        o3d.core.float64,
+    )
+    extrinsic = o3d.core.Tensor(np.eye(4, dtype=np.float64), o3d.core.float64)
+
+    def make_volume():
+        return o3d.t.geometry.VoxelBlockGrid(
+            attr_names=("tsdf", "weight"),
+            attr_dtypes=(o3d.core.float32, o3d.core.float32),
+            attr_channels=((1,), (1,)),
+            voxel_size=voxel_size,
+            block_resolution=16,
+            block_count=16384,
+            device=o3d_dev,
+        )
+
+    def unpadded_image(depth: torch.Tensor):
+        tensor = depth.to(torch.float32).unsqueeze(-1).contiguous()
+        torch.cuda.current_stream(device).synchronize()
+        return o3d.t.geometry.Image(
+            o3d.core.Tensor.from_dlpack(torch.utils.dlpack.to_dlpack(tensor))
+        )
+
+    def blocks_set(coords) -> set[tuple[int, int, int]]:
+        arr = np.asarray(coords.to(o3d.core.Device("CPU:0")).numpy())
+        return {tuple(int(v) for v in row) for row in arr}
+
+    def extract_arrays(volume):
+        mesh = volume.extract_triangle_mesh(weight_threshold=0.0)
+        o3d.core.cuda.synchronize()
+        verts = np.asarray(mesh.vertex.positions.to(o3d.core.Device("CPU:0")).numpy())
+        tris = np.asarray(mesh.triangle.indices.to(o3d.core.Device("CPU:0")).numpy())
+        return verts, tris
+
+    # Dense reference block list and block-discovery parity
+    dense = torch.full((height, width), 1.0, dtype=torch.float32, device=device)
+    ref_vol = make_volume()
+    dense_blocks_unpad = ref_vol.compute_unique_block_coordinates(
+        unpadded_image(dense), intrinsic, extrinsic, 1.0, depth_max, trunc_voxels
+    )
+    dense_blocks_pad = ref_vol.compute_unique_block_coordinates(
+        tile_render._open3d_depth_image(tile_render._pad_tensor_depth(dense), device),
+        intrinsic,
+        extrinsic,
+        1.0,
+        depth_max,
+        trunc_voxels,
+    )
+    assert blocks_set(dense_blocks_unpad) == blocks_set(dense_blocks_pad)
+
+    # Isolated integration with fixed dense block list on both axes and outer edges
+    def stripe_faces(col: int | None = None, row: int | None = None) -> int:
+        depth = torch.zeros((height, width), dtype=torch.float32, device=device)
+        if col is not None:
+            depth[:, col] = 1.0
+        if row is not None:
+            depth[row, :] = 1.0
+        vol = make_volume()
+        vol.integrate(
+            dense_blocks_unpad,
+            tile_render._open3d_depth_image(tile_render._pad_tensor_depth(depth), device),
+            intrinsic,
+            extrinsic,
+            1.0,
+            depth_max,
+            trunc_voxels,
+        )
+        _, tris = extract_arrays(vol)
+        return len(tris)
+
+    assert stripe_faces(col=0) > 0
+    assert stripe_faces(row=0) > 0
+    col_62_faces = stripe_faces(col=width - 2)
+    col_63_faces = stripe_faces(col=width - 1)
+    row_62_faces = stripe_faces(row=height - 2)
+    row_63_faces = stripe_faces(row=height - 1)
+    assert col_63_faces > 0
+    assert row_63_faces > 0
+    assert col_63_faces == col_62_faces
+    assert row_63_faces == row_62_faces
+
+    # Interior parity (0..62, 0..62)
+    interior = torch.zeros((height, width), dtype=torch.float32, device=device)
+    interior[: height - 1, : width - 1] = 1.0
+    sorted_verts = {}
+    face_counts = {}
+    discovered_blocks = {}
+    for padded in (False, True):
+        vol = make_volume()
+        img = (
+            tile_render._open3d_depth_image(tile_render._pad_tensor_depth(interior), device)
+            if padded
+            else unpadded_image(interior)
+        )
+        blocks = vol.compute_unique_block_coordinates(
+            img, intrinsic, extrinsic, 1.0, depth_max, trunc_voxels
+        )
+        discovered_blocks[padded] = blocks_set(blocks)
+        vol.integrate(blocks, img, intrinsic, extrinsic, 1.0, depth_max, trunc_voxels)
+        verts, tris = extract_arrays(vol)
+        order = np.lexsort((verts[:, 2], verts[:, 1], verts[:, 0]))
+        sorted_verts[padded] = verts[order]
+        face_counts[padded] = len(tris)
+
+    assert discovered_blocks[False] == discovered_blocks[True]
+    assert face_counts[False] == face_counts[True]
+    assert np.array_equal(sorted_verts[False], sorted_verts[True])
 
 
 def _write_minimal_usd_mesh(
