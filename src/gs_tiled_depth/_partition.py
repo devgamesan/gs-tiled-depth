@@ -8,7 +8,7 @@ from ._replay import _used_indices, protected_face_count
 from ._simplification import topology_with_boundary
 
 _MAX_PART_FACES = 25_000_000
-_MAX_PARTITION_DEPTH = 4
+_MAX_PARTITION_DEPTH = 2
 
 
 def _split(vertices, faces):

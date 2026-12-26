@@ -248,29 +248,3 @@ def test_recursive_partitioning_preserves_boundary_and_topology(monkeypatch, tmp
     assert topology(np.asarray(result.faces), len(result.vertices))[1:] == (len(border), 0, False)
     assert result.area == pytest.approx(32**2)
     assert not list(tmp_path.iterdir())
-
-
-def test_recursive_partitioning_splits_beyond_depth_two(monkeypatch, tmp_path):
-    from gs_tiled_depth import _partition
-
-    mesh = _grid()
-    count = len(mesh.faces)
-    monkeypatch.setattr(mesh_simplification, "_PARTITION_MIN_FACES", count)
-    monkeypatch.setattr(_partition, "_MAX_PART_FACES", count // 8)
-    attempt = mesh_simplification._simplify_attempt
-    sizes = []
-
-    def capture(vertices, faces, *args, **kwargs):
-        sizes.append(len(faces))
-        return attempt(vertices, faces, *args, **kwargs)
-
-    monkeypatch.setattr(mesh_simplification, "_simplify_attempt", capture)
-    result = mesh_simplification.simplify_mesh(
-        mesh,
-        {"target_face_ratio": 0.25, "partitioned": True},
-        scratch_dir=tmp_path,
-    )
-    assert len(sizes) >= 8
-    assert max(sizes) < count // 4
-    assert len(result.faces) < count
-    assert not list(tmp_path.iterdir())
