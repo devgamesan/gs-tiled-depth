@@ -605,6 +605,7 @@ def _reconstruct_stitched(
                             else {}
                         ),
                     )
+                    faces_before_clip = int(len(faces))
                     if tsdf_backend != "shared_grid":
                         if profiler is not None:
                             profiler.set_stage("tile_clipping")
@@ -615,13 +616,16 @@ def _reconstruct_stitched(
                         if profiler is not None:
                             profiler.record("tile_clipping", time.perf_counter() - clip_started)
                     rendered_count = int(len(indices))
-                    status = (
-                        "integrated-into-shared-grid"
-                        if tsdf_backend == "shared_grid"
-                        else "completed"
-                        if len(faces)
-                        else "empty-after-clip"
-                    )
+                    if tsdf_backend == "shared_grid":
+                        status = "integrated-into-shared-grid"
+                    elif len(faces):
+                        status = "completed"
+                    elif not valid_pixels:
+                        status = "empty-depth"
+                    elif not faces_before_clip:
+                        status = "empty-after-extraction"
+                    else:
+                        status = "empty-after-clip"
                     del indices
                     torch.cuda.empty_cache()
                 if capture is not None:

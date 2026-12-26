@@ -8,6 +8,9 @@ from typing import Any
 import yaml
 import yaml.resolver  # noqa: F401 -- imported explicitly so yaml.resolver is statically visible
 
+MIN_TSDF_TRUNCATION_VOXELS = 2.0
+MAX_TENSOR_TSDF_TRUNCATION_VOXELS = 24.0
+
 
 class UniqueKeyLoader(yaml.SafeLoader):
     """YAML loader that rejects duplicate mapping keys."""
@@ -409,9 +412,6 @@ def _validate(config: dict[str, Any]) -> None:
     )
     _finite_number(depth.get("min_alpha"), "virtual_depth.min_alpha", 0, maximum=1)
     _finite_number(tsdf.get("voxel_size"), "tsdf.voxel_size", 0, minimum_inclusive=False)
-    _finite_number(
-        tsdf.get("truncation_voxels"), "tsdf.truncation_voxels", 0, minimum_inclusive=False
-    )
     backend = tsdf.get("backend", "open3d_scalable")
     if not isinstance(backend, str) or backend not in {
         "open3d_scalable",
@@ -419,6 +419,12 @@ def _validate(config: dict[str, Any]) -> None:
         "shared_grid",
     }:
         raise ValueError("tsdf.backend must be open3d_scalable, open3d_tensor, or shared_grid")
+    _finite_number(
+        tsdf.get("truncation_voxels"),
+        "tsdf.truncation_voxels",
+        MIN_TSDF_TRUNCATION_VOXELS,
+        maximum=MAX_TENSOR_TSDF_TRUNCATION_VOXELS if backend == "open3d_tensor" else None,
+    )
     if "block_count" in open3d_tensor:
         _integer(open3d_tensor["block_count"], "tsdf.open3d_tensor.block_count", 1)
     if "weight_threshold" in open3d_tensor:
