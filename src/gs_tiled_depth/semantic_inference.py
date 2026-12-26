@@ -514,7 +514,62 @@ def _auto_surface_cameras(
     return cameras, focal, near, far
 
 
-_FREESPACE_RAYCAST_MAX_FACES = 2_000_000
+_FREESPACE_RAYCAST_CHUNK_FACES = 10_000_000
+
+
+def _chunked_raycast_queries(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    *,
+    dist_points: np.ndarray | None = None,
+    rays: np.ndarray | None = None,
+    chunk_faces: int = _FREESPACE_RAYCAST_CHUNK_FACES,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Evaluate exact distance and ray-hit queries by streaming Embree scenes in face chunks."""
+    from .mesh_simplification import _trim_free_heap_pages
+
+    min_dists = (
+        np.full(len(dist_points), np.inf, dtype=np.float32) if dist_points is not None else None
+    )
+    min_hits = np.full(len(rays), np.inf, dtype=np.float32) if rays is not None else None
+    dist_tensor = (
+        o3d.core.Tensor(np.ascontiguousarray(dist_points, dtype=np.float32))
+        if dist_points is not None and len(dist_points)
+        else None
+    )
+    ray_tensor = (
+        o3d.core.Tensor(np.ascontiguousarray(rays, dtype=np.float32))
+        if rays is not None and len(rays)
+        else None
+    )
+    step = max(1, int(chunk_faces))
+    n_verts = len(vertices)
+    for start in range(0, len(faces), step):
+        sub_faces = faces[start : start + step]
+        used = np.zeros(n_verts, dtype=bool)
+        used[sub_faces] = True
+        remap = np.cumsum(used, dtype=np.int32)
+        remap -= 1
+        verts_f32 = np.ascontiguousarray(vertices[used], dtype=np.float32)
+        faces_i32 = np.ascontiguousarray(remap[sub_faces], dtype=np.int32)
+        del used, remap, sub_faces
+        t_mesh = o3d.t.geometry.TriangleMesh()
+        t_mesh.vertex.positions = o3d.core.Tensor(verts_f32)
+        t_mesh.triangle.indices = o3d.core.Tensor(faces_i32)
+        scene = o3d.t.geometry.RaycastingScene()
+        scene.add_triangles(t_mesh)
+        del verts_f32, faces_i32, t_mesh
+        if min_dists is not None and dist_tensor is not None:
+            chunk_dists = scene.compute_distance(dist_tensor).numpy()
+            np.minimum(min_dists, chunk_dists, out=min_dists)
+            del chunk_dists
+        if min_hits is not None and ray_tensor is not None:
+            chunk_hits = scene.cast_rays(ray_tensor)["t_hit"].numpy()
+            np.minimum(min_hits, chunk_hits, out=min_hits)
+            del chunk_hits
+        del scene
+        _trim_free_heap_pages()
+    return min_dists, min_hits
 
 
 def _indoor_freespace_cameras(
@@ -542,28 +597,6 @@ def _indoor_freespace_cameras(
     min_clearance_units = min_clearance * units_per_meter
     min_ray_clearance_units = min_ray_clearance * units_per_meter
     origin = np.asarray(source_origin, dtype=np.float64)
-    if len(mesh.faces) > _FREESPACE_RAYCAST_MAX_FACES:
-        stride = (len(mesh.faces) + _FREESPACE_RAYCAST_MAX_FACES - 1) // (
-            _FREESPACE_RAYCAST_MAX_FACES
-        )
-        sub_faces = mesh.faces[::stride]
-        used = np.zeros(len(mesh.vertices), dtype=bool)
-        used[sub_faces] = True
-        remap = np.cumsum(used, dtype=np.int32)
-        remap -= 1
-        verts_f32 = np.ascontiguousarray(mesh.vertices[used], dtype=np.float32)
-        faces_i32 = np.ascontiguousarray(remap[sub_faces], dtype=np.int32)
-        del used, remap, sub_faces
-    else:
-        verts_f32 = np.ascontiguousarray(mesh.vertices, dtype=np.float32)
-        faces_i32 = np.ascontiguousarray(mesh.faces, dtype=np.int32)
-    t_mesh = o3d.t.geometry.TriangleMesh()
-    t_mesh.vertex.positions = o3d.core.Tensor(verts_f32)
-    t_mesh.triangle.indices = o3d.core.Tensor(faces_i32)
-    scene = o3d.t.geometry.RaycastingScene()
-    scene.add_triangles(t_mesh)
-    del verts_f32, faces_i32, t_mesh
-    _trim_free_heap_pages()
 
     up_idx = 1 if context["up_axis"] == "Y" else 2
     horiz_idx = [i for i in range(3) if i != up_idx]
@@ -599,21 +632,48 @@ def _indoor_freespace_cameras(
         pick = int(np.argmin(np.abs(c_pts[:, up_idx] - target_h)))
         rep_points.append(c_pts[pick].astype(np.float64))
     cell_points.clear()
+    if not rep_points:
+        return [], 0.0, 0.0, 0.0
+
+    use_chunked = len(mesh.faces) > _FREESPACE_RAYCAST_CHUNK_FACES
+    scene = None
+    if not use_chunked:
+        verts_f32 = np.ascontiguousarray(mesh.vertices, dtype=np.float32)
+        faces_i32 = np.ascontiguousarray(mesh.faces, dtype=np.int32)
+        t_mesh = o3d.t.geometry.TriangleMesh()
+        t_mesh.vertex.positions = o3d.core.Tensor(verts_f32)
+        t_mesh.triangle.indices = o3d.core.Tensor(faces_i32)
+        scene = o3d.t.geometry.RaycastingScene()
+        scene.add_triangles(t_mesh)
+        del verts_f32, faces_i32, t_mesh
+        _trim_free_heap_pages()
+
+    rep_arr = np.asarray(rep_points, dtype=np.float64)
+    starts = rep_arr + up_vec * (0.1 * units_per_meter)
+    heights = (1.35, 1.85)
+    cands_all = np.vstack([rep_arr + up_vec * (h_m * units_per_meter) for h_m in heights])
+    rays_all = np.vstack(
+        [np.hstack((starts, np.broadcast_to(up_vec, starts.shape))) for _ in heights]
+    ).astype(np.float32)
+    if scene is None:
+        dists_all, hits_all = _chunked_raycast_queries(
+            mesh.vertices, mesh.faces, dist_points=cands_all, rays=rays_all
+        )
+        assert dists_all is not None and hits_all is not None
+    else:
+        dists_all = scene.compute_distance(o3d.core.Tensor(cands_all.astype(np.float32))).numpy()
+        hits_all = scene.cast_rays(o3d.core.Tensor(rays_all))["t_hit"].numpy()
+
+    n_rep = len(rep_arr)
 
     def _find_stations(clearance_thresh: float) -> list[np.ndarray]:
         stations_out: list[np.ndarray] = []
-        for h_m in (1.35, 1.85):
-            if not rep_points:
-                break
+        for idx_h, h_m in enumerate(heights):
             h = h_m * units_per_meter
-            starts = np.asarray(rep_points, dtype=np.float64) + up_vec * (0.1 * units_per_meter)
-            cand = np.asarray(rep_points, dtype=np.float64) + up_vec * h
-            dists = scene.compute_distance(o3d.core.Tensor(cand.astype(np.float32))).numpy()
-            rays = np.hstack((starts, np.broadcast_to(up_vec, starts.shape))).astype(np.float32)
-            t_hit = scene.cast_rays(o3d.core.Tensor(rays))["t_hit"].numpy()
-            ok = (dists >= clearance_thresh) & (t_hit > (h - 0.05 * units_per_meter))
+            sl = slice(idx_h * n_rep, (idx_h + 1) * n_rep)
+            ok = (dists_all[sl] >= clearance_thresh) & (hits_all[sl] > (h - 0.05 * units_per_meter))
             if np.any(ok):
-                stations_out.extend(cand[ok])
+                stations_out.extend(cands_all[sl][ok])
         return stations_out
 
     valid_cands = _find_stations(min_clearance_units)
@@ -640,24 +700,35 @@ def _indoor_freespace_cameras(
     diag_src = float(np.linalg.norm(mesh.bounds[1] - mesh.bounds[0]))
     max_hit = max(diag_src * 1.5, 4.0 * units_per_meter)
 
+    ray_meta: list[tuple[int, np.ndarray, np.ndarray]] = []
+    ray_rows: list[np.ndarray] = []
+    for s_idx, pos in enumerate(stations):
+        for k in range(4):
+            az = math.radians(k * 90.0 + (s_idx % 2) * 45.0)
+            direction = np.zeros(3, dtype=np.float64)
+            direction[h0] = cos_p * math.cos(az)
+            direction[h1] = cos_p * math.sin(az)
+            direction[up_idx] = sin_p
+            ray_meta.append((s_idx, pos, direction))
+            ray_rows.append(np.concatenate((pos, direction)).astype(np.float32))
+    station_rays = np.asarray(ray_rows, dtype=np.float32)
+    if scene is None:
+        _, station_hits = _chunked_raycast_queries(mesh.vertices, mesh.faces, rays=station_rays)
+        assert station_hits is not None
+    else:
+        station_hits = scene.cast_rays(o3d.core.Tensor(station_rays))["t_hit"].numpy()
+
     def _collect_candidates(clearance_floor: float):
         found = []
-        for s_idx, pos in enumerate(stations):
-            for k in range(4):
-                az = math.radians(k * 90.0 + (s_idx % 2) * 45.0)
-                direction = np.zeros(3, dtype=np.float64)
-                direction[h0] = cos_p * math.cos(az)
-                direction[h1] = cos_p * math.sin(az)
-                direction[up_idx] = sin_p
-                ray = np.concatenate((pos, direction)).astype(np.float32).reshape(1, 6)
-                t_hit = float(scene.cast_rays(o3d.core.Tensor(ray))["t_hit"].numpy()[0])
-                # Reject void-facing rays so cameras look at observed geometry.
-                if not math.isfinite(t_hit) or t_hit > max_hit:
-                    continue
-                if t_hit >= clearance_floor:
-                    found.append(
-                        (s_idx, t_hit, pos, pos + direction * min(t_hit, 2.0 * units_per_meter))
-                    )
+        for (s_idx, pos, direction), t_raw in zip(ray_meta, station_hits, strict=True):
+            t_hit = float(t_raw)
+            # Reject void-facing rays so cameras look at observed geometry.
+            if not math.isfinite(t_hit) or t_hit > max_hit:
+                continue
+            if t_hit >= clearance_floor:
+                found.append(
+                    (s_idx, t_hit, pos, pos + direction * min(t_hit, 2.0 * units_per_meter))
+                )
         return found
 
     candidates = _collect_candidates(min_ray_clearance_units)
