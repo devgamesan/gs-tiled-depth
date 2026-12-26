@@ -185,6 +185,34 @@ Other GPU allocations require additional VRAM. Reconstruction stops if a tile
 exceeds the block capacity or available GPU memory. Tensor checkpoints are
 tied to their settings and Open3D version.
 
+### Truncation band limits
+
+`tsdf.truncation_voxels` sets the TSDF half-band distance in voxels
+(`truncation_voxels * voxel_size` in input-coordinate units; the full band
+spans `2 * truncation_voxels * voxel_size`). The reference default is `4.0`
+(0.08 m half-band at 0.02 m voxels, 0.20 m at 0.05 m voxels).
+
+- **Minimum (`2.0` voxels, all backends):** Bands at or below `1.0` voxel can
+  drop axis-aligned planes completely depending on subvoxel lattice phase, and
+  bands below `sqrt(3)` (~1.73) voxels can leave phase-dependent holes on
+  oblique surfaces relative to the voxel grid. Validation rejects values below
+  `2.0`.
+- **Maximum (`24.0` voxels, `open3d_tensor` only):** Open3D 0.19.0's CUDA
+  depth-touch kernel samples four points across the integration band for
+  16³-voxel blocks (step `2 * truncation_voxels / 3` voxels). Above `24.0`
+  voxels, the kernel can skip the block containing the surface and extract zero
+  faces. Validation rejects values above `24.0` for `open3d_tensor`.
+- **Incidence-angle and trade-off notes:** Steep grazing views (above ~60°)
+  thin the optical-Z crossing relative to the voxel lattice, so narrow bands
+  are more vulnerable to dropouts. Narrower supported bands (for example
+  `2.5–3.5`) can sharpen closely spaced local features, but increase missing
+  returns and small boundary loops compared with `4.0`.
+- **Empty-extraction diagnostics:** If a tile has valid depth pixels but TSDF
+  extraction returns zero faces, the pipeline logs a warning and records the
+  tile status as `empty-after-extraction` (distinct from `empty-depth` when no
+  valid depth pixels exist and `empty-after-clip` when clipping removes all
+  extracted faces).
+
 ## Plane flattening
 
 All enabled surfaces are corrected after final simplification. The standalone

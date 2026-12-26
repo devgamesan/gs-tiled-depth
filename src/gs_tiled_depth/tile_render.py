@@ -656,6 +656,15 @@ def _render_tile_mesh(
             )
     if profiler is not None:
         profiler.set_stage("mesh_extraction")
+    backend_name = settings.get("backend", "open3d_scalable")
+
+    def _warn_empty_extraction() -> None:
+        log_message(
+            f"[tile {tile_key}] warning: TSDF extraction produced 0 faces despite "
+            f"{valid_depth_pixels:,} valid depth pixels "
+            f"(backend={backend_name}, truncation_voxels={truncation_voxels:g})"
+        )
+
     extraction_started = time.perf_counter()
     try:
         # The None member comes from the shared_volume default; not None here.
@@ -668,6 +677,7 @@ def _render_tile_mesh(
         if tensor_backend and "Tensor has shape {0}" in str(exc):
             if profiler is not None:
                 profiler.record("mesh_extraction", time.perf_counter() - extraction_started)
+            _warn_empty_extraction()
             return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
         raise
     if tensor_backend:
@@ -680,12 +690,14 @@ def _render_tile_mesh(
         if profiler is not None:
             profiler.record("mesh_extraction", time.perf_counter() - extraction_started)
         if not len(triangles):
+            _warn_empty_extraction()
             return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
         return vertices, triangles, valid_depth_pixels
     del volume
     if profiler is not None:
         profiler.record("mesh_extraction", time.perf_counter() - extraction_started)
     if not mesh.has_triangles():
+        _warn_empty_extraction()
         return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
     return (
         np.asarray(mesh.vertices, dtype=np.float64),
