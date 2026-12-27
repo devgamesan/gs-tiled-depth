@@ -62,8 +62,10 @@ docker run --rm --gpus all -v "$PWD:/work" gs-tiled-depth \
 Copy the [indoor](pipeline_config.indoor.sample.yaml) or
 [outdoor](pipeline_config.outdoor.sample.yaml) sample to `scene-config.yaml`.
 Set `scene.up_axis` to `Y` or `Z` to match the input PLY. The exported mesh
-uses the source coordinate frame. Both samples use a voxel size of 0.02 input
-units (2 cm for meter-based scenes).
+uses the source coordinate frame. Both samples default to a voxel size of 0.02
+input units (2 cm for meter-based scenes) to preserve fine geometry such as
+stairs, which increases host RAM use. If fine detail is not needed or system
+RAM is limited, see [Reducing peak RAM use](#reducing-peak-ram-use).
 
 ```bash
 uv run gs-tiled-depth reconstruct /path/to/scene.ply \
@@ -99,34 +101,42 @@ options.
 
 Measurements were taken on Ubuntu 24.04.5 with an AMD Ryzen 5 7600,
 64 GiB RAM, and a GeForce RTX 3060 (12 GiB). The runs used the standard
-samples with 0.05-unit voxels, fresh checkpoints, and `--profile`. The Council
-Chamber run includes the initial CUDA extension compilation. Peak RSS is the
-process memory high-water mark, and PyTorch peak VRAM is the peak allocated GPU
-memory across all reconstruction and postprocessing stages. The mesh images show
-earlier reconstructions with camera poses matching the 3DGS captures.
+samples with 0.05-unit voxels, fresh checkpoints, and `--profile`. Peak RSS is
+the process memory high-water mark, and PyTorch peak VRAM is the peak allocated
+GPU memory across all reconstruction and postprocessing stages. The mesh images
+show earlier reconstructions with camera poses matching the 3DGS captures.
 
 **Indoor scenes**
 
 | Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
 | [Tucson Military Vehicle Museum, Arizona](https://superspl.at/scene/e15bf2d0) | <img src="docs/images/tucson-capture.png"> | <img src="docs/images/tucson-mesh-standard.png"> | 13.85 | 8.61 | 3.414 |
-| [Council Chamber, Trieste, Italy](https://superspl.at/scene/b1143d5c) | <img src="docs/images/council-chamber-capture.png"> | <img src="docs/images/council-chamber-mesh-standard.png"> | 5.00 | 4.52 | 2.179 |
 
 **Outdoor scenes**
 
 | Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
-| [Gold King Mine, Arizona](https://superspl.at/scene/bb5062d1) | <img src="docs/images/gold-king-mine-capture.png"> | <img src="docs/images/gold-king-mine-mesh-standard.png"> | 12.91 | 9.64 | 4.968 |
 | [Main Square, Trogir, Croatia](https://superspl.at/scene/89f82474) | <img src="docs/images/main-square-trogir-capture.png"> | <img src="docs/images/main-square-trogir-mesh-standard.png"> | 12.51 | 11.79 | 2.947 |
 
 ## Reducing peak RAM use
 
+- **Increase `tsdf.voxel_size`.** Both samples default to `0.02` input units
+  (2 cm for meter-based scenes) to preserve fine geometry such as stairs,
+  which increases TSDF memory, extracted triangle counts, and host RAM use.
+  When fine detail is not needed or system RAM is limited, increase
+  `voxel_size` (for example to `0.05`) under `pipelines.reconstruction.tsdf`
+  in `scene-config.yaml`.
+
+  ```yaml
+    tsdf:
+      voxel_size: 0.05
+  ```
+
 - **25% tile simplification.** Simplify each clipped tile before stitching,
-  targeting 25% of its original faces. This can lower peak RAM use during
+  targeting 25% of its original faces. This lowers peak RAM use during
   stitching and postprocessing. Topology and border checks may retain more
-  faces. Both samples leave this stage disabled. In `scene-config.yaml`, add
-  the following settings under the existing
-  `pipelines.reconstruction` section.
+  faces. Both samples leave this stage disabled. Add the following settings
+  under `pipelines.reconstruction` in `scene-config.yaml`.
 
   ```yaml
     tile_simplification:
@@ -137,12 +147,13 @@ earlier reconstructions with camera poses matching the 3DGS captures.
 
 - **Partitioned final simplification.**
   `pipelines.mesh_postprocess.simplification.partitioned` defaults to
-  `true`. With `preserve_border` enabled and at least 5 million input
-  triangles, the final simplifier processes spatial regions in sequence to
-  lower peak RAM use. Regions above 25 million triangles can be split
-  recursively. It retries with the full mesh if the partitioned result fails
-  validation. Set `partitioned` to `false` to process the whole mesh in one
-  pass. See the
+  `true`. When `preserve_border` is enabled and the mesh has at least
+  5 million triangles, the final simplifier splits faces into flat spatial
+  partitions targeting at most 20 million triangles per partition (up to 16
+  partitions, or 32 above 320 million triangles) and simplifies them
+  sequentially to lower peak host RAM. It retries with the full mesh if the
+  partitioned result fails topology or boundary validation. Set `partitioned`
+  to `false` to process the whole mesh in one pass. See the
   [configuration guide](docs/configuration.md#final-simplification) for details.
 
 ## Reconstruction pipeline

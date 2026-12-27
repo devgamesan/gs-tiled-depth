@@ -82,16 +82,17 @@ targets and the reason each rejected candidate was dropped.
 `pipelines.mesh_postprocess.simplification.partitioned` defaults to `true`
 to reduce peak memory by processing spatial regions in sequence (set it to
 `false` to process the whole mesh in one pass). This option only applies to
-meshes with at least 5 million triangles and `preserve_border: true`; partitions
-above 25 million triangles split recursively up to 4 regions. Smaller meshes
+meshes with at least 5 million triangles and `preserve_border: true`; faces
+are split into flat spatial partitions targeting at most 20 million triangles
+each (up to 16 partitions, or 32 above 320 million triangles). Smaller meshes
 and meshes with unprotected borders use the whole mesh.
 
-The split follows the longest sampled axis and assigns whole
+Splits follow the longest sampled axis of each bucket and assign whole
 triangles by their centers. The conservative target rule above considers
 the full mesh before splitting, so a region with fewer protected faces
 does not lose detail simply because the global target is unreachable.
 
-The two regions share fixed vertices along the cut. If the rejoined mesh
+Partitions share fixed vertices along the cuts. If the rejoined mesh
 fails the topology or boundary checks, simplification retries the whole mesh
 and may need more memory. This option does not change per-tile simplification.
 A successful boundary check does not bound the surface error inside each
