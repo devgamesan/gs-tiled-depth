@@ -232,6 +232,57 @@ def _guarded_simplify(
     return accepted[0], accepted[1]
 
 
+def _simplification_targets(face_count: int, settings: dict) -> tuple[int, tuple[int, ...]] | None:
+    if face_count < 4:
+        return None
+    target = settings.get("target_face_count")
+    primary = (
+        int(target)
+        if target is not None
+        else max(4, int(face_count * float(settings["target_face_ratio"])))
+    )
+    primary = max(4, primary)
+    if primary >= face_count:
+        return None
+    if target is not None:
+        fallback = (primary + face_count + 1) // 2
+    else:
+        ratio = float(settings["target_face_ratio"])
+        fallback = max(4, int(face_count * (1.0 + ratio) / 2.0))
+    fallback = min(max(fallback, primary), face_count - 1)
+    candidates = (primary,) if fallback <= primary else (primary, fallback)
+    return primary, candidates
+
+
+def simplify_arrays(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    settings: dict,
+    *,
+    partitioned: bool = False,
+    log=log_message,
+    metrics: dict | None = None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Simplify array/memmap geometry without wrapping it in an in-memory Trimesh."""
+    face_count = len(faces)
+    plan = _simplification_targets(face_count, settings)
+    if plan is None:
+        return None
+    primary, candidates = plan
+    preserve_border = settings.get("preserve_border", True)
+    return _guarded_simplify(
+        vertices,
+        faces,
+        candidates,
+        preserve_border,
+        primary,
+        face_count,
+        metrics,
+        log=log,
+        partitioned=partitioned,
+    )
+
+
 def simplify_mesh(
     mesh: trimesh.Trimesh,
     settings: dict,
@@ -249,23 +300,11 @@ def simplify_mesh(
     face_count = len(mesh.faces)
     if face_count < 4:
         return mesh.copy()
-    target = settings.get("target_face_count")
-    primary = (
-        int(target)
-        if target is not None
-        else max(4, int(face_count * float(settings["target_face_ratio"])))
-    )
-    primary = max(4, primary)
-    if primary >= face_count:
+    plan = _simplification_targets(face_count, settings)
+    if plan is None:
         return mesh
+    primary, candidates = plan
     preserve_border = settings.get("preserve_border", True)
-    if target is not None:
-        fallback = (primary + face_count + 1) // 2
-    else:
-        ratio = float(settings["target_face_ratio"])
-        fallback = max(4, int(face_count * (1.0 + ratio) / 2.0))
-    fallback = min(max(fallback, primary), face_count - 1)
-    candidates = (primary,) if fallback <= primary else (primary, fallback)
 
     if scratch_dir is None:
         vertices = np.asarray(mesh.vertices, dtype=np.float64)

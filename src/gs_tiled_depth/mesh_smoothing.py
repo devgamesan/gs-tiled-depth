@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gc
+
 import numpy as np
 import trimesh
 from scipy.sparse import coo_matrix
@@ -123,7 +125,11 @@ def _limit_smoothing_step(
 
 
 def smooth_mesh(
-    mesh: trimesh.Trimesh, settings: dict, *, source_origin: np.ndarray | None = None
+    mesh: trimesh.Trimesh,
+    settings: dict,
+    *,
+    source_origin: np.ndarray | None = None,
+    consume_input: bool = False,
 ) -> trimesh.Trimesh:
     if int(settings["iterations"]) <= 0 or len(mesh.vertices) == 0:
         return mesh
@@ -133,6 +139,22 @@ def smooth_mesh(
     fixed = np.zeros(vertex_count, dtype=bool)
     if len(faces) == 0:
         return mesh.copy()
+    consumed_faces = False
+    if (
+        consume_input
+        and vertex_count <= np.iinfo(np.int32).max
+        and faces.dtype != np.dtype(np.int32)
+    ):
+        work_faces = np.empty(faces.shape, dtype=np.int32)
+        for start in range(0, len(faces), _FACE_BATCH_SIZE):
+            stop = min(start + _FACE_BATCH_SIZE, len(faces))
+            work_faces[start:stop] = faces[start:stop]
+        mesh.faces = None
+        del faces
+        gc.collect()
+        _trim_free_heap_pages()
+        faces = work_faces
+        consumed_faces = True
     if vertex_count > _UINT32_MAX or len(faces) * 3 > _UINT32_MAX:
         edge_dtype = np.int32 if vertex_count <= np.iinfo(np.int32).max else np.int64
         face_count = len(faces)
@@ -182,6 +204,8 @@ def smooth_mesh(
     isolated = indptr[1:] == indptr[:-1]
     fixed |= isolated
     if fixed.all():
+        if consumed_faces:
+            return trimesh.Trimesh(vertices=source.copy(), faces=faces, process=False)
         return mesh.copy()
     referenced = ~isolated if isolated.any() else None
     vertices = source
@@ -232,5 +256,9 @@ def smooth_mesh(
         elif _vertex_digest(vertices) == before_digest:
             break
     del indptr, indices, buf_a, buf_b
+    if consume_input and vertices is not source:
+        mesh.vertices = None
+        del source
+        gc.collect()
     _trim_free_heap_pages()
     return trimesh.Trimesh(vertices=vertices, faces=faces, process=False)

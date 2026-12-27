@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import math
@@ -1492,6 +1493,10 @@ def run_semantic_inference(
     semantic_voxel_size = voxel_size * 2.0
     field = accumulator.finalize(source_origin=source_origin)
     del accumulator
+    gc.collect()
+    from .mesh_simplification import _trim_free_heap_pages
+
+    _trim_free_heap_pages()
     transferred = _transfer_multiview(
         mesh,
         field,

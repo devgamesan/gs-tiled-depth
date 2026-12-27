@@ -322,12 +322,11 @@ def _smoothing_build_buckets_and_degrees(vertices, faces, vertex_count, fixed, p
 
 
 @njit(cache=True, nogil=True)
-def _smoothing_fill_csr(first, second, records, state, deg, vertex_count):
-    offsets = np.zeros(vertex_count + 1, dtype=np.int64)
+def _smoothing_fill_csr(first, second, records, state, deg, offsets, vertex_count):
     for i in range(vertex_count):
         offsets[i + 1] = offsets[i] + deg[i]
     cursor = offsets[:-1].copy()
-    neighbors = np.empty(offsets[-1], dtype=np.uint32)
+    neighbors = np.empty(np.int64(offsets[-1]), dtype=np.uint32)
 
     # Pass 2: fill CSR rows in strictly ascending order.
     highs = np.empty(64, dtype=np.int32)
@@ -394,7 +393,10 @@ def build_smoothing_graph_linear(vertices, faces, vertex_count, fixed, preserve_
     first, second, records, state, deg = _smoothing_build_buckets_and_degrees(
         vertices, faces, vertex_count, fixed, preserve_boundary
     )
-    return _smoothing_fill_csr(first, second, records, state, deg, vertex_count)
+    total = int(deg.sum(dtype=np.int64))
+    offset_dtype = np.int32 if total <= np.iinfo(np.int32).max else np.int64
+    offsets = np.zeros(vertex_count + 1, dtype=offset_dtype)
+    return _smoothing_fill_csr(first, second, records, state, deg, offsets, vertex_count)
 
 
 @njit(cache=True)

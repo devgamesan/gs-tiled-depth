@@ -320,6 +320,7 @@ def flatten_stairs(
     boundary_weight: float = 1.0,
     min_normal_dot: float = 0.05,
     source_origin: np.ndarray | None = None,
+    in_place: bool = False,
     log=log_message,
     metrics: dict[str, Any] | None = None,
 ) -> tuple[trimesh.Trimesh, np.ndarray]:
@@ -656,6 +657,9 @@ def flatten_stairs(
         f"tread_faces={int(claimed.sum()):,} moved_vertices={moved_count:,} "
         f"flipped={flipped_faces} new_degenerate={new_degen_faces}"
     )
+    if in_place and vertices.flags.writeable and vertices.dtype == np.float64:
+        vertices[touch_verts[local_moved_idx], up_idx] += final_deltas
+        return mesh, claimed
     vertices_out = np.array(vertices, dtype=np.float64, copy=True)
     vertices_out[touch_verts[local_moved_idx], up_idx] += final_deltas
     return mesh_from_arrays(vertices_out, np.asarray(faces, dtype=np.int64)), claimed
