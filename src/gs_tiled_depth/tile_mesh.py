@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from scipy.spatial import cKDTree
 from trimesh import Trimesh
+from trimesh import grouping as trimesh_grouping
 from trimesh import triangles as trimesh_triangles
 from trimesh.constants import tol as trimesh_tol
 from trimesh.intersections import slice_faces_plane
@@ -143,13 +144,27 @@ def clip_tile(vertices, faces, lower, upper):
                 )
     if not len(faces):
         return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
-    mesh = Trimesh(vertices=vertices, faces=faces, process=False)
-    mesh.merge_vertices(digits_vertex=10)
-    out_vertices = np.asarray(mesh.vertices, dtype=np.float64).reshape(-1, 3)
-    out_faces = np.asarray(mesh.faces, dtype=np.int64).reshape(-1, 3)
-    del mesh, vertices, faces
+    # Only vertices near finite clip planes can be duplicated by slicing.
+    band_mask = np.zeros(len(vertices), dtype=bool)
+    for axis in range(len(lower)):
+        for bound in (lower[axis], upper[axis]):
+            if np.isfinite(bound):
+                band_mask |= np.abs(vertices[:, axis] - float(bound)) <= 1e-5
+    if band_mask.any():
+        band_ids = np.flatnonzero(band_mask)
+        unique_rel, inverse = trimesh_grouping.unique_rows(vertices[band_ids], digits=10)
+        if len(unique_rel) < len(band_ids):
+            remap = np.arange(len(vertices), dtype=np.int64)
+            remap[band_ids] = band_ids[unique_rel[inverse]]
+            for start in range(0, len(faces), _FACE_REMAP_BATCH_SIZE):
+                batch = faces[start : start + _FACE_REMAP_BATCH_SIZE]
+                batch[:] = remap[batch]
+            del remap
+        del band_ids, unique_rel, inverse
+    del band_mask
+    vertices = _compact_vertices_in_place(vertices, faces)
     _trim_free_heap_pages()
-    return out_vertices, out_faces
+    return vertices.reshape(-1, 3), faces.reshape(-1, 3)
 
 
 def simplify_tile_mesh(vertices, faces, target_face_ratio, *, preserve_border=True):

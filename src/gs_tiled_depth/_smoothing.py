@@ -4,6 +4,7 @@ import numpy as np
 from numba import njit, prange
 
 _MIN_AREA2 = (2e-12) ** 2
+_COS_45 = float(np.sqrt(0.5))
 
 
 @njit(cache=True)
@@ -110,6 +111,290 @@ def propose(vertices, indptr, indices, fixed, coefficient, scale, expand):
                 delta *= scale[i]
             updated[i, axis] = vertices[i, axis] + delta
     return updated
+
+
+@njit(cache=True)
+def _vertex_digest(vertices):
+    """Compute a fast order-sensitive 128-bit digest matching float equality (+0.0 == -0.0)."""
+    bits = vertices.view(np.uint64).ravel()
+    h1 = np.uint64(0x9E3779B97F4A7C15)
+    h2 = np.uint64(0xBF58476D1CE4E5B9)
+    for i in range(len(bits)):
+        v = bits[i]
+        # Canonicalize -0.0 to +0.0 to match numpy array_equal.
+        if v == np.uint64(0x8000000000000000):
+            v = np.uint64(0)
+        z = v + np.uint64(i) * np.uint64(0x9E3779B97F4A7C15)
+        z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        z = z ^ (z >> np.uint64(31))
+        h1 ^= z
+        h2 = h2 * np.uint64(0x100000001B3) + z
+    return h1, h2
+
+
+@njit(cache=True, parallel=True)
+def propose_into(vertices, out, indptr, indices, fixed, coefficient, scale, expand):
+    """Accumulate neighbors in CSR order into a pre-allocated output buffer."""
+    for i in prange(len(vertices)):
+        if fixed[i]:
+            for axis in range(3):
+                out[i, axis] = vertices[i, axis]
+            continue
+        start, end = indptr[i], indptr[i + 1]
+        x = y = z = 0.0
+        for k in range(start, end):
+            j = indices[k]
+            x += vertices[j, 0]
+            y += vertices[j, 1]
+            z += vertices[j, 2]
+        total = (x, y, z)
+        for axis in range(3):
+            delta = coefficient * (total[axis] / (end - start) - vertices[i, axis])
+            if expand:
+                delta *= scale[i]
+            out[i, axis] = vertices[i, axis] + delta
+    return out
+
+
+@njit(inline="always")
+def _is_sharp_pair(vertices, faces, f0, f1):
+    a0, b0, c0 = faces[f0, 0], faces[f0, 1], faces[f0, 2]
+    u0x = vertices[b0, 0] - vertices[a0, 0]
+    u0y = vertices[b0, 1] - vertices[a0, 1]
+    u0z = vertices[b0, 2] - vertices[a0, 2]
+    v0x = vertices[c0, 0] - vertices[a0, 0]
+    v0y = vertices[c0, 1] - vertices[a0, 1]
+    v0z = vertices[c0, 2] - vertices[a0, 2]
+    n0x = u0y * v0z - u0z * v0y
+    n0y = u0z * v0x - u0x * v0z
+    n0z = u0x * v0y - u0y * v0x
+    d0 = np.sqrt(n0x * n0x + n0y * n0y + n0z * n0z)
+    if d0 * 0.5 <= 0.0:
+        return False
+
+    a1, b1, c1 = faces[f1, 0], faces[f1, 1], faces[f1, 2]
+    u1x = vertices[b1, 0] - vertices[a1, 0]
+    u1y = vertices[b1, 1] - vertices[a1, 1]
+    u1z = vertices[b1, 2] - vertices[a1, 2]
+    v1x = vertices[c1, 0] - vertices[a1, 0]
+    v1y = vertices[c1, 1] - vertices[a1, 1]
+    v1z = vertices[c1, 2] - vertices[a1, 2]
+    n1x = u1y * v1z - u1z * v1y
+    n1y = u1z * v1x - u1x * v1z
+    n1z = u1x * v1y - u1y * v1x
+    d1 = np.sqrt(n1x * n1x + n1y * n1y + n1z * n1z)
+    if d1 * 0.5 <= 0.0:
+        return False
+
+    inv0 = 1.0 / max(d0, 1e-30)
+    inv1 = 1.0 / max(d1, 1e-30)
+    dot = (n0x * n1x + n0y * n1y + n0z * n1z) * inv0 * inv1
+    return dot <= _COS_45
+
+
+@njit(cache=True, nogil=True)
+def _smoothing_build_buckets_and_degrees(vertices, faces, vertex_count, fixed, preserve_boundary):
+    face_count = len(faces)
+    first = np.full(vertex_count, -1, dtype=np.int32)
+    second = np.full(vertex_count, -1, dtype=np.int32)
+    records = np.empty((face_count, 4), dtype=np.int32)
+    for i in range(face_count):
+        a = np.int32(faces[i, 0])
+        b = np.int32(faces[i, 1])
+        c = np.int32(faces[i, 2])
+        if a > b:
+            a, b = b, a
+        if b > c:
+            b, c = c, b
+        if a > b:
+            a, b = b, a
+        records[i, 0] = b
+        records[i, 1] = c
+        records[i, 2] = first[a]
+        records[i, 3] = second[b]
+        first[a] = np.int32(i)
+        second[b] = np.int32(i)
+
+    # Pass 1: count unique edges per vertex, mark boundary edges and sharp creases.
+    state = np.zeros(vertex_count, dtype=np.int8)
+    first_face = np.full(vertex_count, -1, dtype=np.int32)
+    second_face = np.full(vertex_count, -1, dtype=np.int32)
+    deg = np.zeros(vertex_count, dtype=np.int32)
+    for low in range(vertex_count):
+        if first[low] < 0 and second[low] < 0:
+            continue
+        i = second[low]
+        while i >= 0:
+            h = records[i, 1]
+            s = state[h]
+            if s == 0:
+                state[h] = 1
+                first_face[h] = i
+                deg[low] += 1
+                deg[h] += 1
+            elif s == 1:
+                state[h] = 2
+                second_face[h] = i
+            elif s == 2:
+                state[h] = 3
+            i = records[i, 3]
+        i = first[low]
+        while i >= 0:
+            b = records[i, 0]
+            s = state[b]
+            if s == 0:
+                state[b] = 1
+                first_face[b] = i
+                deg[low] += 1
+                deg[b] += 1
+            elif s == 1:
+                state[b] = 2
+                second_face[b] = i
+            elif s == 2:
+                state[b] = 3
+            c = records[i, 1]
+            s = state[c]
+            if s == 0:
+                state[c] = 1
+                first_face[c] = i
+                deg[low] += 1
+                deg[c] += 1
+            elif s == 1:
+                state[c] = 2
+                second_face[c] = i
+            elif s == 2:
+                state[c] = 3
+            i = records[i, 2]
+        # Process each unique edge once and reset scratch state.
+        i = second[low]
+        while i >= 0:
+            h = records[i, 1]
+            s = state[h]
+            if s != 0:
+                if s == 1 and preserve_boundary:
+                    fixed[low] = True
+                    fixed[h] = True
+                elif s == 2:
+                    f0 = first_face[h]
+                    f1 = second_face[h]
+                    if f0 != f1 and _is_sharp_pair(vertices, faces, f0, f1):
+                        fixed[low] = True
+                        fixed[h] = True
+                state[h] = 0
+                first_face[h] = -1
+                second_face[h] = -1
+            i = records[i, 3]
+        i = first[low]
+        while i >= 0:
+            b = records[i, 0]
+            s = state[b]
+            if s != 0:
+                if s == 1 and preserve_boundary:
+                    fixed[low] = True
+                    fixed[b] = True
+                elif s == 2:
+                    f0 = first_face[b]
+                    f1 = second_face[b]
+                    if f0 != f1 and _is_sharp_pair(vertices, faces, f0, f1):
+                        fixed[low] = True
+                        fixed[b] = True
+                state[b] = 0
+                first_face[b] = -1
+                second_face[b] = -1
+            c = records[i, 1]
+            s = state[c]
+            if s != 0:
+                if s == 1 and preserve_boundary:
+                    fixed[low] = True
+                    fixed[c] = True
+                elif s == 2:
+                    f0 = first_face[c]
+                    f1 = second_face[c]
+                    if f0 != f1 and _is_sharp_pair(vertices, faces, f0, f1):
+                        fixed[low] = True
+                        fixed[c] = True
+                state[c] = 0
+                first_face[c] = -1
+                second_face[c] = -1
+            i = records[i, 2]
+    return first, second, records, state, deg
+
+
+@njit(cache=True, nogil=True)
+def _smoothing_fill_csr(first, second, records, state, deg, vertex_count):
+    offsets = np.zeros(vertex_count + 1, dtype=np.int64)
+    for i in range(vertex_count):
+        offsets[i + 1] = offsets[i] + deg[i]
+    cursor = offsets[:-1].copy()
+    neighbors = np.empty(offsets[-1], dtype=np.uint32)
+
+    # Pass 2: fill CSR rows in strictly ascending order.
+    highs = np.empty(64, dtype=np.int32)
+    for low in range(vertex_count):
+        if first[low] < 0 and second[low] < 0:
+            continue
+        count = 0
+        i = second[low]
+        while i >= 0:
+            h = records[i, 1]
+            if state[h] == 0:
+                state[h] = 1
+                if count == len(highs):
+                    new_highs = np.empty(len(highs) * 2, dtype=np.int32)
+                    new_highs[:count] = highs
+                    highs = new_highs
+                highs[count] = h
+                count += 1
+            i = records[i, 3]
+        i = first[low]
+        while i >= 0:
+            b = records[i, 0]
+            if state[b] == 0:
+                state[b] = 1
+                if count == len(highs):
+                    new_highs = np.empty(len(highs) * 2, dtype=np.int32)
+                    new_highs[:count] = highs
+                    highs = new_highs
+                highs[count] = b
+                count += 1
+            c = records[i, 1]
+            if state[c] == 0:
+                state[c] = 1
+                if count == len(highs):
+                    new_highs = np.empty(len(highs) * 2, dtype=np.int32)
+                    new_highs[:count] = highs
+                    highs = new_highs
+                highs[count] = c
+                count += 1
+            i = records[i, 2]
+        # Insertion sort is fast for small vertex degrees and avoids allocations.
+        for idx in range(1, count):
+            key = highs[idx]
+            pos = idx - 1
+            while pos >= 0 and highs[pos] > key:
+                highs[pos + 1] = highs[pos]
+                pos -= 1
+            highs[pos + 1] = key
+        write_low = cursor[low]
+        for idx in range(count):
+            h = highs[idx]
+            state[h] = 0
+            neighbors[write_low] = np.uint32(h)
+            write_low += 1
+            neighbors[cursor[h]] = np.uint32(low)
+            cursor[h] += 1
+        cursor[low] = write_low
+
+    return offsets, neighbors
+
+
+def build_smoothing_graph_linear(vertices, faces, vertex_count, fixed, preserve_boundary):
+    """Build sorted CSR neighbors and pin boundary/crease vertices in O(F + V)."""
+    first, second, records, state, deg = _smoothing_build_buckets_and_degrees(
+        vertices, faces, vertex_count, fixed, preserve_boundary
+    )
+    return _smoothing_fill_csr(first, second, records, state, deg, vertex_count)
 
 
 @njit(cache=True)

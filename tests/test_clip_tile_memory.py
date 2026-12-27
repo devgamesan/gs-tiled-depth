@@ -130,3 +130,42 @@ def test_clip_tile_trims_free_heap_pages(monkeypatch) -> None:
     assert len(out_f) == 2
     assert len(out_v) == 4
     assert calls >= 2
+
+
+def test_core_margin_depth_masking_preserves_inside_and_zeroes_outside() -> None:
+    from gs_tiled_depth.virtual_depth import _mask_depth_to_tile_core
+
+    depth = np.array(
+        [
+            [2.0, 2.0, 2.0, 2.0],
+            [2.0, 2.0, 2.0, 2.0],
+            [2.0, 2.0, 2.0, 2.0],
+            [2.0, 2.0, 2.0, 2.0],
+        ],
+        dtype=np.float32,
+    )
+    # Identity camera at origin looking along +Z with focal=2, center=(2, 2).
+    # At z=2, pixel (col, row) projects to x = col + 0.5 - 2.0, y = row + 0.5 - 2.0.
+    intrinsic = np.array([[2.0, 0.0, 2.0], [0.0, 2.0, 2.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    world_to_camera = np.eye(4, dtype=np.float64)
+    voxel_size = 0.02
+    truncation_voxels = 4.0
+    margin = (truncation_voxels + 2.0) * voxel_size
+    clip_lower = np.array([-0.5, -0.5], dtype=np.float64)
+    clip_upper = np.array([0.5, 0.5], dtype=np.float64)
+
+    masked = _mask_depth_to_tile_core(
+        depth,
+        intrinsic,
+        world_to_camera,
+        clip_lower - margin,
+        clip_upper + margin,
+        2,
+    )
+    # Center 2x2 pixels map to (+/-0.5, +/-0.5), inside [clip_lower - margin, clip_upper + margin].
+    assert np.all(masked[1:3, 1:3] == 2.0)
+    # Outer ring maps to +/-1.5, strictly outside the padded core bounds.
+    assert np.all(masked[0, :] == 0.0)
+    assert np.all(masked[3, :] == 0.0)
+    assert np.all(masked[:, 0] == 0.0)
+    assert np.all(masked[:, 3] == 0.0)

@@ -98,6 +98,8 @@ def _render_tile_mesh(
     camera_layout="orbit",
     nbv_settings=None,
     meters_per_unit: float = 1.0,
+    clip_lower=None,
+    clip_upper=None,
 ):
     import open3d as o3d
     from gsplat import rasterization
@@ -196,6 +198,19 @@ def _render_tile_mesh(
             sdf_trunc=voxel_size * truncation_voxels,
             color_type=o3d.pipelines.integration.TSDFVolumeColorType.NoColor,
         )
+    core_mask_lower = None
+    core_mask_upper = None
+    core_mask_dims = 0
+    if (
+        not tensor_backend
+        and not shared_grid_backend
+        and clip_lower is not None
+        and clip_upper is not None
+    ):
+        core_mask_margin = (truncation_voxels + 2.0) * voxel_size
+        core_mask_lower = np.asarray(clip_lower, dtype=np.float64) - core_mask_margin
+        core_mask_upper = np.asarray(clip_upper, dtype=np.float64) + core_mask_margin
+        core_mask_dims = len(core_mask_lower)
     color = o3d.geometry.Image(np.zeros((height, width, 3), dtype=np.uint8))
     target_device = torch.device(device)
     if profiler is not None:
@@ -389,6 +404,15 @@ def _render_tile_mesh(
                     shared_core_lower,
                     shared_core_upper,
                     shared_dimensions,
+                )
+            elif core_mask_lower is not None and core_mask_upper is not None:
+                depth_array = _mask_depth_to_tile_core(
+                    depth_array,
+                    intrinsic_matrix,
+                    world_to_camera,
+                    core_mask_lower,
+                    core_mask_upper,
+                    core_mask_dims,
                 )
             transfer_seconds += time.perf_counter() - transfer_started
             rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(

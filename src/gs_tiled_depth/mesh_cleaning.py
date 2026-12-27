@@ -162,6 +162,7 @@ def clean_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
     faces = np.asarray(mesh.faces)
     vertex_count = len(vertices)
     keep_faces = _unique_face_keep_mask(faces, vertex_count)
+    _trim_free_heap_pages()
     minimum_area = float(settings["min_triangle_area"])
     for start, stop, areas in _face_areas(vertices, faces):
         keep_faces[start:stop] &= areas > 0
@@ -252,12 +253,11 @@ def clean_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
     remap_dtype = np.int32 if vertex_count <= int32_max else np.int64
     remap = np.cumsum(referenced, dtype=remap_dtype)
     remap -= 1
-    compact_faces = np.empty(filtered_faces.shape, dtype=np.int64)
     for start in range(0, len(filtered_faces), _FACE_BATCH_SIZE):
         stop = min(start + _FACE_BATCH_SIZE, len(filtered_faces))
-        compact_faces[start:stop] = remap[filtered_faces[start:stop]]
-    del filtered_faces, remap
+        filtered_faces[start:stop] = remap[filtered_faces[start:stop]]
+    del remap
     compact_vertices = vertices[referenced]
     del referenced
     _trim_free_heap_pages()
-    return trimesh.Trimesh(vertices=compact_vertices, faces=compact_faces, process=False)
+    return trimesh.Trimesh(vertices=compact_vertices, faces=filtered_faces, process=False)

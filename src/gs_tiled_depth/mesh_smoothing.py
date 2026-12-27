@@ -12,6 +12,7 @@ from .mesh_topology import (
     _FACE_BATCH_SIZE,
     _UINT32_MAX,
     _boundary_edges,
+    _has_degenerate_faces,
     _sorted_edge_keys_and_indices,
 )
 
@@ -155,6 +156,20 @@ def smooth_mesh(
             fixed[edges[batch][_sharp_face_pairs(source, faces, pairs[batch])]] = True
         del pairs, edges
         indptr, indices = adjacency.indptr, adjacency.indices
+    elif (
+        not _has_degenerate_faces(faces) and max(len(faces), vertex_count) <= np.iinfo(np.int32).max
+    ):
+        from ._smoothing import build_smoothing_graph_linear
+
+        bucket_faces = (
+            faces
+            if faces.dtype in (np.dtype(np.int32), np.dtype(np.int64))
+            else np.asarray(faces, dtype=np.int64)
+        )
+        indptr, indices = build_smoothing_graph_linear(
+            source, bucket_faces, vertex_count, fixed, bool(settings["preserve_boundary"])
+        )
+        _trim_free_heap_pages()
     else:
         keys, order = _sorted_edge_keys_and_indices(faces)
         _pin_packed_creases(source, faces, keys, order, fixed)
@@ -172,31 +187,50 @@ def smooth_mesh(
     vertices = source
     if source_origin is None:
         source_origin = np.zeros(3)
-    from ._smoothing import propose
+    from ._smoothing import _vertex_digest, propose_into
 
     lam = float(settings["lambda"])
     mu = float(settings["mu"])
     step_scale = np.empty(vertex_count, dtype=np.float32)
+    buf_a = np.empty_like(source)
+    buf_b: np.ndarray | None = None
     for _ in range(int(settings["iterations"])):
-        before = vertices
-        for coefficient in (lam, mu):
-            updated = propose(
-                vertices,
-                indptr,
-                indices,
-                fixed,
-                coefficient,
-                step_scale,
-                coefficient == mu,
-            )
-            vertices = _limit_smoothing_step(
-                updated, vertices, source, faces, source_origin, referenced, step_scale
-            )
-            if coefficient == lam and vertices is not updated:
-                # A globally rejected forward pass would repeat from the same vertices.
-                break
-        if np.array_equal(before, vertices):
+        before_is_source = vertices is source
+        before_digest = None if before_is_source else _vertex_digest(vertices)
+        # Pick a writable candidate buffer distinct from both source and vertices.
+        if before_is_source:
+            lam_buf = buf_a
+        elif vertices is buf_a:
+            if buf_b is None:
+                buf_b = np.empty_like(source)
+            lam_buf = buf_b
+        else:
+            lam_buf = buf_a
+        propose_into(vertices, lam_buf, indptr, indices, fixed, lam, step_scale, False)
+        lam_out = _limit_smoothing_step(
+            lam_buf, vertices, source, faces, source_origin, referenced, step_scale
+        )
+        if lam_out is not lam_buf:
+            # A globally rejected forward pass would repeat from the same vertices.
             break
-    del indptr, indices
+        vertices = lam_out
+
+        # For mu, reuse whichever scratch buffer is not currently holding vertices.
+        if vertices is buf_a:
+            if buf_b is None:
+                buf_b = np.empty_like(source)
+            mu_buf = buf_b
+        else:
+            mu_buf = buf_a
+        propose_into(vertices, mu_buf, indptr, indices, fixed, mu, step_scale, True)
+        vertices = _limit_smoothing_step(
+            mu_buf, vertices, source, faces, source_origin, referenced, step_scale
+        )
+        if before_is_source:
+            if np.array_equal(source, vertices):
+                break
+        elif _vertex_digest(vertices) == before_digest:
+            break
+    del indptr, indices, buf_a, buf_b
     _trim_free_heap_pages()
     return trimesh.Trimesh(vertices=vertices, faces=faces, process=False)

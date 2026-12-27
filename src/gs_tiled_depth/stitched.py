@@ -394,6 +394,8 @@ def _reconstruct_stitched(
     if selected_tiles is not None:
         generation["selected_tiles"] = sorted(selected_tiles)
     generation["tsdf_projection_algorithm"] = 2
+    if tsdf_backend == "open3d_scalable":
+        generation["tsdf_core_depth_masking"] = 1
     if tsdf_backend != "shared_grid":
         # Version 3 also changed tile simplification in the experimental branch.
         generation["seam_algorithm"] = 5
@@ -604,7 +606,11 @@ def _reconstruct_stitched(
                                 "shared_dimensions": len(key),
                             }
                             if tsdf_backend == "shared_grid"
-                            else {}
+                            else (
+                                {"clip_lower": clip_lower, "clip_upper": clip_upper}
+                                if tsdf_backend == "open3d_scalable"
+                                else {}
+                            )
                         ),
                     )
                     faces_before_clip = int(len(faces))
