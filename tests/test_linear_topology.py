@@ -145,3 +145,60 @@ def test_build_smoothing_graph_linear_matches_packed() -> None:
             assert np.array_equal(fixed_got, fixed_ref)
             assert np.array_equal(indptr_got, indptr_ref)
             assert np.array_equal(indices_got, indices_ref)
+
+
+def _reference_unique_face_keep_mask(faces: np.ndarray) -> np.ndarray:
+    if len(faces) == 0:
+        return np.zeros(0, dtype=bool)
+    ordered = np.sort(faces, axis=1)
+    _, unique_indices = np.unique(ordered, axis=0, return_index=True)
+    keep = np.zeros(len(faces), dtype=bool)
+    keep[unique_indices] = True
+    return keep
+
+
+def test_unique_face_keep_mask_linear_matches_reference() -> None:
+    # Empty and single face
+    assert np.array_equal(
+        mesh_topology._unique_face_keep_mask(np.empty((0, 3), dtype=np.int64), 0),
+        np.zeros(0, dtype=bool),
+    )
+    single = np.array([[2, 0, 1]], dtype=np.int64)
+    assert np.array_equal(
+        mesh_topology._unique_face_keep_mask(single, 3),
+        np.ones(1, dtype=bool),
+    )
+
+    # Permuted duplicates + degenerate duplicates + distinct faces
+    faces = np.array(
+        [
+            [0, 1, 2],
+            [2, 0, 1],
+            [1, 0, 2],
+            [2, 2, 5],
+            [5, 2, 2],
+            [3, 4, 5],
+            [4, 5, 3],
+            [1, 3, 5],
+        ],
+        dtype=np.int64,
+    )
+    ref = _reference_unique_face_keep_mask(faces)
+    got = mesh_topology._unique_face_keep_mask(faces, 6)
+    assert np.array_equal(got, ref)
+
+    # High-valence star vertex (> 64 faces sharing vertex 0 with duplicates) to exercise Shellsort branch.
+    rng = np.random.default_rng(123)
+    star_rows = []
+    for k in range(1, 70):
+        star_rows.append([0, k, k + 1])
+    # Insert shuffled duplicates of several star faces and some extra unique faces.
+    for idx in rng.choice(len(star_rows), size=20, replace=False):
+        perm = rng.permutation(star_rows[idx]).tolist()
+        star_rows.append(perm)
+    star_faces = np.asarray(star_rows, dtype=np.int64)
+    v_count = int(star_faces.max()) + 1
+    assert np.array_equal(
+        mesh_topology._unique_face_keep_mask(star_faces, v_count),
+        _reference_unique_face_keep_mask(star_faces),
+    )
