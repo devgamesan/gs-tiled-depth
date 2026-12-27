@@ -2677,7 +2677,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
         assert report["retained_gaussians"] == count
         assert report["reconstruction_settings"]["floater_removal"]["algorithm"] == 6
         assert report["reconstruction_settings"]["tsdf_projection_algorithm"] == 2
-        assert report["reconstruction_settings"]["seam_algorithm"] == 5
+        assert report["reconstruction_settings"]["seam_algorithm"] == 6
         settings = json.dumps(report["reconstruction_settings"], sort_keys=True).encode()
         assert (checkpoint_dir / hashlib.sha256(settings).hexdigest() / "stitched.npz").is_file()
     assert len(render_calls) > floater_call_count
