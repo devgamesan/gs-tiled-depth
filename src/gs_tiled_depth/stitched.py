@@ -705,6 +705,7 @@ def _reconstruct_stitched(
                 }
             )
             del cached, vertices, faces, tile_report
+            _trim_free_heap_pages()
         if profiler is not None:
             profiler.set_tile(None, "tile_cleanup")
         if use_3d_tiling:
@@ -782,6 +783,7 @@ def _reconstruct_stitched(
                 "mesh_topology": {"stitched": shared_grid_topology},
             }
             del shared_mesh, shared_volume
+            _trim_free_heap_pages()
             if profiler is not None:
                 profiler.set_stage("stitched_checkpoint_write")
             _save_tile(stitched_path, stitched_key, vertices, faces, seam_metrics)

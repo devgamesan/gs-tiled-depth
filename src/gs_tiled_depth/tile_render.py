@@ -11,6 +11,7 @@ import torch.utils.dlpack  # noqa: F401 -- imported explicitly so torch.utils.dl
 
 from .console import log as log_message
 from .gaussian_geometry import _UP_Y_TO_Z, _activated_opacity, _transformed_quaternions
+from .mesh_simplification import _trim_free_heap_pages
 from .virtual_depth import (
     _AXIAL_6_DIRECTIONS,
     DEFAULT_NBV_SETTINGS,
@@ -609,6 +610,7 @@ def _render_tile_mesh(
     if not valid_depth_pixels:
         if not shared_grid_backend:
             del volume
+            _trim_free_heap_pages()
         if profiler is not None:
             profiler.set_stage("cuda_event_synchronization")
             sync_started = time.perf_counter()
@@ -686,7 +688,8 @@ def _render_tile_mesh(
         triangles_tensor = mesh.triangle.indices.to(o3d.core.Device("CPU:0"))
         vertices = np.asarray(vertices_tensor.numpy(), dtype=np.float64)
         triangles = np.asarray(triangles_tensor.numpy(), dtype=np.int64)
-        del volume, mesh
+        del volume, mesh, vertices_tensor, triangles_tensor
+        _trim_free_heap_pages()
         if profiler is not None:
             profiler.record("mesh_extraction", time.perf_counter() - extraction_started)
         if not len(triangles):
@@ -694,13 +697,16 @@ def _render_tile_mesh(
             return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
         return vertices, triangles, valid_depth_pixels
     del volume
+    _trim_free_heap_pages()
     if profiler is not None:
         profiler.record("mesh_extraction", time.perf_counter() - extraction_started)
     if not mesh.has_triangles():
+        del mesh
+        _trim_free_heap_pages()
         _warn_empty_extraction()
         return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
-    return (
-        np.asarray(mesh.vertices, dtype=np.float64),
-        np.asarray(mesh.triangles, dtype=np.int64),
-        valid_depth_pixels,
-    )
+    vertices = np.asarray(mesh.vertices, dtype=np.float64)
+    triangles = np.asarray(mesh.triangles, dtype=np.int64)
+    del mesh
+    _trim_free_heap_pages()
+    return vertices, triangles, valid_depth_pixels

@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 from scipy.spatial import cKDTree
 from trimesh import Trimesh
+from trimesh import triangles as trimesh_triangles
+from trimesh.constants import tol as trimesh_tol
 from trimesh.intersections import slice_faces_plane
 
 from .mesh_simplification import _trim_free_heap_pages, simplify_mesh
@@ -27,25 +29,127 @@ if TYPE_CHECKING:
     from .profiling import RunProfiler
 
 
+def _clip_axis_plane(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    axis: int,
+    bound: float,
+    keep_direction: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Keep the positive side of an axis-aligned plane without copying all triangles."""
+    if not len(vertices) or not len(faces):
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
+    normal = np.zeros(3, dtype=np.float64)
+    normal[axis] = keep_direction
+    origin = np.zeros(3, dtype=np.float64)
+    origin[axis] = bound
+
+    dots = (vertices[:, axis] - bound) * keep_direction
+    v_signs = np.zeros(len(vertices), dtype=np.int8)
+    v_signs[dots < -trimesh_tol.merge] = 1
+    v_signs[dots > trimesh_tol.merge] = -1
+    del dots
+
+    kept_chunks: list[np.ndarray] = []
+    cut_chunks: list[np.ndarray] = []
+    for start in range(0, len(faces), _FACE_REMAP_BATCH_SIZE):
+        stop = min(start + _FACE_REMAP_BATCH_SIZE, len(faces))
+        batch = faces[start:stop]
+        f_signs = v_signs[batch]
+        signs_sum = f_signs.sum(axis=1, dtype=np.int8)
+        signs_asum = np.abs(f_signs).sum(axis=1, dtype=np.int8)
+        onedge = (signs_asum >= 2) & (np.abs(signs_sum) <= 1)
+        inside = signs_sum == -signs_asum
+        on_plane = signs_asum == 0
+        if on_plane.any():
+            check, valid = trimesh_triangles.normals(vertices[batch[on_plane]])
+            dot_check = np.dot(check, normal)
+            inside[on_plane] = valid
+            on_plane[on_plane] = valid
+            inside[on_plane] = dot_check < 0.0
+        if inside.any():
+            kept_chunks.append(batch[inside])
+        if onedge.any():
+            cut_chunks.append(batch[onedge])
+    del v_signs
+
+    if not kept_chunks and not cut_chunks:
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
+
+    kept_faces = (
+        np.concatenate(kept_chunks, axis=0) if kept_chunks else np.empty((0, 3), dtype=np.int64)
+    )
+    del kept_chunks
+
+    if cut_chunks:
+        cut_faces = np.concatenate(cut_chunks, axis=0)
+        del cut_chunks
+        used_v, inv = np.unique(cut_faces, return_inverse=True)
+        del cut_faces
+        sub_vertices = vertices[used_v]
+        del used_v
+        sub_faces = inv.reshape(-1, 3)
+        del inv
+        sliced_vertices, sliced_faces, _ = slice_faces_plane(
+            sub_vertices,
+            sub_faces,
+            normal,
+            origin,
+        )
+        del sub_vertices, sub_faces
+        if len(sliced_faces):
+            base_vertex_count = len(vertices)
+            vertices = np.concatenate(
+                (vertices, np.asarray(sliced_vertices, dtype=np.float64)),
+                axis=0,
+            )
+            sliced_faces_shifted = np.asarray(sliced_faces, dtype=np.int64) + base_vertex_count
+            faces = (
+                np.concatenate((kept_faces, sliced_faces_shifted), axis=0)
+                if len(kept_faces)
+                else sliced_faces_shifted
+            )
+            del sliced_faces_shifted
+        else:
+            faces = kept_faces
+        del sliced_vertices, sliced_faces, kept_faces
+    else:
+        faces = kept_faces
+        del kept_faces
+
+    if not len(faces):
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
+
+    vertices = np.ascontiguousarray(vertices, dtype=np.float64)
+    faces = np.ascontiguousarray(faces, dtype=np.int64)
+    vertices = _compact_vertices_in_place(vertices, faces)
+    _trim_free_heap_pages()
+    return vertices, faces
+
+
 def clip_tile(vertices, faces, lower, upper):
     """Keep mesh faces inside a tile core without adding caps."""
     vertices = np.asarray(vertices, dtype=np.float64)
+    faces = np.asarray(faces, dtype=np.int64)
     for axis in range(len(lower)):
-        normal = np.eye(3)[axis]
-        for bound, keep_direction in ((lower[axis], 1), (upper[axis], -1)):
+        for bound, keep_direction in ((lower[axis], 1.0), (upper[axis], -1.0)):
             if np.isfinite(bound) and len(faces):
-                vertices, faces, _ = slice_faces_plane(
+                vertices, faces = _clip_axis_plane(
                     vertices,
                     faces,
-                    normal * keep_direction,
-                    normal * bound,
+                    axis,
+                    float(bound),
+                    keep_direction,
                 )
+    if not len(faces):
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
     mesh = Trimesh(vertices=vertices, faces=faces, process=False)
     mesh.merge_vertices(digits_vertex=10)
-    return (
-        np.asarray(mesh.vertices).reshape(-1, 3),
-        np.asarray(mesh.faces, dtype=np.int64).reshape(-1, 3),
-    )
+    out_vertices = np.asarray(mesh.vertices, dtype=np.float64).reshape(-1, 3)
+    out_faces = np.asarray(mesh.faces, dtype=np.int64).reshape(-1, 3)
+    del mesh, vertices, faces
+    _trim_free_heap_pages()
+    return out_vertices, out_faces
 
 
 def simplify_tile_mesh(vertices, faces, target_face_ratio, *, preserve_border=True):
