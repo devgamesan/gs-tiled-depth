@@ -43,9 +43,11 @@ def _simplify_with_protected_faces(
     import tempfile
 
     from .mesh_simplification import (
+        _PARTITION_MIN_FACES,
         _copy_array_to_memmap,
         _scratch_face_dtype,
         _trim_free_heap_pages,
+        simplify_arrays,
     )
 
     faces = np.asarray(mesh.faces)
@@ -167,36 +169,67 @@ def _simplify_with_protected_faces(
         protected_local = kept_map[protected]
         del kept_mask, kept_map, boundary_ids, protected
 
-        other_sub = trimesh.Trimesh(
-            vertices=np.asarray(active_vertices[ids], dtype=np.float64),
-            faces=local_faces,
-            process=False,
-        )
-        del local_faces, ids
         other_stage = {**stage, "preserve_border": True}
         target_count = stage.get("target_face_count")
         if target_count is not None:
             other_stage["target_face_count"] = max(4, int(target_count) - n_protected)
 
         other_metrics: dict = {}
-        if scratch_dir is not None:
-            other_simp = simplify_mesh(
-                other_sub, other_stage, scratch_dir=scratch_dir, log=log, metrics=other_metrics
+        if temp_ctx is not None:
+            other_mapped_v = np.lib.format.open_memmap(
+                scratch / "other_vertices.npy", mode="w+", dtype=np.float64, shape=(len(ids), 3)
             )
+            for start in range(0, len(ids), 250_000):
+                stop = min(start + 250_000, len(ids))
+                other_mapped_v[start:stop] = active_vertices[ids[start:stop]]
+            other_mapped_v.flush()
+            other_mapped_f = _copy_array_to_memmap(
+                local_faces, scratch / "other_faces.npy", np.dtype(np.int32)
+            )
+            del local_faces, ids
+            gc.collect()
+            _trim_free_heap_pages()
+            outcome = simplify_arrays(
+                other_mapped_v,
+                other_mapped_f,
+                other_stage,
+                partitioned=bool(
+                    other_stage.get("partitioned", True)
+                    and len(other_mapped_f) >= _PARTITION_MIN_FACES
+                ),
+                log=log,
+                metrics=other_metrics,
+            )
+            del other_mapped_v, other_mapped_f
+            gc.collect()
+            _trim_free_heap_pages()
+            if outcome is None or other_metrics.get("kept_input") or len(outcome[1]) == other_count:
+                return keep_input("unprotected region was not simplified")
+            points, triangles = outcome
         else:
-            other_simp = simplify_mesh(other_sub, other_stage, metrics=other_metrics)
-        if (
-            other_simp is other_sub
-            or other_metrics.get("kept_input")
-            or len(other_simp.faces) == other_count
-        ):
-            del other_sub, other_simp
-            return keep_input("unprotected region was not simplified")
-        del other_sub
-
-        points = np.asarray(other_simp.vertices)
-        triangles = np.asarray(other_simp.faces)
-        del other_simp
+            other_sub = trimesh.Trimesh(
+                vertices=np.asarray(active_vertices[ids], dtype=np.float64),
+                faces=local_faces,
+                process=False,
+            )
+            del local_faces, ids
+            if scratch_dir is not None:
+                other_simp = simplify_mesh(
+                    other_sub, other_stage, scratch_dir=scratch_dir, log=log, metrics=other_metrics
+                )
+            else:
+                other_simp = simplify_mesh(other_sub, other_stage, metrics=other_metrics)
+            if (
+                other_simp is other_sub
+                or other_metrics.get("kept_input")
+                or len(other_simp.faces) == other_count
+            ):
+                del other_sub, other_simp
+                return keep_input("unprotected region was not simplified")
+            del other_sub
+            points = np.asarray(other_simp.vertices)
+            triangles = np.asarray(other_simp.faces)
+            del other_simp
         after = _validate(None, before, points, triangles, boundary_points=before_boundary_points)
         if after is None:
             return keep_input("invalid protected boundary")
@@ -348,6 +381,10 @@ def apply_pipeline(
             # Release checkpoint loader references so resuming past a large stage
             # does not pin its arrays for the remainder of the pipeline.
             del loaded, vertices, faces, meta, extras
+            gc.collect()
+            from .mesh_simplification import _trim_free_heap_pages
+
+            _trim_free_heap_pages()
             if mesh_source is not None:
                 # Release the caller's stitched mesh reference when resuming past stitching.
                 mesh_source()
@@ -445,6 +482,7 @@ def apply_pipeline(
                         semantic_sidecar["confidences"],
                         config["scene"]["up_axis"],
                         source_origin=source_origin,
+                        in_place=mesh_source is not None,
                         log=log,
                         metrics=stair_metrics,
                     )
@@ -464,7 +502,12 @@ def apply_pipeline(
                 if stage_metrics is not None:
                     stage_metrics[name] = shifted_metrics
             elif name == "smoothing":
-                result = operation(result, stage, source_origin=source_origin)
+                result = operation(
+                    result,
+                    stage,
+                    source_origin=source_origin,
+                    consume_input=mesh_source is not None,
+                )
             elif name == "plane_flattening":
                 metrics = {}
                 previous_faces = result.faces
@@ -567,6 +610,8 @@ def apply_pipeline(
                 if stage_metrics is not None:
                     stage_metrics[name] = metrics
                 tread_face_mask = None
+            elif name == "cleaning":
+                result = operation(result, stage, consume_input=mesh_source is not None)
             else:
                 result = operation(result, stage)
         finally:

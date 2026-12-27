@@ -11,6 +11,7 @@ import torch.utils.dlpack  # noqa: F401 -- imported explicitly so torch.utils.dl
 
 from .console import log as log_message
 from .gaussian_geometry import _UP_Y_TO_Z, _activated_opacity, _transformed_quaternions
+from .mesh_simplification import _trim_free_heap_pages
 from .virtual_depth import (
     _AXIAL_6_DIRECTIONS,
     DEFAULT_NBV_SETTINGS,
@@ -97,6 +98,8 @@ def _render_tile_mesh(
     camera_layout="orbit",
     nbv_settings=None,
     meters_per_unit: float = 1.0,
+    clip_lower=None,
+    clip_upper=None,
 ):
     import open3d as o3d
     from gsplat import rasterization
@@ -195,6 +198,19 @@ def _render_tile_mesh(
             sdf_trunc=voxel_size * truncation_voxels,
             color_type=o3d.pipelines.integration.TSDFVolumeColorType.NoColor,
         )
+    core_mask_lower = None
+    core_mask_upper = None
+    core_mask_dims = 0
+    if (
+        not tensor_backend
+        and not shared_grid_backend
+        and clip_lower is not None
+        and clip_upper is not None
+    ):
+        core_mask_margin = (truncation_voxels + 2.0) * voxel_size
+        core_mask_lower = np.asarray(clip_lower, dtype=np.float64) - core_mask_margin
+        core_mask_upper = np.asarray(clip_upper, dtype=np.float64) + core_mask_margin
+        core_mask_dims = len(core_mask_lower)
     color = o3d.geometry.Image(np.zeros((height, width, 3), dtype=np.uint8))
     target_device = torch.device(device)
     if profiler is not None:
@@ -388,6 +404,15 @@ def _render_tile_mesh(
                     shared_core_lower,
                     shared_core_upper,
                     shared_dimensions,
+                )
+            elif core_mask_lower is not None and core_mask_upper is not None:
+                depth_array = _mask_depth_to_tile_core(
+                    depth_array,
+                    intrinsic_matrix,
+                    world_to_camera,
+                    core_mask_lower,
+                    core_mask_upper,
+                    core_mask_dims,
                 )
             transfer_seconds += time.perf_counter() - transfer_started
             rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
@@ -609,6 +634,7 @@ def _render_tile_mesh(
     if not valid_depth_pixels:
         if not shared_grid_backend:
             del volume
+            _trim_free_heap_pages()
         if profiler is not None:
             profiler.set_stage("cuda_event_synchronization")
             sync_started = time.perf_counter()
@@ -686,7 +712,8 @@ def _render_tile_mesh(
         triangles_tensor = mesh.triangle.indices.to(o3d.core.Device("CPU:0"))
         vertices = np.asarray(vertices_tensor.numpy(), dtype=np.float64)
         triangles = np.asarray(triangles_tensor.numpy(), dtype=np.int64)
-        del volume, mesh
+        del volume, mesh, vertices_tensor, triangles_tensor
+        _trim_free_heap_pages()
         if profiler is not None:
             profiler.record("mesh_extraction", time.perf_counter() - extraction_started)
         if not len(triangles):
@@ -694,13 +721,16 @@ def _render_tile_mesh(
             return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
         return vertices, triangles, valid_depth_pixels
     del volume
+    _trim_free_heap_pages()
     if profiler is not None:
         profiler.record("mesh_extraction", time.perf_counter() - extraction_started)
     if not mesh.has_triangles():
+        del mesh
+        _trim_free_heap_pages()
         _warn_empty_extraction()
         return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
-    return (
-        np.asarray(mesh.vertices, dtype=np.float64),
-        np.asarray(mesh.triangles, dtype=np.int64),
-        valid_depth_pixels,
-    )
+    vertices = np.asarray(mesh.vertices, dtype=np.float64)
+    triangles = np.asarray(mesh.triangles, dtype=np.int64)
+    del mesh
+    _trim_free_heap_pages()
+    return vertices, triangles, valid_depth_pixels

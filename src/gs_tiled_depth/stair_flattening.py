@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from typing import Any
 
@@ -26,28 +27,110 @@ def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
     return float(v_sorted[np.searchsorted(cdf, cutoff)])
 
 
+_CLUSTER_NEIGHBOR_OFFSETS: tuple[tuple[int, int, int], ...] = tuple(
+    (dx, dy, dz)
+    for dx in range(-2, 3)
+    for dy in range(-2, 3)
+    for dz in range(-2, 3)
+    if (dx, dy, dz) > (0, 0, 0)
+)
+
+
 def _cluster_seed_faces(points: np.ndarray, radius: float) -> list[np.ndarray]:
+    points = np.asarray(points, dtype=np.float64)
     n = len(points)
     if n == 0:
         return []
-    parent = np.arange(n, dtype=np.int64)
+    if radius < 0:
+        return [np.array([i], dtype=np.int64) for i in range(n)]
+    if radius == 0:
+        order = np.lexsort((points[:, 2], points[:, 1], points[:, 0]))
+        sorted_pts = points[order]
+        breaks = np.flatnonzero(np.any(sorted_pts[1:] != sorted_pts[:-1], axis=1)) + 1
+        groups = np.split(order, breaks)
+        return [np.sort(g.astype(np.int64, copy=False)) for g in groups]
+
+    cell_size = (radius / math.sqrt(3.0)) * (1.0 - 1e-9)
+    origin = points.min(axis=0)
+    coords = np.floor((points - origin) / cell_size).astype(np.int64)
+    order = np.lexsort((coords[:, 2], coords[:, 1], coords[:, 0]))
+    sorted_coords = coords[order]
+    del coords
+
+    breaks = np.flatnonzero(np.any(sorted_coords[1:] != sorted_coords[:-1], axis=1)) + 1
+    starts = np.concatenate(([0], breaks))
+    stops = np.concatenate((breaks, [n]))
+    num_cells = len(starts)
+
+    cell_keys: list[tuple[int, int, int]] = []
+    cell_to_id: dict[tuple[int, int, int], int] = {}
+    cell_slices: list[tuple[int, int]] = []
+    cell_lo = np.empty((num_cells, 3), dtype=np.float64)
+    cell_hi = np.empty((num_cells, 3), dtype=np.float64)
+    for cell_id in range(num_cells):
+        s = int(starts[cell_id])
+        e = int(stops[cell_id])
+        cx, cy, cz = (
+            int(sorted_coords[s, 0]),
+            int(sorted_coords[s, 1]),
+            int(sorted_coords[s, 2]),
+        )
+        key = (cx, cy, cz)
+        cell_keys.append(key)
+        cell_to_id[key] = cell_id
+        cell_slices.append((s, e))
+        cell_pts = points[order[s:e]]
+        cell_lo[cell_id] = cell_pts.min(axis=0)
+        cell_hi[cell_id] = cell_pts.max(axis=0)
+    del sorted_coords, breaks, starts, stops
+
+    parent = list(range(num_cells))
 
     def find(x: int) -> int:
         while parent[x] != x:
             parent[x] = parent[parent[x]]
-            x = int(parent[x])
+            x = parent[x]
         return x
 
-    tree = cKDTree(points)
-    for a, b in tree.query_pairs(radius):
-        ra, rb = find(int(a)), find(int(b))
-        if ra != rb:
-            parent[rb] = ra
+    radius_sq_tol = (radius * (1.0 + 1e-12)) ** 2
+    upper_bound = math.nextafter(float(radius), math.inf)
 
-    groups: dict[int, list[int]] = {}
-    for i in range(n):
-        groups.setdefault(find(i), []).append(i)
-    return [np.asarray(v, dtype=np.int64) for v in groups.values()]
+    for i in range(num_cells):
+        cx, cy, cz = cell_keys[i]
+        lo_i = cell_lo[i]
+        hi_i = cell_hi[i]
+        tree_i: cKDTree | None = None
+        for dx, dy, dz in _CLUSTER_NEIGHBOR_OFFSETS:
+            j = cell_to_id.get((cx + dx, cy + dy, cz + dz))
+            if j is None:
+                continue
+            ri = find(i)
+            rj = find(j)
+            if ri == rj:
+                continue
+            lo_j = cell_lo[j]
+            hi_j = cell_hi[j]
+            gx = max(0.0, float(lo_i[0] - hi_j[0]), float(lo_j[0] - hi_i[0]))
+            gy = max(0.0, float(lo_i[1] - hi_j[1]), float(lo_j[1] - hi_i[1]))
+            gz = max(0.0, float(lo_i[2] - hi_j[2]), float(lo_j[2] - hi_i[2]))
+            if gx * gx + gy * gy + gz * gz > radius_sq_tol:
+                continue
+            if tree_i is None:
+                si, ei = cell_slices[i]
+                tree_i = cKDTree(points[order[si:ei]])
+            sj, ej = cell_slices[j]
+            dists, _ = tree_i.query(points[order[sj:ej]], k=1, distance_upper_bound=upper_bound)
+            if np.any(dists <= radius):
+                parent[rj] = ri
+
+    components: dict[int, list[np.ndarray]] = {}
+    for cell_id in range(num_cells):
+        root = find(cell_id)
+        s, e = cell_slices[cell_id]
+        components.setdefault(root, []).append(order[s:e])
+    return [
+        np.sort(np.concatenate(parts).astype(np.int64, copy=False)) for parts in components.values()
+    ]
 
 
 def _detect_height_peaks(
@@ -237,6 +320,7 @@ def flatten_stairs(
     boundary_weight: float = 1.0,
     min_normal_dot: float = 0.05,
     source_origin: np.ndarray | None = None,
+    in_place: bool = False,
     log=log_message,
     metrics: dict[str, Any] | None = None,
 ) -> tuple[trimesh.Trimesh, np.ndarray]:
@@ -573,6 +657,9 @@ def flatten_stairs(
         f"tread_faces={int(claimed.sum()):,} moved_vertices={moved_count:,} "
         f"flipped={flipped_faces} new_degenerate={new_degen_faces}"
     )
+    if in_place and vertices.flags.writeable and vertices.dtype == np.float64:
+        vertices[touch_verts[local_moved_idx], up_idx] += final_deltas
+        return mesh, claimed
     vertices_out = np.array(vertices, dtype=np.float64, copy=True)
     vertices_out[touch_verts[local_moved_idx], up_idx] += final_deltas
     return mesh_from_arrays(vertices_out, np.asarray(faces, dtype=np.int64)), claimed
