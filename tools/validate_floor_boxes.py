@@ -215,6 +215,9 @@ def run_synthetic_controls(voxel_size: float = 0.02) -> dict[str, Any]:
             "faces_after": int(len(patched.faces)),
             "net_face_delta": int(len(patched.faces) - len(mesh.faces)),
             "box_count": int(metrics["box_count"]),
+            "slab_count": int(metrics.get("slab_count", metrics["box_count"])),
+            "blended_vertices": int(metrics.get("blended_vertices", 0)),
+            "reused_stage1_detection": bool(metrics.get("reused_stage1_detection", False)),
             "accepted_regions": int(metrics["accepted_regions"]),
             "replaced_area_m2": float(metrics["replaced_area"]),
             "rejection_reasons": metrics["rejection_reasons"],
@@ -257,6 +260,7 @@ def _evaluate_boxes_against_baseline(
     base_errs: list[np.ndarray] = []
     patch_errs: list[np.ndarray] = []
     boundary_jumps: list[np.ndarray] = []
+    boundary_jumps_floor: list[np.ndarray] = []
     clearance_false_base = 0
     clearance_false_patch = 0
     clearance_total = 0
@@ -329,6 +333,9 @@ def _evaluate_boxes_against_baseline(
         ok_edge = np.isfinite(hin) & np.isfinite(hout) & (np.abs(hout - py_edge) < 0.25)
         if np.any(ok_edge):
             boundary_jumps.append(np.abs(hin[ok_edge] - hout[ok_edge]))
+        ok_floor = np.isfinite(hin) & np.isfinite(hout) & (np.abs(hout - py_edge) < 0.10)
+        if np.any(ok_floor):
+            boundary_jumps_floor.append(np.abs(hin[ok_floor] - hout[ok_floor]))
 
         # Free-space clearance probe in [y_plane + 0.15, y_plane + 1.50]
         h_clr_b = _cast_down_y(scene_base, xz, plane_y + 1.50)
@@ -358,6 +365,7 @@ def _evaluate_boxes_against_baseline(
         "baseline_height_error": _stats(base_errs),
         "patched_height_error": _stats(patch_errs),
         "boundary_jump": _stats(boundary_jumps),
+        "boundary_jump_floor_only": _stats(boundary_jumps_floor),
         "clearance_probes": clearance_total,
         "clearance_hits_baseline": clearance_false_base,
         "clearance_hits_patched": clearance_false_patch,
@@ -486,8 +494,8 @@ def main() -> None:
         )
         # Ensure plane_flattening always runs freshly against current code while
         # reusing tile, stitch, cleaning, hole_filling, smoothing, semantic, and simplification.
-        pf_ckpt = args.work_dir / "postprocess-plane_flattening.npz"
-        pf_ckpt.unlink(missing_ok=True)
+        for pf_ckpt in args.work_dir.glob("**/postprocess-plane_flattening.npz"):
+            pf_ckpt.unlink(missing_ok=True)
         box_rep = _run_reconstruct(
             args.ply,
             box_cfg_path,
@@ -496,7 +504,8 @@ def main() -> None:
             cfg_dir / "report_box.json",
             args.device,
         )
-        pf_ckpt.unlink(missing_ok=True)
+        for pf_ckpt in args.work_dir.glob("**/postprocess-plane_flattening.npz"):
+            pf_ckpt.unlink(missing_ok=True)
         planar_rep = _run_reconstruct(
             args.ply,
             planar_cfg_path,
