@@ -8,7 +8,8 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
 from .console import log as log_message
-from .mesh_geometry import _face_geometry_arrays
+from .mesh_geometry import _face_centers_and_geometry, _face_geometry_arrays
+from .mesh_topology import _face_adjacency_pairs
 from .surface_geometry import correct_surface, join_fragments
 
 
@@ -131,7 +132,7 @@ def _plane_components(
     faces = np.flatnonzero(eligible)
     if not len(faces):
         return []
-    linked_faces = trimesh.graph.face_adjacency(faces=triangles[faces])
+    linked_faces = _face_adjacency_pairs(triangles[faces], len(vertices))
     graph = csr_matrix(
         (
             np.ones(len(linked_faces), dtype=np.uint8),
@@ -214,8 +215,7 @@ def _detect_plane_regions(
     semantic_settings: dict | None = None,
     vetoed_ceilings: list[int] | None = None,
 ) -> list[tuple[str, np.ndarray, np.ndarray, float, np.ndarray]]:
-    centers = vertices[faces].mean(axis=1)
-    areas, normals = _face_geometry_arrays(vertices, faces)
+    centers, areas, normals = _face_centers_and_geometry(vertices, faces)
     regions = []
     accepted_faces = np.zeros(len(faces), dtype=bool)
     use_ceiling_veto = (

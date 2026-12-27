@@ -345,6 +345,9 @@ def apply_pipeline(
             if stage_topology is not None:
                 stage_topology.update(saved_topology)
             result = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+            # Release checkpoint loader references so resuming past a large stage
+            # does not pin its arrays for the remainder of the pipeline.
+            del loaded, vertices, faces, meta, extras
             if mesh_source is not None:
                 # Release the caller's stitched mesh reference when resuming past stitching.
                 mesh_source()
@@ -368,8 +371,13 @@ def apply_pipeline(
     ):
         from .semantic_inference import _load_sidecar
 
+        remaining_stages = [name for name, _, _ in enabled_stages[start_index:]]
         semantic_sidecar = _load_sidecar(
-            Path(semantic_sidecar_ref["path"]), semantic_sidecar_ref["key"]
+            Path(semantic_sidecar_ref["path"]),
+            semantic_sidecar_ref["key"],
+            voxel_field_only=(
+                not semantic_face_order_valid or "simplification" in remaining_stages
+            ),
         )
         if semantic_sidecar is None:
             raise RuntimeError(
@@ -463,8 +471,22 @@ def apply_pipeline(
                 previous_vertex_count = len(result.vertices)
                 plane_semantic = None
                 if semantic_sidecar is not None:
-                    if semantic_face_order_valid and len(result.faces) == len(
-                        semantic_sidecar["labels"]
+                    if (
+                        semantic_face_order_valid
+                        and "labels" not in semantic_sidecar
+                        and semantic_sidecar_ref is not None
+                    ):
+                        from .semantic_inference import _load_sidecar
+
+                        reloaded = _load_sidecar(
+                            Path(semantic_sidecar_ref["path"]), semantic_sidecar_ref["key"]
+                        )
+                        if reloaded is not None:
+                            semantic_sidecar = reloaded
+                    if (
+                        semantic_face_order_valid
+                        and "labels" in semantic_sidecar
+                        and len(result.faces) == len(semantic_sidecar["labels"])
                     ):
                         plane_semantic = semantic_sidecar
                     else:
@@ -475,6 +497,8 @@ def apply_pipeline(
                             result,
                             config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
                         )
+                        semantic_sidecar = None
+                        gc.collect()
                 result = operation(
                     result,
                     stage,
@@ -503,6 +527,20 @@ def apply_pipeline(
                 )
                 del previous_faces
             elif name == "simplification":
+                # Drop pre-simplification face-level semantic arrays before QEM when
+                # voxel_field is available for reprojection (and cached on disk for fallback).
+                if (
+                    semantic_sidecar is not None
+                    and semantic_sidecar_ref is not None
+                    and "voxel_field" in semantic_sidecar
+                    and any(key in semantic_sidecar for key in ("labels", "confidences", "views"))
+                ):
+                    for key in ("labels", "confidences", "views"):
+                        semantic_sidecar.pop(key, None)
+                    gc.collect()
+                    from .mesh_simplification import _trim_free_heap_pages
+
+                    _trim_free_heap_pages()
                 metrics = {}
                 if tread_face_mask is not None and np.any(tread_face_mask):
                     result = _simplify_with_protected_faces(
@@ -522,6 +560,9 @@ def apply_pipeline(
                     result = operation(result, stage, metrics=metrics)
                 if result is not previous:
                     semantic_face_order_valid = False
+                    if semantic_sidecar is not None and "voxel_field" in semantic_sidecar:
+                        for key in ("labels", "confidences", "views"):
+                            semantic_sidecar.pop(key, None)
                 saved_metrics[name] = metrics
                 if stage_metrics is not None:
                     stage_metrics[name] = metrics

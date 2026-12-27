@@ -32,15 +32,39 @@ def _edge_records(faces: np.ndarray, vertex_count: int) -> np.ndarray:
     return records
 
 
+def _has_degenerate_faces(faces: np.ndarray) -> bool:
+    for start in range(0, len(faces), _FACE_BATCH_SIZE):
+        batch = faces[start : start + _FACE_BATCH_SIZE]
+        if np.any(
+            (batch[:, 0] == batch[:, 1])
+            | (batch[:, 1] == batch[:, 2])
+            | (batch[:, 2] == batch[:, 0])
+        ):
+            return True
+    return False
+
+
 def edge_topology_counts(faces: np.ndarray, vertex_count: int) -> dict[str, int]:
     """Count boundary and non-manifold edges by their distinct incident faces."""
     if len(faces) == 0:
         return {"boundary_edges": 0, "non_manifold_edges": 0}
 
-    degenerate_faces = (
-        (faces[:, 0] == faces[:, 1]) | (faces[:, 1] == faces[:, 2]) | (faces[:, 2] == faces[:, 0])
-    )
-    if not np.any(degenerate_faces) and vertex_count <= _UINT32_MAX:
+    has_degenerate = _has_degenerate_faces(faces)
+    if not has_degenerate and max(len(faces), vertex_count) <= np.iinfo(np.int32).max:
+        from ._simplification import edge_topology_counts_linear
+
+        bucket_faces = (
+            faces
+            if faces.dtype in (np.dtype(np.int32), np.dtype(np.int64))
+            else np.asarray(faces, dtype=np.int64)
+        )
+        boundary_count, non_manifold = edge_topology_counts_linear(bucket_faces, vertex_count)
+        return {
+            "boundary_edges": int(boundary_count),
+            "non_manifold_edges": int(non_manifold),
+        }
+
+    if not has_degenerate and vertex_count <= _UINT32_MAX:
         keys = _sorted_edge_keys(faces)
         singleton = _singleton_edges_from_keys(keys)
         group_ends = np.empty(len(keys), dtype=bool)
