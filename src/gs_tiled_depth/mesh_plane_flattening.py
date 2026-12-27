@@ -454,6 +454,7 @@ def flatten_mesh_planes(
     regions = []
     if source_origin is None:
         source_origin = np.zeros(3)
+    use_floor_box = bool(settings["floor"]) and settings.get("floor_mode", "planar") == "box"
     mesh = _flatten_walls_and_ceilings(
         mesh,
         settings,
@@ -491,54 +492,81 @@ def flatten_mesh_planes(
                 else ""
             )
         )
-    if not regions and not terrain:
-        return mesh
-    vertices = np.asarray(mesh.vertices)
-    faces = np.asarray(mesh.faces)
-    origin = np.asarray(mesh.bounds).mean(axis=0)
-    local = [(ids, n, float(d + origin @ n)) for ids, n, d in regions]
-    log(f"[plane_flattening] aligning intersections across {len(local):,} planes")
-    aligned, metrics["intersections"] = align_intersections(
-        vertices - origin, faces, local, voxel_size, origin=origin + source_origin
-    )
-    if metrics["intersections"]["moved_vertices"]:
-        vertices = aligned + origin
-    faces, metrics["gap_filling"] = fill_observed_gaps(
-        vertices,
-        faces,
-        regions,
-        voxel_size,
-        evidence,
-        source_origin=source_origin,
-        bridge_regions=regions[floor_start:] + terrain,
-        log=log,
-    )
-    # Local fits guide triangulation only. Adjacent tiles are not physical junctions.
-    local.extend((ids, n, float(d + origin @ n)) for ids, n, d in terrain)
-    log(f"[plane_flattening] rebuilding plane meshes across {len(local):,} regions")
-    triangles, metrics["remesh"] = rebuild_planes(
-        vertices - origin,
-        faces,
-        local,
-        voxel_size,
-        origin + source_origin,
-        bridge_faces=metrics["gap_filling"]["bridge_faces"],
-    )
-    metrics["merged_faces"] = len(faces) - len(triangles)
-    metrics["faces_after_merge"] = len(triangles)
-    log(
-        f"[plane_flattening] rebuilt={metrics['remesh']['rebuilt']} "
-        f"filled_loops={metrics['gap_filling']['filled_loops']} "
-        f"faces={len(mesh.faces):,}->{len(triangles):,}"
-    )
-    if (
-        metrics["intersections"]["moved_vertices"]
-        or triangles is not faces
-        or len(faces) != len(mesh.faces)
-    ):
-        mesh = trimesh.Trimesh(vertices=vertices, faces=triangles, process=False)
-        if metrics["merged_faces"]:
-            mesh.remove_unreferenced_vertices()
+    if regions or terrain:
+        vertices = np.asarray(mesh.vertices)
+        faces = np.asarray(mesh.faces)
+        origin = np.asarray(mesh.bounds).mean(axis=0)
+        local = [(ids, n, float(d + origin @ n)) for ids, n, d in regions]
+        log(f"[plane_flattening] aligning intersections across {len(local):,} planes")
+        aligned, metrics["intersections"] = align_intersections(
+            vertices - origin, faces, local, voxel_size, origin=origin + source_origin
+        )
+        if metrics["intersections"]["moved_vertices"]:
+            vertices = aligned + origin
+        faces, metrics["gap_filling"] = fill_observed_gaps(
+            vertices,
+            faces,
+            regions,
+            voxel_size,
+            evidence,
+            source_origin=source_origin,
+            bridge_regions=regions[floor_start:] + terrain,
+            log=log,
+        )
+        # Local fits guide triangulation only. Adjacent tiles are not physical junctions.
+        local.extend((ids, n, float(d + origin @ n)) for ids, n, d in terrain)
+        log(f"[plane_flattening] rebuilding plane meshes across {len(local):,} regions")
+        triangles, metrics["remesh"] = rebuild_planes(
+            vertices - origin,
+            faces,
+            local,
+            voxel_size,
+            origin + source_origin,
+            bridge_faces=metrics["gap_filling"]["bridge_faces"],
+        )
+        metrics["merged_faces"] = len(faces) - len(triangles)
+        metrics["faces_after_merge"] = len(triangles)
+        log(
+            f"[plane_flattening] rebuilt={metrics['remesh']['rebuilt']} "
+            f"filled_loops={metrics['gap_filling']['filled_loops']} "
+            f"faces={len(mesh.faces):,}->{len(triangles):,}"
+        )
+        if (
+            metrics["intersections"]["moved_vertices"]
+            or triangles is not faces
+            or len(faces) != len(mesh.faces)
+        ):
+            mesh = trimesh.Trimesh(vertices=vertices, faces=triangles, process=False)
+            if metrics["merged_faces"]:
+                mesh.remove_unreferenced_vertices()
+    if use_floor_box:
+        from .floor_box_replacement import replace_floor_with_boxes
+
+        box_semantic = None
+        if semantic_data is not None:
+            if len(mesh.faces) == len(semantic_data["labels"]):
+                box_semantic = semantic_data
+            else:
+                from .semantic_inference import reproject_semantic_labels
+
+                box_semantic = reproject_semantic_labels(semantic_data, mesh, voxel_size)
+        floor_box: dict = {}
+        mesh = replace_floor_with_boxes(
+            mesh,
+            up_axis,
+            voxel_size,
+            semantic_data=box_semantic,
+            semantic_settings=semantic_settings if box_semantic is not None else None,
+            source_origin=source_origin,
+            metrics=floor_box,
+            log=log,
+        )
+        metrics["floor_box_replacement"] = floor_box
+        log(
+            f"[floor_box] detected={floor_box['detected']} "
+            f"boxes={floor_box['box_count']} replaced_area={floor_box['replaced_area']:.6g} "
+            f"net_face_delta={floor_box['net_face_delta']}"
+        )
     return mesh
 
 
