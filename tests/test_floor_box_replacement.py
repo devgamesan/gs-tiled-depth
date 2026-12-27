@@ -439,3 +439,22 @@ def test_perimeter_blending_smooths_floor_skirt_and_protects_wall_and_threshold(
     # Wall vertices must remain completely unchanged.
     wall_mask = verts[:, 2] > 1.02
     np.testing.assert_array_equal(blended[wall_mask], verts[wall_mask])
+
+
+def test_continuous_undulating_terrain_does_not_create_artificial_terraces() -> None:
+    """Smoothly undulating terrain must not be sliced into stepped adjacent boxes."""
+    mesh = _make_grid_floor(
+        size_x=12.0,
+        size_y=6.0,
+        step=0.05,
+        up_axis="Y",
+        height_fn=lambda x, y: LEVEL + 0.14 * np.sin(1.2 * x),
+    )
+    metrics: dict = {}
+    replace_floor_with_boxes(mesh, "Y", VOXEL, metrics=metrics)
+
+    assert metrics["rejection_reasons"].get("artificial_terrace", 0) >= 1 or (
+        metrics["box_count"] == 0
+    )
+    assert metrics["slab_count"] == 0
+    assert metrics["box_count"] == 0

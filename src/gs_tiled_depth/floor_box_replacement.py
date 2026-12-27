@@ -34,6 +34,7 @@ DEFAULT_FLOOR_BOX_SETTINGS: dict[str, float | int] = {
     "removal_tolerance_voxels": 3.5,
     "terrain_band_voxels": 3.0,
     "terrain_max_levels": 8,
+    "terrain_max_terrace_border_ratio": 5.0,
     "perimeter_blend_width_voxels": 16.0,
     "perimeter_blend_max_delta_voxels": 1.5,
 }
@@ -911,6 +912,93 @@ def _extract_flat_planes_from_terrain(
     return extracted
 
 
+def _filter_artificial_terraces(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    upward_areas: np.ndarray,
+    total_areas: np.ndarray,
+    sub_planes: list[tuple[np.ndarray, np.ndarray, float]],
+    max_border_ratio: float,
+) -> tuple[
+    list[tuple[np.ndarray, np.ndarray, float]],
+    list[tuple[np.ndarray, float, float]],
+]:
+    """Reject horizontal terrain sub-levels that share long flat borders (artificial terraces).
+
+    Genuine stepped floors are separated by steep risers (> 15 deg), so their flat
+    faces share few edges. Smoothly undulating terrain sliced into horizontal bands
+    produces many long shared edges between adjacent bands.
+    """
+    if len(sub_planes) < 2 or max_border_ratio <= 0:
+        return sub_planes, []
+
+    cos15 = float(np.cos(np.deg2rad(15.0)))
+    flat15 = upward_areas > cos15 * total_areas
+    sub_id = np.full(len(faces), -1, dtype=np.int32)
+    areas = np.zeros(len(sub_planes), dtype=np.float64)
+    for i, (sub_mask, _, _) in enumerate(sub_planes):
+        sub_id[sub_mask & flat15] = i
+        areas[i] = float(np.maximum(upward_areas[sub_mask], 0.0).sum())
+
+    owned = np.flatnonzero(sub_id >= 0)
+    if not len(owned):
+        return sub_planes, []
+
+    tri = faces[owned]
+    edges = np.vstack(
+        (
+            np.sort(tri[:, [0, 1]], axis=1),
+            np.sort(tri[:, [1, 2]], axis=1),
+            np.sort(tri[:, [2, 0]], axis=1),
+        )
+    )
+    edge_sub = np.tile(sub_id[owned], 3)
+    n_verts = np.uint64(len(vertices))
+    keys = edges[:, 0].astype(np.uint64) * n_verts + edges[:, 1].astype(np.uint64)
+    order = np.argsort(keys, kind="mergesort")
+    ks, es, ev = keys[order], edge_sub[order], edges[order]
+    hit = np.flatnonzero((ks[:-1] == ks[1:]) & (es[:-1] != es[1:]))
+    if not len(hit):
+        return sub_planes, []
+
+    pair_len: dict[tuple[int, int], float] = {}
+    total_len = np.zeros(len(sub_planes), dtype=np.float64)
+    lengths = np.linalg.norm(vertices[ev[hit, 1]] - vertices[ev[hit, 0]], axis=1)
+    for idx, length in zip(hit.tolist(), lengths.tolist(), strict=True):
+        a, b = int(es[idx]), int(es[idx + 1])
+        key = (a, b) if a < b else (b, a)
+        pair_len[key] = pair_len.get(key, 0.0) + length
+        total_len[a] += length
+        total_len[b] += length
+
+    ratios = total_len / np.sqrt(np.maximum(areas, 1e-12))
+    rejected = ratios >= max_border_ratio
+    if not np.any(rejected):
+        return sub_planes, []
+
+    # Propagate once from a rejected band to smaller direct neighbors sharing a
+    # substantial flat border, preventing trailing fringe slices from creating steps.
+    to_reject: set[int] = set()
+    for (a, b), plen in pair_len.items():
+        if rejected[a] and not rejected[b] and areas[b] <= areas[a]:
+            if plen / np.sqrt(max(areas[b], 1e-12)) >= 0.8:
+                to_reject.add(b)
+        elif rejected[b] and not rejected[a] and areas[a] <= areas[b]:
+            if plen / np.sqrt(max(areas[a], 1e-12)) >= 0.8:
+                to_reject.add(a)
+    for idx in to_reject:
+        rejected[idx] = True
+
+    kept: list[tuple[np.ndarray, np.ndarray, float]] = []
+    rejected_info: list[tuple[np.ndarray, float, float]] = []
+    for i, sp in enumerate(sub_planes):
+        if rejected[i]:
+            rejected_info.append((sp[0], float(areas[i]), float(ratios[i])))
+        else:
+            kept.append(sp)
+    return kept, rejected_info
+
+
 def _record_rejection(metrics: dict[str, Any], reason: str, details: dict[str, Any]) -> None:
     reasons: dict[str, int] = metrics.setdefault("rejection_reasons", {})
     reasons[reason] = reasons.get(reason, 0) + 1
@@ -1019,6 +1107,7 @@ def replace_floor_with_boxes(
     removal_tol = float(cfg["removal_tolerance_voxels"]) * voxel_size
     terrain_band_voxels = float(cfg["terrain_band_voxels"])
     terrain_max_levels = int(cfg["terrain_max_levels"])
+    terrain_max_border_ratio = float(cfg["terrain_max_terrace_border_ratio"])
     blend_width = float(cfg["perimeter_blend_width_voxels"]) * voxel_size
     blend_max_delta = float(cfg["perimeter_blend_max_delta_voxels"]) * voxel_size
 
@@ -1069,13 +1158,38 @@ def replace_floor_with_boxes(
                 band_voxels=terrain_band_voxels,
                 max_levels=terrain_max_levels,
             )
+            kept_sub_planes, rejected_terraces = _filter_artificial_terraces(
+                vertices,
+                faces,
+                upward_areas,
+                total_areas,
+                sub_planes,
+                terrain_max_border_ratio,
+            )
+            if rejected_terraces:
+                rej_area = sum(a for _, a, _ in rejected_terraces)
+                for rej_mask, rej_a, rej_r in rejected_terraces:
+                    _record_rejection(
+                        summary,
+                        "artificial_terrace",
+                        {
+                            "candidate": raw_idx,
+                            "faces": int(rej_mask.sum()),
+                            "area": rej_a,
+                            "border_ratio": rej_r,
+                        },
+                    )
+                emit(
+                    f"[floor_box] candidate {raw_idx} rejected {len(rejected_terraces)} "
+                    f"artificial_terrace sub-levels (area={rej_area:.3f})"
+                )
             claimed_terrain = np.zeros(len(faces), dtype=bool)
-            for sub_idx, (sub_mask, sub_n, sub_d) in enumerate(sub_planes, start=1):
+            for sub_idx, (sub_mask, sub_n, sub_d) in enumerate(kept_sub_planes, start=1):
                 claimed_terrain |= sub_mask
                 raw_candidates.append((raw_idx, f"{raw_idx}.t{sub_idx}", sub_mask, sub_n, sub_d))
             unclaimed = mask & ~claimed_terrain
             unclaimed_area = float(np.maximum(upward_areas[unclaimed], 0.0).sum())
-            if not sub_planes or unclaimed_area >= min_region_area:
+            if not kept_sub_planes or unclaimed_area >= min_region_area:
                 _record_rejection(
                     summary,
                     "terrain_non_planar",
@@ -1083,12 +1197,12 @@ def replace_floor_with_boxes(
                         "candidate": raw_idx,
                         "faces": int(unclaimed.sum()),
                         "area": unclaimed_area,
-                        "extracted_levels": len(sub_planes),
+                        "extracted_levels": len(kept_sub_planes),
                     },
                 )
                 emit(
                     f"[floor_box] candidate {raw_idx} terrain unclaimed: "
-                    f"extracted_levels={len(sub_planes)} "
+                    f"extracted_levels={len(kept_sub_planes)} "
                     f"unclaimed_faces={int(unclaimed.sum()):,} unclaimed_area={unclaimed_area:.3f}"
                 )
             continue
