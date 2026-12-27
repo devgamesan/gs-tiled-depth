@@ -8,6 +8,8 @@ import numpy as np
 import trimesh
 from scipy.sparse import coo_matrix
 
+from .console import Progress
+from .console import log as log_message
 from .mesh_geometry import _face_geometry_arrays
 from .mesh_simplification import _trim_free_heap_pages
 from .mesh_topology import (
@@ -130,8 +132,10 @@ def smooth_mesh(
     *,
     source_origin: np.ndarray | None = None,
     consume_input: bool = False,
+    log=log_message,
 ) -> trimesh.Trimesh:
-    if int(settings["iterations"]) <= 0 or len(mesh.vertices) == 0:
+    iterations = int(settings["iterations"])
+    if iterations <= 0 or len(mesh.vertices) == 0:
         return mesh
     source = np.asarray(mesh.vertices)
     faces = np.asarray(mesh.faces)
@@ -139,6 +143,7 @@ def smooth_mesh(
     fixed = np.zeros(vertex_count, dtype=bool)
     if len(faces) == 0:
         return mesh.copy()
+    log(f"[smoothing] building adjacency for {len(faces):,} faces")
     consumed_faces = False
     if (
         consume_input
@@ -218,7 +223,10 @@ def smooth_mesh(
     step_scale = np.empty(vertex_count, dtype=np.float32)
     buf_a = np.empty_like(source)
     buf_b: np.ndarray | None = None
-    for _ in range(int(settings["iterations"])):
+    log(f"[smoothing] running up to {iterations:,} iterations")
+    progress = Progress("[smoothing] iterations completed", emit=log)
+    for completed in range(iterations):
+        progress.update(completed, iterations)
         before_is_source = vertices is source
         before_digest = None if before_is_source else _vertex_digest(vertices)
         # Pick a writable candidate buffer distinct from both source and vertices.

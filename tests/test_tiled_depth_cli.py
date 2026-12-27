@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,7 +13,7 @@ import torch
 import trimesh
 import yaml
 
-from gs_tiled_depth import stitched, tile_render, virtual_depth
+from gs_tiled_depth import console, stitched, tile_render, virtual_depth
 from gs_tiled_depth.cli import main
 from gs_tiled_depth.config import load_config
 from gs_tiled_depth.mesh_topology import (
@@ -2190,7 +2191,7 @@ def test_apply_pipeline_releases_owned_mesh_after_stage_replaces_it(monkeypatch)
     owner = [mesh]
     del mesh
 
-    def replace_mesh(source, settings, *, consume_input=False):
+    def replace_mesh(source, settings, *, consume_input=False, log=None):
         assert len(source.faces) > 0
         return trimesh.creation.box()
 
@@ -2321,6 +2322,37 @@ def test_cli_requires_explicit_config(command):
         main([command, "input.ply", "--output", "output.usdc"])
 
 
+def test_cli_progress_is_rate_limited_and_stays_on_one_line(monkeypatch, capsys):
+    ticks = iter([0.0, 5.0, 15.0, 16.0, 30.0])
+    monkeypatch.setattr(console, "monotonic", lambda: next(ticks))
+    progress = console.Progress("[semantic]")
+    for index in range(1, 5):
+        progress.update(index, 4, detail="views")
+    console.log("scene\nname\r\x1b.usdc")
+
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.split("] ", 1)[1] for line in lines] == [
+        "[semantic] views 2/4 elapsed=15.0s",
+        "[semantic] views 4/4 elapsed=30.0s",
+        r"scene\nname\r\x1b.usdc",
+    ]
+
+
+def test_cli_progress_reports_during_blocking_work(monkeypatch):
+    monkeypatch.setattr(console, "_PROGRESS_INTERVAL_SECONDS", 0.01)
+    reported = Event()
+    messages = []
+
+    def emit(message):
+        messages.append(message)
+        reported.set()
+
+    progress = console.Progress("[gsplat]", emit=emit)
+    with progress.waiting("waiting for CUDA extension"):
+        assert reported.wait(2)
+    assert messages[0].startswith("[gsplat] waiting for CUDA extension elapsed=")
+
+
 def test_usd_postprocess_preserves_input_stage_axis_and_units(tmp_path):
     pytest.importorskip("pxr")
     config = sample_config()
@@ -2412,7 +2444,7 @@ def test_gaussian_rotation_is_converted_with_the_input_up_axis():
     [("Y", "2d"), ("Z", "2d"), ("Y", "3d"), ("Z", "3d")],
 )
 def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
-    tmp_path, monkeypatch, up_axis, tiling_mode
+    tmp_path, monkeypatch, capsys, up_axis, tiling_mode
 ):
     from gs_tiled_depth import stitched
 
@@ -2510,6 +2542,9 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     assert render_calls and set(render_calls) == {up_axis}
     first_render_count = len(render_calls)
     report = yaml.safe_load(report_path.read_text(encoding="utf-8"))
+    stdout = capsys.readouterr().out.splitlines()
+    assert any(f"[tile 1/{report['tile_count']} " in line and "elapsed=" in line for line in stdout)
+    assert any("[input] loaded 4 Gaussians" in line for line in stdout)
     assert report["tiling_mode"] == tiling_mode
     assert report["input_gaussians"] == count
     assert report["low_opacity_gaussians"] is None
@@ -2575,6 +2610,9 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     assert cached_report["tiles"][0]["historical_gpu_peak_memory_bytes"] == 0
     assert cached_report["tiles"][0]["historical_gpu_peak_memory_scope"] == "tile"
     assert len(render_calls) == first_render_count
+    stdout = capsys.readouterr().out
+    assert f"[tile 1/{cached_report['tile_count']} " in stdout
+    assert "checkpoint reused" in stdout
 
     if up_axis == "Y" and tiling_mode == "2d":
         virtual_depth = reconstruction["virtual_depth"]

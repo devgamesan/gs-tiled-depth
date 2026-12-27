@@ -7,6 +7,7 @@ from numba import njit
 
 from ._replay import _used_indices, protected_face_count
 from ._simplification import topology_with_boundary
+from .console import Progress
 
 _MAX_PART_FACES = 20_000_000
 _MAX_PARTITIONS = 16
@@ -201,11 +202,12 @@ def _part(vertices, source, mask, used, ratio, conservative, offset, shared, log
     return _simplify_local_part(vertices, ids, faces, ratio, conservative, offset, shared, log)
 
 
-def _extract_part(source, part_id, pid, vertex_count):
+def _extract_part(source, part_id, pid, vertex_count, progress: Progress):
     used = np.zeros(vertex_count, dtype=bool)
     face_count = 0
     for start in range(0, len(source), _BATCH_SIZE):
         stop = min(start + _BATCH_SIZE, len(source))
+        progress.update(start, 2 * len(source))
         sel = part_id[start:stop] == pid
         if sel.any():
             selected = source[start:stop][sel]
@@ -221,6 +223,7 @@ def _extract_part(source, part_id, pid, vertex_count):
     cursor = 0
     for start in range(0, len(source), _BATCH_SIZE):
         stop = min(start + _BATCH_SIZE, len(source))
+        progress.update(len(source) + start, 2 * len(source))
         sel = part_id[start:stop] == pid
         if sel.any():
             selected = source[start:stop][sel]
@@ -305,10 +308,14 @@ def simplify_partitioned(vertices, faces, requested, metrics, log, before, depth
     )
     parts = []
     offset = len(vertices)
-    for pid in active_ids:
-        ids, local_faces = _extract_part(faces, part_id, int(pid), len(vertices))
+    for index, pid in enumerate(active_ids, start=1):
+        label = f"[simplification] partition {index}/{len(active_ids)}"
+        log(f"{label} extracting faces")
+        progress = Progress(f"{label} scanning faces", emit=log)
+        ids, local_faces = _extract_part(faces, part_id, int(pid), len(vertices), progress)
         if ids is None or local_faces is None:
             continue
+        log(f"{label} simplifying {len(local_faces):,} faces")
         part = _simplify_local_part(
             vertices, ids, local_faces, ratio, conservative, offset, shared, log
         )
@@ -324,6 +331,7 @@ def simplify_partitioned(vertices, faces, requested, metrics, log, before, depth
         return None
     target = sum(part[2] for part in parts)
     restored = sum(part[3] for part in parts)
+    log("[simplification] merging partitions")
     merged = _merge_many(vertices, parts)
     if merged is None:
         return None

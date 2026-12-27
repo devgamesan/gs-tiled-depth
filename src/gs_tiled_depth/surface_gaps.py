@@ -3,6 +3,11 @@
 import numpy as np
 from scipy.spatial import cKDTree
 
+from .console import Progress
+from .console import log as log_message
+
+_RAYCAST_BATCH_SIZE = 250_000
+
 
 def _candidates(vertices, faces, regions, voxel_size, source_origin):
     from .mesh_hole_filling import _triangulate_simple_loop
@@ -174,22 +179,42 @@ class _IncrementalTopologyGuard:
         return True
 
 
-def _blocked(vertices, faces, centers, normals, voxel_size):
+def _blocked(vertices, faces, centers, normals, voxel_size, log):
     """Check both sides of all proposed fills with one mesh acceleration structure."""
     import open3d as o3d
 
+    log(f"[plane_flattening] indexing {len(faces):,} faces for gap raycasts")
     scene = o3d.t.geometry.RaycastingScene()
     scene.add_triangles(
         o3d.core.Tensor(np.asarray(vertices, dtype=np.float32)),
         o3d.core.Tensor(np.asarray(faces, dtype=np.uint32)),
     )
-    rays = np.vstack((np.column_stack((centers, normals)), np.column_stack((centers, -normals))))
-    distances = scene.cast_rays(o3d.core.Tensor(rays.astype(np.float32)))["t_hit"].numpy()
-    return distances.reshape(2, -1).min(axis=0) <= 8 * voxel_size
+    log(f"[plane_flattening] checking {len(centers):,} gap sample points with raycasts")
+    blocked = np.empty(len(centers), dtype=bool)
+    progress = Progress("[plane_flattening] gap raycast samples checked", emit=log)
+    for start in range(0, len(centers), _RAYCAST_BATCH_SIZE):
+        batch = slice(start, start + _RAYCAST_BATCH_SIZE)
+        points = centers[batch]
+        directions = normals[batch]
+        rays = np.vstack(
+            (np.column_stack((points, directions)), np.column_stack((points, -directions)))
+        )
+        distances = scene.cast_rays(o3d.core.Tensor(rays.astype(np.float32)))["t_hit"].numpy()
+        blocked[batch] = distances.reshape(2, -1).min(axis=0) <= 8 * voxel_size
+        progress.update(min(batch.stop, len(centers)), len(centers))
+    return blocked
 
 
 def fill_observed_gaps(
-    vertices, faces, regions, voxel_size, evidence, *, source_origin=0.0, bridge_regions=()
+    vertices,
+    faces,
+    regions,
+    voxel_size,
+    evidence,
+    *,
+    source_origin=0.0,
+    bridge_regions=(),
+    log=log_message,
 ):
     """Append supported caps, retaining all original face indices and vertex positions."""
     metrics = dict(
@@ -211,7 +236,10 @@ def fill_observed_gaps(
 
     tree = None
     caps, normals = [], []
+    log("[plane_flattening] looking for gaps with surface evidence")
+    progress = Progress("[plane_flattening] looking for supported gap patches", emit=log)
     for cap, direction, ring in _candidates(vertices, faces, regions, voxel_size, source_origin):
+        progress.heartbeat(f"candidate {metrics['candidate_loops']:,}")
         metrics["candidate_loops"] += 1
         if tree is None:
             tree = cKDTree(evidence["positions"])
@@ -225,10 +253,13 @@ def fill_observed_gaps(
     cap_count = len(caps)
     from .floor_contours import bridges as contour_bridges
 
+    log("[plane_flattening] looking for bridges between contours")
+    progress = Progress("[plane_flattening] looking for supported bridges", emit=log)
     runs = []
     for cap, direction, ring, samples, pair in contour_bridges(
         vertices, faces, bridge_regions, voxel_size, source_origin, metrics
     ):
+        progress.heartbeat(f"candidate {metrics['candidate_bridges']:,}")
         metrics["candidate_bridges"] += 1
         if tree is None:
             tree = cKDTree(evidence["positions"])
@@ -249,7 +280,9 @@ def fill_observed_gaps(
     del tree
     lengths = np.array([len(cap) for cap in caps])
     centers = vertices[np.vstack(caps)].mean(axis=1)
-    blocked = _blocked(vertices, faces, centers, np.repeat(normals, lengths, axis=0), voxel_size)
+    blocked = _blocked(
+        vertices, faces, centers, np.repeat(normals, lengths, axis=0), voxel_size, log
+    )
     rejected = np.logical_or.reduceat(blocked, np.r_[0, np.cumsum(lengths)[:-1]])
     # Centroid rays can miss a small obstacle near a corner. Conservatively
     # veto overlapping bounds of unrelated triangles in the swept volume.
@@ -257,6 +290,7 @@ def fill_observed_gaps(
     bridges = 0
     taken = set()
     if not rejected.all():
+        log("[plane_flattening] indexing faces for gap overlap checks")
         low = vertices[faces[:, 0]].copy()
         high = low.copy()
         for column in (1, 2):
@@ -266,7 +300,11 @@ def fill_observed_gaps(
         spatial = cKDTree((low + high) * 0.5)
         radius = np.max(high - low) * 0.5
         guard = _IncrementalTopologyGuard(faces, len(vertices))
-        for i in np.flatnonzero(~rejected):
+        candidates = np.flatnonzero(~rejected)
+        log(f"[plane_flattening] checking {len(candidates):,} gap patches for overlap")
+        progress = Progress("[plane_flattening] gap patches checked for overlap", emit=log)
+        for index, i in enumerate(candidates):
+            progress.update(index, len(candidates))
             cap = caps[i]
             rim = np.unique(cap)
             extent = np.abs(normals[i]) * (8 * voxel_size)

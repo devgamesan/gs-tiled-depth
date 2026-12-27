@@ -18,10 +18,11 @@ import torch
 import trimesh
 from scipy.spatial import cKDTree
 
+from .console import Progress
 from .console import log as log_message
 from .gaussian_geometry import _activated_opacity, _transformed_quaternions
 from .plyio import read_gaussian_ply
-from .virtual_depth import _camera_matrices, _valid_depth
+from .virtual_depth import _camera_matrices, _gsplat_first_use, _valid_depth
 
 CLASS_NAMES = ("unknown", "floor_ground", "wall_ceiling", "stairs", "obstacle")
 UNKNOWN_ID = 0
@@ -334,6 +335,7 @@ def _occupied_surface_cells(
     region_size: float = 16.0,
     min_faces: int = 20,
     max_camera_height_frac: float = 0.78,
+    progress: Progress | None = None,
 ) -> list[dict[str, Any]]:
     """Find occupied horizontal scene cells for region-scaled semantic camera placement."""
     if not len(mesh.faces):
@@ -350,7 +352,9 @@ def _occupied_surface_cells(
 
     cell_points: dict[tuple[int, int], list[np.ndarray]] = {}
     upward_count = 0
-    for _, _, centroids, normals in _iter_face_geometry(mesh.vertices, mesh.faces):
+    for start, _, centroids, normals in _iter_face_geometry(mesh.vertices, mesh.faces):
+        if progress is not None:
+            progress.update(start, len(mesh.faces), detail="finding occupied regions by face")
         upward = normals[:, up_idx] >= 0.7
         if not np.any(upward):
             continue
@@ -525,6 +529,7 @@ def _chunked_raycast_queries(
     dist_points: np.ndarray | None = None,
     rays: np.ndarray | None = None,
     chunk_faces: int = _FREESPACE_RAYCAST_CHUNK_FACES,
+    progress: Progress | None = None,
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Evaluate exact distance and ray-hit queries by streaming Embree scenes in face chunks."""
     from .mesh_simplification import _trim_free_heap_pages
@@ -546,6 +551,8 @@ def _chunked_raycast_queries(
     step = max(1, int(chunk_faces))
     n_verts = len(vertices)
     for start in range(0, len(faces), step):
+        if progress is not None:
+            progress.update(start, len(faces), detail="raycasting camera clearance by face")
         sub_faces = faces[start : start + step]
         used = np.zeros(n_verts, dtype=bool)
         used[sub_faces] = True
@@ -584,6 +591,8 @@ def _indoor_freespace_cameras(
     min_clearance: float = 0.35,
     min_ray_clearance: float = 0.65,
     n_occupied_cells: int = 1,
+    *,
+    progress: Progress | None = None,
 ):
     """Place eye-level cameras in mesh-verified free space, preferring finite surface hits."""
     if not len(mesh.faces):
@@ -605,7 +614,9 @@ def _indoor_freespace_cameras(
     up_vec[up_idx] = 1.0
 
     cell_points: dict[tuple[int, int], list[np.ndarray]] = {}
-    for _, _, centroids, normals in _iter_face_geometry(mesh.vertices, mesh.faces):
+    for start, _, centroids, normals in _iter_face_geometry(mesh.vertices, mesh.faces):
+        if progress is not None:
+            progress.update(start, len(mesh.faces), detail="finding indoor camera stations by face")
         upward = normals[:, up_idx] >= 0.7
         if not np.any(upward):
             continue
@@ -658,7 +669,7 @@ def _indoor_freespace_cameras(
     ).astype(np.float32)
     if scene is None:
         dists_all, hits_all = _chunked_raycast_queries(
-            mesh.vertices, mesh.faces, dist_points=cands_all, rays=rays_all
+            mesh.vertices, mesh.faces, dist_points=cands_all, rays=rays_all, progress=progress
         )
         assert dists_all is not None and hits_all is not None
     else:
@@ -714,7 +725,9 @@ def _indoor_freespace_cameras(
             ray_rows.append(np.concatenate((pos, direction)).astype(np.float32))
     station_rays = np.asarray(ray_rows, dtype=np.float32)
     if scene is None:
-        _, station_hits = _chunked_raycast_queries(mesh.vertices, mesh.faces, rays=station_rays)
+        _, station_hits = _chunked_raycast_queries(
+            mesh.vertices, mesh.faces, rays=station_rays, progress=progress
+        )
         assert station_hits is not None
     else:
         station_hits = scene.cast_rays(o3d.core.Tensor(station_rays))["t_hit"].numpy()
@@ -1020,6 +1033,7 @@ def _transfer_multiview(
     normal_weight_power: float = 0.0,
     batch_size: int = _FACE_BATCH_SIZE,
     include_probs: bool = False,
+    progress: Progress | None = None,
 ) -> dict[str, np.ndarray]:
     """Transfer sparse voxel semantic field to mesh faces in bounded-memory batches."""
     n_faces = len(mesh.faces)
@@ -1065,6 +1079,8 @@ def _transfer_multiview(
     for start, end, c_batch, n_batch in _iter_face_geometry(
         mesh.vertices, mesh.faces, batch_size=batch_size
     ):
+        if progress is not None:
+            progress.update(start, n_faces, detail="transferring labels by face")
         if origin is not None:
             c_batch = c_batch + origin
         c_f32 = c_batch.astype(np.float32, copy=False)
@@ -1240,10 +1256,24 @@ def _load_sidecar(path: Path, key: str, *, voxel_field_only: bool = False) -> di
 
 
 def _load_eomt(model_id: str, device: torch.device):
+    from huggingface_hub import utils as hub_utils
+    from transformers.utils import logging as transformers_logging
+
     auto_processor_cls, model_cls, image_cls = _import_semantic_dependencies()
     dtype = torch.float16 if device.type == "cuda" else torch.float32
-    processor = auto_processor_cls.from_pretrained(model_id)
-    model = model_cls.from_pretrained(model_id, torch_dtype=dtype).to(device)
+    transformers_progress = transformers_logging.is_progress_bar_enabled()
+    hub_progress = not hub_utils.are_progress_bars_disabled()
+    transformers_logging.disable_progress_bar()
+    try:
+        processor = auto_processor_cls.from_pretrained(model_id)
+        model = model_cls.from_pretrained(model_id, dtype=dtype).to(device)
+    finally:
+        if transformers_progress:
+            transformers_logging.enable_progress_bar()
+        if hub_progress and hub_utils.are_progress_bars_disabled():
+            hub_utils.enable_progress_bars()
+        elif not hub_progress and not hub_utils.are_progress_bars_disabled():
+            hub_utils.disable_progress_bars()
     model.eval()
     commit = getattr(model.config, "_commit_hash", None)
     if commit is None:
@@ -1339,7 +1369,9 @@ def run_semantic_inference(
 
     # Compute mesh-based regions and indoor freespace cameras before loading PLY/EoMT
     # so the Embree BVH is released prior to Gaussian and model allocations.
-    occupied_cells = _occupied_surface_cells(mesh, source_origin, context)
+    log(f"[semantic] planning cameras mode={camera_mode} faces={len(mesh.faces):,}")
+    camera_progress = Progress("[semantic]", emit=log)
+    occupied_cells = _occupied_surface_cells(mesh, source_origin, context, progress=camera_progress)
     n_cells = max(1, len(occupied_cells))
     cameras_groups: list[tuple[list[tuple[np.ndarray, np.ndarray]], float, float, float]] = []
     if camera_mode in ("indoor_freespace", "combined"):
@@ -1351,6 +1383,7 @@ def run_semantic_inference(
             (width, height),
             fov_degrees,
             n_occupied_cells=n_cells,
+            progress=camera_progress,
         )
         if cams_f:
             cameras_groups.append((cams_f, focal_f, near_f, far_f))
@@ -1358,10 +1391,12 @@ def run_semantic_inference(
 
         _trim_free_heap_pages()
 
-    log(f"[semantic] loading model={model_id} camera_mode={camera_mode} device={device}")
-    processor, model, image_cls, dtype, commit, id2label = _load_eomt(model_id, device)
+    log(f"[semantic] loading model={model_id} on {device} (first use may download model files)")
+    with Progress("[semantic]", emit=log).waiting("loading model files"):
+        processor, model, image_cls, dtype, commit, id2label = _load_eomt(model_id, device)
     coarse_lut, _ = build_coarse_mapping(id2label)
 
+    log("[semantic] loading source Gaussians for color rendering")
     data = read_gaussian_ply(context["ply_path"])
     missing_dc = [f"f_dc_{c}" for c in range(3) if f"f_dc_{c}" not in data.columns]
     if missing_dc:
@@ -1420,6 +1455,8 @@ def run_semantic_inference(
         f"[semantic] rendering and inferring {total_cams} views "
         f"(regions={n_cells}, resolution={width}x{height})"
     )
+    view_progress = Progress("[semantic]", emit=log)
+    rendered_views = 0
 
     for cameras, focal, near, far in cameras_groups:
         intrinsic_matrix = np.asarray(
@@ -1432,7 +1469,7 @@ def run_semantic_inference(
 
         for _, w2c in cameras:
             camera_tensor = torch.as_tensor(w2c, dtype=torch.float32, device=device).unsqueeze(0)
-            with torch.inference_mode():
+            with _gsplat_first_use(device, log), torch.inference_mode():
                 rendered, alpha, _ = rasterization(
                     means=means_gpu,
                     quats=quats_gpu,
@@ -1485,11 +1522,15 @@ def run_semantic_inference(
                 coarse_probs=coarse_probs,
                 conf=conf,
             )
+            rendered_views += 1
+            view_progress.update(rendered_views, total_cams, detail="views inferred")
 
     del means_gpu, quats_gpu, scales_gpu, opacities_gpu, colors_gpu, model, processor
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
+    log(f"[semantic] transferring labels to {len(mesh.faces):,} mesh faces")
+    transfer_progress = Progress("[semantic]", emit=log)
     semantic_voxel_size = voxel_size * 2.0
     field = accumulator.finalize(source_origin=source_origin)
     del accumulator
@@ -1504,6 +1545,7 @@ def run_semantic_inference(
         radius_voxels=1.5,
         normal_dot_min=0.3,
         normal_weight_power=0.0,
+        progress=transfer_progress,
     )
     voxel_field = {
         "centers": field["centers"],

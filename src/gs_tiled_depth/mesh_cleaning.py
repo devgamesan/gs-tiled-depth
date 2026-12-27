@@ -10,6 +10,8 @@ from numba import njit
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
+from .console import Progress
+from .console import log as log_message
 from .mesh_simplification import _trim_free_heap_pages
 from .mesh_topology import (
     _FACE_BATCH_SIZE,
@@ -153,7 +155,7 @@ def _filter_faces_by_mask(faces: np.ndarray, keep_mask: np.ndarray, dtype: np.dt
 
 
 def clean_mesh(
-    mesh: trimesh.Trimesh, settings: dict, *, consume_input: bool = False
+    mesh: trimesh.Trimesh, settings: dict, *, consume_input: bool = False, log=log_message
 ) -> trimesh.Trimesh:
     if not len(mesh.faces):
         if not len(mesh.vertices):
@@ -165,14 +167,18 @@ def clean_mesh(
     vertices = np.asarray(mesh.vertices)
     faces = np.asarray(mesh.faces)
     vertex_count = len(vertices)
+    log(f"[cleaning] checking {len(faces):,} faces for duplicates")
     keep_faces = _unique_face_keep_mask(faces, vertex_count)
     _trim_free_heap_pages()
     minimum_area = float(settings["min_triangle_area"])
+    log(f"[cleaning] checking triangle areas across {len(faces):,} faces")
+    progress = Progress("[cleaning] triangle areas checked", emit=log)
     for start, stop, areas in _face_areas(vertices, faces):
         keep_faces[start:stop] &= areas > 0
         if minimum_area > 0:
             keep_faces[start:stop] &= areas >= minimum_area
         del areas
+        progress.update(stop, len(faces))
 
     minimum_component_area = float(settings["min_component_area"])
     needs_component_filter = minimum_component_area > 0 and np.any(keep_faces)
@@ -191,6 +197,7 @@ def clean_mesh(
 
     int32_max = np.iinfo(np.int32).max
     fits_int32 = vertex_count <= int32_max and kept_count <= int32_max
+    log(f"[cleaning] gathering {kept_count:,} retained faces")
     filtered_faces = _filter_faces_by_mask(
         faces, keep_faces, np.dtype(np.int32 if fits_int32 else np.int64)
     )
@@ -202,6 +209,7 @@ def clean_mesh(
     _trim_free_heap_pages()
 
     if needs_component_filter and len(filtered_faces):
+        log(f"[cleaning] finding connected components across {len(filtered_faces):,} faces")
         if fits_int32 and vertex_count <= _UINT32_MAX:
             component_count, component_ids = _packed_edge_component_labels(
                 filtered_faces, vertex_count
@@ -228,12 +236,15 @@ def clean_mesh(
             del adjacency, rows, columns
             component_count, component_ids = connected_components(graph, directed=False)
             del graph
+        log(f"[cleaning] measuring areas of {component_count:,} components")
+        progress = Progress("[cleaning] component face areas measured", emit=log)
         component_areas = np.zeros(component_count, dtype=np.float64)
         for start, stop, areas in _face_areas(vertices, filtered_faces):
             component_areas += np.bincount(
                 component_ids[start:stop], weights=areas, minlength=component_count
             )
             del areas
+            progress.update(stop, len(filtered_faces))
         keep_component = component_areas >= minimum_component_area
         del component_areas
         write = 0
@@ -255,6 +266,7 @@ def clean_mesh(
             "cleaning removed all faces. Check the input geometry, min_triangle_area and min_component_area."
         )
 
+    log(f"[cleaning] compacting vertices for {len(filtered_faces):,} retained faces")
     referenced = np.zeros(vertex_count, dtype=bool)
     for start in range(0, len(filtered_faces), _FACE_BATCH_SIZE):
         referenced[filtered_faces[start : start + _FACE_BATCH_SIZE]] = True
