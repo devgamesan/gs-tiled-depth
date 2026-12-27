@@ -9,10 +9,10 @@ from typing import TYPE_CHECKING
 import numpy as np
 from scipy.spatial import cKDTree
 from trimesh import Trimesh
+from trimesh import geometry as trimesh_geometry
 from trimesh import grouping as trimesh_grouping
 from trimesh import triangles as trimesh_triangles
 from trimesh.constants import tol as trimesh_tol
-from trimesh.intersections import slice_faces_plane
 
 from .console import Progress
 from .mesh_simplification import _trim_free_heap_pages, simplify_mesh
@@ -43,8 +43,6 @@ def _clip_axis_plane(
         return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
     normal = np.zeros(3, dtype=np.float64)
     normal[axis] = keep_direction
-    origin = np.zeros(3, dtype=np.float64)
-    origin[axis] = bound
 
     dots = (vertices[:, axis] - bound) * keep_direction
     v_signs = np.zeros(len(vertices), dtype=np.int8)
@@ -73,9 +71,9 @@ def _clip_axis_plane(
             kept_chunks.append(batch[inside])
         if onedge.any():
             cut_chunks.append(batch[onedge])
-    del v_signs
 
     if not kept_chunks and not cut_chunks:
+        del v_signs
         return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
 
     kept_faces = (
@@ -86,36 +84,111 @@ def _clip_axis_plane(
     if cut_chunks:
         cut_faces = np.concatenate(cut_chunks, axis=0)
         del cut_chunks
-        used_v, inv = np.unique(cut_faces, return_inverse=True)
-        del cut_faces
-        sub_vertices = vertices[used_v]
-        del used_v
-        sub_faces = inv.reshape(-1, 3)
-        del inv
-        sliced_vertices, sliced_faces, _ = slice_faces_plane(
-            sub_vertices,
-            sub_faces,
-            normal,
-            origin,
+        cut_signs = v_signs[cut_faces]
+        del v_signs
+        cut_signs_sum = cut_signs.sum(axis=1, dtype=np.int8)
+
+        # Compute edge intersections against the axis-aligned plane directly while
+        # preserving original vertex IDs on the retained side so kept and clipped
+        # faces remain connected along interior edges.
+        o = vertices[cut_faces]
+        d = np.roll(o, -1, axis=1) - o
+        num = (bound - o[:, :, axis]) * keep_direction
+        denom = d[:, :, axis] * keep_direction
+        denom[denom == 0.0] = 1e-12
+        dist = np.divide(num, denom)
+        int_points = dist[:, :, None] * d + o
+        del o, d, num, denom, dist
+
+        new_vertex_chunks: list[np.ndarray] = [vertices]
+        new_face_chunks: list[np.ndarray] = [kept_faces] if len(kept_faces) else []
+        next_vertex_id = len(vertices)
+
+        quad_mask = cut_signs_sum < 0
+        if quad_mask.any():
+            quad_faces = cut_faces[quad_mask]
+            quad_signs = cut_signs[quad_mask]
+            quad_int_points = int_points[quad_mask]
+            num_quads = len(quad_faces)
+            row_idx = np.arange(num_quads)
+            quad_int_inds = np.where(quad_signs == 1)[1]
+            quad_int_verts = quad_faces[
+                row_idx[:, None],
+                np.stack(((quad_int_inds + 1) % 3, (quad_int_inds + 2) % 3), axis=1),
+            ]
+            new_quad_ids = np.arange(
+                next_vertex_id, next_vertex_id + 2 * num_quads, dtype=np.int64
+            ).reshape(num_quads, 2)
+            new_quad_faces = np.concatenate((quad_int_verts, new_quad_ids), axis=1)
+            new_quad_vertices = quad_int_points[
+                row_idx[:, None],
+                np.stack(((quad_int_inds + 2) % 3, quad_int_inds), axis=1),
+                :,
+            ].reshape(2 * num_quads, 3)
+            new_vertex_chunks.append(new_quad_vertices)
+            new_face_chunks.append(
+                np.asarray(trimesh_geometry.triangulate_quads(new_quad_faces), dtype=np.int64)
+            )
+            next_vertex_id += 2 * num_quads
+            del (
+                quad_faces,
+                quad_signs,
+                quad_int_points,
+                row_idx,
+                quad_int_inds,
+                quad_int_verts,
+                new_quad_ids,
+                new_quad_faces,
+                new_quad_vertices,
+            )
+
+        tri_mask = ~quad_mask
+        if tri_mask.any():
+            tri_faces = cut_faces[tri_mask]
+            tri_signs = cut_signs[tri_mask]
+            tri_int_points = int_points[tri_mask]
+            num_tris = len(tri_faces)
+            row_idx = np.arange(num_tris)
+            tri_int_inds = np.where(tri_signs == -1)[1]
+            tri_int_verts = tri_faces[row_idx, tri_int_inds].reshape(num_tris, 1)
+            new_tri_ids = np.arange(
+                next_vertex_id, next_vertex_id + 2 * num_tris, dtype=np.int64
+            ).reshape(num_tris, 2)
+            new_tri_faces = np.concatenate((tri_int_verts, new_tri_ids), axis=1)
+            new_tri_vertices = tri_int_points[
+                row_idx[:, None],
+                np.stack((tri_int_inds, (tri_int_inds + 2) % 3), axis=1),
+                :,
+            ].reshape(2 * num_tris, 3)
+            new_vertex_chunks.append(new_tri_vertices)
+            new_face_chunks.append(new_tri_faces)
+            next_vertex_id += 2 * num_tris
+            del (
+                tri_faces,
+                tri_signs,
+                tri_int_points,
+                row_idx,
+                tri_int_inds,
+                tri_int_verts,
+                new_tri_ids,
+                new_tri_faces,
+                new_tri_vertices,
+            )
+
+        del cut_faces, cut_signs, cut_signs_sum, int_points, quad_mask, tri_mask, kept_faces
+        if len(new_vertex_chunks) > 1:
+            vertices = np.concatenate(new_vertex_chunks, axis=0)
+        del new_vertex_chunks
+        faces = (
+            np.concatenate(new_face_chunks, axis=0)
+            if len(new_face_chunks) > 1
+            else new_face_chunks[0]
+            if new_face_chunks
+            else np.empty((0, 3), dtype=np.int64)
         )
-        del sub_vertices, sub_faces
-        if len(sliced_faces):
-            base_vertex_count = len(vertices)
-            vertices = np.concatenate(
-                (vertices, np.asarray(sliced_vertices, dtype=np.float64)),
-                axis=0,
-            )
-            sliced_faces_shifted = np.asarray(sliced_faces, dtype=np.int64) + base_vertex_count
-            faces = (
-                np.concatenate((kept_faces, sliced_faces_shifted), axis=0)
-                if len(kept_faces)
-                else sliced_faces_shifted
-            )
-            del sliced_faces_shifted
-        else:
-            faces = kept_faces
-        del sliced_vertices, sliced_faces, kept_faces
+        del new_face_chunks
     else:
+        del v_signs
         faces = kept_faces
         del kept_faces
 
