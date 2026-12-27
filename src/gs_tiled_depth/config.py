@@ -127,11 +127,13 @@ def _validate(config: dict[str, Any]) -> None:
     _expect_mapping(
         plane_flattening,
         "mesh_postprocess.plane_flattening",
-        {"floor", "stairs", "walls", "ceiling", "semantic"},
+        {"floor", "floor_mode", "stairs", "walls", "ceiling", "semantic"},
     )
     for key in ("floor", "stairs", "walls", "ceiling"):
         plane_flattening.setdefault(key, key == "floor")
         _boolean(plane_flattening[key], f"plane_flattening.{key}")
+    if "floor_mode" in plane_flattening and plane_flattening["floor_mode"] not in {"planar", "box"}:
+        raise ValueError("plane_flattening.floor_mode must be planar or box")
 
     semantic = plane_flattening.setdefault("semantic", {})
     _expect_mapping(
@@ -441,7 +443,7 @@ def _validate(config: dict[str, Any]) -> None:
             "geometric_fill_max_diameter",
         },
         "smoothing": {"enabled", "iterations", "lambda", "mu", "preserve_boundary"},
-        "plane_flattening": {"floor", "stairs", "walls", "ceiling", "semantic"},
+        "plane_flattening": {"floor", "floor_mode", "stairs", "walls", "ceiling", "semantic"},
         "simplification": {
             "enabled",
             "target_face_ratio",
