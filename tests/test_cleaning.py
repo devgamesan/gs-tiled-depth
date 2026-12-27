@@ -201,3 +201,32 @@ def test_clean_cli_preserves_existing_output_when_all_faces_are_removed(
     assert result == 2
     assert "removed all faces" in capsys.readouterr().err
     assert output.read_bytes() == b"original"
+
+
+def test_clean_mesh_consume_input_matches_and_releases_source():
+    settings = {"min_triangle_area": 0.0, "min_component_area": 0.5}
+    vertices = [[0, 0, 0], [1, 0, 0], [0, 1, 0], [10, 0, 0], [10.1, 0, 0], [10, 0.1, 0]]
+    faces = [[0, 1, 2], [3, 4, 5]]
+    ref_mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    consumed_mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+
+    ref = clean_mesh(ref_mesh, settings, consume_input=False)
+    got = clean_mesh(consumed_mesh, settings, consume_input=True)
+
+    np.testing.assert_array_equal(got.vertices, ref.vertices)
+    np.testing.assert_array_equal(got.faces, ref.faces)
+    assert len(ref_mesh.faces) == 2
+    assert len(ref_mesh.vertices) == 6
+    assert len(consumed_mesh.faces) == 0
+    assert len(consumed_mesh.vertices) == 0
+
+    # No-op early return must leave input intact even when consume_input=True.
+    keep_mesh = trimesh.Trimesh(
+        vertices=[[0, 0, 0], [2, 0, 0], [0, 2, 0]], faces=[[0, 1, 2]], process=False
+    )
+    kept = clean_mesh(
+        keep_mesh, {"min_triangle_area": 0.0, "min_component_area": 0.0}, consume_input=True
+    )
+    assert kept is keep_mesh
+    assert len(keep_mesh.faces) == 1
+    assert len(keep_mesh.vertices) == 3

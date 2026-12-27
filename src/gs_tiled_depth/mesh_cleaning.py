@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gc
+
 import numpy as np
 import trimesh
 from numba import njit
@@ -150,7 +152,9 @@ def _filter_faces_by_mask(faces: np.ndarray, keep_mask: np.ndarray, dtype: np.dt
     return filtered
 
 
-def clean_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
+def clean_mesh(
+    mesh: trimesh.Trimesh, settings: dict, *, consume_input: bool = False
+) -> trimesh.Trimesh:
     if not len(mesh.faces):
         if not len(mesh.vertices):
             return mesh
@@ -191,6 +195,10 @@ def clean_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
         faces, keep_faces, np.dtype(np.int32 if fits_int32 else np.int64)
     )
     del keep_faces
+    if consume_input:
+        mesh.faces = None
+        del faces
+        gc.collect()
     _trim_free_heap_pages()
 
     if needs_component_filter and len(filtered_faces):
@@ -259,5 +267,9 @@ def clean_mesh(mesh: trimesh.Trimesh, settings: dict) -> trimesh.Trimesh:
     del remap
     compact_vertices = vertices[referenced]
     del referenced
+    if consume_input:
+        mesh.vertices = None
+        del vertices
+        gc.collect()
     _trim_free_heap_pages()
     return trimesh.Trimesh(vertices=compact_vertices, faces=filtered_faces, process=False)

@@ -2190,7 +2190,7 @@ def test_apply_pipeline_releases_owned_mesh_after_stage_replaces_it(monkeypatch)
     owner = [mesh]
     del mesh
 
-    def replace_mesh(source, settings):
+    def replace_mesh(source, settings, *, consume_input=False):
         assert len(source.faces) > 0
         return trimesh.creation.box()
 

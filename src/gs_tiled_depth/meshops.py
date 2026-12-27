@@ -567,6 +567,8 @@ def apply_pipeline(
                 if stage_metrics is not None:
                     stage_metrics[name] = metrics
                 tread_face_mask = None
+            elif name == "cleaning":
+                result = operation(result, stage, consume_input=mesh_source is not None)
             else:
                 result = operation(result, stage)
         finally:
