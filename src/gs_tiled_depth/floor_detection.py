@@ -1,10 +1,10 @@
 """Detect broad floors and ramps in centered Y-up coordinates."""
 
 import numpy as np
-import trimesh
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
+from .mesh_topology import _FACE_BATCH_SIZE, _face_adjacency_pairs
 from .surface_geometry import join_fragments
 
 
@@ -101,10 +101,12 @@ def _ground_band(centers, areas, seed, voxel_size, width=10):
     return (rise >= -3 * voxel_size) & (rise <= 4 * voxel_size)
 
 
-def _terrain_mask(faces, centers, areas, eligible, owner, best, voxel_size):
+def _terrain_mask(faces, centers, areas, eligible, owner, best, voxel_size, vertex_count):
     """Reserve broad continuous sheets that compete for several poor plane fits."""
     ids = np.flatnonzero(eligible)
-    pairs = trimesh.graph.face_adjacency(faces=faces[ids])
+    if not len(ids):
+        return np.zeros(len(faces), bool)
+    pairs = _face_adjacency_pairs(faces[ids], vertex_count)
     graph = csr_matrix(
         (np.ones(len(pairs), bool), (pairs[:, 0], pairs[:, 1])), shape=(len(ids), len(ids))
     )
@@ -132,15 +134,20 @@ def _terrain_mask(faces, centers, areas, eligible, owner, best, voxel_size):
 
 def detect_floors(vertices: np.ndarray, faces: np.ndarray, voxel_size: float):
     """Yield disjoint floor masks with plane parameters, or None for local terrain."""
-    triangles = vertices[faces]
-    cross = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
-    areas = cross[:, 1] * 0.5
-    lengths = np.linalg.norm(cross, axis=1)
+    n_faces = len(faces)
+    areas = np.empty(n_faces, dtype=np.float64)
+    lengths = np.empty(n_faces, dtype=np.float64)
+    centers = np.empty((n_faces, 3), dtype=np.float64)
+    for start in range(0, n_faces, _FACE_BATCH_SIZE):
+        stop = min(start + _FACE_BATCH_SIZE, n_faces)
+        triangles = vertices[faces[start:stop]]
+        cross = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+        areas[start:stop] = cross[:, 1] * 0.5
+        lengths[start:stop] = np.linalg.norm(cross, axis=1)
+        centers[start:stop] = triangles.mean(axis=1)
     seed = areas > 0.25 * lengths
     if not seed.any():
         return
-    centers = triangles.mean(axis=1)
-    del triangles, cross
     ground = _ground_band(centers, areas, seed, voxel_size)
     ground &= _ground_band(centers, areas, seed, voxel_size, width=40)
     seed &= ground
@@ -151,8 +158,9 @@ def detect_floors(vertices: np.ndarray, faces: np.ndarray, voxel_size: float):
     # Peel off the strongest consensus before fitting the next level. Resolve
     # ramp transitions by nearest plane over all three vertices, not fit order.
     models = []
-    owner = np.full(len(faces), -1, dtype=np.int32)
-    best = np.full(len(faces), np.inf)
+    owner = np.full(n_faces, -1, dtype=np.int32)
+    best = np.full(n_faces, np.inf)
+    distance = np.empty(n_faces, dtype=np.float64)
     for _ in range(16):
         plane = _floor_plane(points, weight, voxel_size)
         if plane is None:
@@ -169,7 +177,11 @@ def detect_floors(vertices: np.ndarray, faces: np.ndarray, voxel_size: float):
         )
         keep = residual > 0.75 * voxel_size
         points, weight = points[keep], weight[keep]
-        distance = np.abs(vertices @ normal + offset)[faces].max(axis=1)
+        vertex_distance = np.abs(vertices @ normal + offset)
+        for start in range(0, n_faces, _FACE_BATCH_SIZE):
+            stop = min(start + _FACE_BATCH_SIZE, n_faces)
+            distance[start:stop] = vertex_distance[faces[start:stop]].max(axis=1)
+        del vertex_distance
         closer = ground & (areas > 0.08 * lengths) & (distance <= tolerance) & (distance < best)
         # Secondary peaks in noisy level surfaces describe the same floor.
         # Preserve the strongest consensus wherever it already explains all
@@ -180,6 +192,7 @@ def detect_floors(vertices: np.ndarray, faces: np.ndarray, voxel_size: float):
         best[closer] = distance[closer]
         owner[closer] = len(models)
         models.append(plane)
+    del distance
 
     terrain = _terrain_mask(
         faces,
@@ -189,7 +202,9 @@ def detect_floors(vertices: np.ndarray, faces: np.ndarray, voxel_size: float):
         owner,
         best,
         voxel_size,
+        len(vertices),
     )
+    del best, lengths
     if terrain.any():
         owner[terrain] = -1
         yield terrain, None, None
@@ -198,20 +213,25 @@ def detect_floors(vertices: np.ndarray, faces: np.ndarray, voxel_size: float):
     # can split noisy ramps into artificial terraces. Keep such regions intact.
     ambiguous = np.zeros(len(faces), dtype=bool)
     if len(models) > 1:
-        pairs = trimesh.graph.face_adjacency(faces=faces)
-        left, right = owner[pairs].T
-        borders = pairs[(left >= 0) & (right >= 0) & (left != right)]
-        normals = np.array([model[0] for model in models])
-        a, b = owner[borders].T
-        parallel = np.sum(normals[a] * normals[b], axis=1) > np.cos(np.deg2rad(1))
-        inclined = np.minimum(normals[a, 1], normals[b, 1]) < np.cos(np.deg2rad(1))
-        ambiguous[borders[parallel & inclined]] = True
+        owned_ids = np.flatnonzero(owner >= 0)
+        if len(owned_ids):
+            local_pairs = _face_adjacency_pairs(faces[owned_ids], len(vertices))
+            if len(local_pairs):
+                pairs = owned_ids[local_pairs]
+                left, right = owner[pairs].T
+                borders = pairs[left != right]
+                if len(borders):
+                    normals = np.array([model[0] for model in models])
+                    a, b = owner[borders].T
+                    parallel = np.sum(normals[a] * normals[b], axis=1) > np.cos(np.deg2rad(1))
+                    inclined = np.minimum(normals[a, 1], normals[b, 1]) < np.cos(np.deg2rad(1))
+                    ambiguous[borders[parallel & inclined]] = True
 
     for index, (normal, offset) in enumerate(models):
         ids = np.flatnonzero(owner == index)
         if not len(ids):
             continue
-        pairs = trimesh.graph.face_adjacency(faces=faces[ids])
+        pairs = _face_adjacency_pairs(faces[ids], len(vertices))
         graph = csr_matrix(
             (np.ones(len(pairs), dtype=bool), (pairs[:, 0], pairs[:, 1])),
             shape=(len(ids), len(ids)),

@@ -83,17 +83,32 @@ def _seam_normals(points, faces, ids):
     return normals[:-1] / np.maximum(np.linalg.norm(normals[:-1], axis=1, keepdims=True), 1e-30)
 
 
+_INT32_MAX = np.iinfo(np.int32).max
+
+
+def _faces_matching_vertex_mask(faces, mask, *, min_count: int = 1):
+    selected = []
+    for start in range(0, len(faces), _FACE_VALIDATION_BATCH_SIZE):
+        stop = min(start + _FACE_VALIDATION_BATCH_SIZE, len(faces))
+        hits = mask[faces[start:stop]].sum(axis=1) >= min_count
+        if hits.any():
+            selected.append(np.flatnonzero(hits) + start)
+    return np.concatenate(selected) if selected else np.empty(0, dtype=np.int64)
+
+
 def _split_seams(points, faces, owners, epsilon, tolerance):
     """Split a coarse edge only along a unique in-plane open path between welded endpoints."""
     if not owners:
         return faces
-    boundary = _boundary_edges(faces)
+    boundary = _boundary_edges(faces, vertex_count=len(points))
     neighbors = {}
     for a, b in boundary:
+        a, b = int(a), int(b)
         neighbors.setdefault(a, []).append(b)
         neighbors.setdefault(b, []).append(a)
     splits = {}
     for a, b in boundary:
+        a, b = int(a), int(b)
         if a not in owners or b not in owners or len(owners[a] & owners[b]) < 2:
             continue
         shared = sorted(owners[a] & owners[b])
@@ -132,14 +147,22 @@ def _split_seams(points, faces, owners, epsilon, tolerance):
         return (u, v) if u < v else (v, u)
 
     # Only edges incident to interior path vertices can conflict with new fan spokes.
-    interior = {v for path in splits.values() for v in path[1:-1]}
-    incident = faces[np.isin(faces, list(interior)).any(axis=1)]
-    occupied = {edge(u, v) for a, b, c in incident for u, v in ((a, b), (b, c), (c, a))}
+    interior_mask = np.zeros(len(points), dtype=bool)
+    for path in splits.values():
+        interior_mask[path[1:-1]] = True
+    incident = faces[_faces_matching_vertex_mask(faces, interior_mask, min_count=1)]
+    del interior_mask
+    occupied = {edge(int(u), int(v)) for a, b, c in incident for u, v in ((a, b), (b, c), (c, a))}
+    del incident
     consumed = set()
-    affected = np.flatnonzero(np.isin(faces, list(owners)).sum(axis=1) >= 2)
+    owner_mask = np.zeros(len(points), dtype=bool)
+    owner_mask[list(owners)] = True
+    affected = _faces_matching_vertex_mask(faces, owner_mask, min_count=2)
+    del owner_mask
     extra = []
     for i in affected:
         for a, b, c in (np.roll(faces[i], k) for k in range(3)):
+            a, b, c = int(a), int(b), int(c)
             path = splits.get((a, b))
             if path and c not in path:
                 rays = points[path] - points[c]
@@ -156,11 +179,38 @@ def _split_seams(points, faces, owners, epsilon, tolerance):
                 faces[i] = path[0], path[1], c
                 extra.extend((u, v, c) for u, v in zip(path[1:-1], path[2:], strict=True))
                 break
-    return np.vstack((faces, extra)) if extra else faces
+    return np.vstack((faces, np.asarray(extra, dtype=faces.dtype))) if extra else faces
 
 
-def _boundary_edges(faces, *, return_topology: bool = False):
-    if len(faces) and faces.min() >= 0 and faces.max() <= _UINT32_MAX:
+def _boundary_edges(faces, *, return_topology: bool = False, vertex_count: int | None = None):
+    if len(faces):
+        min_index = int(faces.min())
+        max_index = int(faces.max()) if vertex_count is None else vertex_count - 1
+    else:
+        min_index = 0
+        max_index = -1
+    if len(faces) == 0:
+        boundary = np.empty((0, 2), dtype=np.int64)
+        if not return_topology:
+            return boundary
+        return boundary, {"boundary_edges": 0, "non_manifold_edges": 0}
+    if min_index >= 0 and max_index < _INT32_MAX and len(faces) <= _INT32_MAX:
+        from ._simplification import boundary_edges_and_topology
+
+        bucket_faces = (
+            faces
+            if faces.dtype in (np.dtype(np.int32), np.dtype(np.int64))
+            else np.asarray(faces, dtype=np.int64)
+        )
+        n = max_index + 1
+        boundary, boundary_count, non_manifold = boundary_edges_and_topology(bucket_faces, n)
+        if not return_topology:
+            return boundary
+        return boundary, {
+            "boundary_edges": int(boundary_count),
+            "non_manifold_edges": int(non_manifold),
+        }
+    if min_index >= 0 and max_index <= _UINT32_MAX:
         keys = _sorted_edge_keys(faces)
         singleton = _singleton_edges_from_keys(keys)
         boundary = keys[singleton]
@@ -200,7 +250,16 @@ def _unique_face_indices(faces):
 
 def _unique_faces(faces):
     keep = _unique_face_keep_mask(faces, int(faces.max(initial=0)) + 1)
-    return faces if keep.all() else faces[keep]
+    if keep.all():
+        return faces
+    write = 0
+    for start in range(0, len(faces), _FACE_VALIDATION_BATCH_SIZE):
+        stop = min(start + _FACE_VALIDATION_BATCH_SIZE, len(faces))
+        retained = faces[start:stop][keep[start:stop]]
+        next_write = write + len(retained)
+        faces[write:next_write] = retained
+        write = next_write
+    return faces[:write]
 
 
 def _nondegenerate_face_mask(points, faces):
@@ -244,10 +303,11 @@ def _weld_root(parent, vertex):
 def _remap_faces_in_place(faces, parent):
     if not parent:
         return
-    welded_vertices = np.fromiter(parent, dtype=np.int64, count=len(parent))
+    dtype = faces.dtype if faces.dtype in (np.dtype(np.int32), np.dtype(np.int64)) else np.int64
+    welded_vertices = np.fromiter(parent, dtype=dtype, count=len(parent))
     roots = np.fromiter(
         (_weld_root(parent, int(vertex)) for vertex in welded_vertices),
-        dtype=np.int64,
+        dtype=dtype,
         count=len(welded_vertices),
     )
     order = np.argsort(welded_vertices)
@@ -281,7 +341,12 @@ def _compact_vertices_in_place(points, faces):
     referenced[faces] = True
     if referenced.all():
         return points
-    dtype = np.uint32 if len(points) <= _UINT32_MAX else np.uint64
+    if faces.dtype == np.dtype(np.int32) and len(points) <= _INT32_MAX:
+        dtype = np.int32
+    elif len(points) <= _UINT32_MAX:
+        dtype = np.uint32
+    else:
+        dtype = np.uint64
     mapping = np.cumsum(referenced, dtype=dtype)
     for start in range(0, len(faces), _FACE_REMAP_BATCH_SIZE):
         batch = faces[start : start + _FACE_REMAP_BATCH_SIZE]
@@ -360,8 +425,8 @@ def _join_tiles_from_loader(
             del keep_mask
         del face_indices
         points = np.asarray(points, dtype=np.float64)
-        boundary_edges = _boundary_edges(triangles)
-        boundary_vertices[tile] = np.unique(boundary_edges)
+        boundary_edges = _boundary_edges(triangles, vertex_count=len(points))
+        boundary_vertices[tile] = np.unique(boundary_edges).astype(np.int64, copy=False)
         normals[tile] = _seam_normals(points, triangles, boundary_vertices[tile])
         bounds[tile] = (np.asarray(lower), np.asarray(upper))
         offsets[tile] = offset
@@ -369,14 +434,15 @@ def _join_tiles_from_loader(
         face_count += len(triangles)
         del points, source_faces, triangles, boundary_edges
 
+    face_dtype = np.int32 if offset <= _INT32_MAX else np.int64
     points = np.empty((offset, 3), dtype=np.float64)
-    triangles = np.empty((face_count, 3), dtype=np.int64)
+    triangles = np.empty((face_count, 3), dtype=face_dtype)
     if profiler is not None:
         profiler.buffers(staged_vertices=points.nbytes, staged_faces=triangles.nbytes)
     face_offset = 0
     for tile in ordered_tiles:
         source_points, source_faces, _, _ = load_part(tile)
-        source_faces = np.asarray(source_faces, dtype=np.int64)
+        source_faces = np.asarray(source_faces, dtype=face_dtype)
         packed_keep_mask = retained_face_masks.get(tile)
         if packed_keep_mask is None:
             tile_faces = source_faces
@@ -391,6 +457,7 @@ def _join_tiles_from_loader(
             tile_faces,
             vertex_offset,
             out=triangles[face_offset:next_face_offset],
+            casting="unsafe",
         )
         face_offset = next_face_offset
         del source_points, source_faces, tile_faces
@@ -488,7 +555,9 @@ def _join_tiles_from_loader(
         profiler.set_stage("topology_aggregation")
         profiler.buffers(stitched_vertices=points.nbytes, stitched_faces=triangles.nbytes)
     topology_started = time.perf_counter() if stage_elapsed_seconds is not None else 0.0
-    boundary_edges, topology = _boundary_edges(triangles, return_topology=True)
+    boundary_edges, topology = _boundary_edges(
+        triangles, return_topology=True, vertex_count=len(points)
+    )
     _trim_free_heap_pages()
     if stage_elapsed_seconds is not None:
         stage_elapsed_seconds["topology_aggregation"] = (

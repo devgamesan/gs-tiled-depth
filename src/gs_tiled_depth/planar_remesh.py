@@ -2,9 +2,10 @@
 
 import mapbox_earcut
 import numpy as np
-import trimesh
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
+
+from .mesh_topology import _face_adjacency_pairs
 
 
 def _cross(a, b):
@@ -103,7 +104,7 @@ def rebuild_planes(vertices, faces, regions, voxel_size, origin, *, bridge_faces
     a, b, c = vertices[selected].transpose(1, 0, 2)
     normals = np.cross(b - a, c - a)
     normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-30)
-    pairs = trimesh.graph.face_adjacency(faces=selected)
+    pairs = _face_adjacency_pairs(selected, len(vertices))
     i, j = pairs.T
     same = np.sum(normals[i] * normals[j], axis=1) > 1 - 1e-10
     graph = csr_matrix((np.ones(same.sum(), bool), (i[same], j[same])), shape=(len(ids), len(ids)))

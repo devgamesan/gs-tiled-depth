@@ -1202,7 +1202,7 @@ def _save_sidecar(path: Path, key: str, sidecar: dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _load_sidecar(path: Path, key: str) -> dict[str, Any] | None:
+def _load_sidecar(path: Path, key: str, *, voxel_field_only: bool = False) -> dict[str, Any] | None:
     if not path.exists():
         return None
     try:
@@ -1210,17 +1210,19 @@ def _load_sidecar(path: Path, key: str) -> dict[str, Any] | None:
             if str(archive["cache_key"].item()) != key:
                 return None
             metadata = json.loads(str(archive["metadata"].item()))
+            has_voxel = "voxel_centers" in archive.files
             result: dict[str, Any] = {
-                "labels": np.asarray(archive["labels"], dtype=np.int32),
-                "confidences": np.asarray(archive["confidences"], dtype=np.float32),
-                "views": np.asarray(archive["views"], dtype=np.int32),
                 "model": metadata.get("model"),
                 "commit": metadata.get("commit"),
                 "camera_count": int(metadata.get("camera_count", 0)),
                 "inference_seconds": float(metadata.get("inference_seconds", 0.0)),
                 "cache_reused": True,
             }
-            if "voxel_centers" in archive.files:
+            if not (voxel_field_only and has_voxel):
+                result["labels"] = np.asarray(archive["labels"], dtype=np.int32)
+                result["confidences"] = np.asarray(archive["confidences"], dtype=np.float32)
+                result["views"] = np.asarray(archive["views"], dtype=np.int32)
+            if has_voxel:
                 result["voxel_field"] = {
                     "centers": np.asarray(archive["voxel_centers"], dtype=np.float32),
                     "scores": np.asarray(archive["voxel_scores"], dtype=np.float32),

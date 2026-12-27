@@ -1,14 +1,17 @@
-"""Reduce peak QEM memory by simplifying spatial partitions sequentially."""
+"""Reduce peak QEM memory by simplifying flat spatial partitions sequentially."""
 
 import gc
 
 import numpy as np
+from numba import njit
 
 from ._replay import _used_indices, protected_face_count
 from ._simplification import topology_with_boundary
 
-_MAX_PART_FACES = 25_000_000
+_MAX_PART_FACES = 20_000_000
+_MAX_PARTITIONS = 16
 _MAX_PARTITION_DEPTH = 2
+_BATCH_SIZE = 250_000
 
 
 def _split(vertices, faces):
@@ -17,10 +20,119 @@ def _split(vertices, faces):
     axis = np.ptp(centers, axis=0).argmax()
     cut = np.median(centers[:, axis])
     side = np.empty(len(faces), dtype=bool)
-    for start in range(0, len(faces), 250_000):
-        batch = faces[start : start + 250_000]
+    for start in range(0, len(faces), _BATCH_SIZE):
+        batch = faces[start : start + _BATCH_SIZE]
         side[start : start + len(batch)] = vertices[batch, axis].mean(axis=1) > cut
     return side
+
+
+def _target_part_count(face_count: int) -> int:
+    if face_count <= _MAX_PART_FACES:
+        return 2
+    needed = (face_count + _MAX_PART_FACES - 1) // _MAX_PART_FACES
+    cap = _MAX_PARTITIONS if face_count <= 320_000_000 else 32
+    count = 2
+    while count < needed and count < cap:
+        count *= 2
+    return count
+
+
+def _sample_bucket_centers(vertices, faces, part_id, active_buckets, max_samples=4096):
+    counts = np.bincount(part_id, minlength=max(active_buckets) + 1)
+    samples = {b: [] for b in active_buckets}
+    strides = {b: max(1, int(counts[b]) // max_samples) for b in active_buckets}
+    seen = {b: 0 for b in active_buckets}
+    for start in range(0, len(faces), _BATCH_SIZE):
+        stop = min(start + _BATCH_SIZE, len(faces))
+        batch_pid = part_id[start:stop]
+        batch_faces = faces[start:stop]
+        for b in active_buckets:
+            if len(samples[b]) >= max_samples:
+                continue
+            sel = np.flatnonzero(batch_pid == b)
+            if not len(sel):
+                continue
+            stride = strides[b]
+            offset = (stride - (seen[b] % stride)) % stride
+            seen[b] += len(sel)
+            picked = sel[offset::stride]
+            if len(picked):
+                remaining = max_samples - len(samples[b])
+                if len(picked) > remaining:
+                    picked = picked[:remaining]
+                samples[b].append(vertices[batch_faces[picked]].mean(axis=1))
+    result = {}
+    for b, chunks in samples.items():
+        if chunks:
+            centers = np.vstack(chunks)
+            axis = int(np.ptp(centers, axis=0).argmax())
+            cut = float(np.median(centers[:, axis]))
+            result[b] = (axis, cut)
+    return result
+
+
+def _assign_partitions(vertices, faces, target_parts: int) -> np.ndarray:
+    """Assign faces to up to ``target_parts`` flat spatial buckets using uint8 IDs."""
+    n_faces = len(faces)
+    part_id = np.zeros(n_faces, dtype=np.uint8)
+    side = _split(vertices, faces)
+    if not side.any() or side.all():
+        return part_id
+    part_id[side] = 1
+    del side
+    next_id = 2
+    while next_id < target_parts:
+        active = list(range(next_id))
+        splits = _sample_bucket_centers(vertices, faces, part_id, active)
+        if not splits:
+            break
+        # Pre-assign new IDs for buckets that have a valid split.
+        new_ids = {}
+        for b in active:
+            if next_id >= target_parts:
+                break
+            if b in splits:
+                new_ids[b] = next_id
+                next_id += 1
+        if not new_ids:
+            break
+        high_counts = {b: 0 for b in new_ids}
+        low_counts = {b: 0 for b in new_ids}
+        for start in range(0, n_faces, _BATCH_SIZE):
+            stop = min(start + _BATCH_SIZE, n_faces)
+            batch_pid = part_id[start:stop]
+            batch_faces = faces[start:stop]
+            for b, child_id in new_ids.items():
+                sel = np.flatnonzero(batch_pid == b)
+                if not len(sel):
+                    continue
+                axis, cut = splits[b]
+                high = vertices[batch_faces[sel], axis].mean(axis=1) > cut
+                n_high = int(np.count_nonzero(high))
+                high_counts[b] += n_high
+                low_counts[b] += len(sel) - n_high
+                if n_high:
+                    batch_pid[sel[high]] = child_id
+        # Collapse any degenerate split back into its parent bucket.
+        for b, child_id in new_ids.items():
+            if high_counts[b] == 0 or low_counts[b] == 0:
+                part_id[part_id == child_id] = b
+    return part_id
+
+
+@njit(cache=True)
+def _shared_vertices(faces, part_id, vertex_count):
+    owner = np.full(vertex_count, np.uint8(255), dtype=np.uint8)
+    for i in range(len(faces)):
+        pid = part_id[i]
+        for k in range(3):
+            v = faces[i, k]
+            prev = owner[v]
+            if prev == 255:
+                owner[v] = pid
+            elif prev != pid:
+                owner[v] = 254
+    return owner == 254
 
 
 def _validate(vertices, before, points, triangles, *, boundary_points=None):
@@ -34,20 +146,9 @@ def _validate(vertices, before, points, triangles, *, boundary_points=None):
     return after
 
 
-def _part(vertices, source, mask, used, ratio, conservative, offset, shared, log, depth=0):
+def _simplify_local_part(vertices, ids, faces, ratio, conservative, offset, shared, log):
     from .mesh_simplification import _simplify_attempt
 
-    ids = _used_indices(used, np.int32)
-    mapping = np.cumsum(used, dtype=np.int32)
-    mapping -= 1
-    faces = np.empty((np.count_nonzero(mask), 3), dtype=np.int32)
-    cursor = 0
-    for start in range(0, len(source), 250_000):
-        batch = slice(start, start + 250_000)
-        selected = source[batch][mask[batch]]
-        faces[cursor : cursor + len(selected)] = mapping[selected]
-        cursor += len(selected)
-    del selected, mapping, mask
     local = vertices[ids]
     before = topology_with_boundary(faces, len(local))
     boundary, edges, non_manifold, _ = before
@@ -64,17 +165,6 @@ def _part(vertices, source, mask, used, ratio, conservative, offset, shared, log
         agg = 4
     if target >= len(faces):
         return vertices[:0], ids[faces], len(faces), 0
-
-    if len(faces) > _MAX_PART_FACES and depth < _MAX_PARTITION_DEPTH:
-        sub = simplify_partitioned(local, faces, target, None, log, before, depth=depth + 1)
-        if sub is not None:
-            sub_points, sub_triangles = sub
-            after = _validate(local, before, sub_points, sub_triangles)
-            if after is not None:
-                inner, remapped = _remap_boundary(
-                    sub_points, sub_triangles, after, ids[boundary], offset
-                )
-                return inner, remapped, target, 0
 
     points, triangles, restored, reason = _simplify_attempt(
         local,
@@ -96,10 +186,55 @@ def _part(vertices, source, mask, used, ratio, conservative, offset, shared, log
     return inner, remapped, target, restored
 
 
+def _part(vertices, source, mask, used, ratio, conservative, offset, shared, log, depth=0):
+    ids = _used_indices(used, np.int32)
+    mapping = np.cumsum(used, dtype=np.int32)
+    mapping -= 1
+    faces = np.empty((np.count_nonzero(mask), 3), dtype=np.int32)
+    cursor = 0
+    for start in range(0, len(source), _BATCH_SIZE):
+        batch = slice(start, start + _BATCH_SIZE)
+        selected = source[batch][mask[batch]]
+        faces[cursor : cursor + len(selected)] = mapping[selected]
+        cursor += len(selected)
+    del selected, mapping, mask
+    return _simplify_local_part(vertices, ids, faces, ratio, conservative, offset, shared, log)
+
+
+def _extract_part(source, part_id, pid, vertex_count):
+    used = np.zeros(vertex_count, dtype=bool)
+    face_count = 0
+    for start in range(0, len(source), _BATCH_SIZE):
+        stop = min(start + _BATCH_SIZE, len(source))
+        sel = part_id[start:stop] == pid
+        if sel.any():
+            selected = source[start:stop][sel]
+            used[selected] = True
+            face_count += len(selected)
+    if not face_count:
+        return None, None
+    ids = _used_indices(used, np.int32)
+    mapping = np.cumsum(used, dtype=np.int32)
+    mapping -= 1
+    del used
+    faces = np.empty((face_count, 3), dtype=np.int32)
+    cursor = 0
+    for start in range(0, len(source), _BATCH_SIZE):
+        stop = min(start + _BATCH_SIZE, len(source))
+        sel = part_id[start:stop] == pid
+        if sel.any():
+            selected = source[start:stop][sel]
+            next_cursor = cursor + len(selected)
+            faces[cursor:next_cursor] = mapping[selected]
+            cursor = next_cursor
+    del mapping
+    return ids, faces
+
+
 def _remap_boundary(points, triangles, after, boundary_ids, offset):
-    # Both halves share the original IDs on the cut. Never weld by proximity.
+    # All parts share the original IDs on the cut. Never weld by proximity.
     inner = points[~after]
-    # Temporary IDs include unused originals until the two halves are merged.
+    # Temporary IDs include unused originals until all parts are merged.
     dtype = np.int32 if offset + len(inner) <= np.iinfo(np.int32).max else np.int64
     remap = np.empty(len(points), dtype=dtype)
     remap[after] = boundary_ids
@@ -107,20 +242,20 @@ def _remap_boundary(points, triangles, after, boundary_ids, offset):
     return inner, remap[triangles]
 
 
-def _merge(vertices, left, right):
-    """Gather only referenced points in original, left, right order."""
-    sources = (vertices, left[0], right[0])
+def _merge_many(vertices, parts):
+    """Gather only referenced points in original, then part order."""
+    sources = (vertices, *(part[0] for part in parts))
     used = np.zeros(sum(map(len, sources)), dtype=bool)
-    used[left[1]] = True
-    used[right[1]] = True
+    for part in parts:
+        used[part[1]] = True
     count = np.count_nonzero(used)
     if count > np.iinfo(np.int32).max:
         return None
     points = np.empty((count, 3), dtype=np.result_type(*sources))
     start = cursor = 0
     for source in sources:
-        for i in range(0, len(source), 250_000):
-            batch = source[i : i + 250_000]
+        for i in range(0, len(source), _BATCH_SIZE):
+            batch = source[i : i + _BATCH_SIZE]
             mask = used[start : start + len(batch)]
             stop = cursor + np.count_nonzero(mask)
             points[cursor:stop] = batch[mask]
@@ -130,69 +265,70 @@ def _merge(vertices, left, right):
     dtype = np.int32 if len(used) <= np.iinfo(np.int32).max else np.int64
     retained = _used_indices(used, dtype)
     del used
-    triangles = np.empty((len(left[1]) + len(right[1]), 3), dtype=np.int32)
+    triangles = np.empty((sum(len(part[1]) for part in parts), 3), dtype=np.int32)
     cursor = 0
-    for faces in (left[1], right[1]):
-        for i in range(0, len(faces), 250_000):
-            batch = faces[i : i + 250_000]
+    for part in parts:
+        faces = part[1]
+        for i in range(0, len(faces), _BATCH_SIZE):
+            batch = faces[i : i + _BATCH_SIZE]
             triangles[cursor : cursor + len(batch)] = np.searchsorted(retained, batch)
             cursor += len(batch)
     return points, triangles
 
 
+def _merge(vertices, left, right):
+    """Gather only referenced points in original, left, right order."""
+    return _merge_many(vertices, (left, right))
+
+
 def simplify_partitioned(vertices, faces, requested, metrics, log, before, depth=0):
-    """Try boundary-preserving QEM passes, returning None for a full-mesh retry."""
+    """Try flat boundary-preserving QEM partitions, returning None for a full-mesh retry."""
     from .mesh_simplification import _trim_free_heap_pages
 
     if len(faces) < 4 or max(len(vertices), len(faces)) > np.iinfo(np.int32).max:
         return None
-    side = _split(vertices, faces)
-    if not side.any() or side.all():
+    target_parts = _target_part_count(len(faces))
+    part_id = _assign_partitions(vertices, faces, target_parts)
+    active_ids = np.unique(part_id)
+    if len(active_ids) < 2:
         return None
     boundary, edges, non_manifold, _ = before
     minimum = protected_face_count(faces, boundary)
     if minimum == len(faces):
         return None
     ratio = requested / len(faces)
-    left_used = np.zeros(len(vertices), dtype=bool)
-    right_used = np.zeros_like(left_used)
-    for start in range(0, len(faces), 250_000):
-        batch = slice(start, start + 250_000)
-        right_used[faces[batch][side[batch]]] = True
-        left_used[faces[batch][~side[batch]]] = True
-    shared = left_used & right_used
+    conservative = minimum > requested
+    shared = _shared_vertices(faces, part_id, len(vertices))
+    log(
+        f"[simplification] simplifying {len(active_ids)} spatial partitions "
+        f"(max_part_faces={int(np.bincount(part_id).max()):,})"
+    )
     parts = []
     offset = len(vertices)
-    for half, used in enumerate((left_used, right_used)):
-        part = _part(
-            vertices,
-            faces,
-            side if half else ~side,
-            used,
-            ratio,
-            minimum > requested,
-            offset,
-            shared,
-            log,
-            depth=depth,
+    for pid in active_ids:
+        ids, local_faces = _extract_part(faces, part_id, int(pid), len(vertices))
+        if ids is None or local_faces is None:
+            continue
+        part = _simplify_local_part(
+            vertices, ids, local_faces, ratio, conservative, offset, shared, log
         )
+        del ids, local_faces
         gc.collect()
         _trim_free_heap_pages()
         if part is None:
             return None
         parts.append(part)
         offset += len(part[0])
-    left, right = parts
-    del side, shared, used, left_used, right_used
-    if len(left[1]) + len(right[1]) >= len(faces):
+    del part_id, shared
+    if sum(len(part[1]) for part in parts) >= len(faces):
         return None
-    target = left[2] + right[2]
-    restored = left[3] + right[3]
-    merged = _merge(vertices, left, right)
+    target = sum(part[2] for part in parts)
+    restored = sum(part[3] for part in parts)
+    merged = _merge_many(vertices, parts)
     if merged is None:
         return None
     points, triangles = merged
-    del left, right, part, parts
+    del parts
     if _validate(vertices, before, points, triangles) is None:
         return None
     if metrics is not None:

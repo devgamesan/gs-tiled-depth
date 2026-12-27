@@ -1967,15 +1967,19 @@ def test_tile_boundary_edges_match_reference_for_packed_and_fallback_indices():
         assert topology == expected_topology
 
 
-def test_unique_face_indices_keep_first_occurrence_in_original_order():
+def test_unique_face_indices_keep_first_occurrence_in_original_order(monkeypatch):
+    from gs_tiled_depth import tile_mesh
     from gs_tiled_depth.tile_mesh import _unique_face_indices, _unique_faces
 
-    faces = np.asarray([[2, 0, 1], [4, 3, 5], [1, 2, 0], [6, 7, 8]], dtype=np.int64)
+    monkeypatch.setattr(tile_mesh, "_FACE_VALIDATION_BATCH_SIZE", 2)
+    faces = np.asarray([[2, 0, 1], [4, 3, 5], [1, 2, 0], [6, 7, 8]], dtype=np.int32)
 
     indices = _unique_face_indices(faces)
 
     np.testing.assert_array_equal(indices, [0, 1, 3])
-    np.testing.assert_array_equal(_unique_faces(faces), faces[indices])
+    unique = _unique_faces(faces.copy())
+    np.testing.assert_array_equal(unique, faces[indices])
+    assert unique.dtype == np.int32
 
 
 def test_mesh_topology_counts_open_closed_and_non_manifold_edges():

@@ -157,7 +157,7 @@ def _guarded_simplify(
         from ._partition import simplify_partitioned
         from ._simplification import topology_with_boundary
 
-        log("[simplification] simplifying two spatial partitions")
+        log("[simplification] simplifying spatial partitions")
         original = topology_with_boundary(faces, len(vertices))
         outcome = simplify_partitioned(vertices, faces, requested, metrics, log, original)
         if outcome is not None:

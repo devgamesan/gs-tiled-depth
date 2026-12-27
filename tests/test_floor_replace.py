@@ -401,3 +401,20 @@ def test_replace_floor_preserves_open_boundaries_without_t_junctions():
     assert np.isfinite(heights_l).all() and np.isfinite(heights_r).all()
     assert np.percentile(abs(heights_l - LEVEL), 95) < 0.008
     assert np.percentile(abs(heights_r - LEVEL), 95) < 0.008
+
+
+def test_batched_face_geometry_matches_unbatched():
+    from gs_tiled_depth.mesh_geometry import _face_centers_and_geometry, _face_geometry_arrays
+
+    mesh = trimesh.creation.icosphere(subdivisions=2)
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    expected_areas, expected_normals = _face_geometry_arrays(verts, faces, batch_size=len(faces))
+    batched_areas, batched_normals = _face_geometry_arrays(verts, faces, batch_size=17)
+    centers, c_areas, c_normals = _face_centers_and_geometry(verts, faces, batch_size=17)
+
+    np.testing.assert_allclose(batched_areas, expected_areas)
+    np.testing.assert_allclose(batched_normals, expected_normals)
+    np.testing.assert_allclose(c_areas, expected_areas)
+    np.testing.assert_allclose(c_normals, expected_normals)
+    np.testing.assert_allclose(centers, verts[faces].mean(axis=1))
