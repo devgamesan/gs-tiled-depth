@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import json
 import sys
 import tempfile
 from collections.abc import Callable
@@ -166,32 +165,28 @@ def _run_stage(args, config: dict) -> None:
     scene_meters_per_unit = float(
         usd_metadata.get("meters_per_unit", config["scene"]["meters_per_unit"])
     )
-    _log(f"[input] {source}")
+    _log(f"[input] loading {source}")
     mesh = load_mesh(source)
     _log(f"[{stage_name}] started vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
     source_path: Path | None = None
     source_ply = None
     if args.command in ("fill-holes", "flatten-planes"):
-        metrics = {}
         evidence = None
         if getattr(args, "source", None) is not None:
             source_path = args.source.resolve()
             if not source_path.is_file():
                 raise FileNotFoundError(source_path)
+            _log(f"[{stage_name}] loading Gaussian evidence from {source_path}")
             source_ply = read_gaussian_ply(source_path)
             voxel_size = float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"])
             evidence = {
                 "positions": np.asarray(source_ply.positions, dtype=np.float32),
                 "tolerance": HOLE_EVIDENCE_TOLERANCE_VOXELS * voxel_size,
             }
-            _log(
-                f"[{stage_name}] evidence source={source_path} tolerance={evidence['tolerance']:.6g}"
-            )
         elif args.command == "fill-holes":
             _log("[hole_filling] no source PLY given: surface evidence checks are skipped")
     if args.command == "fill-holes":
-        mesh = operation(mesh, settings, log=_log, evidence=evidence, metrics=metrics)
-        _log(f"[hole_filling] metrics={json.dumps(metrics, sort_keys=True)}")
+        mesh = operation(mesh, settings, log=_log, evidence=evidence)
     elif args.command == "flatten-planes":
         voxel_size = float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"])
         semantic_sidecar = None
@@ -226,27 +221,16 @@ def _run_stage(args, config: dict) -> None:
             semantic_sidecar = run_semantic_inference(
                 mesh, semantic_settings, semantic_context, log=_log
             )
-            semantic_metrics = {
-                "model": semantic_sidecar.get("model"),
-                "commit": semantic_sidecar.get("commit"),
-                "camera_count": semantic_sidecar.get("camera_count"),
-                "inference_seconds": semantic_sidecar.get("inference_seconds"),
-                "cache_reused": bool(semantic_sidecar.get("cache_reused", False)),
-            }
-            _log(f"[semantic] metrics={json.dumps(semantic_metrics, sort_keys=True)}")
             if stairs_enabled:
                 from .stair_flattening import flatten_stairs
 
-                stair_metrics: dict[str, Any] = {}
                 mesh, _ = flatten_stairs(
                     mesh,
                     semantic_sidecar["labels"],
                     semantic_sidecar["confidences"],
                     scene_up_axis,
                     log=_log,
-                    metrics=stair_metrics,
                 )
-                _log(f"[stair_flattening] metrics={json.dumps(stair_metrics, sort_keys=True)}")
         if settings["floor"] or settings["walls"] or settings["ceiling"]:
             plane_semantic = None
             if semantic_sidecar is not None:
@@ -262,19 +246,15 @@ def _run_stage(args, config: dict) -> None:
                 voxel_size,
                 evidence=evidence,
                 log=_log,
-                metrics=metrics,
                 semantic_data=plane_semantic,
                 semantic_settings=semantic_settings if plane_semantic is not None else None,
             )
-            _log(f"[plane_flattening] metrics={json.dumps(metrics, sort_keys=True)}")
     elif args.command == "simplify":
         output.parent.mkdir(parents=True, exist_ok=True)
-        metrics = {}
         with tempfile.TemporaryDirectory(
             prefix=f".{output.name}.scratch-", dir=output.parent
         ) as scratch_dir:
-            mesh = operation(mesh, settings, scratch_dir=scratch_dir, log=_log, metrics=metrics)
-        _log(f"[simplification] metrics={json.dumps(metrics, sort_keys=True)}")
+            mesh = operation(mesh, settings, scratch_dir=scratch_dir, log=_log)
     else:
         mesh = operation(mesh, settings)
     _log(f"[{stage_name}] completed vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
@@ -282,6 +262,7 @@ def _run_stage(args, config: dict) -> None:
     if usd_metadata and output.suffix.lower() in {".usd", ".usda", ".usdc"}:
         save_config = copy.deepcopy(config)
         save_config["scene"].update(usd_metadata)
+    _log(f"[output] writing {output}")
     save_mesh_atomic(mesh, output, save_config, overwrite=args.overwrite)
     _log(f"[done] {output}")
 
@@ -307,7 +288,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         config = load_config(args.config)
         if args.command == "reconstruct":
-            result = reconstruct(
+            reconstruct(
                 args.input,
                 args.output,
                 config,
@@ -317,8 +298,6 @@ def main(argv: list[str] | None = None) -> int:
                 overwrite=args.overwrite,
                 profile=args.profile,
             )
-            if args.report is None:
-                _log(json.dumps(result, ensure_ascii=False, indent=2))
         else:
             _run_stage(args, config)
     except (ValueError, FileNotFoundError, FileExistsError, OSError, RuntimeError) as exc:

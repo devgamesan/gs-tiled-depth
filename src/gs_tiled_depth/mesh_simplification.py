@@ -168,6 +168,7 @@ def _guarded_simplify(
         log("[simplification] retrying with the full mesh")
         _trim_free_heap_pages()
     else:
+        log(f"[simplification] analyzing topology of {face_count:,} faces")
         before, before_boundary, non_manifold, _ = topology(faces, len(vertices))
     before_counts = {"boundary_edges": before_boundary, "non_manifold_edges": non_manifold}
     before_points = vertices[before] if preserve_border else None
@@ -187,7 +188,11 @@ def _guarded_simplify(
             aggressiveness = 4
     attempts: list[dict] = []
     accepted = None
-    for target_count in candidates:
+    for index, target_count in enumerate(candidates, start=1):
+        log(
+            f"[simplification] attempt {index}/{len(candidates)} "
+            f"targeting {target_count:,} of {face_count:,} faces"
+        )
         points, triangles, restored, reason = _simplify_attempt(
             vertices,
             faces,

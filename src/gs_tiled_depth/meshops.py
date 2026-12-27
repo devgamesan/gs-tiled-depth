@@ -56,7 +56,7 @@ def _simplify_with_protected_faces(
     if not n_faces or not np.any(protected_face_mask):
         if scratch_dir is not None:
             return simplify_mesh(mesh, stage, scratch_dir=scratch_dir, log=log, metrics=metrics)
-        return simplify_mesh(mesh, stage, metrics=metrics)
+        return simplify_mesh(mesh, stage, log=log, metrics=metrics)
 
     prot_verts = np.zeros(n_verts, dtype=bool)
     prot_verts[faces[protected_face_mask].ravel()] = True
@@ -218,7 +218,7 @@ def _simplify_with_protected_faces(
                     other_sub, other_stage, scratch_dir=scratch_dir, log=log, metrics=other_metrics
                 )
             else:
-                other_simp = simplify_mesh(other_sub, other_stage, metrics=other_metrics)
+                other_simp = simplify_mesh(other_sub, other_stage, log=log, metrics=other_metrics)
             if (
                 other_simp is other_sub
                 or other_metrics.get("kept_input")
@@ -507,6 +507,7 @@ def apply_pipeline(
                     stage,
                     source_origin=source_origin,
                     consume_input=mesh_source is not None,
+                    log=log,
                 )
             elif name == "plane_flattening":
                 metrics = {}
@@ -600,7 +601,7 @@ def apply_pipeline(
                         result, stage, scratch_dir=scratch_dir, log=log, metrics=metrics
                     )
                 else:
-                    result = operation(result, stage, metrics=metrics)
+                    result = operation(result, stage, log=log, metrics=metrics)
                 if result is not previous:
                     semantic_face_order_valid = False
                     if semantic_sidecar is not None and "voxel_field" in semantic_sidecar:
@@ -611,7 +612,7 @@ def apply_pipeline(
                     stage_metrics[name] = metrics
                 tread_face_mask = None
             elif name == "cleaning":
-                result = operation(result, stage, consume_input=mesh_source is not None)
+                result = operation(result, stage, consume_input=mesh_source is not None, log=log)
             else:
                 result = operation(result, stage)
         finally:

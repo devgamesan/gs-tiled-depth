@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import math
+import sys
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, redirect_stdout
 
 import numpy as np
 import torch
 from scipy.spatial import cKDTree
+
+from .console import Progress, log
 
 DEFAULT_NBV_SETTINGS: dict[str, int | float] = {
     "orbit_views": 24,
@@ -25,6 +30,19 @@ _MULTIBAND_ASPECT_TRIGGER = 1.25
 _MULTIBAND_MAX_BANDS = 4
 _MULTIBAND_MIN_VIEWS_PER_BAND = 8
 _MULTIBAND_OVERLAP_FRACTION = 0.10
+
+
+@contextmanager
+def _gsplat_first_use(device: torch.device, emit: Callable[[str], None] = log) -> Generator[None]:
+    if device.type != "cuda" or "gsplat.cuda._backend" in sys.modules:
+        yield
+        return
+    emit("[gsplat] loading CUDA extension (first use may compile it and take several minutes)")
+    output = sys.stdout
+    progress = Progress("[gsplat]", emit=lambda message: log(message, stream=output))
+    # gsplat 1.5.3 writes its own setup status using the default Rich console.
+    with progress.waiting("waiting for CUDA extension"), redirect_stdout(sys.stderr):
+        yield
 
 
 def _render_opacity_median(meta, final_alpha, *, quartiles=None):
@@ -170,21 +188,22 @@ def _render_depth_view(
     *,
     diagnostics=None,
 ):
-    rendered, alpha, meta = rasterization(
-        means=points,
-        quats=quaternions,
-        scales=scales,
-        opacities=opacity,
-        colors=colors,
-        viewmats=view_matrix.unsqueeze(0),
-        Ks=intrinsics,
-        width=width,
-        height=height,
-        near_plane=near,
-        far_plane=far,
-        render_mode="ED",
-        packed=True,
-    )
+    with _gsplat_first_use(view_matrix.device):
+        rendered, alpha, meta = rasterization(
+            means=points,
+            quats=quaternions,
+            scales=scales,
+            opacities=opacity,
+            colors=colors,
+            viewmats=view_matrix.unsqueeze(0),
+            Ks=intrinsics,
+            width=width,
+            height=height,
+            near_plane=near,
+            far_plane=far,
+            render_mode="ED",
+            packed=True,
+        )
     depth = rendered[0, ..., 0]
     if method == "median":
         if diagnostics is not None:
@@ -656,6 +675,7 @@ def _score_nbv_candidates_los(
     max_range: float = 6.0,
     *,
     meters_per_unit: float = 1.0,
+    progress: Progress | None = None,
 ) -> np.ndarray:
     """Score each candidate by count of LOS-visible uncovered probes within range."""
     if len(candidates) == 0 or len(uncovered_points) == 0:
@@ -668,6 +688,8 @@ def _score_nbv_candidates_los(
     uncov_f = np.asarray(uncovered_points, dtype=np.float32)
     chunk_size = 32
     for start in range(0, len(cand_f), chunk_size):
+        if progress is not None:
+            progress.update(start, len(cand_f), detail="scoring next-best-view candidates")
         stop = min(start + chunk_size, len(cand_f))
         cc = cand_f[start:stop]
         diff = uncov_f[None, :, :] - cc[:, None, :]
@@ -827,6 +849,8 @@ def _rerank_nbv_shortlist_preview(
     alpha_threshold: float,
     voxel_size: float,
     device: torch.device,
+    *,
+    progress: Progress | None = None,
 ) -> tuple[int, list[int], int, bool]:
     """Re-rank shortlisted NBV candidates using low-resolution expected depth previews.
 
@@ -860,6 +884,8 @@ def _rerank_nbv_shortlist_preview(
         pos = candidates[cid]
         any_hit = torch.zeros(n_uncov, dtype=torch.bool, device=device)
         for di in edirs:
+            if progress is not None:
+                progress.heartbeat(f"previewing next-best views ({preview_views:,} rendered)")
             _, w2c = _camera_matrices(pos, pos + _AXIAL_6_DIRECTIONS[di])
             cam_t = torch.as_tensor(w2c, dtype=torch.float32, device=device)
             depth_p, alpha_p = _render_depth_view(

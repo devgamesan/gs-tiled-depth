@@ -9,6 +9,7 @@ import numpy as np
 import torch
 import torch.utils.dlpack  # noqa: F401 -- imported explicitly so torch.utils.dlpack is statically visible
 
+from .console import Progress
 from .console import log as log_message
 from .gaussian_geometry import _UP_Y_TO_Z, _activated_opacity, _transformed_quaternions
 from .mesh_simplification import _trim_free_heap_pages
@@ -100,6 +101,8 @@ def _render_tile_mesh(
     meters_per_unit: float = 1.0,
     clip_lower=None,
     clip_upper=None,
+    *,
+    progress_label: str = "[tile]",
 ):
     import open3d as o3d
     from gsplat import rasterization
@@ -107,6 +110,7 @@ def _render_tile_mesh(
     if profiler is not None:
         profiler.set_stage("tile_preprocessing")
     tile_preprocess_started = time.perf_counter()
+    progress = Progress(progress_label, emit=log_message)
     source_points = data.positions_at(indices).astype(np.float64, copy=False)
     coordinate_transform = _UP_Y_TO_Z if up_axis == "Y" else np.eye(3)
     rotated_points = source_points @ coordinate_transform.T
@@ -186,10 +190,6 @@ def _render_tile_mesh(
         except RuntimeError as exc:
             raise RuntimeError(f"Open3D Tensor TSDF allocation failed: {exc}") from exc
         weight_threshold = float(tensor_settings.get("weight_threshold", 0.0))
-        log_message(
-            f"[tsdf] backend=open3d_tensor blocks={block_count} "
-            f"estimated_vram_mib={estimated_volume_bytes / 1024**2:.1f}"
-        )
     elif shared_grid_backend:
         volume = shared_volume
     else:
@@ -285,6 +285,12 @@ def _render_tile_mesh(
     ) -> None:
         nonlocal valid_depth_pixels, rasterization_host_seconds, first_rasterization_host_seconds
         nonlocal transfer_seconds, integration_seconds, view_index
+        if view_index < len(cameras):
+            progress.update(
+                view_index, len(cameras), detail="rendering and integrating orbit views"
+            )
+        else:
+            progress.heartbeat(f"rendering adaptive views ({view_index:,} integrated)")
         intrinsic_matrix, intrinsic, intrinsics_gpu, view_intrinsic_tensor = _intrinsic_bundle(
             view_focal
         )
@@ -437,6 +443,7 @@ def _render_tile_mesh(
         for (_, world_to_camera), (view_near, view_far) in zip(cameras, view_clips, strict=True):
             _integrate_view(world_to_camera, focal, view_near, view_far)
     else:
+        progress.heartbeat("preparing next-best-view probes")
         probes_np = _build_nbv_probes(points, opacity, tile_lower, tile_upper, voxel_size)
         probes_gpu = torch.as_tensor(probes_np, dtype=torch.float32, device=target_device)
         agree_gpu = torch.zeros(len(probes_np), dtype=torch.int32, device=target_device)
@@ -463,6 +470,7 @@ def _render_tile_mesh(
         preview_width, preview_height = _preview_dimensions(width, height, preview_resolution)
 
         if len(probes_np) > 0 and c2 < target_cov:
+            progress.heartbeat("preparing next-best-view candidates")
             lo, hi = _tile_interior_box(
                 points,
                 tile_lower,
@@ -511,6 +519,7 @@ def _render_tile_mesh(
                     dims,
                     normalization_scale,
                     meters_per_unit=meters_per_unit,
+                    progress=progress,
                 )
                 if int(scores.max()) <= 0:
                     break
@@ -563,6 +572,7 @@ def _render_tile_mesh(
                         alpha_threshold,
                         voxel_size,
                         target_device,
+                        progress=progress,
                     )
                     del uncov_probes_gpu
                     pos = candidates[chosen_cid]
@@ -686,12 +696,13 @@ def _render_tile_mesh(
 
     def _warn_empty_extraction() -> None:
         log_message(
-            f"[tile {tile_key}] warning: TSDF extraction produced 0 faces despite "
+            f"{progress_label} warning: TSDF extraction produced 0 faces despite "
             f"{valid_depth_pixels:,} valid depth pixels "
             f"(backend={backend_name}, truncation_voxels={truncation_voxels:g})"
         )
 
     extraction_started = time.perf_counter()
+    progress.heartbeat(f"extracting TSDF mesh ({view_index:,} views integrated)")
     try:
         # The None member comes from the shared_volume default; not None here.
         mesh = (

@@ -14,6 +14,7 @@ from trimesh import triangles as trimesh_triangles
 from trimesh.constants import tol as trimesh_tol
 from trimesh.intersections import slice_faces_plane
 
+from .console import Progress
 from .mesh_simplification import _trim_free_heap_pages, simplify_mesh
 from .mesh_topology import (
     _UINT32_MAX,
@@ -215,18 +216,22 @@ def _faces_matching_vertex_mask(faces, mask, *, min_count: int = 1):
     return np.concatenate(selected) if selected else np.empty(0, dtype=np.int64)
 
 
-def _split_seams(points, faces, owners, epsilon, tolerance):
+def _split_seams(points, faces, owners, epsilon, tolerance, progress: Progress | None = None):
     """Split a coarse edge only along a unique in-plane open path between welded endpoints."""
     if not owners:
         return faces
     boundary = _boundary_edges(faces, vertex_count=len(points))
     neighbors = {}
-    for a, b in boundary:
+    for index, (a, b) in enumerate(boundary):
+        if progress is not None and index % 1024 == 0:
+            progress.update(index, len(boundary), detail="indexing seam edges")
         a, b = int(a), int(b)
         neighbors.setdefault(a, []).append(b)
         neighbors.setdefault(b, []).append(a)
     splits = {}
-    for a, b in boundary:
+    for index, (a, b) in enumerate(boundary):
+        if progress is not None and index % 1024 == 0:
+            progress.update(index, len(boundary), detail="scanning seam edges")
         a, b = int(a), int(b)
         if a not in owners or b not in owners or len(owners[a] & owners[b]) < 2:
             continue
@@ -279,7 +284,9 @@ def _split_seams(points, faces, owners, epsilon, tolerance):
     affected = _faces_matching_vertex_mask(faces, owner_mask, min_count=2)
     del owner_mask
     extra = []
-    for i in affected:
+    for index, i in enumerate(affected):
+        if progress is not None and index % 1024 == 0:
+            progress.update(index, len(affected), detail="splitting seam faces")
         for a, b, c in (np.roll(faces[i], k) for k in range(3)):
             a, b, c = int(a), int(b), int(c)
             path = splits.get((a, b))
@@ -500,6 +507,7 @@ def join_tiles_from_loader(
     plane_tolerance_voxels: float = 0.0001,
     stage_elapsed_seconds: dict[str, float] | None = None,
     profiler: RunProfiler | None = None,
+    progress: Progress | None = None,
 ):
     """Join tiles from a loader while keeping at most one tile's arrays in memory."""
     return _join_tiles_from_loader(
@@ -510,6 +518,7 @@ def join_tiles_from_loader(
         plane_tolerance_voxels=plane_tolerance_voxels,
         stage_elapsed_seconds=stage_elapsed_seconds,
         profiler=profiler,
+        progress=progress,
     )
 
 
@@ -522,6 +531,7 @@ def _join_tiles_from_loader(
     plane_tolerance_voxels: float,
     stage_elapsed_seconds: dict[str, float] | None = None,
     profiler: RunProfiler | None = None,
+    progress: Progress | None = None,
 ):
     ordered_tiles = sorted(tile_keys)
     boundary_vertices = {}
@@ -531,7 +541,9 @@ def _join_tiles_from_loader(
     retained_face_masks = {}
     offset = 0
     face_count = 0
-    for tile in ordered_tiles:
+    for index, tile in enumerate(ordered_tiles):
+        if progress is not None:
+            progress.update(index, len(ordered_tiles), detail="scanning tile boundaries")
         points, source_faces, lower, upper = load_part(tile)
         source_faces = np.asarray(source_faces, dtype=np.int64)
         face_indices = _unique_face_indices(source_faces)
@@ -559,7 +571,9 @@ def _join_tiles_from_loader(
     if profiler is not None:
         profiler.buffers(staged_vertices=points.nbytes, staged_faces=triangles.nbytes)
     face_offset = 0
-    for tile in ordered_tiles:
+    for index, tile in enumerate(ordered_tiles):
+        if progress is not None:
+            progress.update(index, len(ordered_tiles), detail="assembling tiles")
         source_points, source_faces, _, _ = load_part(tile)
         source_faces = np.asarray(source_faces, dtype=face_dtype)
         packed_keep_mask = retained_face_masks.get(tile)
@@ -595,7 +609,9 @@ def _join_tiles_from_loader(
     pairs_found = 0
     interfaces = []
     dimensions = len(next(iter(bounds))) if bounds else 2
-    for tile, (_, high) in bounds.items():
+    for index, (tile, (_, high)) in enumerate(bounds.items()):
+        if progress is not None:
+            progress.update(index, len(bounds), detail="welding tile seams")
         for axis in range(dimensions):
             neighbor = tuple(value + (index == axis) for index, value in enumerate(tile))
             if neighbor not in bounds:
@@ -665,7 +681,7 @@ def _join_tiles_from_loader(
     triangles = _remove_degenerate_faces_in_place(points, triangles)
     triangles = _unique_faces(triangles)
     _trim_free_heap_pages()
-    triangles = _split_seams(points, triangles, owners, epsilon, match_tolerance)
+    triangles = _split_seams(points, triangles, owners, epsilon, match_tolerance, progress)
     del owners
     _trim_free_heap_pages()
     points = _compact_vertices_in_place(points, triangles)
@@ -696,6 +712,8 @@ def _join_tiles_from_loader(
     seam_boundary_edges = 0
     seam_boundary_length = 0.0
     for start in range(0, len(boundary_edges), _FACE_REMAP_BATCH_SIZE):
+        if progress is not None:
+            progress.update(start, len(boundary_edges), detail="measuring seam boundaries")
         stop = min(start + _FACE_REMAP_BATCH_SIZE, len(boundary_edges))
         edges = points[boundary_edges[start:stop]]
         on_seam = np.zeros(len(edges), dtype=bool)

@@ -20,6 +20,7 @@ from .checkpoints import (
     _load_tile,
     _save_tile,
 )
+from .console import Progress
 from .console import log as log_message
 from .floater_filter import _filter_floater_gaussians
 from .gaussian_geometry import (
@@ -90,6 +91,7 @@ def reconstruct_stitched(
 
     if report_path is not None:
         report_target = Path(report_path)
+        log_message(f"[report] writing {report_target}")
         report_target.parent.mkdir(parents=True, exist_ok=True)
         report_target.write_text(
             json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
@@ -133,6 +135,7 @@ def _reconstruct_stitched(
     ):
         raise ValueError(f"CUDA device is unavailable: {device_name}")
     torch.cuda.set_device(device)
+    log_message(f"[reconstruct] device={device}")
     if profiler is not None:
         profiler.set_device(device)
 
@@ -202,8 +205,10 @@ def _reconstruct_stitched(
     if profiler is not None:
         profiler.set_stage("input_loading")
     input_read_started = time.perf_counter()
+    log_message(f"[input] loading {source} ({source.stat().st_size / 1024**2:,.1f} MiB)")
     data = read_gaussian_ply(source)
     input_read_seconds = time.perf_counter() - input_read_started
+    log_message(f"[input] loaded {data.count:,} Gaussians in {input_read_seconds:.1f}s")
     if profiler is not None:
         profiler.record("input_loading", input_read_seconds)
         profiler.buffers(
@@ -212,6 +217,8 @@ def _reconstruct_stitched(
         profiler.set_stage("floater_filtering")
     report["input_sha256"] = data.source_sha256
     floater_started = time.perf_counter()
+    filter_status = "started" if reconstruction["floater_removal"]["enabled"] else "disabled"
+    log_message(f"[floater filtering] {filter_status}")
     (
         active_indices,
         scene_minimum,
@@ -221,6 +228,10 @@ def _reconstruct_stitched(
         large_scale_count,
     ) = _filter_floater_gaussians(data, reconstruction, voxel_size)
     floater_filter_seconds = time.perf_counter() - floater_started
+    if reconstruction["floater_removal"]["enabled"]:
+        log_message(
+            f"[floater filtering] removed={removed_count:,} elapsed={floater_filter_seconds:.1f}s"
+        )
     if profiler is not None:
         profiler.record("floater_filtering", floater_filter_seconds)
         if active_indices is not None:
@@ -254,6 +265,7 @@ def _reconstruct_stitched(
         }
     )
     normalization_started = time.perf_counter()
+    log_message(f"[normalization] normalizing scene and building tile grid (up={up_axis})")
     normalization_center, normalization_scale, normalized_minimum, normalized_maximum = (
         _normalize_scene_bounds(scene_minimum, scene_maximum, up_axis)
     )
@@ -423,6 +435,7 @@ def _reconstruct_stitched(
         if profiler is not None:
             profiler.set_stage("tile_selection")
         tile_selection_started = time.perf_counter()
+        log_message(f"[tile selection] finding Gaussian candidates in {len(tiles):,} grid tiles")
         coordinate_transform = _UP_Y_TO_Z if up_axis == "Y" else np.eye(3)
         normalized_positions = _selection_positions(
             data,
@@ -516,11 +529,14 @@ def _reconstruct_stitched(
                 sdf_trunc=normalized_voxel_size * truncation_voxels,
                 color_type=o3d.pipelines.integration.TSDFVolumeColorType.NoColor,
             )
-            log_message("[tsdf] backend=shared_grid device=CPU")
         tile_started = time.perf_counter()
+        backend_label = "shared_grid on CPU" if shared_volume is not None else tsdf_backend
+        log_message(f"[tiles] processing {len(tile_keys):,} tiles (TSDF={backend_label})")
         if profiler is not None:
             profiler.set_stage("tile_depth_generation")
-        for key in tile_keys:
+        for tile_index, key in enumerate(tile_keys, 1):
+            tile_started_at = time.perf_counter()
+            tile_label = f"[tile {tile_index}/{len(tile_keys)} {key}]"
             if profiler is not None:
                 profiler.set_tile(key, "tile_checkpoint_lookup")
             lower, upper, clip_lower, clip_upper = tiles[key]
@@ -542,14 +558,14 @@ def _reconstruct_stitched(
                     profiler.buffers(
                         checkpoint_vertices=vertices.nbytes, checkpoint_faces=faces.nbytes
                     )
-                log_message(f"[tile {key}] checkpoint reused faces={len(faces):,}")
+                status = "checkpoint reused"
+                face_count = f"{len(faces):,}"
                 tile_gpu_peak_memory_bytes = None
                 historical_gpu_peak_memory_bytes = tile_report.get("gpu_peak_memory_bytes")
                 historical_gpu_peak_memory_scope = tile_report.get(
                     "gpu_peak_memory_scope", "run-cumulative"
                 )
             else:
-                tile_started_at = time.perf_counter()
                 if profiler is not None:
                     profiler.set_stage("tile_preprocessing")
                 else:
@@ -572,7 +588,6 @@ def _reconstruct_stitched(
                     vertices = np.empty((0, 3), dtype=np.float64)
                     faces = np.empty((0, 3), dtype=np.int64)
                 else:
-                    log_message(f"[tile {key}] core={core_count:,} rendered={len(indices):,}")
                     vertices, faces, valid_pixels = _render_tile_mesh(
                         data,
                         indices,
@@ -598,6 +613,7 @@ def _reconstruct_stitched(
                         tile_key=key,
                         tile_lower=render_lower,
                         tile_upper=render_upper,
+                        progress_label=tile_label,
                         **(
                             {
                                 "shared_volume": shared_volume,
@@ -690,13 +706,9 @@ def _reconstruct_stitched(
                         profiler.set_stage("tile_checkpoint_write")
                         profiler.buffers(vertices=vertices.nbytes, faces=faces.nbytes)
                     _save_tile(tile_path, cache_key, vertices, faces, tile_report)
-                if tile_simplification_enabled:
-                    log_message(
-                        f"[tile {key}] {status} faces={faces_before_tile_simplification:,}"
-                        f"->{len(faces):,} simplified"
-                    )
-                else:
-                    log_message(f"[tile {key}] {status} faces={len(faces):,}")
+                face_count = f"{len(faces):,}"
+                if tile_simplification_enabled and len(faces) != faces_before_tile_simplification:
+                    face_count = f"{faces_before_tile_simplification:,}->{face_count}"
             candidate_indices.pop(key, None)
             core_counts.pop(key, None)
             tile_paths[key] = tile_path
@@ -712,6 +724,10 @@ def _reconstruct_stitched(
             )
             del cached, vertices, faces, tile_report
             _trim_free_heap_pages()
+            log_message(
+                f"{tile_label} {status} faces={face_count} "
+                f"elapsed={time.perf_counter() - tile_started_at:.1f}s"
+            )
         if profiler is not None:
             profiler.set_tile(None, "tile_cleanup")
         if use_3d_tiling:
@@ -731,10 +747,6 @@ def _reconstruct_stitched(
                 tile.get("faces_after_tile_simplification", tile["faces"]) for tile in tile_reports
             )
 
-        if tsdf_backend == "shared_grid":
-            log_message("[tsdf] finalizing shared grid")
-        else:
-            log_message(f"[stitch] joining {len(tile_paths)} clipped tiles")
         if profiler is not None:
             profiler.set_stage("stitched_checkpoint_lookup")
         stitch_started = time.perf_counter()
@@ -794,6 +806,7 @@ def _reconstruct_stitched(
                 profiler.set_stage("stitched_checkpoint_write")
             _save_tile(stitched_path, stitched_key, vertices, faces, seam_metrics)
         else:
+            log_message(f"[stitch] joining {len(tile_paths)} clipped tiles")
             if profiler is not None:
                 profiler.set_stage("tile_stitching")
 
@@ -825,6 +838,7 @@ def _reconstruct_stitched(
                 plane_tolerance_voxels=seam_plane_tolerance_voxels,
                 stage_elapsed_seconds=(stitch_topology_elapsed if profiler is not None else None),
                 profiler=profiler,
+                progress=Progress("[stitch]"),
             )
             seam_metrics["seam_boundary_length"] /= normalization_scale
             if profiler is not None:
@@ -975,6 +989,7 @@ def _reconstruct_stitched(
             profiler.set_stage("output")
             profiler.buffers(vertices=mesh.vertices.nbytes, faces=mesh.faces.nbytes)
         output_started = time.perf_counter()
+        log_message(f"[output] writing {output}")
         mesh.vertices += source_origin
         save_mesh_atomic(mesh, output, config, overwrite=overwrite)
         if profiler is not None:

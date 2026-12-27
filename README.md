@@ -75,6 +75,10 @@ Use the same input, reconstruction settings, and checkpoint directory to
 resume a run. Checkpoints are saved beside the output mesh by default. Use
 `--work-dir` to choose a different directory.
 
+Reconstruction and standalone mesh postprocessing write timestamped, single-line
+progress and summaries to stdout. Use `--report run.json` with `reconstruct` to
+save the full JSON report.
+
 Both samples enable floor and ramp correction, stair-tread flattening, and
 semantic veto under `pipelines.mesh_postprocess.plane_flattening`. Wall and
 ceiling correction are optional and disabled in both samples. The indoor sample

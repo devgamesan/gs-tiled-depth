@@ -7,6 +7,7 @@ import trimesh
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
+from .console import Progress
 from .console import log as log_message
 from .mesh_geometry import _face_centers_and_geometry, _face_geometry_arrays
 from .mesh_topology import _face_adjacency_pairs
@@ -309,6 +310,7 @@ def _correct_floor(
     source_origin,
     terrain,
     *,
+    log,
     semantic_data=None,
     semantic_settings=None,
 ):
@@ -359,7 +361,12 @@ def _correct_floor(
             & (semantic_data["confidences"] >= min_conf)
             & (semantic_data["views"] >= min_views)
         )
-    for mask, normal, offset in detect_floors(vertices, faces, voxel_size):
+    log(f"[plane_flattening] detecting floors across {len(faces):,} faces")
+    progress = Progress("[plane_flattening] processing floor candidates", emit=log)
+    for index, (mask, normal, offset) in enumerate(
+        detect_floors(vertices, faces, voxel_size), start=1
+    ):
+        progress.heartbeat(f"candidate {index:,}")
         use_mask = mask
         if use_floor_veto and areas is not None and non_floor_face_mask is not None:
             sem = semantic_breakdown(
@@ -471,6 +478,7 @@ def flatten_mesh_planes(
             regions,
             source_origin,
             terrain,
+            log=log,
             semantic_data=semantic_data,
             semantic_settings=semantic_settings,
         )
@@ -489,6 +497,7 @@ def flatten_mesh_planes(
     faces = np.asarray(mesh.faces)
     origin = np.asarray(mesh.bounds).mean(axis=0)
     local = [(ids, n, float(d + origin @ n)) for ids, n, d in regions]
+    log(f"[plane_flattening] aligning intersections across {len(local):,} planes")
     aligned, metrics["intersections"] = align_intersections(
         vertices - origin, faces, local, voxel_size, origin=origin + source_origin
     )
@@ -502,9 +511,11 @@ def flatten_mesh_planes(
         evidence,
         source_origin=source_origin,
         bridge_regions=regions[floor_start:] + terrain,
+        log=log,
     )
     # Local fits guide triangulation only. Adjacent tiles are not physical junctions.
     local.extend((ids, n, float(d + origin @ n)) for ids, n, d in terrain)
+    log(f"[plane_flattening] rebuilding plane meshes across {len(local):,} regions")
     triangles, metrics["remesh"] = rebuild_planes(
         vertices - origin,
         faces,
@@ -573,6 +584,7 @@ def _flatten_walls_and_ceilings(
     up = np.eye(3)[1]
     orientation_sign = -1.0 if up_axis == "Z" else 1.0
     vetoed_ceilings = [0]
+    log(f"[plane_flattening] detecting {', '.join(enabled)} across {len(faces):,} faces")
     regions = _detect_plane_regions(
         vertices,
         faces,
@@ -587,7 +599,10 @@ def _flatten_walls_and_ceilings(
     summary["vetoed_ceilings"] = vetoed_ceilings[0]
     updated = vertices.copy()
     usage = np.bincount(faces.ravel(), minlength=len(vertices))
+    log(f"[plane_flattening] correcting {len(regions):,} regions")
+    progress = Progress("[plane_flattening] regions processed", emit=log)
     for region_index, (kind, patch, normal, offset, areas) in enumerate(regions):
+        progress.update(region_index, len(regions))
         summary["planes"][kind] += 1
         patch_faces = faces[patch]
         vertex_ids, inverse = np.unique(patch_faces, return_inverse=True)
