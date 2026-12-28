@@ -102,7 +102,7 @@ options.
 
 Measurements were taken on Ubuntu 24.04.5 with an AMD Ryzen 5 7600,
 64 GiB RAM, and a GeForce RTX 3060 (12 GiB). The runs used the standard
-samples with fresh checkpoints and `--profile`. Peak RSS is the process
+samples (0.03-unit voxels), fresh checkpoints, and `--profile`. Peak RSS is the process
 memory high-water mark, and PyTorch peak VRAM is the peak allocated GPU memory
 across all reconstruction and postprocessing stages. The mesh images show
 these reconstructions with camera poses matching the 3DGS captures.
