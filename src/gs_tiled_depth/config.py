@@ -119,6 +119,7 @@ def _validate(config: dict[str, Any]) -> None:
             "smoothing",
             "plane_flattening",
             "simplification",
+            "topology_validation",
             "appearance",
         },
     )
@@ -524,6 +525,68 @@ def _validate(config: dict[str, Any]) -> None:
     target_count = simplification.get("target_face_count")
     if target_count is not None:
         _integer(target_count, "simplification.target_face_count", 1)
+    from .mesh_validation import default_topology_validation_settings
+
+    topology_defaults = default_topology_validation_settings()
+    topology_validation = mesh.setdefault("topology_validation", {})
+    _expect_mapping(
+        topology_validation,
+        "mesh_postprocess.topology_validation",
+        set(topology_defaults),
+    )
+    for key, default_value in topology_defaults.items():
+        topology_validation.setdefault(key, default_value)
+    for key in (
+        "enabled",
+        "check_self_intersections",
+        "check_t_junctions",
+        "repair_non_manifold",
+        "repair_t_junctions",
+        "repair_self_intersections",
+        "repair_winding",
+        "merge_coincident_vertices",
+        "validate_usd_readback",
+    ):
+        _boolean(topology_validation[key], f"topology_validation.{key}")
+    if topology_validation["mode"] not in {"validate", "repair"}:
+        raise ValueError("topology_validation.mode must be validate or repair")
+    for key in (
+        "vertex_merge_tolerance_voxels",
+        "t_junction_tolerance_voxels",
+        "small_loop_max_diameter",
+    ):
+        _finite_number(
+            topology_validation[key],
+            f"topology_validation.{key}",
+            0.0,
+            minimum_inclusive=False,
+        )
+    _finite_number(
+        topology_validation["max_t_junction_face_growth_ratio"],
+        "topology_validation.max_t_junction_face_growth_ratio",
+        0.0,
+    )
+    _finite_number(
+        topology_validation["small_component_max_area"],
+        "topology_validation.small_component_max_area",
+        0.0,
+    )
+    _integer(
+        topology_validation["small_loop_max_edges"],
+        "topology_validation.small_loop_max_edges",
+        3,
+    )
+    _integer(
+        topology_validation["chunk_face_budget"],
+        "topology_validation.chunk_face_budget",
+        1,
+    )
+    _integer(
+        topology_validation["max_reported_locations"],
+        "topology_validation.max_reported_locations",
+        1,
+    )
+
     color = mesh["appearance"].get("color_srgb")
     if not isinstance(color, list) or len(color) != 3:
         raise ValueError("appearance.color_srgb must contain [red, green, blue]")

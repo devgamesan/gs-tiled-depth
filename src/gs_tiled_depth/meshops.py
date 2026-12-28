@@ -21,9 +21,13 @@ from .mesh_hole_filling import _shift_hole_fill_locations
 from .mesh_hole_filling import fill_holes as fill_holes
 from .mesh_plane_flattening import flatten_mesh_planes as flatten_mesh_planes
 from .mesh_plane_flattening import replace_floor as replace_floor
+from .mesh_repair import repair_mesh_topology as repair_mesh_topology
 from .mesh_simplification import simplify_mesh as simplify_mesh
 from .mesh_smoothing import smooth_mesh as smooth_mesh
 from .mesh_topology import edge_topology_counts as edge_topology_counts
+from .mesh_validation import validate_local_edit as validate_local_edit
+from .mesh_validation import validate_mesh_topology as validate_mesh_topology
+from .mesh_validation import validate_usd_readback as validate_usd_readback
 
 if TYPE_CHECKING:
     from .profiling import RunProfiler
@@ -329,6 +333,7 @@ def apply_pipeline(
         ("smoothing", smooth_mesh),
         ("simplification", simplify_mesh),
         ("plane_flattening", flatten_mesh_planes),
+        ("topology_validation", repair_mesh_topology),
     ]
     if semantic_enabled:
         stages.insert(3, ("semantic", lambda m, *a, **kw: m))
@@ -342,6 +347,8 @@ def apply_pipeline(
                 or stage["ceiling"]
                 or (stage.get("stairs") and stage.get("stairs_mode", "flatten") == "replace")
             )
+        elif name == "topology_validation":
+            enabled = bool(stage.get("enabled", False))
         else:
             enabled = bool(stage["enabled"])
         if enabled:
@@ -641,6 +648,20 @@ def apply_pipeline(
                 tread_face_mask = None
             elif name == "cleaning":
                 result = operation(result, stage, consume_input=mesh_source is not None, log=log)
+            elif name == "topology_validation":
+                metrics = {}
+                result = operation(
+                    result,
+                    stage,
+                    voxel_size=config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
+                    source_origin=source_origin,
+                    log=log,
+                    metrics=metrics,
+                )
+                saved_metrics[name] = metrics
+                if stage_metrics is not None:
+                    stage_metrics[name] = metrics
+                connectivity_changed = result is not previous
             else:
                 result = operation(result, stage)
         finally:

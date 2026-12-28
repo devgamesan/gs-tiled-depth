@@ -191,10 +191,13 @@ and benchmark usage, see the [tool documentation](tools/README.md).
 ## Run one mesh postprocessing stage
 
 Use `clean`, `fill-holes`, `smooth`, `flatten-planes`, or `simplify` on an
-existing mesh.
+existing mesh. Use `validate-topology` to inspect mesh topology defects or
+run opt-in bounded local repairs (`pipelines.mesh_postprocess.topology_validation`,
+disabled by default).
 
 ```bash
 uv run gs-tiled-depth simplify mesh.usdc --config pipeline_config.outdoor.sample.yaml --output light.glb
+uv run gs-tiled-depth validate-topology mesh.usdc --config pipeline_config.outdoor.sample.yaml --mode validate --report topology.json
 ```
 
 For `flatten-planes`, select surfaces under
