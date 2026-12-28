@@ -26,7 +26,7 @@ DEFAULT_FLOOR_BOX_SETTINGS: dict[str, float | int] = {
     "closing_iterations": 2,
     "min_box_area": 0.25,
     "min_box_width_voxels": 16.0,
-    "max_boxes_per_region": 32,
+    "max_boxes_per_region": 128,
     "min_coverage_ratio": 0.15,
     "box_thickness_voxels": 3.5,
     "obstacle_clearance_min_voxels": 1.5,
@@ -408,9 +408,9 @@ def _loop_signed_area(loop: list[tuple[int, int]]) -> float:
     return 0.5 * total
 
 
-def _point_in_orthogonal_loop(pt: tuple[int, int], loop: list[tuple[int, int]]) -> bool:
-    """Return True if integer grid point pt lies strictly inside an orthogonal loop."""
-    px, py = pt[0] + 0.25, pt[1] + 0.25
+def _point_in_orthogonal_loop(pt: tuple[float, float], loop: list[tuple[int, int]]) -> bool:
+    """Return True if point pt lies strictly inside an orthogonal loop."""
+    px, py = pt
     inside = False
     n = len(loop)
     for i in range(n):
@@ -421,6 +421,17 @@ def _point_in_orthogonal_loop(pt: tuple[int, int], loop: list[tuple[int, int]]) 
             if px < ix:
                 inside = not inside
     return inside
+
+
+def _hole_interior_probe(hole: list[tuple[int, int]]) -> tuple[float, float]:
+    """Return a point strictly inside a clockwise orthogonal hole loop (never on a pinch corner)."""
+    x0, y0 = hole[0]
+    x1, y1 = hole[1]
+    dx = x1 - x0
+    dy = y1 - y0
+    sx = 1.0 if dx > 0 else (-1.0 if dx < 0 else 0.0)
+    sy = 1.0 if dy > 0 else (-1.0 if dy < 0 else 0.0)
+    return (0.5 * (x0 + x1) + 0.25 * sy, 0.5 * (y0 + y1) - 0.25 * sx)
 
 
 def _build_slab_from_component(
@@ -456,9 +467,10 @@ def _build_slab_from_component(
         (lp, []) for _, lp in outers
     ]
     for hole in holes:
+        probe = _hole_interior_probe(hole)
         assigned = False
         for idx, (_, outer_lp) in enumerate(outers):
-            if _point_in_orthogonal_loop(hole[0], outer_lp):
+            if _point_in_orthogonal_loop(probe, outer_lp):
                 groups[idx][1].append(hole)
                 assigned = True
                 break
@@ -988,7 +1000,6 @@ def _filter_artificial_terraces(
     sub_planes: list[tuple[np.ndarray, np.ndarray, float]],
     max_border_ratio: float,
     max_step_p50: float,
-    max_step_p95: float,
     band_half: float,
     min_region_area: float,
 ) -> tuple[
@@ -1063,8 +1074,7 @@ def _filter_artificial_terraces(
                 continue
             steps = np.asarray(pair_steps[key], dtype=np.float64)
             step_p50 = float(np.percentile(steps, 50))
-            step_p95 = float(np.percentile(steps, 95))
-            if step_p50 > max_step_p50 or step_p95 > max_step_p95:
+            if step_p50 > max_step_p50:
                 conflict = True
                 worst_ratio = max(worst_ratio, pair_ratio)
                 break
@@ -1194,7 +1204,6 @@ def replace_floor_with_boxes(
     terrain_max_levels = int(cfg["terrain_max_levels"])
     terrain_max_border_ratio = float(cfg["terrain_max_terrace_border_ratio"])
     terrain_max_step_p50 = float(cfg["terrain_max_terrace_step_voxels"]) * voxel_size
-    terrain_max_step_p95 = (float(cfg["terrain_max_terrace_step_voxels"]) + 1.0) * voxel_size
     blend_width = float(cfg["perimeter_blend_width_voxels"]) * voxel_size
     blend_max_delta = float(cfg["perimeter_blend_max_delta_voxels"]) * voxel_size
 
@@ -1255,7 +1264,6 @@ def replace_floor_with_boxes(
                 sub_planes,
                 terrain_max_border_ratio,
                 terrain_max_step_p50,
-                terrain_max_step_p95,
                 terrain_band_voxels * voxel_size,
                 min_region_area,
             )
