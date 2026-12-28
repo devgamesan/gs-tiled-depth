@@ -1286,6 +1286,7 @@ def _reconstruct_stitched(
             (
                 name
                 for name in (
+                    "topology_validation",
                     "plane_flattening",
                     "simplification",
                     "semantic",
@@ -1314,6 +1315,21 @@ def _reconstruct_stitched(
         save_mesh_atomic(mesh, output, config, overwrite=overwrite)
         if profiler is not None:
             profiler.record("output", time.perf_counter() - output_started)
+        tv_settings = config["pipelines"]["mesh_postprocess"].get("topology_validation", {})
+        if (
+            tv_settings.get("enabled")
+            and tv_settings.get("validate_usd_readback")
+            and output.suffix.lower() in {".usd", ".usda", ".usdc"}
+        ):
+            from .mesh_validation import validate_usd_readback
+
+            log_message(f"[topology_validation] validating USD readback {output}")
+            report["usd_readback_validation"] = validate_usd_readback(
+                output,
+                mesh,
+                voxel_size=voxel_size,
+                settings=tv_settings,
+            )
         report.update(
             {
                 "status": "completed",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import sys
 import tempfile
 from collections.abc import Callable
@@ -129,6 +130,38 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("Y", "Z"),
         default="Z",
         help="up-axis of the merged stage (default: Z, the Isaac Sim convention)",
+    )
+
+    validate_parser = commands.add_parser(
+        "validate-topology",
+        help="validate mesh topology and optionally apply bounded local repairs",
+    )
+    validate_parser.add_argument("input", type=Path, help="input mesh file")
+    validate_parser.add_argument(
+        "--config",
+        required=True,
+        type=Path,
+        help="pipeline YAML configuration",
+    )
+    validate_parser.add_argument(
+        "--mode",
+        choices=("validate", "repair"),
+        help="override topology_validation.mode from config",
+    )
+    validate_parser.add_argument(
+        "--output",
+        type=_output_path,
+        help="output mesh path (required for repair mode unless only validating)",
+    )
+    validate_parser.add_argument(
+        "--report",
+        type=Path,
+        help="write JSON topology validation report",
+    )
+    validate_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="replace an existing output file",
     )
     return parser
 
@@ -270,6 +303,69 @@ def _run_stage(args, config: dict) -> None:
     _log(f"[done] {output}")
 
 
+def _run_validate_topology(args, config: dict) -> None:
+    from .mesh_repair import repair_mesh_topology
+
+    source = args.input.resolve()
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    settings = copy.deepcopy(config["pipelines"]["mesh_postprocess"]["topology_validation"])
+    if args.mode is not None:
+        settings["mode"] = args.mode
+    mode = str(settings["mode"])
+    output = args.output.resolve() if args.output is not None else None
+    if mode == "repair" and output is None:
+        raise ValueError("validate-topology requires --output when mode is repair")
+    if output is not None:
+        if source == output:
+            raise ValueError("input and output paths must differ")
+        if output.exists() and not args.overwrite:
+            raise FileExistsError(f"output exists (pass --overwrite): {output}")
+        if output.suffix.lower() not in MESH_EXTENSIONS:
+            raise ValueError(f"unsupported output format: {output.suffix}")
+
+    usd_metadata = (
+        usd_scene_settings(source) if source.suffix.lower() in {".usd", ".usda", ".usdc"} else {}
+    )
+    voxel_size = float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"])
+    _log(f"[input] loading {source}")
+    mesh = load_mesh(source)
+    metrics: dict[str, Any] = {}
+    result = repair_mesh_topology(
+        mesh,
+        settings,
+        voxel_size=voxel_size,
+        log=_log,
+        metrics=metrics,
+    )
+    if output is not None:
+        save_config = config
+        if usd_metadata and output.suffix.lower() in {".usd", ".usda", ".usdc"}:
+            save_config = copy.deepcopy(config)
+            save_config["scene"].update(usd_metadata)
+        _log(f"[output] writing {output}")
+        save_mesh_atomic(result, output, save_config, overwrite=args.overwrite)
+        if settings.get("validate_usd_readback") and output.suffix.lower() in {
+            ".usd",
+            ".usda",
+            ".usdc",
+        }:
+            from .mesh_validation import validate_usd_readback
+
+            metrics["usd_readback_validation"] = validate_usd_readback(
+                output, result, voxel_size=voxel_size, settings=settings
+            )
+    if args.report is not None:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(
+            json.dumps(metrics, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        _log(f"[report] wrote {args.report}")
+    else:
+        print(json.dumps(metrics, indent=2, ensure_ascii=False))
+    _log("[done] validate-topology")
+
+
 def _log(message: str) -> None:
     log(message)
 
@@ -301,6 +397,8 @@ def main(argv: list[str] | None = None) -> int:
                 overwrite=args.overwrite,
                 profile=args.profile,
             )
+        elif args.command == "validate-topology":
+            _run_validate_topology(args, config)
         else:
             _run_stage(args, config)
     except (ValueError, FileNotFoundError, FileExistsError, OSError, RuntimeError) as exc:

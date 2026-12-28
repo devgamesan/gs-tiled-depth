@@ -135,6 +135,27 @@ pipelines:
       preserve_border: true        # true / false. Keep open boundary vertices fixed so seams and openings survive; preserving borders can leave more faces than the target requests.
       partitioned: true            # Simplify in sequential spatial partitions (up to 20M faces each) at 5 million faces or more with preserve_border enabled.
 
+    topology_validation:
+      # Optional validation-only or bounded local repair stage. Open manifold surfaces are valid.
+      enabled: false               # true / false. Keep false for exact baseline parity.
+      mode: validate               # validate (read-only report) or repair (opt-in bounded local repairs).
+      check_self_intersections: true
+      check_t_junctions: true
+      repair_non_manifold: true
+      repair_t_junctions: true
+      repair_self_intersections: true
+      repair_winding: true
+      merge_coincident_vertices: true
+      vertex_merge_tolerance_voxels: 0.05
+      t_junction_tolerance_voxels: 0.1
+      max_t_junction_face_growth_ratio: 0.05
+      small_loop_max_edges: 32
+      small_loop_max_diameter: 0.1
+      small_component_max_area: 0.5
+      chunk_face_budget: 250000
+      max_reported_locations: 256
+      validate_usd_readback: false
+
     appearance:
       # Set one display color for the whole output mesh.
       color_srgb: [0.72, 0.72, 0.72] # Red, green, blue each 0 to 1. Lower values produce a darker gray.
