@@ -269,6 +269,7 @@ def _postprocess_stage_key(
     config: dict,
     *,
     stairs_enabled: bool,
+    stairs_mode: str = "flatten",
 ) -> str:
     payload = {
         "schema_version": 1,
@@ -280,6 +281,8 @@ def _postprocess_stage_key(
     }
     if stage_name == "semantic":
         payload["stairs_enabled"] = bool(stairs_enabled)
+        if stairs_mode != "flatten":
+            payload["stairs_mode"] = stairs_mode
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -309,6 +312,8 @@ def apply_pipeline(
     semantic_settings = pf_settings.get("semantic", {"enabled": False})
     semantic_enabled = bool(semantic_settings.get("enabled", False))
     stairs_enabled = bool(pf_settings.get("stairs", False))
+    stairs_mode = str(pf_settings.get("stairs_mode", "flatten"))
+    stair_replace_enabled = stairs_enabled and stairs_mode == "replace"
     semantic_sidecar: dict[str, Any] | None = None
     semantic_sidecar_ref: dict[str, str] | None = None
     semantic_face_order_valid = False
@@ -331,7 +336,12 @@ def apply_pipeline(
     for name, operation in stages:
         stage = semantic_settings if name == "semantic" else settings.get(name, {})
         if name == "plane_flattening":
-            enabled = bool(stage["floor"] or stage["walls"] or stage["ceiling"])
+            enabled = bool(
+                stage["floor"]
+                or stage["walls"]
+                or stage["ceiling"]
+                or (stage.get("stairs") and stage.get("stairs_mode", "flatten") == "replace")
+            )
         else:
             enabled = bool(stage["enabled"])
         if enabled:
@@ -346,7 +356,12 @@ def apply_pipeline(
         previous_key = checkpoint_base_key
         for name, _, stage in enabled_stages:
             stage_key = _postprocess_stage_key(
-                previous_key, name, stage, config, stairs_enabled=stairs_enabled
+                previous_key,
+                name,
+                stage,
+                config,
+                stairs_enabled=stairs_enabled,
+                stairs_mode=stairs_mode,
             )
             stage_keys[name] = stage_key
             previous_key = stage_key
@@ -474,7 +489,7 @@ def apply_pipeline(
                     "inference_seconds": semantic_sidecar.get("inference_seconds"),
                     "cache_reused": bool(semantic_sidecar.get("cache_reused", False)),
                 }
-                if stairs_enabled:
+                if stairs_enabled and stairs_mode == "flatten":
                     stair_metrics: dict[str, Any] = {}
                     result, tread_face_mask = flatten_stairs(
                         result,
@@ -487,10 +502,23 @@ def apply_pipeline(
                         metrics=stair_metrics,
                     )
                     metrics["stair_flattening"] = stair_metrics
+                elif stair_replace_enabled:
+                    from .semantic_inference import STAIRS_ID
+
+                    cand_mask = (semantic_sidecar["labels"] == STAIRS_ID) & (
+                        semantic_sidecar["confidences"] >= 0.35
+                    )
+                    if np.any(cand_mask):
+                        tread_face_mask = np.asarray(cand_mask, dtype=bool)
                 saved_metrics[name] = metrics
                 if stage_metrics is not None:
                     stage_metrics[name] = metrics
-                if not (pf_settings["floor"] or pf_settings["walls"] or pf_settings["ceiling"]):
+                if not (
+                    pf_settings["floor"]
+                    or pf_settings["walls"]
+                    or pf_settings["ceiling"]
+                    or stair_replace_enabled
+                ):
                     semantic_sidecar = None
                     semantic_sidecar_ref = None
                     semantic_face_order_valid = False

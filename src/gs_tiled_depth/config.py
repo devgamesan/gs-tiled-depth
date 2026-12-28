@@ -127,13 +127,18 @@ def _validate(config: dict[str, Any]) -> None:
     _expect_mapping(
         plane_flattening,
         "mesh_postprocess.plane_flattening",
-        {"floor", "floor_mode", "stairs", "walls", "ceiling", "semantic"},
+        {"floor", "floor_mode", "stairs", "stairs_mode", "walls", "ceiling", "semantic"},
     )
     for key in ("floor", "stairs", "walls", "ceiling"):
         plane_flattening.setdefault(key, key == "floor")
         _boolean(plane_flattening[key], f"plane_flattening.{key}")
     if "floor_mode" in plane_flattening and plane_flattening["floor_mode"] not in {"planar", "box"}:
         raise ValueError("plane_flattening.floor_mode must be planar or box")
+    if "stairs_mode" in plane_flattening and plane_flattening["stairs_mode"] not in {
+        "flatten",
+        "replace",
+    }:
+        raise ValueError("plane_flattening.stairs_mode must be flatten or replace")
 
     semantic = plane_flattening.setdefault("semantic", {})
     _expect_mapping(
@@ -168,7 +173,11 @@ def _validate(config: dict[str, Any]) -> None:
         semantic["min_confidence"], "plane_flattening.semantic.min_confidence", 0.0, maximum=1.0
     )
     _integer(semantic["min_views"], "plane_flattening.semantic.min_views", 1)
-    if plane_flattening["stairs"] and not semantic["enabled"]:
+    if (
+        plane_flattening["stairs"]
+        and plane_flattening.get("stairs_mode", "flatten") == "flatten"
+        and not semantic["enabled"]
+    ):
         raise ValueError("plane_flattening.stairs requires plane_flattening.semantic.enabled")
 
     floater = _expect_mapping(
@@ -443,7 +452,15 @@ def _validate(config: dict[str, Any]) -> None:
             "geometric_fill_max_diameter",
         },
         "smoothing": {"enabled", "iterations", "lambda", "mu", "preserve_boundary"},
-        "plane_flattening": {"floor", "floor_mode", "stairs", "walls", "ceiling", "semantic"},
+        "plane_flattening": {
+            "floor",
+            "floor_mode",
+            "stairs",
+            "stairs_mode",
+            "walls",
+            "ceiling",
+            "semantic",
+        },
         "simplification": {
             "enabled",
             "target_face_ratio",
