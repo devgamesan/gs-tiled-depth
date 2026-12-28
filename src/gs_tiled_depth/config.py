@@ -8,6 +8,9 @@ from typing import Any
 import yaml
 import yaml.resolver  # noqa: F401 -- imported explicitly so yaml.resolver is statically visible
 
+MIN_TSDF_TRUNCATION_VOXELS = 2.0
+MAX_TENSOR_TSDF_TRUNCATION_VOXELS = 24.0
+
 
 class UniqueKeyLoader(yaml.SafeLoader):
     """YAML loader that rejects duplicate mapping keys."""
@@ -124,11 +127,18 @@ def _validate(config: dict[str, Any]) -> None:
     _expect_mapping(
         plane_flattening,
         "mesh_postprocess.plane_flattening",
-        {"floor", "stairs", "walls", "ceiling", "semantic"},
+        {"floor", "floor_mode", "stairs", "stairs_mode", "walls", "ceiling", "semantic"},
     )
     for key in ("floor", "stairs", "walls", "ceiling"):
         plane_flattening.setdefault(key, key == "floor")
         _boolean(plane_flattening[key], f"plane_flattening.{key}")
+    if "floor_mode" in plane_flattening and plane_flattening["floor_mode"] not in {"planar", "box"}:
+        raise ValueError("plane_flattening.floor_mode must be planar or box")
+    if "stairs_mode" in plane_flattening and plane_flattening["stairs_mode"] not in {
+        "flatten",
+        "replace",
+    }:
+        raise ValueError("plane_flattening.stairs_mode must be flatten or replace")
 
     semantic = plane_flattening.setdefault("semantic", {})
     _expect_mapping(
@@ -163,7 +173,11 @@ def _validate(config: dict[str, Any]) -> None:
         semantic["min_confidence"], "plane_flattening.semantic.min_confidence", 0.0, maximum=1.0
     )
     _integer(semantic["min_views"], "plane_flattening.semantic.min_views", 1)
-    if plane_flattening["stairs"] and not semantic["enabled"]:
+    if (
+        plane_flattening["stairs"]
+        and plane_flattening.get("stairs_mode", "flatten") == "flatten"
+        and not semantic["enabled"]
+    ):
         raise ValueError("plane_flattening.stairs requires plane_flattening.semantic.enabled")
 
     floater = _expect_mapping(
@@ -248,6 +262,8 @@ def _validate(config: dict[str, Any]) -> None:
                 "target_coverage",
                 "min_gain",
                 "patience",
+                "preview_shortlist_size",
+                "preview_resolution",
             },
         )
         if "orbit_views" in nbv:
@@ -282,6 +298,10 @@ def _validate(config: dict[str, Any]) -> None:
             _finite_number(nbv["min_gain"], "virtual_depth.nbv.min_gain", 0, maximum=1.0)
         if "patience" in nbv:
             _integer(nbv["patience"], "virtual_depth.nbv.patience", 1)
+        if "preview_shortlist_size" in nbv:
+            _integer(nbv["preview_shortlist_size"], "virtual_depth.nbv.preview_shortlist_size", 0)
+        if "preview_resolution" in nbv:
+            _integer(nbv["preview_resolution"], "virtual_depth.nbv.preview_resolution", 32)
     default_method = "median" if camera_layout == "nbv" else "expected"
     method = depth.setdefault("method", default_method)
     if not isinstance(method, str) or method not in {"expected", "median"}:
@@ -403,9 +423,6 @@ def _validate(config: dict[str, Any]) -> None:
     )
     _finite_number(depth.get("min_alpha"), "virtual_depth.min_alpha", 0, maximum=1)
     _finite_number(tsdf.get("voxel_size"), "tsdf.voxel_size", 0, minimum_inclusive=False)
-    _finite_number(
-        tsdf.get("truncation_voxels"), "tsdf.truncation_voxels", 0, minimum_inclusive=False
-    )
     backend = tsdf.get("backend", "open3d_scalable")
     if not isinstance(backend, str) or backend not in {
         "open3d_scalable",
@@ -413,6 +430,12 @@ def _validate(config: dict[str, Any]) -> None:
         "shared_grid",
     }:
         raise ValueError("tsdf.backend must be open3d_scalable, open3d_tensor, or shared_grid")
+    _finite_number(
+        tsdf.get("truncation_voxels"),
+        "tsdf.truncation_voxels",
+        MIN_TSDF_TRUNCATION_VOXELS,
+        maximum=MAX_TENSOR_TSDF_TRUNCATION_VOXELS if backend == "open3d_tensor" else None,
+    )
     if "block_count" in open3d_tensor:
         _integer(open3d_tensor["block_count"], "tsdf.open3d_tensor.block_count", 1)
     if "weight_threshold" in open3d_tensor:
@@ -422,9 +445,22 @@ def _validate(config: dict[str, Any]) -> None:
 
     for key, allowed in {
         "cleaning": {"enabled", "min_component_area", "min_triangle_area"},
-        "hole_filling": {"enabled", "max_boundary_edges", "max_diameter"},
+        "hole_filling": {
+            "enabled",
+            "max_boundary_edges",
+            "max_diameter",
+            "geometric_fill_max_diameter",
+        },
         "smoothing": {"enabled", "iterations", "lambda", "mu", "preserve_boundary"},
-        "plane_flattening": {"floor", "stairs", "walls", "ceiling", "semantic"},
+        "plane_flattening": {
+            "floor",
+            "floor_mode",
+            "stairs",
+            "stairs_mode",
+            "walls",
+            "ceiling",
+            "semantic",
+        },
         "simplification": {
             "enabled",
             "target_face_ratio",
@@ -454,6 +490,9 @@ def _validate(config: dict[str, Any]) -> None:
     _integer(holes.get("max_boundary_edges"), "hole_filling.max_boundary_edges", 3)
     _finite_number(
         holes.get("max_diameter"), "hole_filling.max_diameter", 0, minimum_inclusive=False
+    )
+    _finite_number(
+        holes.get("geometric_fill_max_diameter", 0), "hole_filling.geometric_fill_max_diameter", 0
     )
     smoothing = mesh["smoothing"]
     _integer(smoothing.get("iterations"), "smoothing.iterations", 1)

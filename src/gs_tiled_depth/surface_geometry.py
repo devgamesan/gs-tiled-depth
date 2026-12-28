@@ -34,15 +34,17 @@ def _transition(points, faces, fixed, delta):
         return delta, fixed
     edges = np.concatenate([faces[:, [i, (i + 1) % 3]] for i in range(3)])
     a, b = edges.T
-    length = np.linalg.norm(points[a] - points[b], axis=1)
+    length = np.maximum(np.linalg.norm(points[a] - points[b], axis=1), 1e-15)
     graph = csr_matrix((1.0 / length, (a, b)), shape=(len(points), len(points)))
     graph = graph + graph.T
     weight = np.asarray(graph.sum(axis=1)).ravel()
+    safe_weight = np.where(weight > 0, weight, 1.0)
     # Extend the boundary's signed error over a few rings. The interior
     # stays exactly planar, so only those faces are eligible for collapse.
     residual = np.where(fixed, delta, 0.0)
     for _ in range(5):
-        residual = np.where(fixed, delta, (graph @ residual) / weight)
+        averaged = np.where(weight > 0, (graph @ residual) / safe_weight, 0.0)
+        residual = np.where(fixed, delta, averaged)
     return delta - residual, fixed | (residual != 0)
 
 

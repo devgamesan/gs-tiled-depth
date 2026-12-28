@@ -62,7 +62,11 @@ docker run --rm --gpus all -v "$PWD:/work" gs-tiled-depth \
 Copy the [indoor](pipeline_config.indoor.sample.yaml) or
 [outdoor](pipeline_config.outdoor.sample.yaml) sample to `scene-config.yaml`.
 Set `scene.up_axis` to `Y` or `Z` to match the input PLY. The exported mesh
-uses the source coordinate frame.
+uses the source coordinate frame. Both samples default to a voxel size of
+`0.03` input units (3 cm for meter-based scenes). Lower `tsdf.voxel_size` to
+`0.02` (2 cm) when fine detail such as stairs matters, or use a value larger
+than `0.03` (for example `0.05`, 5 cm) if system RAM is limited; see
+[Reducing peak RAM use](#reducing-peak-ram-use).
 
 ```bash
 uv run gs-tiled-depth reconstruct /path/to/scene.ply \
@@ -73,6 +77,10 @@ uv run gs-tiled-depth reconstruct /path/to/scene.ply \
 Use the same input, reconstruction settings, and checkpoint directory to
 resume a run. Checkpoints are saved beside the output mesh by default. Use
 `--work-dir` to choose a different directory.
+
+Reconstruction and standalone mesh postprocessing write timestamped, single-line
+progress and summaries to stdout. Use `--report run.json` with `reconstruct` to
+save the full JSON report.
 
 Both samples enable floor and ramp correction, stair-tread flattening, and
 semantic veto under `pipelines.mesh_postprocess.plane_flattening`. Wall and
@@ -94,34 +102,42 @@ options.
 
 Measurements were taken on Ubuntu 24.04.5 with an AMD Ryzen 5 7600,
 64 GiB RAM, and a GeForce RTX 3060 (12 GiB). The runs used the standard
-samples with fresh checkpoints and `--profile`. The Council Chamber run
-includes the initial CUDA extension compilation. Peak RSS is the process
+samples (0.03-unit voxels), fresh checkpoints, and `--profile`. Peak RSS is the process
 memory high-water mark, and PyTorch peak VRAM is the peak allocated GPU memory
 across all reconstruction and postprocessing stages. The mesh images show
-earlier reconstructions with camera poses matching the 3DGS captures.
+these reconstructions with camera poses matching the 3DGS captures.
 
 **Indoor scenes**
 
 | Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
-| [Tucson Military Vehicle Museum, Arizona](https://superspl.at/scene/e15bf2d0) | <img src="docs/images/tucson-capture.png"> | <img src="docs/images/tucson-mesh-standard.png"> | 13.85 | 8.61 | 3.414 |
-| [Council Chamber, Trieste, Italy](https://superspl.at/scene/b1143d5c) | <img src="docs/images/council-chamber-capture.png"> | <img src="docs/images/council-chamber-mesh-standard.png"> | 5.00 | 4.52 | 2.179 |
+| [Tucson Military Vehicle Museum, Arizona](https://superspl.at/scene/e15bf2d0) | <img src="docs/images/tucson-capture.png"> | <img src="docs/images/tucson-mesh-standard.png"> | 26.50 | 9.58 | 3.385 |
 
 **Outdoor scenes**
 
 | Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
-| [Gold King Mine, Arizona](https://superspl.at/scene/bb5062d1) | <img src="docs/images/gold-king-mine-capture.png"> | <img src="docs/images/gold-king-mine-mesh-standard.png"> | 12.91 | 9.64 | 4.968 |
-| [Main Square, Trogir, Croatia](https://superspl.at/scene/89f82474) | <img src="docs/images/main-square-trogir-capture.png"> | <img src="docs/images/main-square-trogir-mesh-standard.png"> | 12.51 | 11.79 | 2.947 |
+| [Main Square, Trogir, Croatia](https://superspl.at/scene/89f82474) | <img src="docs/images/main-square-trogir-capture.png"> | <img src="docs/images/main-square-trogir-mesh-standard.png"> | 25.74 | 13.47 | 1.854 |
 
 ## Reducing peak RAM use
 
+- **Increase `tsdf.voxel_size`.** Both samples default to `0.03` input units
+  (3 cm for meter-based scenes). Use `0.02` (2 cm) when fine detail such as
+  stairs matters, or set a value larger than `0.03` (for example `0.05`,
+  5 cm) when system RAM is limited to reduce TSDF memory, extracted triangle
+  counts, and host RAM use under `pipelines.reconstruction.tsdf` in
+  `scene-config.yaml`.
+
+  ```yaml
+    tsdf:
+      voxel_size: 0.05
+  ```
+
 - **25% tile simplification.** Simplify each clipped tile before stitching,
-  targeting 25% of its original faces. This can lower peak RAM use during
+  targeting 25% of its original faces. This lowers peak RAM use during
   stitching and postprocessing. Topology and border checks may retain more
-  faces. Both samples leave this stage disabled. In `scene-config.yaml`, add
-  the following settings under the existing
-  `pipelines.reconstruction` section.
+  faces. Both samples leave this stage disabled. Add the following settings
+  under `pipelines.reconstruction` in `scene-config.yaml`.
 
   ```yaml
     tile_simplification:
@@ -132,12 +148,13 @@ earlier reconstructions with camera poses matching the 3DGS captures.
 
 - **Partitioned final simplification.**
   `pipelines.mesh_postprocess.simplification.partitioned` defaults to
-  `true`. With `preserve_border` enabled and at least 5 million input
-  triangles, the final simplifier processes spatial regions in sequence to
-  lower peak RAM use. Regions above 25 million triangles can be split
-  recursively. It retries with the full mesh if the partitioned result fails
-  validation. Set `partitioned` to `false` to process the whole mesh in one
-  pass. See the
+  `true`. When `preserve_border` is enabled and the mesh has at least
+  5 million triangles, the final simplifier splits faces into flat spatial
+  partitions targeting at most 20 million triangles per partition (up to 16
+  partitions, or 32 above 320 million triangles) and simplifies them
+  sequentially to lower peak host RAM. It retries with the full mesh if the
+  partitioned result fails topology or boundary validation. Set `partitioned`
+  to `false` to process the whole mesh in one pass. See the
   [configuration guide](docs/configuration.md#final-simplification) for details.
 
 ## Reconstruction pipeline
@@ -183,7 +200,10 @@ uv run gs-tiled-depth simplify mesh.usdc --config pipeline_config.outdoor.sample
 For `flatten-planes`, select surfaces under
 `pipelines.mesh_postprocess.plane_flattening`. Pass `--source <gaussian.ply>`
 to `flatten-planes` or `fill-holes` to use the original scene as evidence for
-filling gaps. See the [configuration guide](docs/configuration.md#adjust-reconstruction-and-postprocessing)
+filling gaps; `flatten-planes` also requires `--source` when
+`semantic.enabled` or `stairs` is `true`, and accepts `--device` (default
+`cuda:0`) for semantic inference. See the
+[configuration guide](docs/configuration.md#adjust-reconstruction-and-postprocessing)
 for stage settings and limitations.
 
 ## Merge splats and a mesh into one USD file

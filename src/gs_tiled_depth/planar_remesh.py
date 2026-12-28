@@ -1,10 +1,13 @@
 """Triangulate connected planar interiors while preserving shared contour edges."""
 
+from typing import Any
+
 import mapbox_earcut
 import numpy as np
-import trimesh
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
+
+from .mesh_topology import _face_adjacency_pairs
 
 
 def _cross(a, b):
@@ -84,9 +87,18 @@ def _triangulate(points, faces, normal, shared, origin):
     return result
 
 
-def rebuild_planes(vertices, faces, regions, voxel_size, origin, *, bridge_faces=0):
+def rebuild_planes(
+    vertices,
+    faces,
+    regions,
+    voxel_size,
+    origin,
+    *,
+    bridge_faces=0,
+    face_labels: np.ndarray | None = None,
+):
     """Combine adjacent coplanar faces, then rebuild each safe component separately."""
-    metrics = dict(rebuilt=0, skipped=0, removed_faces=0)
+    metrics: dict[str, Any] = dict(rebuilt=0, skipped=0, removed_faces=0)
     active = np.zeros(len(faces), bool)
     # Only use the strictly planar interior. Blended margins and curved
     # terrain stay in the original mesh and constrain the new triangulation.
@@ -103,7 +115,7 @@ def rebuild_planes(vertices, faces, regions, voxel_size, origin, *, bridge_faces
     a, b, c = vertices[selected].transpose(1, 0, 2)
     normals = np.cross(b - a, c - a)
     normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-30)
-    pairs = trimesh.graph.face_adjacency(faces=selected)
+    pairs = _face_adjacency_pairs(selected, len(vertices))
     i, j = pairs.T
     same = np.sum(normals[i] * normals[j], axis=1) > 1 - 1e-10
     graph = csr_matrix((np.ones(same.sum(), bool), (i[same], j[same])), shape=(len(ids), len(ids)))
@@ -114,6 +126,7 @@ def rebuild_planes(vertices, faces, regions, voxel_size, origin, *, bridge_faces
     usage = np.bincount(faces.ravel(), minlength=len(vertices))
     keep = np.ones(len(faces), bool)
     additions = []
+    addition_labels: list[np.ndarray] = []
     areas = []
     for group in np.flatnonzero(counts >= 4):
         rows = order[bounds[group] : bounds[group + 1]]
@@ -129,6 +142,15 @@ def rebuild_planes(vertices, faces, regions, voxel_size, origin, *, bridge_faces
             metrics["skipped"] += 1
             continue
         additions.append(used[result])
+        if face_labels is not None:
+            src_labels = face_labels[ids[rows]]
+            pos = src_labels[src_labels >= 0]
+            if len(pos):
+                uniq, cnts = np.unique(pos, return_counts=True)
+                lbl = uniq[int(np.argmax(cnts))]
+            else:
+                lbl = -1
+            addition_labels.append(np.full(len(result), lbl, dtype=face_labels.dtype))
         a, b, c = points[result].transpose(1, 0, 2)
         areas.append(float(np.linalg.norm(np.cross(b - a, c - a), axis=1).sum() / 2))
         keep[ids[rows]] = False
@@ -142,11 +164,12 @@ def rebuild_planes(vertices, faces, regions, voxel_size, origin, *, bridge_faces
     if any(after[k] > before[k] for k in before):
         metrics["skipped"] += len(additions)
         return faces, metrics
-    # The metrics dict mixes int and float values; ty infers int from earlier keys.
     metrics.update(
-        rebuilt_area=sum(areas),  # ty: ignore[invalid-argument-type]
-        largest_area=max(areas),  # ty: ignore[invalid-argument-type]
+        rebuilt_area=sum(areas),
+        largest_area=max(areas),
         rebuilt=len(additions),
         removed_faces=len(faces) - len(rebuilt),
     )
+    if face_labels is not None:
+        metrics["_remapped_face_labels"] = np.concatenate([face_labels[keep], *addition_labels])
     return rebuilt, metrics

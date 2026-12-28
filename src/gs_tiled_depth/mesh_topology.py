@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+from numba import njit
 
 _FACE_BATCH_SIZE = 250_000
 _UINT32_MAX = np.iinfo(np.uint32).max
@@ -32,15 +33,39 @@ def _edge_records(faces: np.ndarray, vertex_count: int) -> np.ndarray:
     return records
 
 
+def _has_degenerate_faces(faces: np.ndarray) -> bool:
+    for start in range(0, len(faces), _FACE_BATCH_SIZE):
+        batch = faces[start : start + _FACE_BATCH_SIZE]
+        if np.any(
+            (batch[:, 0] == batch[:, 1])
+            | (batch[:, 1] == batch[:, 2])
+            | (batch[:, 2] == batch[:, 0])
+        ):
+            return True
+    return False
+
+
 def edge_topology_counts(faces: np.ndarray, vertex_count: int) -> dict[str, int]:
     """Count boundary and non-manifold edges by their distinct incident faces."""
     if len(faces) == 0:
         return {"boundary_edges": 0, "non_manifold_edges": 0}
 
-    degenerate_faces = (
-        (faces[:, 0] == faces[:, 1]) | (faces[:, 1] == faces[:, 2]) | (faces[:, 2] == faces[:, 0])
-    )
-    if not np.any(degenerate_faces) and vertex_count <= _UINT32_MAX:
+    has_degenerate = _has_degenerate_faces(faces)
+    if not has_degenerate and max(len(faces), vertex_count) <= np.iinfo(np.int32).max:
+        from ._simplification import edge_topology_counts_linear
+
+        bucket_faces = (
+            faces
+            if faces.dtype in (np.dtype(np.int32), np.dtype(np.int64))
+            else np.asarray(faces, dtype=np.int64)
+        )
+        boundary_count, non_manifold = edge_topology_counts_linear(bucket_faces, vertex_count)
+        return {
+            "boundary_edges": int(boundary_count),
+            "non_manifold_edges": int(non_manifold),
+        }
+
+    if not has_degenerate and vertex_count <= _UINT32_MAX:
         keys = _sorted_edge_keys(faces)
         singleton = _singleton_edges_from_keys(keys)
         group_ends = np.empty(len(keys), dtype=bool)
@@ -174,7 +199,112 @@ def _face_adjacency_pairs(
     return pairs
 
 
+@njit(cache=True, nogil=True)
+def _unique_face_keep_mask_linear(faces: np.ndarray, vertex_count: int) -> np.ndarray:
+    """Mark first occurrences of canonical undirected triangles in O(F + V) without sorting."""
+    face_count = len(faces)
+    keep = np.ones(face_count, dtype=np.bool_)
+    if face_count <= 1:
+        return keep
+
+    first = np.full(vertex_count, -1, dtype=np.int32)
+    next_face = np.empty(face_count, dtype=np.int32)
+    # Insert backwards so each bucket list is ordered by ascending face index.
+    for i in range(face_count - 1, -1, -1):
+        a = np.int32(faces[i, 0])
+        b = np.int32(faces[i, 1])
+        c = np.int32(faces[i, 2])
+        if b < a:
+            a = b
+        if c < a:
+            a = c
+        next_face[i] = first[a]
+        first[a] = np.int32(i)
+
+    cap = 64
+    bs = np.empty(cap, dtype=np.int32)
+    cs = np.empty(cap, dtype=np.int32)
+    ids = np.empty(cap, dtype=np.int32)
+    for low in range(vertex_count):
+        head = first[low]
+        if head < 0 or next_face[head] < 0:
+            continue
+        count = 0
+        i = head
+        while i >= 0:
+            a = np.int32(faces[i, 0])
+            b = np.int32(faces[i, 1])
+            c = np.int32(faces[i, 2])
+            if a > b:
+                a, b = b, a
+            if b > c:
+                b, c = c, b
+            if a > b:
+                a, b = b, a
+            if count == cap:
+                new_cap = cap * 2
+                new_bs = np.empty(new_cap, dtype=np.int32)
+                new_cs = np.empty(new_cap, dtype=np.int32)
+                new_ids = np.empty(new_cap, dtype=np.int32)
+                new_bs[:count] = bs
+                new_cs[:count] = cs
+                new_ids[:count] = ids
+                bs = new_bs
+                cs = new_cs
+                ids = new_ids
+                cap = new_cap
+            bs[count] = b
+            cs[count] = c
+            ids[count] = i
+            count += 1
+            i = next_face[i]
+        if count <= 32:
+            for p in range(count - 1):
+                if not keep[ids[p]]:
+                    continue
+                bp = bs[p]
+                cp = cs[p]
+                for q in range(p + 1, count):
+                    if bs[q] == bp and cs[q] == cp:
+                        keep[ids[q]] = False
+        else:
+            # In-place Shellsort by (b, c, face_id) ascending so first occurrence wins.
+            gap = count // 2
+            while gap > 0:
+                for idx in range(gap, count):
+                    kb = bs[idx]
+                    kc = cs[idx]
+                    ki = ids[idx]
+                    j = idx
+                    while j >= gap:
+                        pb = bs[j - gap]
+                        pc = cs[j - gap]
+                        pi = ids[j - gap]
+                        if (pb > kb) or (pb == kb and (pc > kc or (pc == kc and pi > ki))):
+                            bs[j] = pb
+                            cs[j] = pc
+                            ids[j] = pi
+                            j -= gap
+                        else:
+                            break
+                    bs[j] = kb
+                    cs[j] = kc
+                    ids[j] = ki
+                gap //= 2
+            for q in range(1, count):
+                if bs[q] == bs[q - 1] and cs[q] == cs[q - 1]:
+                    keep[ids[q]] = False
+    return keep
+
+
 def _unique_face_keep_mask(faces: np.ndarray, vertex_count: int) -> np.ndarray:
+    if max(len(faces), vertex_count) <= np.iinfo(np.int32).max:
+        bucket_faces = (
+            faces
+            if faces.dtype in (np.dtype(np.int32), np.dtype(np.uint32), np.dtype(np.int64))
+            else np.asarray(faces, dtype=np.int64)
+        )
+        return _unique_face_keep_mask_linear(bucket_faces, vertex_count)
     if vertex_count > _UINT32_MAX or len(faces) > _UINT32_MAX:
         ordered = np.sort(faces, axis=1)
         _, unique_indices = np.unique(ordered, axis=0, return_index=True)
@@ -204,10 +334,178 @@ def _unique_face_keep_mask(faces: np.ndarray, vertex_count: int) -> np.ndarray:
     return keep
 
 
+@njit(cache=True, nogil=True)
+def _boundary_directed_edges_linear(
+    faces: np.ndarray, vertex_count: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract directed boundary edges and incident face IDs in O(F + V) without sorting."""
+    face_count = len(faces)
+    first = np.full(vertex_count, -1, dtype=np.int32)
+    second = np.full(vertex_count, -1, dtype=np.int32)
+    records = np.empty((face_count, 4), dtype=np.int32)
+    for i in range(face_count):
+        a = np.int32(faces[i, 0])
+        b = np.int32(faces[i, 1])
+        c = np.int32(faces[i, 2])
+        if a > b:
+            a, b = b, a
+        if b > c:
+            b, c = c, b
+        if a > b:
+            a, b = b, a
+        records[i, 0] = b
+        records[i, 1] = c
+        records[i, 2] = first[a]
+        records[i, 3] = second[b]
+        first[a] = np.int32(i)
+        second[b] = np.int32(i)
+
+    # Pass 1: count singleton undirected edges.
+    # owner[h]: -1 = unseen, >= 0 = seen once (face_id), -2 = seen 2+ times.
+    owner = np.full(vertex_count, -1, dtype=np.int32)
+    n_boundary = 0
+    for low in range(vertex_count):
+        if first[low] < 0 and second[low] < 0:
+            continue
+        i = second[low]
+        while i >= 0:
+            h = records[i, 1]
+            prev = owner[h]
+            if prev == -1:
+                owner[h] = i
+                n_boundary += 1
+            elif prev >= 0:
+                owner[h] = -2
+                n_boundary -= 1
+            i = records[i, 3]
+        i = first[low]
+        while i >= 0:
+            b = records[i, 0]
+            prev = owner[b]
+            if prev == -1:
+                owner[b] = i
+                n_boundary += 1
+            elif prev >= 0:
+                owner[b] = -2
+                n_boundary -= 1
+            c = records[i, 1]
+            prev = owner[c]
+            if prev == -1:
+                owner[c] = i
+                n_boundary += 1
+            elif prev >= 0:
+                owner[c] = -2
+                n_boundary -= 1
+            i = records[i, 2]
+        i = second[low]
+        while i >= 0:
+            owner[records[i, 1]] = -1
+            i = records[i, 3]
+        i = first[low]
+        while i >= 0:
+            owner[records[i, 0]] = -1
+            owner[records[i, 1]] = -1
+            i = records[i, 2]
+
+    edges = np.empty((n_boundary, 2), dtype=np.int64)
+    face_ids = np.empty(n_boundary, dtype=np.int64)
+    out = 0
+    # Pass 2: emit directed boundary edges matching face winding.
+    for low in range(vertex_count):
+        if first[low] < 0 and second[low] < 0:
+            continue
+        i = second[low]
+        while i >= 0:
+            h = records[i, 1]
+            prev = owner[h]
+            if prev == -1:
+                owner[h] = i
+            elif prev >= 0:
+                owner[h] = -2
+            i = records[i, 3]
+        i = first[low]
+        while i >= 0:
+            b = records[i, 0]
+            prev = owner[b]
+            if prev == -1:
+                owner[b] = i
+            elif prev >= 0:
+                owner[b] = -2
+            c = records[i, 1]
+            prev = owner[c]
+            if prev == -1:
+                owner[c] = i
+            elif prev >= 0:
+                owner[c] = -2
+            i = records[i, 2]
+        i = second[low]
+        while i >= 0:
+            h = records[i, 1]
+            f = owner[h]
+            if f >= 0:
+                v0, v1, v2 = faces[f, 0], faces[f, 1], faces[f, 2]
+                if (v0 == low and v1 == h) or (v1 == low and v2 == h) or (v2 == low and v0 == h):
+                    edges[out, 0] = low
+                    edges[out, 1] = h
+                else:
+                    edges[out, 0] = h
+                    edges[out, 1] = low
+                face_ids[out] = f
+                out += 1
+            owner[h] = -1
+            i = records[i, 3]
+        i = first[low]
+        while i >= 0:
+            b = records[i, 0]
+            f = owner[b]
+            if f >= 0:
+                v0, v1, v2 = faces[f, 0], faces[f, 1], faces[f, 2]
+                if (v0 == low and v1 == b) or (v1 == low and v2 == b) or (v2 == low and v0 == b):
+                    edges[out, 0] = low
+                    edges[out, 1] = b
+                else:
+                    edges[out, 0] = b
+                    edges[out, 1] = low
+                face_ids[out] = f
+                out += 1
+            owner[b] = -1
+            c = records[i, 1]
+            f = owner[c]
+            if f >= 0:
+                v0, v1, v2 = faces[f, 0], faces[f, 1], faces[f, 2]
+                if (v0 == low and v1 == c) or (v1 == low and v2 == c) or (v2 == low and v0 == c):
+                    edges[out, 0] = low
+                    edges[out, 1] = c
+                else:
+                    edges[out, 0] = c
+                    edges[out, 1] = low
+                face_ids[out] = f
+                out += 1
+            owner[c] = -1
+            i = records[i, 2]
+    return edges, face_ids
+
+
 def _boundary_loops(faces: np.ndarray, boundary_faces: np.ndarray | None = None) -> list[list[int]]:
     if len(faces) == 0:
         return []
-    if len(faces) * 3 > _UINT32_MAX or int(faces.max(initial=0)) > _UINT32_MAX:
+    vertex_count = len(boundary_faces) if boundary_faces is not None else int(faces.max()) + 1
+    if not _has_degenerate_faces(faces) and max(len(faces), vertex_count) <= np.iinfo(np.int32).max:
+        bucket_faces = (
+            faces
+            if faces.dtype in (np.dtype(np.int32), np.dtype(np.int64))
+            else np.asarray(faces, dtype=np.int64)
+        )
+        boundary_edges, face_ids = _boundary_directed_edges_linear(bucket_faces, vertex_count)
+        if len(face_ids) > 1:
+            # Sort by incident face order so loop start vertices match the packed-key path.
+            order = np.argsort(face_ids, kind="mergesort")
+            boundary_edges = boundary_edges[order]
+            face_ids = face_ids[order]
+        from .mesh_simplification import _trim_free_heap_pages
+
+        _trim_free_heap_pages()
+    elif len(faces) * 3 > _UINT32_MAX or int(faces.max(initial=0)) > _UINT32_MAX:
         directed = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
         undirected = np.sort(directed, axis=1)
         _, inverse, counts = np.unique(undirected, axis=0, return_inverse=True, return_counts=True)

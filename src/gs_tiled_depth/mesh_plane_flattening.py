@@ -7,8 +7,10 @@ import trimesh
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
+from .console import Progress
 from .console import log as log_message
-from .mesh_geometry import _face_geometry_arrays
+from .mesh_geometry import _face_centers_and_geometry, _face_geometry_arrays
+from .mesh_topology import _face_adjacency_pairs
 from .surface_geometry import correct_surface, join_fragments
 
 
@@ -131,7 +133,7 @@ def _plane_components(
     faces = np.flatnonzero(eligible)
     if not len(faces):
         return []
-    linked_faces = trimesh.graph.face_adjacency(faces=triangles[faces])
+    linked_faces = _face_adjacency_pairs(triangles[faces], len(vertices))
     graph = csr_matrix(
         (
             np.ones(len(linked_faces), dtype=np.uint8),
@@ -214,8 +216,7 @@ def _detect_plane_regions(
     semantic_settings: dict | None = None,
     vetoed_ceilings: list[int] | None = None,
 ) -> list[tuple[str, np.ndarray, np.ndarray, float, np.ndarray]]:
-    centers = vertices[faces].mean(axis=1)
-    areas, normals = _face_geometry_arrays(vertices, faces)
+    centers, areas, normals = _face_centers_and_geometry(vertices, faces)
     regions = []
     accepted_faces = np.zeros(len(faces), dtype=bool)
     use_ceiling_veto = (
@@ -309,8 +310,10 @@ def _correct_floor(
     source_origin,
     terrain,
     *,
+    log,
     semantic_data=None,
     semantic_settings=None,
+    detected_floors=None,
 ):
     """Replace supported floor planes in a centered, right-handed Y-up frame."""
     from .floor_detection import detect_floors
@@ -359,7 +362,12 @@ def _correct_floor(
             & (semantic_data["confidences"] >= min_conf)
             & (semantic_data["views"] >= min_views)
         )
-    for mask, normal, offset in detect_floors(vertices, faces, voxel_size):
+    log(f"[plane_flattening] detecting floors across {len(faces):,} faces")
+    progress = Progress("[plane_flattening] processing floor candidates", emit=log)
+    for index, (mask, normal, offset) in enumerate(
+        detect_floors(vertices, faces, voxel_size), start=1
+    ):
+        progress.heartbeat(f"candidate {index:,}")
         use_mask = mask
         if use_floor_veto and areas is not None and non_floor_face_mask is not None:
             sem = semantic_breakdown(
@@ -403,16 +411,21 @@ def _correct_floor(
             )
             for rows, n, d in fitted:
                 terrain.append((rows, n[restore], d - origin @ n[restore]))
+            if detected_floors is not None:
+                detected_floors.append((use_mask.copy(), None, None))
         else:
             axis_normal = normal[restore]
+            world_offset = float(offset - origin @ axis_normal)
             metrics["planes"].append(
                 dict(
                     normal=axis_normal.tolist(),
-                    offset=float(offset - origin @ axis_normal),
+                    offset=world_offset,
                     candidate_faces=int(use_mask.sum()),
                     **summary,
                 )
             )
+            if detected_floors is not None:
+                detected_floors.append((use_mask.copy(), axis_normal.copy(), world_offset))
         for key, value in summary.items():
             metrics[key] = metrics.get(key, 0) + value
         if normal is not None and summary["replaced_patches"]:
@@ -422,6 +435,41 @@ def _correct_floor(
     if metrics["replaced_patches"]:
         mesh = trimesh.Trimesh(vertices=points[:, restore] + origin, faces=faces, process=False)
     return mesh
+
+
+def _reproject_semantic_safe(
+    semantic_data: dict | None,
+    src_mesh: trimesh.Trimesh | None,
+    dst_mesh: trimesh.Trimesh,
+    voxel_size: float,
+) -> dict | None:
+    if semantic_data is None:
+        return None
+    n_src = len(semantic_data["labels"])
+    if len(dst_mesh.faces) == n_src:
+        return semantic_data
+    if "voxel_field" in semantic_data or (
+        "face_centroids" in semantic_data and "probs" in semantic_data
+    ):
+        from .semantic_inference import reproject_semantic_labels
+
+        return reproject_semantic_labels(semantic_data, dst_mesh, voxel_size)
+    if src_mesh is not None and len(src_mesh.faces) == n_src and len(dst_mesh.faces):
+        from scipy.spatial import cKDTree
+
+        src_centroids = src_mesh.triangles_center.astype(np.float32, copy=False)
+        dst_centroids = dst_mesh.triangles_center.astype(np.float32, copy=False)
+        tree = cKDTree(src_centroids)
+        _, idxs = tree.query(dst_centroids, k=1, distance_upper_bound=3.0 * voxel_size)
+        valid = idxs < n_src
+        labels = np.zeros(len(dst_mesh.faces), dtype=np.asarray(semantic_data["labels"]).dtype)
+        confs = np.zeros(len(dst_mesh.faces), dtype=np.asarray(semantic_data["confidences"]).dtype)
+        views = np.zeros(len(dst_mesh.faces), dtype=np.asarray(semantic_data["views"]).dtype)
+        labels[valid] = semantic_data["labels"][idxs[valid]]
+        confs[valid] = semantic_data["confidences"][idxs[valid]]
+        views[valid] = semantic_data["views"][idxs[valid]]
+        return {"labels": labels, "confidences": confs, "views": views}
+    return None
 
 
 def flatten_mesh_planes(
@@ -447,6 +495,11 @@ def flatten_mesh_planes(
     regions = []
     if source_origin is None:
         source_origin = np.zeros(3)
+    use_floor_box = bool(settings["floor"]) and settings.get("floor_mode", "planar") == "box"
+    use_stair_replace = (
+        bool(settings.get("stairs", False)) and settings.get("stairs_mode", "flatten") == "replace"
+    )
+    semantic_src_mesh = mesh if semantic_data is not None else None
     mesh = _flatten_walls_and_ceilings(
         mesh,
         settings,
@@ -461,6 +514,7 @@ def flatten_mesh_planes(
     )
     floor_start = len(regions)
     terrain = []
+    stage1_floors: list[tuple[np.ndarray, np.ndarray | None, float | None]] = []
     if settings["floor"]:
         floor = {}
         mesh = _correct_floor(
@@ -471,8 +525,10 @@ def flatten_mesh_planes(
             regions,
             source_origin,
             terrain,
+            log=log,
             semantic_data=semantic_data,
             semantic_settings=semantic_settings,
+            detected_floors=stage1_floors if use_floor_box else None,
         )
         metrics["floor_replacement"] = floor
         log(
@@ -483,51 +539,130 @@ def flatten_mesh_planes(
                 else ""
             )
         )
-    if not regions and not terrain:
-        return mesh
-    vertices = np.asarray(mesh.vertices)
-    faces = np.asarray(mesh.faces)
-    origin = np.asarray(mesh.bounds).mean(axis=0)
-    local = [(ids, n, float(d + origin @ n)) for ids, n, d in regions]
-    aligned, metrics["intersections"] = align_intersections(
-        vertices - origin, faces, local, voxel_size, origin=origin + source_origin
-    )
-    if metrics["intersections"]["moved_vertices"]:
-        vertices = aligned + origin
-    faces, metrics["gap_filling"] = fill_observed_gaps(
-        vertices,
-        faces,
-        regions,
-        voxel_size,
-        evidence,
-        source_origin=source_origin,
-        bridge_regions=regions[floor_start:] + terrain,
-    )
-    # Local fits guide triangulation only. Adjacent tiles are not physical junctions.
-    local.extend((ids, n, float(d + origin @ n)) for ids, n, d in terrain)
-    triangles, metrics["remesh"] = rebuild_planes(
-        vertices - origin,
-        faces,
-        local,
-        voxel_size,
-        origin + source_origin,
-        bridge_faces=metrics["gap_filling"]["bridge_faces"],
-    )
-    metrics["merged_faces"] = len(faces) - len(triangles)
-    metrics["faces_after_merge"] = len(triangles)
-    log(
-        f"[plane_flattening] rebuilt={metrics['remesh']['rebuilt']} "
-        f"filled_loops={metrics['gap_filling']['filled_loops']} "
-        f"faces={len(mesh.faces):,}->{len(triangles):,}"
-    )
-    if (
-        metrics["intersections"]["moved_vertices"]
-        or triangles is not faces
-        or len(faces) != len(mesh.faces)
-    ):
-        mesh = trimesh.Trimesh(vertices=vertices, faces=triangles, process=False)
-        if metrics["merged_faces"]:
-            mesh.remove_unreferenced_vertices()
+    face_cand_ids: np.ndarray | None = None
+    if use_floor_box and stage1_floors:
+        face_cand_ids = np.full(len(mesh.faces), -1, dtype=np.int32)
+        for idx, (cand_mask, _, _) in enumerate(stage1_floors):
+            face_cand_ids[cand_mask] = idx
+    if regions or terrain:
+        vertices = np.asarray(mesh.vertices)
+        faces = np.asarray(mesh.faces)
+        origin = np.asarray(mesh.bounds).mean(axis=0)
+        local = [(ids, n, float(d + origin @ n)) for ids, n, d in regions]
+        log(f"[plane_flattening] aligning intersections across {len(local):,} planes")
+        aligned, metrics["intersections"] = align_intersections(
+            vertices - origin, faces, local, voxel_size, origin=origin + source_origin
+        )
+        if metrics["intersections"]["moved_vertices"]:
+            vertices = aligned + origin
+        faces, metrics["gap_filling"] = fill_observed_gaps(
+            vertices,
+            faces,
+            regions,
+            voxel_size,
+            evidence,
+            source_origin=source_origin,
+            bridge_regions=regions[floor_start:] + terrain,
+            log=log,
+        )
+        if face_cand_ids is not None and len(faces) > len(face_cand_ids):
+            face_cand_ids = np.concatenate(
+                [face_cand_ids, np.full(len(faces) - len(face_cand_ids), -1, dtype=np.int32)]
+            )
+        # Local fits guide triangulation only. Adjacent tiles are not physical junctions.
+        local.extend((ids, n, float(d + origin @ n)) for ids, n, d in terrain)
+        log(f"[plane_flattening] rebuilding plane meshes across {len(local):,} regions")
+        triangles, metrics["remesh"] = rebuild_planes(
+            vertices - origin,
+            faces,
+            local,
+            voxel_size,
+            origin + source_origin,
+            bridge_faces=metrics["gap_filling"]["bridge_faces"],
+            face_labels=(
+                face_cand_ids
+                if face_cand_ids is not None and len(face_cand_ids) == len(faces)
+                else None
+            ),
+        )
+        remapped_labels = metrics["remesh"].pop("_remapped_face_labels", None)
+        if remapped_labels is not None:
+            face_cand_ids = remapped_labels
+        metrics["merged_faces"] = len(faces) - len(triangles)
+        metrics["faces_after_merge"] = len(triangles)
+        log(
+            f"[plane_flattening] rebuilt={metrics['remesh']['rebuilt']} "
+            f"filled_loops={metrics['gap_filling']['filled_loops']} "
+            f"faces={len(mesh.faces):,}->{len(triangles):,}"
+        )
+        if (
+            metrics["intersections"]["moved_vertices"]
+            or triangles is not faces
+            or len(faces) != len(mesh.faces)
+        ):
+            mesh = trimesh.Trimesh(vertices=vertices, faces=triangles, process=False)
+            if metrics["merged_faces"]:
+                mesh.remove_unreferenced_vertices()
+    if use_floor_box:
+        from .floor_box_replacement import replace_floor_with_boxes
+
+        box_semantic = _reproject_semantic_safe(semantic_data, semantic_src_mesh, mesh, voxel_size)
+        predetected_floors = None
+        predetected_vetoed = False
+        if stage1_floors and face_cand_ids is not None and len(face_cand_ids) == len(mesh.faces):
+            predetected_floors = [
+                (face_cand_ids == idx, n_world, d_world)
+                for idx, (_, n_world, d_world) in enumerate(stage1_floors)
+            ]
+            predetected_vetoed = True
+        floor_box: dict = {}
+        mesh = replace_floor_with_boxes(
+            mesh,
+            up_axis,
+            voxel_size,
+            semantic_data=box_semantic,
+            semantic_settings=semantic_settings if box_semantic is not None else None,
+            source_origin=source_origin,
+            predetected_floors=predetected_floors,
+            predetected_vetoed=predetected_vetoed,
+            metrics=floor_box,
+            log=log,
+        )
+        metrics["floor_box_replacement"] = floor_box
+        log(
+            f"[floor_box] detected={floor_box['detected']} "
+            f"slabs={floor_box.get('slab_count', floor_box['box_count'])} "
+            f"boxes={floor_box['box_count']} replaced_area={floor_box['replaced_area']:.6g} "
+            f"blended_vertices={floor_box.get('blended_vertices', 0)} "
+            f"reused_stage1={floor_box.get('reused_stage1_detection', False)} "
+            f"net_face_delta={floor_box['net_face_delta']}"
+        )
+    if use_stair_replace:
+        from .stair_mesh_replacement import replace_stairs_with_mesh
+
+        stair_semantic = _reproject_semantic_safe(
+            semantic_data, semantic_src_mesh, mesh, voxel_size
+        )
+        stair_replace: dict = {}
+        mesh = replace_stairs_with_mesh(
+            mesh,
+            up_axis,
+            voxel_size,
+            semantic_data=stair_semantic,
+            semantic_settings=semantic_settings if stair_semantic is not None else None,
+            source_origin=source_origin,
+            metrics=stair_replace,
+            log=log,
+        )
+        metrics["stair_mesh_replacement"] = stair_replace
+        log(
+            f"[stair_replace] detected={stair_replace['detected']} "
+            f"flights={stair_replace['flight_count']} "
+            f"total_steps={stair_replace['total_steps']} "
+            f"blended_vertices={stair_replace['blended_vertices']} "
+            f"net_face_delta={stair_replace['net_face_delta']}"
+        )
+    del semantic_src_mesh
     return mesh
 
 
@@ -573,6 +708,7 @@ def _flatten_walls_and_ceilings(
     up = np.eye(3)[1]
     orientation_sign = -1.0 if up_axis == "Z" else 1.0
     vetoed_ceilings = [0]
+    log(f"[plane_flattening] detecting {', '.join(enabled)} across {len(faces):,} faces")
     regions = _detect_plane_regions(
         vertices,
         faces,
@@ -587,7 +723,10 @@ def _flatten_walls_and_ceilings(
     summary["vetoed_ceilings"] = vetoed_ceilings[0]
     updated = vertices.copy()
     usage = np.bincount(faces.ravel(), minlength=len(vertices))
+    log(f"[plane_flattening] correcting {len(regions):,} regions")
+    progress = Progress("[plane_flattening] regions processed", emit=log)
     for region_index, (kind, patch, normal, offset, areas) in enumerate(regions):
+        progress.update(region_index, len(regions))
         summary["planes"][kind] += 1
         patch_faces = faces[patch]
         vertex_ids, inverse = np.unique(patch_faces, return_inverse=True)

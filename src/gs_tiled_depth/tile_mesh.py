@@ -9,9 +9,13 @@ from typing import TYPE_CHECKING
 import numpy as np
 from scipy.spatial import cKDTree
 from trimesh import Trimesh
-from trimesh.intersections import slice_faces_plane
+from trimesh import geometry as trimesh_geometry
+from trimesh import grouping as trimesh_grouping
+from trimesh import triangles as trimesh_triangles
+from trimesh.constants import tol as trimesh_tol
 
-from .mesh_simplification import simplify_mesh
+from .console import Progress
+from .mesh_simplification import _trim_free_heap_pages, simplify_mesh
 from .mesh_topology import (
     _UINT32_MAX,
     _singleton_edges_from_keys,
@@ -27,25 +31,214 @@ if TYPE_CHECKING:
     from .profiling import RunProfiler
 
 
+def _clip_axis_plane(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    axis: int,
+    bound: float,
+    keep_direction: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Keep the positive side of an axis-aligned plane without copying all triangles."""
+    if not len(vertices) or not len(faces):
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
+    normal = np.zeros(3, dtype=np.float64)
+    normal[axis] = keep_direction
+
+    dots = (vertices[:, axis] - bound) * keep_direction
+    v_signs = np.zeros(len(vertices), dtype=np.int8)
+    v_signs[dots < -trimesh_tol.merge] = 1
+    v_signs[dots > trimesh_tol.merge] = -1
+    del dots
+
+    kept_chunks: list[np.ndarray] = []
+    cut_chunks: list[np.ndarray] = []
+    for start in range(0, len(faces), _FACE_REMAP_BATCH_SIZE):
+        stop = min(start + _FACE_REMAP_BATCH_SIZE, len(faces))
+        batch = faces[start:stop]
+        f_signs = v_signs[batch]
+        signs_sum = f_signs.sum(axis=1, dtype=np.int8)
+        signs_asum = np.abs(f_signs).sum(axis=1, dtype=np.int8)
+        onedge = (signs_asum >= 2) & (np.abs(signs_sum) <= 1)
+        inside = signs_sum == -signs_asum
+        on_plane = signs_asum == 0
+        if on_plane.any():
+            check, valid = trimesh_triangles.normals(vertices[batch[on_plane]])
+            dot_check = np.dot(check, normal)
+            inside[on_plane] = valid
+            on_plane[on_plane] = valid
+            inside[on_plane] = dot_check < 0.0
+        if inside.any():
+            kept_chunks.append(batch[inside])
+        if onedge.any():
+            cut_chunks.append(batch[onedge])
+
+    if not kept_chunks and not cut_chunks:
+        del v_signs
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
+
+    kept_faces = (
+        np.concatenate(kept_chunks, axis=0) if kept_chunks else np.empty((0, 3), dtype=np.int64)
+    )
+    del kept_chunks
+
+    if cut_chunks:
+        cut_faces = np.concatenate(cut_chunks, axis=0)
+        del cut_chunks
+        cut_signs = v_signs[cut_faces]
+        del v_signs
+        cut_signs_sum = cut_signs.sum(axis=1, dtype=np.int8)
+
+        # Compute edge intersections against the axis-aligned plane directly while
+        # preserving original vertex IDs on the retained side so kept and clipped
+        # faces remain connected along interior edges.
+        o = vertices[cut_faces]
+        d = np.roll(o, -1, axis=1) - o
+        num = (bound - o[:, :, axis]) * keep_direction
+        denom = d[:, :, axis] * keep_direction
+        denom[denom == 0.0] = 1e-12
+        dist = np.divide(num, denom)
+        int_points = dist[:, :, None] * d + o
+        del o, d, num, denom, dist
+
+        new_vertex_chunks: list[np.ndarray] = [vertices]
+        new_face_chunks: list[np.ndarray] = [kept_faces] if len(kept_faces) else []
+        next_vertex_id = len(vertices)
+
+        quad_mask = cut_signs_sum < 0
+        if quad_mask.any():
+            quad_faces = cut_faces[quad_mask]
+            quad_signs = cut_signs[quad_mask]
+            quad_int_points = int_points[quad_mask]
+            num_quads = len(quad_faces)
+            row_idx = np.arange(num_quads)
+            quad_int_inds = np.where(quad_signs == 1)[1]
+            quad_int_verts = quad_faces[
+                row_idx[:, None],
+                np.stack(((quad_int_inds + 1) % 3, (quad_int_inds + 2) % 3), axis=1),
+            ]
+            new_quad_ids = np.arange(
+                next_vertex_id, next_vertex_id + 2 * num_quads, dtype=np.int64
+            ).reshape(num_quads, 2)
+            new_quad_faces = np.concatenate((quad_int_verts, new_quad_ids), axis=1)
+            new_quad_vertices = quad_int_points[
+                row_idx[:, None],
+                np.stack(((quad_int_inds + 2) % 3, quad_int_inds), axis=1),
+                :,
+            ].reshape(2 * num_quads, 3)
+            new_vertex_chunks.append(new_quad_vertices)
+            new_face_chunks.append(
+                np.asarray(trimesh_geometry.triangulate_quads(new_quad_faces), dtype=np.int64)
+            )
+            next_vertex_id += 2 * num_quads
+            del (
+                quad_faces,
+                quad_signs,
+                quad_int_points,
+                row_idx,
+                quad_int_inds,
+                quad_int_verts,
+                new_quad_ids,
+                new_quad_faces,
+                new_quad_vertices,
+            )
+
+        tri_mask = ~quad_mask
+        if tri_mask.any():
+            tri_faces = cut_faces[tri_mask]
+            tri_signs = cut_signs[tri_mask]
+            tri_int_points = int_points[tri_mask]
+            num_tris = len(tri_faces)
+            row_idx = np.arange(num_tris)
+            tri_int_inds = np.where(tri_signs == -1)[1]
+            tri_int_verts = tri_faces[row_idx, tri_int_inds].reshape(num_tris, 1)
+            new_tri_ids = np.arange(
+                next_vertex_id, next_vertex_id + 2 * num_tris, dtype=np.int64
+            ).reshape(num_tris, 2)
+            new_tri_faces = np.concatenate((tri_int_verts, new_tri_ids), axis=1)
+            new_tri_vertices = tri_int_points[
+                row_idx[:, None],
+                np.stack((tri_int_inds, (tri_int_inds + 2) % 3), axis=1),
+                :,
+            ].reshape(2 * num_tris, 3)
+            new_vertex_chunks.append(new_tri_vertices)
+            new_face_chunks.append(new_tri_faces)
+            next_vertex_id += 2 * num_tris
+            del (
+                tri_faces,
+                tri_signs,
+                tri_int_points,
+                row_idx,
+                tri_int_inds,
+                tri_int_verts,
+                new_tri_ids,
+                new_tri_faces,
+                new_tri_vertices,
+            )
+
+        del cut_faces, cut_signs, cut_signs_sum, int_points, quad_mask, tri_mask, kept_faces
+        if len(new_vertex_chunks) > 1:
+            vertices = np.concatenate(new_vertex_chunks, axis=0)
+        del new_vertex_chunks
+        faces = (
+            np.concatenate(new_face_chunks, axis=0)
+            if len(new_face_chunks) > 1
+            else new_face_chunks[0]
+            if new_face_chunks
+            else np.empty((0, 3), dtype=np.int64)
+        )
+        del new_face_chunks
+    else:
+        del v_signs
+        faces = kept_faces
+        del kept_faces
+
+    if not len(faces):
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
+
+    vertices = np.ascontiguousarray(vertices, dtype=np.float64)
+    faces = np.ascontiguousarray(faces, dtype=np.int64)
+    vertices = _compact_vertices_in_place(vertices, faces)
+    _trim_free_heap_pages()
+    return vertices, faces
+
+
 def clip_tile(vertices, faces, lower, upper):
     """Keep mesh faces inside a tile core without adding caps."""
     vertices = np.asarray(vertices, dtype=np.float64)
+    faces = np.asarray(faces, dtype=np.int64)
     for axis in range(len(lower)):
-        normal = np.eye(3)[axis]
-        for bound, keep_direction in ((lower[axis], 1), (upper[axis], -1)):
+        for bound, keep_direction in ((lower[axis], 1.0), (upper[axis], -1.0)):
             if np.isfinite(bound) and len(faces):
-                vertices, faces, _ = slice_faces_plane(
+                vertices, faces = _clip_axis_plane(
                     vertices,
                     faces,
-                    normal * keep_direction,
-                    normal * bound,
+                    axis,
+                    float(bound),
+                    keep_direction,
                 )
-    mesh = Trimesh(vertices=vertices, faces=faces, process=False)
-    mesh.merge_vertices(digits_vertex=10)
-    return (
-        np.asarray(mesh.vertices).reshape(-1, 3),
-        np.asarray(mesh.faces, dtype=np.int64).reshape(-1, 3),
-    )
+    if not len(faces):
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
+    # Only vertices near finite clip planes can be duplicated by slicing.
+    band_mask = np.zeros(len(vertices), dtype=bool)
+    for axis in range(len(lower)):
+        for bound in (lower[axis], upper[axis]):
+            if np.isfinite(bound):
+                band_mask |= np.abs(vertices[:, axis] - float(bound)) <= 1e-5
+    if band_mask.any():
+        band_ids = np.flatnonzero(band_mask)
+        unique_rel, inverse = trimesh_grouping.unique_rows(vertices[band_ids], digits=10)
+        if len(unique_rel) < len(band_ids):
+            remap = np.arange(len(vertices), dtype=np.int64)
+            remap[band_ids] = band_ids[unique_rel[inverse]]
+            for start in range(0, len(faces), _FACE_REMAP_BATCH_SIZE):
+                batch = faces[start : start + _FACE_REMAP_BATCH_SIZE]
+                batch[:] = remap[batch]
+            del remap
+        del band_ids, unique_rel, inverse
+    del band_mask
+    vertices = _compact_vertices_in_place(vertices, faces)
+    _trim_free_heap_pages()
+    return vertices.reshape(-1, 3), faces.reshape(-1, 3)
 
 
 def simplify_tile_mesh(vertices, faces, target_face_ratio, *, preserve_border=True):
@@ -83,17 +276,36 @@ def _seam_normals(points, faces, ids):
     return normals[:-1] / np.maximum(np.linalg.norm(normals[:-1], axis=1, keepdims=True), 1e-30)
 
 
-def _split_seams(points, faces, owners, epsilon, tolerance):
+_INT32_MAX = np.iinfo(np.int32).max
+
+
+def _faces_matching_vertex_mask(faces, mask, *, min_count: int = 1):
+    selected = []
+    for start in range(0, len(faces), _FACE_VALIDATION_BATCH_SIZE):
+        stop = min(start + _FACE_VALIDATION_BATCH_SIZE, len(faces))
+        hits = mask[faces[start:stop]].sum(axis=1) >= min_count
+        if hits.any():
+            selected.append(np.flatnonzero(hits) + start)
+    return np.concatenate(selected) if selected else np.empty(0, dtype=np.int64)
+
+
+def _split_seams(points, faces, owners, epsilon, tolerance, progress: Progress | None = None):
     """Split a coarse edge only along a unique in-plane open path between welded endpoints."""
     if not owners:
         return faces
-    boundary = _boundary_edges(faces)
+    boundary = _boundary_edges(faces, vertex_count=len(points))
     neighbors = {}
-    for a, b in boundary:
+    for index, (a, b) in enumerate(boundary):
+        if progress is not None and index % 1024 == 0:
+            progress.update(index, len(boundary), detail="indexing seam edges")
+        a, b = int(a), int(b)
         neighbors.setdefault(a, []).append(b)
         neighbors.setdefault(b, []).append(a)
     splits = {}
-    for a, b in boundary:
+    for index, (a, b) in enumerate(boundary):
+        if progress is not None and index % 1024 == 0:
+            progress.update(index, len(boundary), detail="scanning seam edges")
+        a, b = int(a), int(b)
         if a not in owners or b not in owners or len(owners[a] & owners[b]) < 2:
             continue
         shared = sorted(owners[a] & owners[b])
@@ -132,14 +344,24 @@ def _split_seams(points, faces, owners, epsilon, tolerance):
         return (u, v) if u < v else (v, u)
 
     # Only edges incident to interior path vertices can conflict with new fan spokes.
-    interior = {v for path in splits.values() for v in path[1:-1]}
-    incident = faces[np.isin(faces, list(interior)).any(axis=1)]
-    occupied = {edge(u, v) for a, b, c in incident for u, v in ((a, b), (b, c), (c, a))}
+    interior_mask = np.zeros(len(points), dtype=bool)
+    for path in splits.values():
+        interior_mask[path[1:-1]] = True
+    incident = faces[_faces_matching_vertex_mask(faces, interior_mask, min_count=1)]
+    del interior_mask
+    occupied = {edge(int(u), int(v)) for a, b, c in incident for u, v in ((a, b), (b, c), (c, a))}
+    del incident
     consumed = set()
-    affected = np.flatnonzero(np.isin(faces, list(owners)).sum(axis=1) >= 2)
+    owner_mask = np.zeros(len(points), dtype=bool)
+    owner_mask[list(owners)] = True
+    affected = _faces_matching_vertex_mask(faces, owner_mask, min_count=2)
+    del owner_mask
     extra = []
-    for i in affected:
+    for index, i in enumerate(affected):
+        if progress is not None and index % 1024 == 0:
+            progress.update(index, len(affected), detail="splitting seam faces")
         for a, b, c in (np.roll(faces[i], k) for k in range(3)):
+            a, b, c = int(a), int(b), int(c)
             path = splits.get((a, b))
             if path and c not in path:
                 rays = points[path] - points[c]
@@ -156,11 +378,38 @@ def _split_seams(points, faces, owners, epsilon, tolerance):
                 faces[i] = path[0], path[1], c
                 extra.extend((u, v, c) for u, v in zip(path[1:-1], path[2:], strict=True))
                 break
-    return np.vstack((faces, extra)) if extra else faces
+    return np.vstack((faces, np.asarray(extra, dtype=faces.dtype))) if extra else faces
 
 
-def _boundary_edges(faces, *, return_topology: bool = False):
-    if len(faces) and faces.min() >= 0 and faces.max() <= _UINT32_MAX:
+def _boundary_edges(faces, *, return_topology: bool = False, vertex_count: int | None = None):
+    if len(faces):
+        min_index = int(faces.min())
+        max_index = int(faces.max()) if vertex_count is None else vertex_count - 1
+    else:
+        min_index = 0
+        max_index = -1
+    if len(faces) == 0:
+        boundary = np.empty((0, 2), dtype=np.int64)
+        if not return_topology:
+            return boundary
+        return boundary, {"boundary_edges": 0, "non_manifold_edges": 0}
+    if min_index >= 0 and max_index < _INT32_MAX and len(faces) <= _INT32_MAX:
+        from ._simplification import boundary_edges_and_topology
+
+        bucket_faces = (
+            faces
+            if faces.dtype in (np.dtype(np.int32), np.dtype(np.int64))
+            else np.asarray(faces, dtype=np.int64)
+        )
+        n = max_index + 1
+        boundary, boundary_count, non_manifold = boundary_edges_and_topology(bucket_faces, n)
+        if not return_topology:
+            return boundary
+        return boundary, {
+            "boundary_edges": int(boundary_count),
+            "non_manifold_edges": int(non_manifold),
+        }
+    if min_index >= 0 and max_index <= _UINT32_MAX:
         keys = _sorted_edge_keys(faces)
         singleton = _singleton_edges_from_keys(keys)
         boundary = keys[singleton]
@@ -200,7 +449,16 @@ def _unique_face_indices(faces):
 
 def _unique_faces(faces):
     keep = _unique_face_keep_mask(faces, int(faces.max(initial=0)) + 1)
-    return faces if keep.all() else faces[keep]
+    if keep.all():
+        return faces
+    write = 0
+    for start in range(0, len(faces), _FACE_VALIDATION_BATCH_SIZE):
+        stop = min(start + _FACE_VALIDATION_BATCH_SIZE, len(faces))
+        retained = faces[start:stop][keep[start:stop]]
+        next_write = write + len(retained)
+        faces[write:next_write] = retained
+        write = next_write
+    return faces[:write]
 
 
 def _nondegenerate_face_mask(points, faces):
@@ -244,10 +502,11 @@ def _weld_root(parent, vertex):
 def _remap_faces_in_place(faces, parent):
     if not parent:
         return
-    welded_vertices = np.fromiter(parent, dtype=np.int64, count=len(parent))
+    dtype = faces.dtype if faces.dtype in (np.dtype(np.int32), np.dtype(np.int64)) else np.int64
+    welded_vertices = np.fromiter(parent, dtype=dtype, count=len(parent))
     roots = np.fromiter(
         (_weld_root(parent, int(vertex)) for vertex in welded_vertices),
-        dtype=np.int64,
+        dtype=dtype,
         count=len(welded_vertices),
     )
     order = np.argsort(welded_vertices)
@@ -281,7 +540,12 @@ def _compact_vertices_in_place(points, faces):
     referenced[faces] = True
     if referenced.all():
         return points
-    dtype = np.uint32 if len(points) <= _UINT32_MAX else np.uint64
+    if faces.dtype == np.dtype(np.int32) and len(points) <= _INT32_MAX:
+        dtype = np.int32
+    elif len(points) <= _UINT32_MAX:
+        dtype = np.uint32
+    else:
+        dtype = np.uint64
     mapping = np.cumsum(referenced, dtype=dtype)
     for start in range(0, len(faces), _FACE_REMAP_BATCH_SIZE):
         batch = faces[start : start + _FACE_REMAP_BATCH_SIZE]
@@ -316,6 +580,7 @@ def join_tiles_from_loader(
     plane_tolerance_voxels: float = 0.0001,
     stage_elapsed_seconds: dict[str, float] | None = None,
     profiler: RunProfiler | None = None,
+    progress: Progress | None = None,
 ):
     """Join tiles from a loader while keeping at most one tile's arrays in memory."""
     return _join_tiles_from_loader(
@@ -326,6 +591,7 @@ def join_tiles_from_loader(
         plane_tolerance_voxels=plane_tolerance_voxels,
         stage_elapsed_seconds=stage_elapsed_seconds,
         profiler=profiler,
+        progress=progress,
     )
 
 
@@ -338,6 +604,7 @@ def _join_tiles_from_loader(
     plane_tolerance_voxels: float,
     stage_elapsed_seconds: dict[str, float] | None = None,
     profiler: RunProfiler | None = None,
+    progress: Progress | None = None,
 ):
     ordered_tiles = sorted(tile_keys)
     boundary_vertices = {}
@@ -347,7 +614,9 @@ def _join_tiles_from_loader(
     retained_face_masks = {}
     offset = 0
     face_count = 0
-    for tile in ordered_tiles:
+    for index, tile in enumerate(ordered_tiles):
+        if progress is not None:
+            progress.update(index, len(ordered_tiles), detail="scanning tile boundaries")
         points, source_faces, lower, upper = load_part(tile)
         source_faces = np.asarray(source_faces, dtype=np.int64)
         face_indices = _unique_face_indices(source_faces)
@@ -360,8 +629,8 @@ def _join_tiles_from_loader(
             del keep_mask
         del face_indices
         points = np.asarray(points, dtype=np.float64)
-        boundary_edges = _boundary_edges(triangles)
-        boundary_vertices[tile] = np.unique(boundary_edges)
+        boundary_edges = _boundary_edges(triangles, vertex_count=len(points))
+        boundary_vertices[tile] = np.unique(boundary_edges).astype(np.int64, copy=False)
         normals[tile] = _seam_normals(points, triangles, boundary_vertices[tile])
         bounds[tile] = (np.asarray(lower), np.asarray(upper))
         offsets[tile] = offset
@@ -369,14 +638,17 @@ def _join_tiles_from_loader(
         face_count += len(triangles)
         del points, source_faces, triangles, boundary_edges
 
+    face_dtype = np.int32 if offset <= _INT32_MAX else np.int64
     points = np.empty((offset, 3), dtype=np.float64)
-    triangles = np.empty((face_count, 3), dtype=np.int64)
+    triangles = np.empty((face_count, 3), dtype=face_dtype)
     if profiler is not None:
         profiler.buffers(staged_vertices=points.nbytes, staged_faces=triangles.nbytes)
     face_offset = 0
-    for tile in ordered_tiles:
+    for index, tile in enumerate(ordered_tiles):
+        if progress is not None:
+            progress.update(index, len(ordered_tiles), detail="assembling tiles")
         source_points, source_faces, _, _ = load_part(tile)
-        source_faces = np.asarray(source_faces, dtype=np.int64)
+        source_faces = np.asarray(source_faces, dtype=face_dtype)
         packed_keep_mask = retained_face_masks.get(tile)
         if packed_keep_mask is None:
             tile_faces = source_faces
@@ -391,6 +663,7 @@ def _join_tiles_from_loader(
             tile_faces,
             vertex_offset,
             out=triangles[face_offset:next_face_offset],
+            casting="unsafe",
         )
         face_offset = next_face_offset
         del source_points, source_faces, tile_faces
@@ -409,7 +682,9 @@ def _join_tiles_from_loader(
     pairs_found = 0
     interfaces = []
     dimensions = len(next(iter(bounds))) if bounds else 2
-    for tile, (_, high) in bounds.items():
+    for index, (tile, (_, high)) in enumerate(bounds.items()):
+        if progress is not None:
+            progress.update(index, len(bounds), detail="welding tile seams")
         for axis in range(dimensions):
             neighbor = tuple(value + (index == axis) for index, value in enumerate(tile))
             if neighbor not in bounds:
@@ -431,10 +706,16 @@ def _join_tiles_from_loader(
                     vectors.append(normals[key][np.searchsorted(boundary_vertices[key], indices)])
                 delta = points[left[matches[:, 0]]] - points[right[matches[:, 1]]]
                 cosine = np.sum(vectors[0] * vectors[1], axis=1)
-                # Two offset, parallel sheets must not collapse onto one another.
-                offset_normal = np.abs(np.sum(delta * vectors[0], axis=1))
+                # Two offset, parallel sheets must not collapse onto one another,
+                # while small sub-voxel planar seam disagreements should still weld.
+                normal_offset_tolerance = 0.5 * match_tolerance
+                offset_normal = 0.5 * (
+                    np.abs(np.sum(delta * vectors[0], axis=1))
+                    + np.abs(np.sum(delta * vectors[1], axis=1))
+                )
                 matches = matches[
-                    (cosine > -0.99) & ~((cosine > 0.99999) & (offset_normal > epsilon))
+                    (cosine > -0.99)
+                    & ~((cosine > 0.99999) & (offset_normal > normal_offset_tolerance))
                 ]
             for other_axis, low, upper in face_bounds:
                 for crossing in (low, upper):
@@ -467,18 +748,25 @@ def _join_tiles_from_loader(
             remapped_face_array=triangles.nbytes,
         )
     del boundary_vertices, normals, offsets, bounds
+    _trim_free_heap_pages()
     _remap_faces_in_place(triangles, parent)
     del parent
     triangles = _remove_degenerate_faces_in_place(points, triangles)
     triangles = _unique_faces(triangles)
-    triangles = _split_seams(points, triangles, owners, epsilon, match_tolerance)
+    _trim_free_heap_pages()
+    triangles = _split_seams(points, triangles, owners, epsilon, match_tolerance, progress)
     del owners
+    _trim_free_heap_pages()
     points = _compact_vertices_in_place(points, triangles)
+    _trim_free_heap_pages()
     if profiler is not None:
         profiler.set_stage("topology_aggregation")
         profiler.buffers(stitched_vertices=points.nbytes, stitched_faces=triangles.nbytes)
     topology_started = time.perf_counter() if stage_elapsed_seconds is not None else 0.0
-    boundary_edges, topology = _boundary_edges(triangles, return_topology=True)
+    boundary_edges, topology = _boundary_edges(
+        triangles, return_topology=True, vertex_count=len(points)
+    )
+    _trim_free_heap_pages()
     if stage_elapsed_seconds is not None:
         stage_elapsed_seconds["topology_aggregation"] = (
             stage_elapsed_seconds.get("topology_aggregation", 0.0)
@@ -497,6 +785,8 @@ def _join_tiles_from_loader(
     seam_boundary_edges = 0
     seam_boundary_length = 0.0
     for start in range(0, len(boundary_edges), _FACE_REMAP_BATCH_SIZE):
+        if progress is not None:
+            progress.update(start, len(boundary_edges), detail="measuring seam boundaries")
         stop = min(start + _FACE_REMAP_BATCH_SIZE, len(boundary_edges))
         edges = points[boundary_edges[start:stop]]
         on_seam = np.zeros(len(edges), dtype=bool)

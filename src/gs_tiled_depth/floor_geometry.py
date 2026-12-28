@@ -4,6 +4,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
+from .mesh_topology import _boundary_edges
 from .surface_geometry import correct_surface, edge_height_limit
 
 _TERRAIN_PLANE_TOLERANCE = 0.06  # Fraction of a voxel.
@@ -93,17 +94,20 @@ def replace_patches(
             return vertices, preserved, metrics
     shared = np.zeros(len(vertices), dtype=bool)
     shared[faces[~mask]] = True
-    # Group by shared vertices so a rejected patch cannot be changed by a neighbor.
+    # Group by shared vertices using local vertex indices so graph stays O(|selected|).
+    _, sel_inv = np.unique(selected, return_inverse=True)
+    sel_local = sel_inv.reshape(-1, 3)
+    n_sel_verts = int(sel_local.max()) + 1
     graph = csr_matrix(
         (
-            np.ones(2 * len(selected), dtype=bool),
-            (selected[:, :2].ravel(), selected[:, 1:].ravel()),
+            np.ones(2 * len(sel_local), dtype=bool),
+            (sel_local[:, :2].ravel(), sel_local[:, 1:].ravel()),
         ),
-        shape=(len(vertices), len(vertices)),
+        shape=(n_sel_verts, n_sel_verts),
     )
     _, labels = connected_components(graph, directed=False)
-    groups = labels[selected[:, 0]]
-    del graph, labels
+    groups = labels[sel_local[:, 0]]
+    del graph, labels, sel_inv, sel_local
     order = np.argsort(groups, kind="stable")
     cuts = np.flatnonzero(np.diff(groups[order])) + 1
     updated = vertices.copy()
@@ -113,6 +117,9 @@ def replace_patches(
         ids, inverse = np.unique(patch, return_inverse=True)
         local = inverse.reshape(-1, 3)
         fixed = shared[ids]
+        boundary = _boundary_edges(local)
+        if len(boundary):
+            fixed[boundary.ravel()] = True
         points = vertices[ids]
         # Vertical displacement preserves horizontal footprints even on a tilted plane.
         if normal is None and not fixed.all():

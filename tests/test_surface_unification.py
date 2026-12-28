@@ -192,3 +192,26 @@ def test_local_float32_failure_pins_only_unsafe_triangle(monkeypatch):
     np.testing.assert_array_equal(corrected[:3], points[:3])
     assert protected[:3].all()
     assert corrected[3, 1] == pytest.approx(0.02)
+
+
+def test_zero_length_edge_does_not_produce_nan_in_transition():
+    from gs_tiled_depth.surface_geometry import _limit_steps, _transition
+
+    # Vertical wall strip with a coincident vertex pair forming a zero-length edge.
+    y, z = np.meshgrid([0.0, 0.2], np.arange(8) * 0.2)
+    points = np.column_stack((np.zeros(y.size), y.ravel(), z.ravel()))
+    faces = (np.arange(7)[:, None, None] * 2 + [[0, 1, 2], [1, 3, 2]]).reshape(-1, 3)
+    # Collapse vertex 1 onto vertex 0 to introduce a zero-length edge in the wall patch.
+    points[1] = points[0]
+    fixed = points[:, 2] == 0.0
+    delta = np.full(len(points), 0.02)
+
+    change, protected = _transition(points, faces, fixed, delta)
+    assert np.isfinite(change).all()
+    np.testing.assert_array_equal(change[fixed], 0.0)
+    interior = points[:, 2] >= 1.2
+    np.testing.assert_array_equal(change[interior], 0.02)
+    assert not protected[interior].any()
+
+    limited = _limit_steps(points, faces, change, 0.05)
+    assert np.isfinite(limited).all()

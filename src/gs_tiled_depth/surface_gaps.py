@@ -3,6 +3,11 @@
 import numpy as np
 from scipy.spatial import cKDTree
 
+from .console import Progress
+from .console import log as log_message
+
+_RAYCAST_BATCH_SIZE = 250_000
+
 
 def _candidates(vertices, faces, regions, voxel_size, source_origin):
     from .mesh_hole_filling import _triangulate_simple_loop
@@ -65,22 +70,151 @@ def _clearance(centers, ring):
     return np.linalg.norm(delta, axis=2).min(axis=1)
 
 
-def _blocked(vertices, faces, centers, normals, voxel_size):
+class _IncrementalTopologyGuard:
+    """Validate candidate caps one by one against existing and accepted faces."""
+
+    def __init__(self, faces: np.ndarray, vertex_count: int) -> None:
+        from .mesh_hole_filling import (
+            _hole_edge_count_table,
+            _hole_edge_count_table_large,
+            _hole_face_key_table,
+        )
+        from .mesh_topology import _UINT32_MAX
+
+        self._fits_packing = vertex_count <= _UINT32_MAX
+        if self._fits_packing:
+            self._edge_keys, self._edge_counts = _hole_edge_count_table(faces)
+            self._face_lows, self._face_highs = _hole_face_key_table(faces)
+            self._face_rows = None
+        else:
+            self._edge_keys, self._edge_counts = _hole_edge_count_table_large(faces)
+            self._face_rows = np.unique(np.sort(np.asarray(faces, dtype=np.int64), axis=1), axis=0)
+            self._face_lows = None
+            self._face_highs = None
+        self._extra_edge_counts: dict = {}
+        self._accepted_face_triples: set[tuple[int, int, int]] = set()
+
+    def try_add(self, cap: np.ndarray) -> bool:
+        from .mesh_hole_filling import _hole_duplicate_in_table, _hole_edge_over_limit_large
+
+        cap_faces = np.asarray(cap, dtype=np.int64)
+        if not len(cap_faces) or np.any(
+            (cap_faces[:, 0] == cap_faces[:, 1])
+            | (cap_faces[:, 1] == cap_faces[:, 2])
+            | (cap_faces[:, 2] == cap_faces[:, 0])
+        ):
+            return False
+
+        edges = np.concatenate((cap_faces[:, [0, 1]], cap_faces[:, [1, 2]], cap_faces[:, [2, 0]]))
+        edges.sort(axis=1)
+        if self._fits_packing:
+            patch_keys = (edges[:, 0].astype(np.uint64) << 32) | edges[:, 1].astype(np.uint64)
+            patch_keys, patch_multiplicity = np.unique(patch_keys, return_counts=True)
+            if len(self._edge_keys):
+                positions = np.minimum(
+                    np.searchsorted(self._edge_keys, patch_keys), len(self._edge_keys) - 1
+                )
+                existing = np.where(
+                    self._edge_keys[positions] == patch_keys, self._edge_counts[positions], 0
+                )
+            else:
+                existing = np.zeros(len(patch_keys), dtype=np.int64)
+            extra = np.fromiter(
+                (self._extra_edge_counts.get(int(key), 0) for key in patch_keys),
+                dtype=np.int64,
+                count=len(patch_keys),
+            )
+            if np.any(existing + extra + patch_multiplicity > 2):
+                return False
+        else:
+            multiplicities: dict[tuple[int, int], int] = {}
+            for edge in edges:
+                key = (int(edge[0]), int(edge[1]))
+                multiplicities[key] = multiplicities.get(key, 0) + 1
+            patch_keys = list(multiplicities)
+            patch_multiplicity = list(multiplicities.values())
+            if any(
+                _hole_edge_over_limit_large(
+                    self._edge_keys,
+                    self._edge_counts,
+                    self._extra_edge_counts,
+                    key,
+                    multiplicity,
+                )
+                for key, multiplicity in zip(patch_keys, patch_multiplicity, strict=True)
+            ):
+                return False
+
+        sorted_cap = np.sort(cap_faces, axis=1)
+        if self._fits_packing:
+            sorted_u64 = sorted_cap.astype(np.uint64)
+            patch_lows = (sorted_u64[:, 0] << 32) | sorted_u64[:, 1]
+            patch_highs = sorted_u64[:, 2]
+        else:
+            patch_lows = None
+            patch_highs = None
+        cap_triples: set[tuple[int, int, int]] = set()
+        for position, face in enumerate(sorted_cap):
+            triple = (int(face[0]), int(face[1]), int(face[2]))
+            if triple in self._accepted_face_triples or triple in cap_triples:
+                return False
+            if patch_lows is not None:
+                low = patch_lows[position]
+                start = int(np.searchsorted(self._face_lows, low, side="left"))  # ty: ignore[no-matching-overload]
+                stop = int(np.searchsorted(self._face_lows, low, side="right"))  # ty: ignore[no-matching-overload]
+                if stop > start and np.any(
+                    self._face_highs[start:stop] == patch_highs[position]  # ty: ignore[not-subscriptable]
+                ):
+                    return False
+            elif _hole_duplicate_in_table(self._face_rows, face):  # ty: ignore[invalid-argument-type]
+                return False
+            cap_triples.add(triple)
+
+        for key, multiplicity in zip(patch_keys, patch_multiplicity, strict=True):
+            packed_key = int(key) if self._fits_packing else key  # ty: ignore[invalid-argument-type]
+            self._extra_edge_counts[packed_key] = self._extra_edge_counts.get(packed_key, 0) + int(
+                multiplicity
+            )
+        self._accepted_face_triples.update(cap_triples)
+        return True
+
+
+def _blocked(vertices, faces, centers, normals, voxel_size, log):
     """Check both sides of all proposed fills with one mesh acceleration structure."""
     import open3d as o3d
 
+    log(f"[plane_flattening] indexing {len(faces):,} faces for gap raycasts")
     scene = o3d.t.geometry.RaycastingScene()
     scene.add_triangles(
         o3d.core.Tensor(np.asarray(vertices, dtype=np.float32)),
         o3d.core.Tensor(np.asarray(faces, dtype=np.uint32)),
     )
-    rays = np.vstack((np.column_stack((centers, normals)), np.column_stack((centers, -normals))))
-    distances = scene.cast_rays(o3d.core.Tensor(rays.astype(np.float32)))["t_hit"].numpy()
-    return distances.reshape(2, -1).min(axis=0) <= 8 * voxel_size
+    log(f"[plane_flattening] checking {len(centers):,} gap sample points with raycasts")
+    blocked = np.empty(len(centers), dtype=bool)
+    progress = Progress("[plane_flattening] gap raycast samples checked", emit=log)
+    for start in range(0, len(centers), _RAYCAST_BATCH_SIZE):
+        batch = slice(start, start + _RAYCAST_BATCH_SIZE)
+        points = centers[batch]
+        directions = normals[batch]
+        rays = np.vstack(
+            (np.column_stack((points, directions)), np.column_stack((points, -directions)))
+        )
+        distances = scene.cast_rays(o3d.core.Tensor(rays.astype(np.float32)))["t_hit"].numpy()
+        blocked[batch] = distances.reshape(2, -1).min(axis=0) <= 8 * voxel_size
+        progress.update(min(batch.stop, len(centers)), len(centers))
+    return blocked
 
 
 def fill_observed_gaps(
-    vertices, faces, regions, voxel_size, evidence, *, source_origin=0.0, bridge_regions=()
+    vertices,
+    faces,
+    regions,
+    voxel_size,
+    evidence,
+    *,
+    source_origin=0.0,
+    bridge_regions=(),
+    log=log_message,
 ):
     """Append supported caps, retaining all original face indices and vertex positions."""
     metrics = dict(
@@ -102,7 +236,10 @@ def fill_observed_gaps(
 
     tree = None
     caps, normals = [], []
+    log("[plane_flattening] looking for gaps with surface evidence")
+    progress = Progress("[plane_flattening] looking for supported gap patches", emit=log)
     for cap, direction, ring in _candidates(vertices, faces, regions, voxel_size, source_origin):
+        progress.heartbeat(f"candidate {metrics['candidate_loops']:,}")
         metrics["candidate_loops"] += 1
         if tree is None:
             tree = cKDTree(evidence["positions"])
@@ -116,10 +253,13 @@ def fill_observed_gaps(
     cap_count = len(caps)
     from .floor_contours import bridges as contour_bridges
 
+    log("[plane_flattening] looking for bridges between contours")
+    progress = Progress("[plane_flattening] looking for supported bridges", emit=log)
     runs = []
     for cap, direction, ring, samples, pair in contour_bridges(
         vertices, faces, bridge_regions, voxel_size, source_origin, metrics
     ):
+        progress.heartbeat(f"candidate {metrics['candidate_bridges']:,}")
         metrics["candidate_bridges"] += 1
         if tree is None:
             tree = cKDTree(evidence["positions"])
@@ -140,7 +280,9 @@ def fill_observed_gaps(
     del tree
     lengths = np.array([len(cap) for cap in caps])
     centers = vertices[np.vstack(caps)].mean(axis=1)
-    blocked = _blocked(vertices, faces, centers, np.repeat(normals, lengths, axis=0), voxel_size)
+    blocked = _blocked(
+        vertices, faces, centers, np.repeat(normals, lengths, axis=0), voxel_size, log
+    )
     rejected = np.logical_or.reduceat(blocked, np.r_[0, np.cumsum(lengths)[:-1]])
     # Centroid rays can miss a small obstacle near a corner. Conservatively
     # veto overlapping bounds of unrelated triangles in the swept volume.
@@ -148,6 +290,7 @@ def fill_observed_gaps(
     bridges = 0
     taken = set()
     if not rejected.all():
+        log("[plane_flattening] indexing faces for gap overlap checks")
         low = vertices[faces[:, 0]].copy()
         high = low.copy()
         for column in (1, 2):
@@ -156,7 +299,12 @@ def fill_observed_gaps(
             np.maximum(high, points, out=high)
         spatial = cKDTree((low + high) * 0.5)
         radius = np.max(high - low) * 0.5
-        for i in np.flatnonzero(~rejected):
+        guard = _IncrementalTopologyGuard(faces, len(vertices))
+        candidates = np.flatnonzero(~rejected)
+        log(f"[plane_flattening] checking {len(candidates):,} gap patches for overlap")
+        progress = Progress("[plane_flattening] gap patches checked for overlap", emit=log)
+        for index, i in enumerate(candidates):
+            progress.update(index, len(candidates))
             cap = caps[i]
             rim = np.unique(cap)
             extent = np.abs(normals[i]) * (8 * voxel_size)
@@ -173,20 +321,17 @@ def fill_observed_gaps(
                         vertices, cap, [faces[ids][overlap], *accepted], normals[i], voxel_size
                     ):
                         continue
+                    if not guard.try_add(cap):
+                        continue
                     taken.update(links)
                     bridges += 1
+                elif not guard.try_add(cap):
+                    continue
                 accepted.append(cap)
     if not accepted:
         return faces, metrics
     added = np.vstack(accepted)
-    from .mesh_topology import edge_topology_counts
-
     combined = np.vstack((faces, added))
-    if (
-        edge_topology_counts(combined, len(vertices))["non_manifold_edges"]
-        > edge_topology_counts(faces, len(vertices))["non_manifold_edges"]
-    ):
-        return faces, metrics
     a, b, c = vertices[added].transpose(1, 0, 2)
     area = np.linalg.norm(np.cross(b - a, c - a), axis=1).sum() / 2
     metrics.update(

@@ -30,6 +30,193 @@ def topology_with_boundary(faces, vertex_count):
     return mask, keys, non_manifold, duplicate
 
 
+def boundary_edges_and_topology(faces, vertex_count):
+    """Return sorted undirected boundary edges and boundary/non-manifold counts."""
+    if max(len(faces), vertex_count) <= 2**31 - 1:
+        return _boundary_edges_and_topology_i32(faces, vertex_count)
+    return _boundary_edges_and_topology_i64(faces, vertex_count)
+
+
+@njit(cache=True)
+def _boundary_edges_and_topology_i32(faces, vertex_count):
+    return _boundary_edges_and_topology(faces, vertex_count, np.int32)
+
+
+@njit(cache=True)
+def _boundary_edges_and_topology_i64(faces, vertex_count):
+    return _boundary_edges_and_topology(faces, vertex_count, np.int64)
+
+
+@njit(cache=True)
+def edge_topology_counts_linear(faces, vertex_count):
+    """Return (boundary_count, non_manifold_count) using O(F+V) vertex buckets."""
+    if max(len(faces), vertex_count) <= 2**31 - 1:
+        return _edge_topology_counts_linear(faces, vertex_count, np.int32)
+    return _edge_topology_counts_linear(faces, vertex_count, np.int64)
+
+
+@njit
+def _build_edge_buckets(faces, n, dtype):
+    first = np.full(n, -1, dtype=dtype)
+    second = np.full(n, -1, dtype=dtype)
+    records = np.empty((len(faces), 4), dtype=dtype)
+    for i in range(len(faces)):
+        a, b, c = faces[i]
+        if a > b:
+            a, b = b, a
+        if b > c:
+            b, c = c, b
+        if a > b:
+            a, b = b, a
+        if a < 0 or c >= n:
+            raise IndexError("Face vertex index out of range")
+        records[i, 0] = b
+        records[i, 1] = c
+        records[i, 2] = first[a]
+        records[i, 3] = second[b]
+        first[a] = second[b] = i
+    return first, second, records
+
+
+@njit
+def _grow_int_array(arr):
+    new_arr = np.empty(len(arr) * 2, dtype=arr.dtype)
+    new_arr[: len(arr)] = arr
+    return new_arr
+
+
+@njit
+def _boundary_edges_and_topology(faces, n, dtype):
+    first, second, records = _build_edge_buckets(faces, n, dtype)
+    counts = np.zeros(n, dtype=np.uint8)
+    neighbors = np.empty(1024, dtype=dtype)
+    edge_cap = max(1024, len(faces) // 8)
+    out_low = np.empty(edge_cap, dtype=dtype)
+    out_high = np.empty(edge_cap, dtype=dtype)
+    boundary_count = 0
+    non_manifold = 0
+    for low in range(n):
+        size = 0
+        i = second[low]
+        while i >= 0:
+            c = records[i, 1]
+            if counts[c] == 0:
+                if size == len(neighbors):
+                    neighbors = _grow_int_array(neighbors)
+                neighbors[size] = c
+                size += 1
+            if counts[c] < 3:
+                counts[c] += 1
+            i = records[i, 3]
+        i = first[low]
+        while i >= 0:
+            b = records[i, 0]
+            c = records[i, 1]
+            if counts[b] == 0:
+                if size == len(neighbors):
+                    neighbors = _grow_int_array(neighbors)
+                neighbors[size] = b
+                size += 1
+            if counts[b] < 3:
+                counts[b] += 1
+            if counts[c] == 0:
+                if size == len(neighbors):
+                    neighbors = _grow_int_array(neighbors)
+                neighbors[size] = c
+                size += 1
+            if counts[c] < 3:
+                counts[c] += 1
+            i = records[i, 2]
+
+        local_boundary = 0
+        for j in range(size):
+            high = neighbors[j]
+            cnt = counts[high]
+            counts[high] = 0
+            if cnt == 1:
+                if local_boundary < j:
+                    neighbors[local_boundary] = high
+                local_boundary += 1
+            elif cnt >= 3:
+                non_manifold += 1
+        if local_boundary > 1:
+            if local_boundary <= 32:
+                for p in range(1, local_boundary):
+                    key = neighbors[p]
+                    q = p - 1
+                    while q >= 0 and neighbors[q] > key:
+                        neighbors[q + 1] = neighbors[q]
+                        q -= 1
+                    neighbors[q + 1] = key
+            else:
+                neighbors[:local_boundary].sort()
+        for j in range(local_boundary):
+            if boundary_count == edge_cap:
+                out_low = _grow_int_array(out_low)
+                out_high = _grow_int_array(out_high)
+                edge_cap = len(out_low)
+            out_low[boundary_count] = low
+            out_high[boundary_count] = neighbors[j]
+            boundary_count += 1
+
+    boundary = np.empty((boundary_count, 2), dtype=dtype)
+    for k in range(boundary_count):
+        boundary[k, 0] = out_low[k]
+        boundary[k, 1] = out_high[k]
+    return boundary, boundary_count, non_manifold
+
+
+@njit
+def _edge_topology_counts_linear(faces, n, dtype):
+    first, second, records = _build_edge_buckets(faces, n, dtype)
+    counts = np.zeros(n, dtype=np.uint8)
+    neighbors = np.empty(1024, dtype=dtype)
+    boundary_count = 0
+    non_manifold = 0
+    for low in range(n):
+        size = 0
+        i = second[low]
+        while i >= 0:
+            c = records[i, 1]
+            if counts[c] == 0:
+                if size == len(neighbors):
+                    neighbors = _grow_int_array(neighbors)
+                neighbors[size] = c
+                size += 1
+            if counts[c] < 3:
+                counts[c] += 1
+            i = records[i, 3]
+        i = first[low]
+        while i >= 0:
+            b = records[i, 0]
+            c = records[i, 1]
+            if counts[b] == 0:
+                if size == len(neighbors):
+                    neighbors = _grow_int_array(neighbors)
+                neighbors[size] = b
+                size += 1
+            if counts[b] < 3:
+                counts[b] += 1
+            if counts[c] == 0:
+                if size == len(neighbors):
+                    neighbors = _grow_int_array(neighbors)
+                neighbors[size] = c
+                size += 1
+            if counts[c] < 3:
+                counts[c] += 1
+            i = records[i, 2]
+
+        for j in range(size):
+            high = neighbors[j]
+            cnt = counts[high]
+            counts[high] = 0
+            if cnt == 1:
+                boundary_count += 1
+            elif cnt >= 3:
+                non_manifold += 1
+    return boundary_count, non_manifold
+
+
 @njit
 def _topology(faces, n, dtype, edges=None):
     # For each canonical triangle a <= b <= c, bucket (a,b) and (a,c)

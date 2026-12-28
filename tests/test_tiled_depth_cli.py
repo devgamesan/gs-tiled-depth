@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,7 +13,7 @@ import torch
 import trimesh
 import yaml
 
-from gs_tiled_depth import stitched, tile_render, virtual_depth
+from gs_tiled_depth import console, stitched, tile_render, virtual_depth
 from gs_tiled_depth.cli import main
 from gs_tiled_depth.config import load_config
 from gs_tiled_depth.mesh_topology import (
@@ -205,6 +206,35 @@ def test_median_depth_matches_sequential_reference_across_pixels_and_batches(mon
 
     # Sequential alpha compositing crosses 50% at depths 2 and 5.
     torch.testing.assert_close(result, torch.tensor([[2.0, 5.0]]))
+
+
+@pytest.mark.parametrize("chunk_size", [1, 1_000_000])
+def test_opacity_quartiles_share_median_compositing_across_batches(monkeypatch, chunk_size):
+    monkeypatch.setattr(virtual_depth, "_MEDIAN_CHUNK_INTERSECTIONS", chunk_size)
+    _patch_median_rasterizer(monkeypatch, [[0, 1, 2, 3], [4, 5]], [[0, 0, 0, 1], [1, 1]])
+    meta = _median_meta([0.25, 0.6, 0.3, 0.4, 0.2, 0.6], [1, 2, 3, 4, 5, 6], 2)
+    meta.update(width=3)
+    alpha = torch.tensor([[[[0.79], [0.808], [0.0]]]])
+    baseline = virtual_depth._render_opacity_median(meta, alpha)
+    quartiles = {}
+    median = virtual_depth._render_opacity_median(meta, alpha, quartiles=quartiles)
+
+    assert torch.equal(median, baseline)
+    torch.testing.assert_close(quartiles["d25"], torch.tensor([[1.0, 4.0, 0.0]]))
+    torch.testing.assert_close(median, torch.tensor([[2.0, 5.0, 0.0]]))
+    torch.testing.assert_close(quartiles["d75"], torch.tensor([[2.0, 6.0, 0.0]]))
+
+
+def test_opacity_quartiles_include_exact_crossings_and_leave_missing_depths_unknown(monkeypatch):
+    _patch_median_rasterizer(monkeypatch, [[0, 1, 2]], [[0, 1, 2]])
+    meta = _median_meta([0.125, 0.375, 0.5], [1.0, 2.0, 3.0], 2)
+    meta.update(width=3)
+    alpha = torch.tensor([[[[0.5], [0.5], [0.0]]]])
+    quartiles = {}
+    virtual_depth._render_opacity_median(meta, alpha, quartiles=quartiles)
+
+    torch.testing.assert_close(quartiles["d25"], torch.tensor([[1.0, 2.0, 0.0]]))
+    torch.testing.assert_close(quartiles["d75"], torch.tensor([[0.0, 2.0, 0.0]]))
 
 
 def test_median_depth_includes_contributor_at_exactly_half_opacity(monkeypatch):
@@ -708,6 +738,175 @@ def test_shared_grid_reports_open_edges_on_tile_planes():
         2,
     )
     np.testing.assert_array_equal(masked, [[0, 1, 1], [0, 1, 1], [0, 1, 1]])
+
+
+def test_shared_grid_seam_length_uses_source_units_and_bumps_cache_key(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    import struct
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from gs_tiled_depth import stitched
+
+    ply = tmp_path / "scene.ply"
+    header = (
+        "ply\nformat binary_little_endian 1.0\nelement vertex 4\n"
+        + "\n".join(
+            f"property float {name}"
+            for name in (
+                "x",
+                "y",
+                "z",
+                "scale_0",
+                "scale_1",
+                "scale_2",
+                "rot_0",
+                "rot_1",
+                "rot_2",
+                "rot_3",
+                "opacity",
+            )
+        )
+        + "\nend_header\n"
+    ).encode("ascii")
+    rows = b"".join(
+        struct.pack("<11f", x, y, z, -3.0, -3.0, -3.0, 1.0, 0.0, 0.0, 0.0, 2.0)
+        for x, y, z in ((0, 0, 0), (10, 0, 0), (0, 10, 0), (10, 10, 10))
+    )
+    ply.write_bytes(header + rows)
+
+    cfg = sample_config()
+    cfg["pipelines"]["reconstruction"]["tiling"]["tile_size"] = 5.0
+    cfg["pipelines"]["reconstruction"]["tiling"]["overlap"] = 1.0
+    cfg["pipelines"]["reconstruction"]["tsdf"]["backend"] = "shared_grid"
+    cfg["pipelines"]["mesh_postprocess"]["cleaning"]["enabled"] = False
+    cfg["pipelines"]["mesh_postprocess"]["hole_filling"]["enabled"] = False
+    cfg["pipelines"]["mesh_postprocess"]["smoothing"]["enabled"] = False
+    cfg["pipelines"]["mesh_postprocess"]["plane_flattening"]["floor"] = False
+    cfg["pipelines"]["mesh_postprocess"]["plane_flattening"]["stairs"] = False
+    cfg["pipelines"]["mesh_postprocess"]["plane_flattening"]["semantic"]["enabled"] = False
+    cfg["pipelines"]["mesh_postprocess"]["simplification"]["enabled"] = False
+
+    captured_bounds: dict[tuple[int, ...], tuple[np.ndarray, np.ndarray]] = {}
+
+    class FakeSharedVolume:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def extract_triangle_mesh(self):
+            pair_key = next(
+                key for key in sorted(captured_bounds) if (key[0] + 1, key[1]) in captured_bounds
+            )
+            lower, upper = captured_bounds[pair_key]
+            plane_x = float(upper[0])
+            y0 = float(lower[1])
+            y1 = float(upper[1])
+            # Right triangle lying on the x = plane_x seam between pair_key and its +X neighbor.
+            side = (y1 - y0) * 0.5
+            verts = np.array(
+                [
+                    [plane_x, y0, 0.0],
+                    [plane_x, y0 + side, 0.0],
+                    [plane_x, y0, side],
+                ],
+                dtype=np.float64,
+            )
+            tris = np.array([[0, 1, 2]], dtype=np.int64)
+            return SimpleNamespace(vertices=verts, triangles=tris)
+
+    fake_open3d = SimpleNamespace(
+        pipelines=SimpleNamespace(
+            integration=SimpleNamespace(
+                ScalableTSDFVolume=FakeSharedVolume,
+                TSDFVolumeColorType=SimpleNamespace(NoColor=0),
+            )
+        )
+    )
+    monkeypatch.setitem(sys.modules, "open3d", fake_open3d)
+
+    def fake_render(*args, **kwargs):
+        key = kwargs["tile_key"]
+        captured_bounds[key] = (kwargs["shared_core_lower"], kwargs["shared_core_upper"])
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64), 10
+
+    work_dir = tmp_path / "work"
+    output = tmp_path / "shared.usdc"
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "device_count", return_value=1),
+        patch.object(torch.cuda, "set_device", return_value=None),
+        patch.object(torch.cuda, "reset_peak_memory_stats", return_value=None),
+        patch.object(torch.cuda, "max_memory_allocated", return_value=0),
+        patch.object(torch.cuda, "empty_cache", return_value=None),
+        patch.object(stitched, "_render_tile_mesh", fake_render),
+    ):
+        first = stitched._reconstruct_stitched(
+            ply, output, cfg, "cuda:0", work_dir, None, True, None
+        )
+
+    scale = first["reconstruction_settings"]["normalization_scale"]
+    assert scale != pytest.approx(1.0)
+    assert first["seam_boundary_edges"] == 3
+    pair_key = next(
+        key for key in sorted(captured_bounds) if (key[0] + 1, key[1]) in captured_bounds
+    )
+    lower0, upper0 = captured_bounds[pair_key]
+    norm_side = float(upper0[1] - lower0[1]) * 0.5
+    norm_length = norm_side * (2.0 + np.sqrt(2.0))
+    assert first["seam_boundary_length"] == pytest.approx(norm_length / scale)
+
+    # An older stitched_mesh=1 checkpoint must not be reused for shared_grid.
+    run_root = Path(first["tile_cache_directory"])
+    run_hash = run_root.name
+    stitched_path = run_root / "stitched.npz"
+    old_key = hashlib.sha256(
+        json.dumps({"run": run_hash, "stitched_mesh": 1}, sort_keys=True).encode()
+    ).hexdigest()
+    stitched._save_tile(
+        stitched_path,
+        old_key,
+        np.empty((0, 3), dtype=np.float64),
+        np.empty((0, 3), dtype=np.int64),
+        {
+            "welded_pairs": 0,
+            "seam_boundary_edges": 999,
+            "seam_boundary_length": 999.0,
+            "shared_grid": True,
+        },
+    )
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "device_count", return_value=1),
+        patch.object(torch.cuda, "set_device", return_value=None),
+        patch.object(torch.cuda, "reset_peak_memory_stats", return_value=None),
+        patch.object(torch.cuda, "max_memory_allocated", return_value=0),
+        patch.object(torch.cuda, "empty_cache", return_value=None),
+        patch.object(stitched, "_render_tile_mesh", fake_render),
+    ):
+        second = stitched._reconstruct_stitched(
+            ply, output, cfg, "cuda:0", work_dir, None, True, None
+        )
+    assert second["stitched_checkpoint_reused"] is False
+    assert second["seam_boundary_edges"] == 3
+    assert second["seam_boundary_length"] == pytest.approx(norm_length / scale)
+
+    # A subsequent run with the same config reuses the stitched_mesh=2 checkpoint.
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "device_count", return_value=1),
+        patch.object(torch.cuda, "set_device", return_value=None),
+        patch.object(torch.cuda, "reset_peak_memory_stats", return_value=None),
+        patch.object(torch.cuda, "max_memory_allocated", return_value=0),
+        patch.object(torch.cuda, "empty_cache", return_value=None),
+        patch.object(stitched, "_render_tile_mesh", fake_render),
+    ):
+        third = stitched._reconstruct_stitched(
+            ply, output, cfg, "cuda:0", work_dir, None, True, None
+        )
+    assert third["stitched_checkpoint_reused"] is True
+    assert third["seam_boundary_length"] == pytest.approx(norm_length / scale)
 
 
 def test_shared_grid_final_simplification_preserves_intentional_openings():
@@ -1269,7 +1468,11 @@ def test_environment_sample_configs(filename, mode, semantic_model):
     assert reconstruction["virtual_depth"]["method"] == "median"
     assert reconstruction["virtual_depth"]["nbv"]["orbit_views"] == 24
     assert reconstruction["virtual_depth"]["views"] == 24
-    assert reconstruction["tsdf"]["voxel_size"] == 0.05
+    assert reconstruction["tsdf"]["voxel_size"] == 0.03
+    assert (
+        config["pipelines"]["mesh_postprocess"]["hole_filling"]["geometric_fill_max_diameter"]
+        == 0.04
+    )
     assert config["pipelines"]["mesh_postprocess"]["smoothing"]["iterations"] == 15
     assert config["pipelines"]["mesh_postprocess"]["plane_flattening"] == {
         "floor": True,
@@ -1765,15 +1968,19 @@ def test_tile_boundary_edges_match_reference_for_packed_and_fallback_indices():
         assert topology == expected_topology
 
 
-def test_unique_face_indices_keep_first_occurrence_in_original_order():
+def test_unique_face_indices_keep_first_occurrence_in_original_order(monkeypatch):
+    from gs_tiled_depth import tile_mesh
     from gs_tiled_depth.tile_mesh import _unique_face_indices, _unique_faces
 
-    faces = np.asarray([[2, 0, 1], [4, 3, 5], [1, 2, 0], [6, 7, 8]], dtype=np.int64)
+    monkeypatch.setattr(tile_mesh, "_FACE_VALIDATION_BATCH_SIZE", 2)
+    faces = np.asarray([[2, 0, 1], [4, 3, 5], [1, 2, 0], [6, 7, 8]], dtype=np.int32)
 
     indices = _unique_face_indices(faces)
 
     np.testing.assert_array_equal(indices, [0, 1, 3])
-    np.testing.assert_array_equal(_unique_faces(faces), faces[indices])
+    unique = _unique_faces(faces.copy())
+    np.testing.assert_array_equal(unique, faces[indices])
+    assert unique.dtype == np.int32
 
 
 def test_mesh_topology_counts_open_closed_and_non_manifold_edges():
@@ -1984,7 +2191,7 @@ def test_apply_pipeline_releases_owned_mesh_after_stage_replaces_it(monkeypatch)
     owner = [mesh]
     del mesh
 
-    def replace_mesh(source, settings):
+    def replace_mesh(source, settings, *, consume_input=False, log=None):
         assert len(source.faces) > 0
         return trimesh.creation.box()
 
@@ -2115,6 +2322,37 @@ def test_cli_requires_explicit_config(command):
         main([command, "input.ply", "--output", "output.usdc"])
 
 
+def test_cli_progress_is_rate_limited_and_stays_on_one_line(monkeypatch, capsys):
+    ticks = iter([0.0, 5.0, 15.0, 16.0, 30.0])
+    monkeypatch.setattr(console, "monotonic", lambda: next(ticks))
+    progress = console.Progress("[semantic]")
+    for index in range(1, 5):
+        progress.update(index, 4, detail="views")
+    console.log("scene\nname\r\x1b.usdc")
+
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.split("] ", 1)[1] for line in lines] == [
+        "[semantic] views 2/4 elapsed=15.0s",
+        "[semantic] views 4/4 elapsed=30.0s",
+        r"scene\nname\r\x1b.usdc",
+    ]
+
+
+def test_cli_progress_reports_during_blocking_work(monkeypatch):
+    monkeypatch.setattr(console, "_PROGRESS_INTERVAL_SECONDS", 0.01)
+    reported = Event()
+    messages = []
+
+    def emit(message):
+        messages.append(message)
+        reported.set()
+
+    progress = console.Progress("[gsplat]", emit=emit)
+    with progress.waiting("waiting for CUDA extension"):
+        assert reported.wait(2)
+    assert messages[0].startswith("[gsplat] waiting for CUDA extension elapsed=")
+
+
 def test_usd_postprocess_preserves_input_stage_axis_and_units(tmp_path):
     pytest.importorskip("pxr")
     config = sample_config()
@@ -2206,7 +2444,7 @@ def test_gaussian_rotation_is_converted_with_the_input_up_axis():
     [("Y", "2d"), ("Z", "2d"), ("Y", "3d"), ("Z", "3d")],
 )
 def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
-    tmp_path, monkeypatch, up_axis, tiling_mode
+    tmp_path, monkeypatch, capsys, up_axis, tiling_mode
 ):
     from gs_tiled_depth import stitched
 
@@ -2304,6 +2542,9 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     assert render_calls and set(render_calls) == {up_axis}
     first_render_count = len(render_calls)
     report = yaml.safe_load(report_path.read_text(encoding="utf-8"))
+    stdout = capsys.readouterr().out.splitlines()
+    assert any(f"[tile 1/{report['tile_count']} " in line and "elapsed=" in line for line in stdout)
+    assert any("[input] loaded 4 Gaussians" in line for line in stdout)
     assert report["tiling_mode"] == tiling_mode
     assert report["input_gaussians"] == count
     assert report["low_opacity_gaussians"] is None
@@ -2369,6 +2610,39 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     assert cached_report["tiles"][0]["historical_gpu_peak_memory_bytes"] == 0
     assert cached_report["tiles"][0]["historical_gpu_peak_memory_scope"] == "tile"
     assert len(render_calls) == first_render_count
+    stdout = capsys.readouterr().out
+    assert f"[tile 1/{cached_report['tile_count']} " in stdout
+    assert "checkpoint reused" in stdout
+
+    if up_axis == "Y" and tiling_mode == "2d":
+        virtual_depth = reconstruction["virtual_depth"]
+        virtual_depth["save_maps"] = True
+        with pytest.raises(ValueError, match="fresh work directory"):
+            stitched._reconstruct_stitched(
+                source,
+                tmp_path / "capture.usdc",
+                config,
+                "cuda:0",
+                checkpoint_dir,
+                None,
+                False,
+                None,
+            )
+        artifact_dir = tmp_path / "capture_artifacts"
+        artifact_dir.mkdir()
+        with pytest.raises(ValueError, match="artifact directory already exists"):
+            stitched._reconstruct_stitched(
+                source,
+                tmp_path / "capture.usdc",
+                config,
+                "cuda:0",
+                tmp_path / "fresh-checkpoints",
+                None,
+                False,
+                None,
+            )
+        assert len(render_calls) == first_render_count
+        virtual_depth.pop("save_maps")
 
     floater = config["pipelines"]["reconstruction"]["floater_removal"]
     floater["enabled"] = True
@@ -2402,7 +2676,8 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
         assert report["low_opacity_gaussians"] == 0
         assert report["retained_gaussians"] == count
         assert report["reconstruction_settings"]["floater_removal"]["algorithm"] == 6
-        assert report["reconstruction_settings"]["seam_algorithm"] == 4
+        assert report["reconstruction_settings"]["tsdf_projection_algorithm"] == 2
+        assert report["reconstruction_settings"]["seam_algorithm"] == 6
         settings = json.dumps(report["reconstruction_settings"], sort_keys=True).encode()
         assert (checkpoint_dir / hashlib.sha256(settings).hexdigest() / "stitched.npz").is_file()
     assert len(render_calls) > floater_call_count
@@ -2689,7 +2964,7 @@ def test_offset_parallel_sheets_stay_separate(dimension, reverse):
     from gs_tiled_depth.tile_mesh import join_tiles
 
     left = np.array([[1, 0, 0], [1, 1, 0], [0, 0, 0]], float)
-    right = np.array([[1, 0, 0.02], [1, 1, 0.02], [2, 0, 0.02]], float)
+    right = np.array([[1, 0, 0.2], [1, 1, 0.2], [2, 0, 0.2]], float)
     faces = np.array([[0, 1, 2]])
     low = np.full(dimension, -np.inf)
     high = np.full(dimension, np.inf)
@@ -2698,6 +2973,54 @@ def test_offset_parallel_sheets_stay_separate(dimension, reverse):
         (1,) + (0,) * (dimension - 1): (
             right,
             faces[:, ::-1] if reverse else faces,
+            np.r_[1, low[1:]],
+            high,
+        ),
+    }
+    points, _, stats = join_tiles(parts, 1.0)
+    assert len(points) == 6
+    assert stats["welded_pairs"] == 0
+
+
+@pytest.mark.parametrize("dimension", [2, 3])
+def test_flat_planar_seam_with_small_height_offset_welds(dimension):
+    from gs_tiled_depth.tile_mesh import join_tiles
+
+    left = np.array([[1, 0, 0], [1, 1, 0], [0, 0, 0]], float)
+    right = np.array([[1, 0, 0.02], [1, 1, 0.02], [2, 0, 0.02]], float)
+    faces = np.array([[0, 1, 2]])
+    low = np.full(dimension, -np.inf)
+    high = np.full(dimension, np.inf)
+    parts = {
+        (0,) * dimension: (left, faces, low, np.r_[1, high[1:]]),
+        (1,) + (0,) * (dimension - 1): (
+            right,
+            faces[:, ::-1],  # Match left's +Z normal across the x=1 seam.
+            np.r_[1, low[1:]],
+            high,
+        ),
+    }
+    points, _, stats = join_tiles(parts, 1.0)
+    assert len(points) == 4
+    assert stats["welded_pairs"] == 2
+    assert stats["seam_boundary_edges"] == 0
+    assert stats["mesh_topology"]["stitched"]["non_manifold_edges"] == 0
+
+
+@pytest.mark.parametrize("dimension", [2, 3])
+def test_opposing_sheets_with_small_offset_stay_separate(dimension):
+    from gs_tiled_depth.tile_mesh import join_tiles
+
+    left = np.array([[1, 0, 0], [1, 1, 0], [0, 0, 0]], float)
+    right = np.array([[1, 0, 0.02], [1, 1, 0.02], [2, 0, 0.02]], float)
+    faces = np.array([[0, 1, 2]])
+    low = np.full(dimension, -np.inf)
+    high = np.full(dimension, np.inf)
+    parts = {
+        (0,) * dimension: (left, faces, low, np.r_[1, high[1:]]),
+        (1,) + (0,) * (dimension - 1): (
+            right,
+            faces,  # Opposite -Z normal relative to left across the x=1 seam.
             np.r_[1, low[1:]],
             high,
         ),
@@ -2754,3 +3077,682 @@ def test_split_rejects_duplicate_face_and_non_manifold_edge():
     owners = {i: {(0, 0), (1, 0)} for i in (0, 1)}
     result = _split_seams(points, faces.copy(), owners, 1e-4, 0.1)
     np.testing.assert_array_equal(result, faces)
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_render_tile_mesh_aligns_open3d_scalable_principal_point(monkeypatch, tmp_path, interrupt):
+    import sys
+
+    from gs_tiled_depth import stitched, tile_render, virtual_depth
+
+    captured_o3d_intrinsics = []
+    captured_gsplat_ks = []
+    tile_dir = tmp_path / "tile_0_0"
+
+    class FakeVolume:
+        def integrate(self, rgbd, intrinsic, extrinsic):
+            pass
+
+        def extract_triangle_mesh(self):
+            return SimpleNamespace(
+                has_triangles=lambda: False,
+                vertices=np.empty((0, 3)),
+                triangles=np.empty((0, 3), dtype=np.int64),
+            )
+
+    def fake_pinhole(width, height, fx, fy, cx, cy):
+        captured_o3d_intrinsics.append((width, height, fx, fy, cx, cy))
+        return object()
+
+    def fake_render_depth_view(rasterization, *args):
+        assert not (tile_dir / "params.npz").exists()
+        if interrupt and captured_gsplat_ks:
+            raise RuntimeError("Interrupted rendering")
+        intrinsics_gpu = args[6]
+        captured_gsplat_ks.append(intrinsics_gpu[0].cpu().numpy().copy())
+        return torch.full((6, 8), 2e-5), torch.ones((6, 8))
+
+    fake_open3d = SimpleNamespace(
+        camera=SimpleNamespace(PinholeCameraIntrinsic=fake_pinhole),
+        geometry=SimpleNamespace(
+            Image=lambda value: object(),
+            RGBDImage=SimpleNamespace(create_from_color_and_depth=lambda *a, **kw: object()),
+        ),
+        pipelines=SimpleNamespace(
+            integration=SimpleNamespace(
+                ScalableTSDFVolume=lambda **kwargs: FakeVolume(),
+                TSDFVolumeColorType=SimpleNamespace(NoColor=0),
+            )
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "open3d", fake_open3d)
+    monkeypatch.setitem(sys.modules, "gsplat", SimpleNamespace(rasterization=object()))
+    monkeypatch.setattr(virtual_depth, "_fibonacci_directions", lambda count: np.zeros((count, 3)))
+    monkeypatch.setattr(
+        virtual_depth, "_camera_matrices", lambda eye, target: (np.eye(4), np.eye(4))
+    )
+    monkeypatch.setattr(tile_render, "_transformed_quaternions", lambda *args: np.ones((1, 4)))
+    monkeypatch.setattr(tile_render, "_render_depth_view", fake_render_depth_view)
+
+    class GaussianData:
+        columns = {
+            "scale_0": np.zeros(1),
+            "scale_1": np.zeros(1),
+            "scale_2": np.zeros(1),
+            "opacity": np.ones(1),
+        }
+
+        @staticmethod
+        def positions_at(indices):
+            return np.zeros((1, 3))
+
+    def render():
+        stitched._render_tile_mesh(
+            GaussianData(),
+            np.array([0]),
+            np.zeros(3),
+            1.0,
+            0.1,
+            3.0,
+            2 if interrupt else 1,
+            (8, 6),
+            60.0,
+            0.0,
+            1.2,
+            3.0,
+            "cpu",
+            "Z",
+            tsdf_settings={"backend": "open3d_scalable"},
+            artifact_dir=tmp_path,
+            tile_key=(0, 0),
+        )
+
+    if interrupt:
+        with pytest.raises(RuntimeError, match="Interrupted rendering"):
+            render()
+        assert (tile_dir / "view_000.npz").is_file()
+        assert not (tile_dir / "params.npz").exists()
+        return
+
+    render()
+    with np.load(tile_dir / "params.npz") as params:
+        assert int(params["format_version"]) == 1
+        assert int(params["views"]) == 1
+        assert int(params["orbit_views"]) == 1
+        assert int(params["actual_views"]) == 1
+    with np.load(tile_dir / "view_000.npz") as frame:
+        np.testing.assert_allclose(frame["intrinsic_matrix"], captured_gsplat_ks[0])
+
+    assert len(captured_o3d_intrinsics) == 1
+    w, h, fx, fy, cx, cy = captured_o3d_intrinsics[0]
+    assert (w, h) == (8, 6)
+    assert cx == pytest.approx(w / 2.0 - 0.5)
+    assert cy == pytest.approx(h / 2.0 - 0.5)
+    assert len(captured_gsplat_ks) == 1
+    assert captured_gsplat_ks[0][0, 2] == pytest.approx(w / 2.0)
+    assert captured_gsplat_ks[0][1, 2] == pytest.approx(h / 2.0)
+    assert captured_gsplat_ks[0][0, 0] == pytest.approx(fx)
+    assert captured_gsplat_ks[0][1, 1] == pytest.approx(fy)
+
+
+def test_tsdf_projection_algorithm_set_for_open3d_tensor(tmp_path, monkeypatch):
+    import struct
+    from unittest.mock import patch
+
+    from gs_tiled_depth import stitched
+
+    ply = tmp_path / "scene.ply"
+    header = (
+        "ply\nformat binary_little_endian 1.0\nelement vertex 4\n"
+        + "\n".join(
+            f"property float {name}"
+            for name in (
+                "x",
+                "y",
+                "z",
+                "scale_0",
+                "scale_1",
+                "scale_2",
+                "rot_0",
+                "rot_1",
+                "rot_2",
+                "rot_3",
+                "opacity",
+            )
+        )
+        + "\nend_header\n"
+    ).encode("ascii")
+    rows = b"".join(
+        struct.pack("<11f", x, y, z, -3.0, -3.0, -3.0, 1.0, 0.0, 0.0, 0.0, 2.0)
+        for x, y, z in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 1))
+    )
+    ply.write_bytes(header + rows)
+
+    def run_for_backend(backend: str) -> dict:
+        cfg = sample_config()
+        cfg["pipelines"]["reconstruction"]["tsdf"]["backend"] = backend
+        cfg["pipelines"]["mesh_postprocess"]["cleaning"]["enabled"] = False
+        cfg["pipelines"]["mesh_postprocess"]["hole_filling"]["enabled"] = False
+        cfg["pipelines"]["mesh_postprocess"]["smoothing"]["enabled"] = False
+        cfg["pipelines"]["mesh_postprocess"]["plane_flattening"]["floor"] = False
+        cfg["pipelines"]["mesh_postprocess"]["plane_flattening"]["stairs"] = False
+        cfg["pipelines"]["mesh_postprocess"]["plane_flattening"]["semantic"]["enabled"] = False
+        cfg["pipelines"]["mesh_postprocess"]["simplification"]["enabled"] = False
+
+        def fake_render(*args, **kwargs):
+            verts = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0]])
+            faces = np.array([[0, 1, 2]], dtype=np.int64)
+            return verts, faces, 100
+
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "device_count", return_value=1),
+            patch.object(torch.cuda, "set_device", return_value=None),
+            patch.object(torch.cuda, "reset_peak_memory_stats", return_value=None),
+            patch.object(torch.cuda, "max_memory_allocated", return_value=0),
+            patch.object(torch.cuda, "empty_cache", return_value=None),
+            patch.object(stitched, "_render_tile_mesh", fake_render),
+        ):
+            report = stitched._reconstruct_stitched(
+                ply,
+                tmp_path / f"{backend}.usdc",
+                cfg,
+                "cuda:0",
+                tmp_path / f"work-{backend}",
+                None,
+                True,
+                None,
+            )
+        return report["reconstruction_settings"]
+
+    scalable_settings = run_for_backend("open3d_scalable")
+    tensor_settings = run_for_backend("open3d_tensor")
+    assert scalable_settings["tsdf_projection_algorithm"] == 2
+    assert tensor_settings["tsdf_projection_algorithm"] == 2
+
+
+def test_open3d_depth_image_pads_right_and_bottom_with_zero(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from gs_tiled_depth import tile_render
+
+    captured: list[torch.Tensor] = []
+
+    def fake_from_dlpack(capsule):
+        tensor = torch.utils.dlpack.from_dlpack(capsule)
+        captured.append(tensor.clone())
+        return tensor
+
+    fake_open3d = SimpleNamespace(
+        core=SimpleNamespace(Tensor=SimpleNamespace(from_dlpack=fake_from_dlpack)),
+        t=SimpleNamespace(geometry=SimpleNamespace(Image=lambda tensor: tensor)),
+    )
+    monkeypatch.setitem(sys.modules, "open3d", fake_open3d)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda device: SimpleNamespace(synchronize=lambda: None),
+    )
+
+    depth = torch.tensor(
+        [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
+        dtype=torch.float64,
+    )
+    tile_render._open3d_depth_image(tile_render._pad_tensor_depth(depth), torch.device("cpu"))
+
+    assert len(captured) == 1
+    padded = captured[0]
+    assert padded.shape == (3, 4, 1)
+    assert padded.dtype == torch.float32
+    torch.testing.assert_close(padded[:2, :3, 0], depth.to(torch.float32))
+    assert torch.all(padded[:, 3, 0] == 0.0)
+    assert torch.all(padded[2, :, 0] == 0.0)
+
+
+def test_open3d_tensor_preserves_final_row_and_column_cuda():
+    import open3d as o3d
+
+    from gs_tiled_depth import tile_render
+
+    if not torch.cuda.is_available() or o3d.core.cuda.device_count() == 0:
+        pytest.skip("Requires CUDA and Open3D CUDA support")
+
+    device = torch.device("cuda:0")
+    o3d_dev = o3d.core.Device("CUDA:0")
+    height = width = 64
+    voxel_size = 0.005
+    trunc_voxels = 4.0
+    depth_max = 2.0
+    intrinsic = o3d.core.Tensor(
+        np.array([[50.0, 0.0, 32.0], [0.0, 50.0, 32.0], [0.0, 0.0, 1.0]], dtype=np.float64),
+        o3d.core.float64,
+    )
+    extrinsic = o3d.core.Tensor(np.eye(4, dtype=np.float64), o3d.core.float64)
+
+    def make_volume():
+        return o3d.t.geometry.VoxelBlockGrid(
+            attr_names=("tsdf", "weight"),
+            attr_dtypes=(o3d.core.float32, o3d.core.float32),
+            attr_channels=((1,), (1,)),
+            voxel_size=voxel_size,
+            block_resolution=16,
+            block_count=16384,
+            device=o3d_dev,
+        )
+
+    def unpadded_image(depth: torch.Tensor):
+        tensor = depth.to(torch.float32).unsqueeze(-1).contiguous()
+        torch.cuda.current_stream(device).synchronize()
+        return o3d.t.geometry.Image(
+            o3d.core.Tensor.from_dlpack(torch.utils.dlpack.to_dlpack(tensor))
+        )
+
+    def blocks_set(coords) -> set[tuple[int, int, int]]:
+        arr = np.asarray(coords.to(o3d.core.Device("CPU:0")).numpy())
+        return {tuple(int(v) for v in row) for row in arr}
+
+    def extract_arrays(volume):
+        mesh = volume.extract_triangle_mesh(weight_threshold=0.0)
+        o3d.core.cuda.synchronize()
+        verts = np.asarray(mesh.vertex.positions.to(o3d.core.Device("CPU:0")).numpy())
+        tris = np.asarray(mesh.triangle.indices.to(o3d.core.Device("CPU:0")).numpy())
+        return verts, tris
+
+    # Dense reference block list and block-discovery parity
+    dense = torch.full((height, width), 1.0, dtype=torch.float32, device=device)
+    ref_vol = make_volume()
+    dense_blocks_unpad = ref_vol.compute_unique_block_coordinates(
+        unpadded_image(dense), intrinsic, extrinsic, 1.0, depth_max, trunc_voxels
+    )
+    dense_blocks_pad = ref_vol.compute_unique_block_coordinates(
+        tile_render._open3d_depth_image(tile_render._pad_tensor_depth(dense), device),
+        intrinsic,
+        extrinsic,
+        1.0,
+        depth_max,
+        trunc_voxels,
+    )
+    assert blocks_set(dense_blocks_unpad) == blocks_set(dense_blocks_pad)
+
+    # Isolated integration with fixed dense block list on both axes and outer edges
+    def stripe_faces(col: int | None = None, row: int | None = None) -> int:
+        depth = torch.zeros((height, width), dtype=torch.float32, device=device)
+        if col is not None:
+            depth[:, col] = 1.0
+        if row is not None:
+            depth[row, :] = 1.0
+        vol = make_volume()
+        vol.integrate(
+            dense_blocks_unpad,
+            tile_render._open3d_depth_image(tile_render._pad_tensor_depth(depth), device),
+            intrinsic,
+            extrinsic,
+            1.0,
+            depth_max,
+            trunc_voxels,
+        )
+        _, tris = extract_arrays(vol)
+        return len(tris)
+
+    assert stripe_faces(col=0) > 0
+    assert stripe_faces(row=0) > 0
+    col_62_faces = stripe_faces(col=width - 2)
+    col_63_faces = stripe_faces(col=width - 1)
+    row_62_faces = stripe_faces(row=height - 2)
+    row_63_faces = stripe_faces(row=height - 1)
+    assert col_63_faces > 0
+    assert row_63_faces > 0
+    assert col_63_faces == col_62_faces
+    assert row_63_faces == row_62_faces
+
+    # Interior parity (0..62, 0..62)
+    interior = torch.zeros((height, width), dtype=torch.float32, device=device)
+    interior[: height - 1, : width - 1] = 1.0
+    sorted_verts = {}
+    face_counts = {}
+    discovered_blocks = {}
+    for padded in (False, True):
+        vol = make_volume()
+        img = (
+            tile_render._open3d_depth_image(tile_render._pad_tensor_depth(interior), device)
+            if padded
+            else unpadded_image(interior)
+        )
+        blocks = vol.compute_unique_block_coordinates(
+            img, intrinsic, extrinsic, 1.0, depth_max, trunc_voxels
+        )
+        discovered_blocks[padded] = blocks_set(blocks)
+        vol.integrate(blocks, img, intrinsic, extrinsic, 1.0, depth_max, trunc_voxels)
+        verts, tris = extract_arrays(vol)
+        order = np.lexsort((verts[:, 2], verts[:, 1], verts[:, 0]))
+        sorted_verts[padded] = verts[order]
+        face_counts[padded] = len(tris)
+
+    assert discovered_blocks[False] == discovered_blocks[True]
+    assert face_counts[False] == face_counts[True]
+    assert np.array_equal(sorted_verts[False], sorted_verts[True])
+
+
+def _write_minimal_usd_mesh(
+    path: Path,
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    *,
+    up_axis: str | None = None,
+    meters_per_unit: float | None = None,
+) -> None:
+    from pxr import Usd, UsdGeom, Vt
+
+    stage = Usd.Stage.CreateNew(str(path))
+    if up_axis is not None:
+        UsdGeom.SetStageUpAxis(stage, up_axis)
+    if meters_per_unit is not None:
+        UsdGeom.SetStageMetersPerUnit(stage, meters_per_unit)
+    mesh = UsdGeom.Mesh.Define(stage, "/Mesh")
+    mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(vertices, dtype=np.float32)))
+    mesh.CreateFaceVertexCountsAttr(Vt.IntArray(len(faces), 3))
+    mesh.CreateFaceVertexIndicesAttr(
+        Vt.IntArray.FromNumpy(np.ascontiguousarray(faces.reshape(-1), dtype=np.int32))
+    )
+    mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+    stage.GetRootLayer().Save()
+
+
+def _write_minimal_gaussian_ply(path: Path) -> None:
+    import struct
+
+    header = (
+        "ply\nformat binary_little_endian 1.0\nelement vertex 4\n"
+        + "\n".join(
+            f"property float {name}"
+            for name in (
+                "x",
+                "y",
+                "z",
+                "scale_0",
+                "scale_1",
+                "scale_2",
+                "rot_0",
+                "rot_1",
+                "rot_2",
+                "rot_3",
+                "opacity",
+            )
+        )
+        + "\nend_header\n"
+    ).encode("ascii")
+    rows = b"".join(
+        struct.pack("<11f", x, y, z, -3.0, -3.0, -3.0, 1.0, 0.0, 0.0, 0.0, 2.0)
+        for x, y, z in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 1))
+    )
+    path.write_bytes(header + rows)
+
+
+@pytest.mark.parametrize(
+    ("up_axis", "meters_per_unit", "expected"),
+    [
+        (None, None, {}),
+        ("Z", None, {"up_axis": "Z"}),
+        (None, 0.5, {"meters_per_unit": 0.5}),
+        ("Y", 0.01, {"up_axis": "Y", "meters_per_unit": 0.01}),
+    ],
+)
+def test_usd_scene_settings_returns_only_authored_metadata(
+    tmp_path, up_axis, meters_per_unit, expected
+):
+    pytest.importorskip("pxr")
+    box = trimesh.creation.box()
+    usd_path = tmp_path / "scene.usdc"
+    _write_minimal_usd_mesh(
+        usd_path, box.vertices, box.faces, up_axis=up_axis, meters_per_unit=meters_per_unit
+    )
+    assert usd_scene_settings(usd_path) == expected
+
+
+def test_cli_unauthored_usd_preserves_config_scene_metadata(tmp_path, monkeypatch):
+    pytest.importorskip("pxr")
+    from gs_tiled_depth import cli
+
+    x, y = np.meshgrid(np.linspace(-1, 1, 15), np.linspace(-1, 1, 15))
+    z = 0.03 * np.sin(x * np.pi) * np.sin(y * np.pi)
+    vertices = np.column_stack((x.ravel(), y.ravel(), z.ravel()))
+    faces = []
+    for row in range(14):
+        for column in range(14):
+            first = row * 15 + column
+            faces.extend(([first, first + 1, first + 15], [first + 1, first + 16, first + 15]))
+    source = tmp_path / "z_up_unauthored.usdc"
+    _write_minimal_usd_mesh(source, vertices, np.asarray(faces, dtype=np.int64))
+    assert usd_scene_settings(source) == {}
+
+    config = sample_config()
+    config["scene"].update({"up_axis": "Z", "meters_per_unit": 1.0})
+    config["pipelines"]["mesh_postprocess"]["plane_flattening"] = {
+        "floor": True,
+        "stairs": False,
+        "walls": False,
+        "ceiling": False,
+        "semantic": {"enabled": False},
+    }
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    cleaned = tmp_path / "cleaned.usdc"
+    assert main(["clean", str(source), "--config", str(config_path), "--output", str(cleaned)]) == 0
+    assert usd_scene_settings(cleaned) == {"up_axis": "Z", "meters_per_unit": 1.0}
+
+    seen_up_axes = []
+    real_flatten = cli.STAGE_OPERATIONS["flatten-planes"][1]
+
+    def spy_flatten(mesh, settings, up_axis, voxel_size, **kwargs):
+        seen_up_axes.append(up_axis)
+        return real_flatten(mesh, settings, up_axis, voxel_size, **kwargs)
+
+    monkeypatch.setitem(cli.STAGE_OPERATIONS, "flatten-planes", ("plane_flattening", spy_flatten))
+    flattened = tmp_path / "flattened.usdc"
+    assert (
+        main(
+            [
+                "flatten-planes",
+                str(source),
+                "--config",
+                str(config_path),
+                "--output",
+                str(flattened),
+            ]
+        )
+        == 0
+    )
+    assert seen_up_axes == ["Z"]
+    assert usd_scene_settings(flattened) == {"up_axis": "Z", "meters_per_unit": 1.0}
+
+
+@pytest.mark.parametrize("stairs", [False, True])
+def test_cli_flatten_planes_errors_without_source_when_semantic_or_stairs_enabled(
+    tmp_path, monkeypatch, capsys, stairs
+):
+    from gs_tiled_depth import cli
+
+    called = False
+
+    def fail_flatten(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("flatten_mesh_planes should not be called")
+
+    monkeypatch.setitem(cli.STAGE_OPERATIONS, "flatten-planes", ("plane_flattening", fail_flatten))
+    source = tmp_path / "mesh.ply"
+    trimesh.creation.box().export(source)
+    config = sample_config()
+    config["pipelines"]["mesh_postprocess"]["plane_flattening"].update(
+        {
+            "floor": True,
+            "stairs": stairs,
+            "walls": False,
+            "ceiling": False,
+            "semantic": {"enabled": True},
+        }
+    )
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    output = tmp_path / "out.ply"
+
+    code = main(
+        ["flatten-planes", str(source), "--config", str(config_path), "--output", str(output)]
+    )
+
+    assert code == 2
+    assert not called
+    assert "--source" in capsys.readouterr().err
+
+
+def test_cli_flatten_planes_runs_semantic_and_stairs_with_source(tmp_path, monkeypatch):
+    from gs_tiled_depth import cli, semantic_inference, stair_flattening
+
+    source_mesh = tmp_path / "mesh.usdc"
+    box = trimesh.creation.box()
+    _write_minimal_usd_mesh(source_mesh, box.vertices, box.faces, up_axis="Z", meters_per_unit=0.5)
+    source_ply = tmp_path / "scene.ply"
+    _write_minimal_gaussian_ply(source_ply)
+
+    config = sample_config()
+    config["scene"].update({"up_axis": "Y", "meters_per_unit": 1.0})
+    config["pipelines"]["mesh_postprocess"]["plane_flattening"] = {
+        "floor": True,
+        "stairs": True,
+        "walls": False,
+        "ceiling": False,
+        "semantic": {"enabled": True, "floor_veto": True, "ceiling_veto": True},
+    }
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    order: list[str] = []
+    captured_context: dict = {}
+    captured_flatten_kwargs: dict = {}
+    fake_sidecar = {
+        "labels": np.zeros(len(box.faces), dtype=np.uint8),
+        "confidences": np.ones(len(box.faces), dtype=np.float32),
+        "model": "fake-model",
+        "commit": "abc123",
+        "camera_count": 4,
+        "inference_seconds": 0.1,
+        "cache_reused": False,
+    }
+
+    def fake_semantic(mesh, settings, context, *, log=None):
+        order.append("semantic")
+        captured_context.update(context)
+        return fake_sidecar
+
+    def fake_stairs(mesh, labels, confidences, up_axis, *, log=None, metrics=None):
+        order.append("stairs")
+        assert up_axis == "Z"
+        assert np.array_equal(labels, fake_sidecar["labels"])
+        if metrics is not None:
+            metrics["flights_detected"] = 0
+        return mesh, np.zeros(len(mesh.faces), dtype=bool)
+
+    def fake_flatten(mesh, settings, up_axis, voxel_size, **kwargs):
+        order.append("flatten")
+        assert up_axis == "Z"
+        captured_flatten_kwargs.update(kwargs)
+        return mesh
+
+    monkeypatch.setattr(semantic_inference, "run_semantic_inference", fake_semantic)
+    monkeypatch.setattr(stair_flattening, "flatten_stairs", fake_stairs)
+    monkeypatch.setitem(cli.STAGE_OPERATIONS, "flatten-planes", ("plane_flattening", fake_flatten))
+
+    output = tmp_path / "out.usdc"
+    assert (
+        main(
+            [
+                "flatten-planes",
+                str(source_mesh),
+                "--source",
+                str(source_ply),
+                "--device",
+                "cuda:1",
+                "--config",
+                str(config_path),
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+
+    assert order == ["semantic", "stairs", "flatten"]
+    assert captured_context["ply_path"] == source_ply.resolve()
+    assert captured_context["up_axis"] == "Z"
+    assert captured_context["meters_per_unit"] == 0.5
+    assert captured_context["device"] == "cuda:1"
+    assert captured_flatten_kwargs["semantic_data"] is fake_sidecar
+    assert captured_flatten_kwargs["semantic_settings"]["enabled"] is True
+
+
+def test_cli_flatten_planes_stairs_only_skips_plane_flattening(tmp_path, monkeypatch):
+    from gs_tiled_depth import cli, semantic_inference, stair_flattening
+
+    source_mesh = tmp_path / "mesh.ply"
+    box = trimesh.creation.box()
+    box.export(source_mesh)
+    source_ply = tmp_path / "scene.ply"
+    _write_minimal_gaussian_ply(source_ply)
+
+    config = sample_config()
+    config["pipelines"]["mesh_postprocess"]["plane_flattening"] = {
+        "floor": False,
+        "stairs": True,
+        "walls": False,
+        "ceiling": False,
+        "semantic": {"enabled": True},
+    }
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    order: list[str] = []
+    fake_sidecar = {
+        "labels": np.zeros(len(box.faces), dtype=np.uint8),
+        "confidences": np.ones(len(box.faces), dtype=np.float32),
+        "model": "fake-model",
+        "commit": "abc123",
+        "camera_count": 2,
+        "inference_seconds": 0.05,
+        "cache_reused": False,
+    }
+
+    def fake_semantic(mesh, settings, context, *, log=None):
+        order.append("semantic")
+        return fake_sidecar
+
+    def fake_stairs(mesh, labels, confidences, up_axis, *, log=None, metrics=None):
+        order.append("stairs")
+        return mesh, np.zeros(len(mesh.faces), dtype=bool)
+
+    def fail_flatten(*args, **kwargs):
+        raise AssertionError("flatten_mesh_planes should not be called")
+
+    monkeypatch.setattr(semantic_inference, "run_semantic_inference", fake_semantic)
+    monkeypatch.setattr(stair_flattening, "flatten_stairs", fake_stairs)
+    monkeypatch.setitem(cli.STAGE_OPERATIONS, "flatten-planes", ("plane_flattening", fail_flatten))
+
+    output = tmp_path / "out.ply"
+    assert (
+        main(
+            [
+                "flatten-planes",
+                str(source_mesh),
+                "--source",
+                str(source_ply),
+                "--config",
+                str(config_path),
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    assert order == ["semantic", "stairs"]
+    assert output.is_file()

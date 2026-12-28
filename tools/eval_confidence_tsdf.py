@@ -28,7 +28,6 @@ import time
 from pathlib import Path
 
 import numpy as np
-import open3d as o3d
 import trimesh
 from scipy import ndimage
 
@@ -36,6 +35,13 @@ from gs_tiled_depth.config import load_config
 from gs_tiled_depth.meshio import mesh_from_arrays, save_mesh
 from gs_tiled_depth.tile_mesh import clip_tile, join_tiles_from_loader
 from gs_tiled_depth.tiling import _tile_grid, _tile_grid_3d
+
+if __package__:
+    from .replay_depth import fuse_frames as _fuse_tile
+    from .replay_depth import load_tile_artifacts as _load_tile_artifacts
+else:
+    from replay_depth import fuse_frames as _fuse_tile
+    from replay_depth import load_tile_artifacts as _load_tile_artifacts
 
 STATE_UNKNOWN = 0
 STATE_OBSERVED = 1
@@ -53,26 +59,6 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
-
-
-def _load_tile_artifacts(tile_dir: Path) -> tuple[dict, list[dict]]:
-    with np.load(tile_dir / "params.npz") as data:
-        params = {k: data[k] for k in data.files}
-    if str(params["backend"]) != "open3d_scalable":
-        raise ValueError(f"Expected open3d_scalable artifacts in {tile_dir}")
-    n_views = int(params["views"])
-    frames = []
-    for i in range(n_views):
-        with np.load(tile_dir / f"view_{i:03d}.npz") as f:
-            frames.append(
-                {
-                    "depth": np.asarray(f["depth"], dtype=np.float32),
-                    "alpha": np.asarray(f["alpha"], dtype=np.float32),
-                    "valid": np.asarray(f["valid"], dtype=bool),
-                    "pose": np.asarray(f["pose"], dtype=np.float64),
-                }
-            )
-    return params, frames
 
 
 def _compute_tile_clip_bounds(
@@ -148,6 +134,20 @@ def _compute_tile_clip_bounds(
     raise KeyError(f"Tile {tile_key} not found in recomputed grid (have {len(grid)} tiles)")
 
 
+def _project_pixels(camera_points: np.ndarray, frame: dict):
+    """Project optical-Z points within this frame's clip range onto pixel indices."""
+    k = frame["intrinsic_matrix"]
+    h, w = frame["depth"].shape
+    z = camera_points[:, 2]
+    idx = np.flatnonzero((z >= float(frame["near"])) & (z <= float(frame["far"])))
+    z = z[idx]
+    # gsplat defines the center of pixel (row, col) as (col + 0.5, row + 0.5).
+    u = camera_points[idx, 0] * k[0, 0] / z + k[0, 2]
+    r = camera_points[idx, 1] * k[1, 1] / z + k[1, 2]
+    inside = (u >= 0) & (u < w) & (r >= 0) & (r < h)
+    return idx[inside], np.floor(r[inside]).astype(np.int64), np.floor(u[inside]).astype(np.int64)
+
+
 def _project_and_classify_views(
     params: dict,
     frames: list[dict],
@@ -163,18 +163,14 @@ def _project_and_classify_views(
 
     Returns (states, support_counts, conflict_counts, is_halo) lists per view.
     """
-    k = np.asarray(params["intrinsic_matrix"], dtype=np.float64)
-    fx, fy, cx, cy = k[0, 0], k[1, 1], k[0, 2], k[1, 2]
     v = float(params["voxel_size"])
     trunc_dist = trunc_voxels * v
     free_margin = free_margin_voxels * v
     halo_jump = halo_voxels * v
     n = len(frames)
 
-    h, w = frames[0]["depth"].shape
     # Precompute 3x3 min/max depths for conservative ray-through & halo tests.
     depth_min_nbr = []
-    depth_max_nbr = []
     is_halo_list = []
     for fr in frames:
         d = fr["depth"]
@@ -187,7 +183,6 @@ def _project_and_classify_views(
         jump = (max_n - min_n) > halo_jump
         both_valid = np.isfinite(max_n) & np.isfinite(min_n) & (max_n > 0)
         is_halo = val & both_valid & jump
-        depth_max_nbr.append(max_n)
         depth_min_nbr.append(min_n)
         is_halo_list.append(is_halo)
 
@@ -198,13 +193,18 @@ def _project_and_classify_views(
 
     for i in range(n):
         d_i = frames[i]["depth"]
+        h, w = d_i.shape
+        k = frames[i]["intrinsic_matrix"]
+        fx, fy, cx, cy = k[0, 0], k[1, 1], k[0, 2], k[1, 2]
         val_i = frames[i]["valid"] & (d_i > 0)
         ys, xs = np.nonzero(val_i)
         support = np.zeros((h, w), dtype=np.uint16)
         conflict = np.zeros((h, w), dtype=np.uint16)
         if len(ys):
             z = d_i[ys, xs].astype(np.float64)
-            cam_i = np.column_stack(((xs - cx) * z / fx, (ys - cy) * z / fy, z, np.ones(len(z))))
+            cam_i = np.column_stack(
+                ((xs + 0.5 - cx) * z / fx, (ys + 0.5 - cy) * z / fy, z, np.ones(len(z)))
+            )
             world = cam_i @ c2w_list[i].T
             sup_v = np.zeros(len(z), dtype=np.uint16)
             con_v = np.zeros(len(z), dtype=np.uint16)
@@ -212,21 +212,10 @@ def _project_and_classify_views(
                 if j == i:
                     continue
                 cam_j = world @ frames[j]["pose"].T
-                zj = cam_j[:, 2]
-                in_front = zj > 1e-4
-                if not np.any(in_front):
+                idx, r, u = _project_pixels(cam_j, frames[j])
+                if not len(idx):
                     continue
-                idx = np.flatnonzero(in_front)
-                zj_v = zj[idx]
-                u = np.rint(cam_j[idx, 0] * fx / zj_v + cx).astype(np.int64)
-                r = np.rint(cam_j[idx, 1] * fy / zj_v + cy).astype(np.int64)
-                inside = (u >= 0) & (u < w) & (r >= 0) & (r < h)
-                if not np.any(inside):
-                    continue
-                idx = idx[inside]
-                zj_v = zj_v[inside]
-                u = u[inside]
-                r = r[inside]
+                zj_v = cam_j[idx, 2]
 
                 dj = frames[j]["depth"][r, u]
                 dj_min = depth_min_nbr[j][r, u]
@@ -269,40 +258,6 @@ def _project_and_classify_views(
         conflict_list.append(conflict)
 
     return states_list, support_list, conflict_list, is_halo_list
-
-
-def _fuse_tile(
-    params: dict,
-    frames: list[dict],
-    keep_masks: list[np.ndarray] | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    k = np.asarray(params["intrinsic_matrix"], dtype=np.float64)
-    v = float(params["voxel_size"])
-    trunc_voxels = float(params["truncation_voxels"])
-    far = float(params["far"])
-    api = o3d.pipelines.integration
-    volume = api.ScalableTSDFVolume(
-        voxel_length=v, sdf_trunc=v * trunc_voxels, color_type=api.TSDFVolumeColorType.NoColor
-    )
-    h, w = frames[0]["depth"].shape
-    intrinsic = o3d.camera.PinholeCameraIntrinsic(w, h, k[0, 0], k[1, 1], k[0, 2], k[1, 2])
-    blank = o3d.geometry.Image(np.zeros((h, w, 3), dtype=np.uint8))
-    for i, fr in enumerate(frames):
-        d = fr["depth"]
-        if keep_masks is not None:
-            d = np.where(keep_masks[i], d, 0.0).astype(np.float32, copy=False)
-        rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
-            blank,
-            o3d.geometry.Image(np.ascontiguousarray(d)),
-            depth_scale=1.0,
-            depth_trunc=far,
-            convert_rgb_to_intensity=False,
-        )
-        volume.integrate(rgbd, intrinsic, fr["pose"])
-    mesh = volume.extract_triangle_mesh()
-    if not mesh.has_triangles():
-        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
-    return np.asarray(mesh.vertices, dtype=np.float64), np.asarray(mesh.triangles, dtype=np.int64)
 
 
 def _to_input_coords(vertices: np.ndarray, params: dict) -> np.ndarray:
@@ -350,30 +305,16 @@ def _ray_filter_mesh_faces(
     sup = np.zeros(n_faces, dtype=np.uint16)
     con = np.zeros(n_faces, dtype=np.uint16)
 
-    for params, frames in tile_artifacts:
-        k = np.asarray(params["intrinsic_matrix"], dtype=np.float64)
-        fx, fy, cx, cy = k[0, 0], k[1, 1], k[0, 2], k[1, 2]
-        h, w = frames[0]["depth"].shape
+    for _, frames in tile_artifacts:
         for fr in frames:
             d = fr["depth"]
             val = fr["valid"] & (d > 0)
             d_lo = ndimage.minimum_filter(np.where(val, d, np.inf), size=3)
             cam = centroids_norm @ fr["pose"][:3, :3].T + fr["pose"][:3, 3]
-            zj = cam[:, 2]
-            in_front = zj > 1e-4
-            if not np.any(in_front):
+            idx, r, u = _project_pixels(cam, fr)
+            if not len(idx):
                 continue
-            idx = np.flatnonzero(in_front)
-            zj_v = zj[idx]
-            u = np.rint(cam[idx, 0] * fx / zj_v + cx).astype(np.int64)
-            r = np.rint(cam[idx, 1] * fy / zj_v + cy).astype(np.int64)
-            inside = (u >= 0) & (u < w) & (r >= 0) & (r < h)
-            if not np.any(inside):
-                continue
-            idx = idx[inside]
-            zj_v = zj_v[inside]
-            u = u[inside]
-            r = r[inside]
+            zj_v = cam[idx, 2]
             dj = d[r, u]
             dj_min = d_lo[r, u]
             has_dj = dj > 0
@@ -475,6 +416,8 @@ def _export_variant(
     config: dict,
     meta: dict,
 ) -> None:
+    if not len(faces):
+        raise ValueError(f"Depth replay variant {name} produced no mesh faces")
     vdir = out_dir / name
     vdir.mkdir(parents=True, exist_ok=True)
     mesh = mesh_from_arrays(vertices_in, faces)
@@ -514,16 +457,29 @@ def main() -> None:
     config = load_config(args.config_path)
     rep = json.loads((args.replay_case_dir / "report.json").read_text())
     artifact_root = args.replay_case_dir / "mesh_artifacts"
-    tile_keys = [tuple(t["tile"]) for t in rep["tiles"]]
 
     # Load tile artifacts and compute clip bounds.
     tile_artifacts: list[tuple[tuple[int, ...], dict, list[dict]]] = []
     clip_bounds: dict[tuple[int, ...], tuple[np.ndarray, np.ndarray]] = {}
-    for key in tile_keys:
+    for tile in rep["tiles"]:
+        key = tuple(tile["tile"])
+        if tile.get("checkpoint_reused"):
+            raise ValueError(f"Tile {key} reused a checkpoint; recapture with save_maps enabled")
+        if tile.get("status") in ("empty-core", "empty-candidates"):
+            continue
         tdir = artifact_root / f"tile_{'_'.join(map(str, key))}"
         params, frames = _load_tile_artifacts(tdir)
+        if (
+            "valid_depth_pixels" in tile
+            and sum(np.count_nonzero(fr["depth"]) for fr in frames) != tile["valid_depth_pixels"]
+        ):
+            raise ValueError(f"Tile {key} valid depth count differs from report; recapture")
         tile_artifacts.append((key, params, frames))
         clip_bounds[key] = _compute_tile_clip_bounds(rep, config, params, key)
+
+    if not tile_artifacts:
+        raise ValueError("No rendered tile archives in report")
+    tile_keys = [key for key, _, _ in tile_artifacts]
 
     params0 = tile_artifacts[0][1]
     args.output_dir.mkdir(parents=True, exist_ok=True)

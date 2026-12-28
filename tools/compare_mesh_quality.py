@@ -37,7 +37,7 @@ def _load_scene(
     mesh = load_mesh(path)
     unit_metadata = None
     if path.suffix.lower() in {".usd", ".usda", ".usdc"}:
-        unit_metadata = usd_scene_settings(path)["meters_per_unit"]
+        unit_metadata = usd_scene_settings(path).get("meters_per_unit")
     meters_per_unit = (
         meters_per_unit_override
         if meters_per_unit_override is not None

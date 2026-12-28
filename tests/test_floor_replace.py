@@ -148,7 +148,10 @@ def test_pipeline_replaces_after_simplification_and_reports_world_plane(tmp_path
     report = json.loads(json.dumps(metrics))["plane_flattening"]["floor_replacement"]
     assert report["replaced_area"] > 30
     assert report["planes"][0]["offset"] == pytest.approx(-10 - LEVEL, abs=0.005)
-    assert np.ptp(result.vertices[:, 1]) < 0.01
+    xy = np.indices((20, 20)).reshape(2, -1).T * 0.2 - 1.9
+    heights = _heights(result, xy, "Y")
+    assert np.isfinite(heights).all()
+    assert np.ptp(heights) < 0.01
     stages["plane_flattening"]["floor"] = False
     order.clear()
     apply_pipeline(_floor("Y"), config, stage_changed=order.append)
@@ -256,7 +259,11 @@ def test_replace_floor_leaves_high_overlapping_roof_unchanged():
     roof_vertices = result.vertices[result.vertices[:, 2] > LEVEL + 5]
     np.testing.assert_allclose(roof_vertices, roof.vertices, atol=1e-12, rtol=0)
     floor_vertices = result.vertices[result.vertices[:, 2] < LEVEL + 1]
-    assert np.max(abs(floor_vertices[:, 2] - LEVEL)) < 0.005
+    interior_floor = floor_vertices[
+        (np.abs(floor_vertices[:, 0]) < 2) & (np.abs(floor_vertices[:, 1]) < 2)
+    ]
+    assert len(interior_floor)
+    assert np.max(abs(interior_floor[:, 2] - LEVEL)) < 0.005
 
 
 def test_replace_fragmented_floor_uses_shared_coplanar_support():
@@ -332,3 +339,82 @@ def test_step_limit_propagates_across_long_dense_strip():
     assert np.max(np.abs(np.diff(limited.reshape(2, 30), axis=1))) <= 0.0023 + 1e-10
     np.testing.assert_array_equal(limited[fixed], 0.0)
     assert limited[-1] == pytest.approx(0.04)
+
+
+def test_replace_floor_preserves_open_boundaries_without_t_junctions():
+    from gs_tiled_depth.mesh_topology import _boundary_edges
+
+    def _sheet(x_vals, y_vals, z_offset):
+        x, y = np.meshgrid(x_vals, y_vals)
+        z = LEVEL + z_offset + 0.015 * np.cos(np.pi * x) * np.cos(np.pi * y)
+        vertices = np.column_stack((x.ravel(), y.ravel(), z.ravel()))
+        width = len(x_vals)
+        cells = np.arange(x.size).reshape(x.shape)[:-1, :-1]
+        faces = cells.reshape(-1, 1, 1) + np.array([[0, 1, width], [1, width + 1, width]])
+        return trimesh.Trimesh(vertices=vertices, faces=faces.reshape(-1, 3), process=False)
+
+    # Stagger the two sheets along x=0 with opposite vertical offsets so each
+    # sheet's seam vertex aligns horizontally with an opposite open seam edge.
+    left = _sheet(np.linspace(-3.0, 0.0, 61), np.linspace(-3.0, 3.0, 121), 0.005)
+    right = _sheet(np.linspace(0.0, 3.0, 61), np.linspace(-3.025, 2.975, 121), -0.005)
+    mesh = trimesh.util.concatenate((left, right))
+    original_vertices = mesh.vertices.copy()
+    boundary_vertices = np.unique(_boundary_edges(mesh.faces))
+
+    result = replace_floor(mesh, "Z", 0.05)
+
+    # Note: planar remeshing compacts interior vertices, so compare open-boundary
+    # vertex sets sorted by original (x, y) coordinates.
+    assert np.all(result.face_normals[:, 2] > 0)
+    assert np.all(result.area_faces > 1e-12)
+    result_boundary = np.unique(_boundary_edges(result.faces))
+    orig_bpts = original_vertices[boundary_vertices]
+    res_bpts = result.vertices[result_boundary]
+    assert len(res_bpts) == len(orig_bpts)
+    orig_order = np.lexsort((orig_bpts[:, 1], orig_bpts[:, 0]))
+    res_order = np.lexsort((res_bpts[:, 1], res_bpts[:, 0]))
+    np.testing.assert_allclose(res_bpts[res_order], orig_bpts[orig_order], atol=1e-12, rtol=0)
+
+    # Confirm no seam vertex approaches the interior of an opposite seam edge.
+    def _min_point_to_segment_distance(points, seg_a, seg_b):
+        ab = seg_b - seg_a
+        l2 = np.sum(ab * ab, axis=1)
+        rel = points[:, None, :] - seg_a[None, :, :]
+        t = np.clip(np.sum(rel * ab[None, :, :], axis=2) / l2[None, :], 0.0, 1.0)
+        proj = seg_a[None, :, :] + t[:, :, None] * ab[None, :, :]
+        return float(np.linalg.norm(points[:, None, :] - proj, axis=2).min())
+
+    seam_pts = res_bpts[np.isclose(res_bpts[:, 0], 0.0)]
+    on_left_grid = np.isclose((seam_pts[:, 1] + 3.0) / 0.05, np.rint((seam_pts[:, 1] + 3.0) / 0.05))
+    pts_l = seam_pts[on_left_grid]
+    pts_r = seam_pts[~on_left_grid]
+    pts_l = pts_l[np.argsort(pts_l[:, 1])]
+    pts_r = pts_r[np.argsort(pts_r[:, 1])]
+    assert len(pts_l) == 121 and len(pts_r) == 121
+    assert _min_point_to_segment_distance(pts_l, pts_r[:-1], pts_r[1:]) > 0.005
+    assert _min_point_to_segment_distance(pts_r, pts_l[:-1], pts_l[1:]) > 0.005
+
+    # Interior floor regions must still flatten close to LEVEL.
+    xy = np.indices((20, 20)).reshape(2, -1).T * 0.1 - 1.975
+    heights_l = _heights(result, xy - [0.5, 0.0])
+    heights_r = _heights(result, xy + [2.5, 0.0])
+    assert np.isfinite(heights_l).all() and np.isfinite(heights_r).all()
+    assert np.percentile(abs(heights_l - LEVEL), 95) < 0.008
+    assert np.percentile(abs(heights_r - LEVEL), 95) < 0.008
+
+
+def test_batched_face_geometry_matches_unbatched():
+    from gs_tiled_depth.mesh_geometry import _face_centers_and_geometry, _face_geometry_arrays
+
+    mesh = trimesh.creation.icosphere(subdivisions=2)
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    expected_areas, expected_normals = _face_geometry_arrays(verts, faces, batch_size=len(faces))
+    batched_areas, batched_normals = _face_geometry_arrays(verts, faces, batch_size=17)
+    centers, c_areas, c_normals = _face_centers_and_geometry(verts, faces, batch_size=17)
+
+    np.testing.assert_allclose(batched_areas, expected_areas)
+    np.testing.assert_allclose(batched_normals, expected_normals)
+    np.testing.assert_allclose(c_areas, expected_areas)
+    np.testing.assert_allclose(c_normals, expected_normals)
+    np.testing.assert_allclose(centers, verts[faces].mean(axis=1))

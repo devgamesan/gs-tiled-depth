@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import math
@@ -17,10 +18,11 @@ import torch
 import trimesh
 from scipy.spatial import cKDTree
 
+from .console import Progress
 from .console import log as log_message
 from .gaussian_geometry import _activated_opacity, _transformed_quaternions
 from .plyio import read_gaussian_ply
-from .virtual_depth import _camera_matrices, _valid_depth
+from .virtual_depth import _camera_matrices, _gsplat_first_use, _valid_depth
 
 CLASS_NAMES = ("unknown", "floor_ground", "wall_ceiling", "stairs", "obstacle")
 UNKNOWN_ID = 0
@@ -333,6 +335,7 @@ def _occupied_surface_cells(
     region_size: float = 16.0,
     min_faces: int = 20,
     max_camera_height_frac: float = 0.78,
+    progress: Progress | None = None,
 ) -> list[dict[str, Any]]:
     """Find occupied horizontal scene cells for region-scaled semantic camera placement."""
     if not len(mesh.faces):
@@ -341,19 +344,23 @@ def _occupied_surface_cells(
     bounds = np.asarray(mesh.bounds, dtype=np.float64) + origin
     up_idx = 1 if context["up_axis"] == "Y" else 2
     horiz_idx = [i for i in range(3) if i != up_idx]
+    units_per_meter = 1.0 / float(context.get("meters_per_unit", 1.0))
+    region_size_units = region_size * units_per_meter
     span = float(np.max(bounds[1, horiz_idx] - bounds[0, horiz_idx]))
-    if span <= 24.0:
+    if span <= 24.0 * units_per_meter:
         return []
 
     cell_points: dict[tuple[int, int], list[np.ndarray]] = {}
     upward_count = 0
-    for _, _, centroids, normals in _iter_face_geometry(mesh.vertices, mesh.faces):
+    for start, _, centroids, normals in _iter_face_geometry(mesh.vertices, mesh.faces):
+        if progress is not None:
+            progress.update(start, len(mesh.faces), detail="finding occupied regions by face")
         upward = normals[:, up_idx] >= 0.7
         if not np.any(upward):
             continue
         c_src = centroids[upward] + origin
         upward_count += len(c_src)
-        bins = np.floor(c_src[:, horiz_idx] / region_size).astype(np.int64)
+        bins = np.floor(c_src[:, horiz_idx] / region_size_units).astype(np.int64)
         c_norm = _source_to_normalized(c_src, context).astype(np.float32)
         unique_bins, inv = np.unique(bins, axis=0, return_inverse=True)
         inv = inv.ravel()
@@ -364,7 +371,7 @@ def _occupied_surface_cells(
     if upward_count < min_faces:
         return []
 
-    scale = float(context["normalization_scale"])
+    meter_scale = float(context["normalization_scale"]) * units_per_meter
     cells: list[dict[str, Any]] = []
     for key in sorted(cell_points):
         chunks = cell_points[key]
@@ -372,10 +379,12 @@ def _occupied_surface_cells(
             continue
         c_norm = np.concatenate(chunks, axis=0).astype(np.float64, copy=False)
         pmin, pmax = c_norm.min(axis=0), c_norm.max(axis=0)
-        z_low = float(np.percentile(c_norm[:, 2], 15)) + 0.35 * scale
+        z_low = float(np.percentile(c_norm[:, 2], 15)) + 0.35 * meter_scale
         z_high = float(np.percentile(c_norm[:, 2], 90))
-        z_max_cam = float(pmin[2]) + max_camera_height_frac * max(z_high - float(pmin[2]), scale)
-        z_max_cam = max(z_max_cam, z_low + 0.5 * scale)
+        z_max_cam = float(pmin[2]) + max_camera_height_frac * max(
+            z_high - float(pmin[2]), meter_scale
+        )
+        z_max_cam = max(z_max_cam, z_low + 0.5 * meter_scale)
         cx = float(0.5 * (pmin[0] + pmax[0]))
         cy = float(0.5 * (pmin[1] + pmax[1]))
         cells.append(
@@ -402,7 +411,9 @@ def _auto_surface_cameras(
     region_size: float = 16.0,
 ):
     """Place oblique cameras covering the scene/region core with ceiling-height clamping."""
+    units_per_meter = 1.0 / float(context.get("meters_per_unit", 1.0))
     scale = float(context["normalization_scale"])
+    meter_scale = scale * units_per_meter
     pmin, pmax = points_norm.min(axis=0), points_norm.max(axis=0)
     diag = float(np.linalg.norm(pmax - pmin))
     height = int(resolution[1])
@@ -413,7 +424,7 @@ def _auto_surface_cameras(
         sel_idx = _select_fps_indices(centers, 24)
         chosen_cells = [occupied_cells[i] for i in sel_idx]
         views_per_cell = 4
-        radius = max(region_size * 0.55, 6.0) * scale
+        radius = max(region_size * 0.55, 6.0) * meter_scale
         elev = math.radians(28.0)
         cameras = []
         for ci, cell in enumerate(chosen_cells):
@@ -432,7 +443,7 @@ def _auto_surface_cameras(
                 )
                 cam_pos[2] = min(cam_pos[2], z_max_cam)
                 cameras.append(_camera_matrices(cam_pos, target))
-        near = max(0.1 * scale, 1e-4)
+        near = max(0.1 * meter_scale, 1e-4)
         far = max(diag * 2.0, radius * 4.0)
         return cameras, focal, near, far
 
@@ -443,13 +454,15 @@ def _auto_surface_cameras(
 
     in_core = np.all((points_norm >= core_lo) & (points_norm <= core_hi), axis=1)
     sample_z = points_norm[in_core, 2] if np.count_nonzero(in_core) >= 100 else points_norm[:, 2]
-    z_low = float(np.percentile(sample_z, 15)) + 0.35 * scale
+    z_low = float(np.percentile(sample_z, 15)) + 0.35 * meter_scale
     z_high = float(np.percentile(sample_z, 90))
-    z_max_cam = float(core_lo[2]) + max_camera_height_frac * max(z_high - float(core_lo[2]), scale)
-    z_max_cam = max(z_max_cam, z_low + 0.5 * scale)
+    z_max_cam = float(core_lo[2]) + max_camera_height_frac * max(
+        z_high - float(core_lo[2]), meter_scale
+    )
+    z_max_cam = max(z_max_cam, z_low + 0.5 * meter_scale)
     cx, cy = float((core_lo[0] + core_hi[0]) / 2.0), float((core_lo[1] + core_hi[1]) / 2.0)
     dx, dy = float(core_hi[0] - core_lo[0]), float(core_hi[1] - core_lo[1])
-    span_src = max(dx, dy) / scale
+    span_m = max(dx, dy) / meter_scale
     target = np.asarray((cx, cy, z_low), dtype=np.float64)
 
     total = max(12, count)
@@ -459,9 +472,9 @@ def _auto_surface_cameras(
     n_inner = n_rings // 2
     n_outer = n_rings - n_inner
 
-    r_inner = max(span_src * 0.45, 3.5) * scale
-    r_outer = max(span_src * 0.70, 5.2) * scale
-    r_quad = max(span_src * 0.35, 2.8) * scale
+    r_inner = max(span_m * 0.45, 3.5) * meter_scale
+    r_outer = max(span_m * 0.70, 5.2) * meter_scale
+    r_quad = max(span_m * 0.35, 2.8) * meter_scale
 
     def _clamped_cam(pos: np.ndarray, look_at: np.ndarray):
         cam_pos = pos.copy()
@@ -501,9 +514,70 @@ def _auto_surface_cameras(
             )
             cameras.append(_clamped_cam(q_target + offset, q_target))
 
-    near = max(0.1 * scale, 1e-4)
+    near = max(0.1 * meter_scale, 1e-4)
     far = max(diag * 2.0, r_outer * 4.0)
     return cameras, focal, near, far
+
+
+_FREESPACE_RAYCAST_CHUNK_FACES = 10_000_000
+
+
+def _chunked_raycast_queries(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    *,
+    dist_points: np.ndarray | None = None,
+    rays: np.ndarray | None = None,
+    chunk_faces: int = _FREESPACE_RAYCAST_CHUNK_FACES,
+    progress: Progress | None = None,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Evaluate exact distance and ray-hit queries by streaming Embree scenes in face chunks."""
+    from .mesh_simplification import _trim_free_heap_pages
+
+    min_dists = (
+        np.full(len(dist_points), np.inf, dtype=np.float32) if dist_points is not None else None
+    )
+    min_hits = np.full(len(rays), np.inf, dtype=np.float32) if rays is not None else None
+    dist_tensor = (
+        o3d.core.Tensor(np.ascontiguousarray(dist_points, dtype=np.float32))
+        if dist_points is not None and len(dist_points)
+        else None
+    )
+    ray_tensor = (
+        o3d.core.Tensor(np.ascontiguousarray(rays, dtype=np.float32))
+        if rays is not None and len(rays)
+        else None
+    )
+    step = max(1, int(chunk_faces))
+    n_verts = len(vertices)
+    for start in range(0, len(faces), step):
+        if progress is not None:
+            progress.update(start, len(faces), detail="raycasting camera clearance by face")
+        sub_faces = faces[start : start + step]
+        used = np.zeros(n_verts, dtype=bool)
+        used[sub_faces] = True
+        remap = np.cumsum(used, dtype=np.int32)
+        remap -= 1
+        verts_f32 = np.ascontiguousarray(vertices[used], dtype=np.float32)
+        faces_i32 = np.ascontiguousarray(remap[sub_faces], dtype=np.int32)
+        del used, remap, sub_faces
+        t_mesh = o3d.t.geometry.TriangleMesh()
+        t_mesh.vertex.positions = o3d.core.Tensor(verts_f32)
+        t_mesh.triangle.indices = o3d.core.Tensor(faces_i32)
+        scene = o3d.t.geometry.RaycastingScene()
+        scene.add_triangles(t_mesh)
+        del verts_f32, faces_i32, t_mesh
+        if min_dists is not None and dist_tensor is not None:
+            chunk_dists = scene.compute_distance(dist_tensor).numpy()
+            np.minimum(min_dists, chunk_dists, out=min_dists)
+            del chunk_dists
+        if min_hits is not None and ray_tensor is not None:
+            chunk_hits = scene.cast_rays(ray_tensor)["t_hit"].numpy()
+            np.minimum(min_hits, chunk_hits, out=min_hits)
+            del chunk_hits
+        del scene
+        _trim_free_heap_pages()
+    return min_dists, min_hits
 
 
 def _indoor_freespace_cameras(
@@ -517,22 +591,22 @@ def _indoor_freespace_cameras(
     min_clearance: float = 0.35,
     min_ray_clearance: float = 0.65,
     n_occupied_cells: int = 1,
+    *,
+    progress: Progress | None = None,
 ):
     """Place eye-level cameras in mesh-verified free space, preferring finite surface hits."""
     if not len(mesh.faces):
         return [], 0.0, 0.0, 0.0
+    from .mesh_simplification import _trim_free_heap_pages
+
+    units_per_meter = 1.0 / float(context.get("meters_per_unit", 1.0))
     if n_occupied_cells > 1:
         count = min(96, max(16, 4 * n_occupied_cells))
         cell_size = 2.0
+    cell_size_units = cell_size * units_per_meter
+    min_clearance_units = min_clearance * units_per_meter
+    min_ray_clearance_units = min_ray_clearance * units_per_meter
     origin = np.asarray(source_origin, dtype=np.float64)
-    verts_f32 = np.ascontiguousarray(mesh.vertices, dtype=np.float32)
-    faces_i32 = np.ascontiguousarray(mesh.faces, dtype=np.int32)
-    t_mesh = o3d.t.geometry.TriangleMesh()
-    t_mesh.vertex.positions = o3d.core.Tensor(verts_f32)
-    t_mesh.triangle.indices = o3d.core.Tensor(faces_i32)
-    scene = o3d.t.geometry.RaycastingScene()
-    scene.add_triangles(t_mesh)
-    del verts_f32, faces_i32, t_mesh
 
     up_idx = 1 if context["up_axis"] == "Y" else 2
     horiz_idx = [i for i in range(3) if i != up_idx]
@@ -540,12 +614,16 @@ def _indoor_freespace_cameras(
     up_vec[up_idx] = 1.0
 
     cell_points: dict[tuple[int, int], list[np.ndarray]] = {}
-    for _, _, centroids, normals in _iter_face_geometry(mesh.vertices, mesh.faces):
+    for start, _, centroids, normals in _iter_face_geometry(mesh.vertices, mesh.faces):
+        if progress is not None:
+            progress.update(start, len(mesh.faces), detail="finding indoor camera stations by face")
         upward = normals[:, up_idx] >= 0.7
         if not np.any(upward):
             continue
         up_pts = centroids[upward]
-        bins = np.floor((up_pts[:, horiz_idx] + origin[horiz_idx]) / cell_size).astype(np.int64)
+        bins = np.floor((up_pts[:, horiz_idx] + origin[horiz_idx]) / cell_size_units).astype(
+            np.int64
+        )
         up_pts_f32 = up_pts.astype(np.float32)
         unique_bins, inv = np.unique(bins, axis=0, return_inverse=True)
         inv = inv.ravel()
@@ -566,25 +644,53 @@ def _indoor_freespace_cameras(
         pick = int(np.argmin(np.abs(c_pts[:, up_idx] - target_h)))
         rep_points.append(c_pts[pick].astype(np.float64))
     cell_points.clear()
+    if not rep_points:
+        return [], 0.0, 0.0, 0.0
+
+    use_chunked = len(mesh.faces) > _FREESPACE_RAYCAST_CHUNK_FACES
+    scene = None
+    if not use_chunked:
+        verts_f32 = np.ascontiguousarray(mesh.vertices, dtype=np.float32)
+        faces_i32 = np.ascontiguousarray(mesh.faces, dtype=np.int32)
+        t_mesh = o3d.t.geometry.TriangleMesh()
+        t_mesh.vertex.positions = o3d.core.Tensor(verts_f32)
+        t_mesh.triangle.indices = o3d.core.Tensor(faces_i32)
+        scene = o3d.t.geometry.RaycastingScene()
+        scene.add_triangles(t_mesh)
+        del verts_f32, faces_i32, t_mesh
+        _trim_free_heap_pages()
+
+    rep_arr = np.asarray(rep_points, dtype=np.float64)
+    starts = rep_arr + up_vec * (0.1 * units_per_meter)
+    heights = (1.35, 1.85)
+    cands_all = np.vstack([rep_arr + up_vec * (h_m * units_per_meter) for h_m in heights])
+    rays_all = np.vstack(
+        [np.hstack((starts, np.broadcast_to(up_vec, starts.shape))) for _ in heights]
+    ).astype(np.float32)
+    if scene is None:
+        dists_all, hits_all = _chunked_raycast_queries(
+            mesh.vertices, mesh.faces, dist_points=cands_all, rays=rays_all, progress=progress
+        )
+        assert dists_all is not None and hits_all is not None
+    else:
+        dists_all = scene.compute_distance(o3d.core.Tensor(cands_all.astype(np.float32))).numpy()
+        hits_all = scene.cast_rays(o3d.core.Tensor(rays_all))["t_hit"].numpy()
+
+    n_rep = len(rep_arr)
 
     def _find_stations(clearance_thresh: float) -> list[np.ndarray]:
         stations_out: list[np.ndarray] = []
-        for h in (1.35, 1.85):
-            if not rep_points:
-                break
-            starts = np.asarray(rep_points, dtype=np.float64) + up_vec * 0.1
-            cand = np.asarray(rep_points, dtype=np.float64) + up_vec * h
-            dists = scene.compute_distance(o3d.core.Tensor(cand.astype(np.float32))).numpy()
-            rays = np.hstack((starts, np.broadcast_to(up_vec, starts.shape))).astype(np.float32)
-            t_hit = scene.cast_rays(o3d.core.Tensor(rays))["t_hit"].numpy()
-            ok = (dists >= clearance_thresh) & (t_hit > (h - 0.05))
+        for idx_h, h_m in enumerate(heights):
+            h = h_m * units_per_meter
+            sl = slice(idx_h * n_rep, (idx_h + 1) * n_rep)
+            ok = (dists_all[sl] >= clearance_thresh) & (hits_all[sl] > (h - 0.05 * units_per_meter))
             if np.any(ok):
-                stations_out.extend(cand[ok])
+                stations_out.extend(cands_all[sl][ok])
         return stations_out
 
-    valid_cands = _find_stations(min_clearance)
+    valid_cands = _find_stations(min_clearance_units)
     if len(valid_cands) < 4:
-        valid_cands = _find_stations(0.25)
+        valid_cands = _find_stations(0.25 * units_per_meter)
     if not valid_cands:
         return [], 0.0, 0.0, 0.0
 
@@ -594,7 +700,7 @@ def _indoor_freespace_cameras(
     min_dists = np.linalg.norm(cand_arr - cand_arr[0], axis=1)
     while len(selected_idx) < min(max_stations, len(cand_arr)):
         nxt = int(np.argmax(min_dists))
-        if min_dists[nxt] < 0.4:
+        if min_dists[nxt] < 0.4 * units_per_meter:
             break
         selected_idx.append(nxt)
         min_dists = np.minimum(min_dists, np.linalg.norm(cand_arr - cand_arr[nxt], axis=1))
@@ -604,29 +710,44 @@ def _indoor_freespace_cameras(
     cos_p, sin_p = math.cos(pitch), math.sin(pitch)
     h0, h1 = horiz_idx
     diag_src = float(np.linalg.norm(mesh.bounds[1] - mesh.bounds[0]))
-    max_hit = max(diag_src * 1.5, 4.0)
+    max_hit = max(diag_src * 1.5, 4.0 * units_per_meter)
+
+    ray_meta: list[tuple[int, np.ndarray, np.ndarray]] = []
+    ray_rows: list[np.ndarray] = []
+    for s_idx, pos in enumerate(stations):
+        for k in range(4):
+            az = math.radians(k * 90.0 + (s_idx % 2) * 45.0)
+            direction = np.zeros(3, dtype=np.float64)
+            direction[h0] = cos_p * math.cos(az)
+            direction[h1] = cos_p * math.sin(az)
+            direction[up_idx] = sin_p
+            ray_meta.append((s_idx, pos, direction))
+            ray_rows.append(np.concatenate((pos, direction)).astype(np.float32))
+    station_rays = np.asarray(ray_rows, dtype=np.float32)
+    if scene is None:
+        _, station_hits = _chunked_raycast_queries(
+            mesh.vertices, mesh.faces, rays=station_rays, progress=progress
+        )
+        assert station_hits is not None
+    else:
+        station_hits = scene.cast_rays(o3d.core.Tensor(station_rays))["t_hit"].numpy()
 
     def _collect_candidates(clearance_floor: float):
         found = []
-        for s_idx, pos in enumerate(stations):
-            for k in range(4):
-                az = math.radians(k * 90.0 + (s_idx % 2) * 45.0)
-                direction = np.zeros(3, dtype=np.float64)
-                direction[h0] = cos_p * math.cos(az)
-                direction[h1] = cos_p * math.sin(az)
-                direction[up_idx] = sin_p
-                ray = np.concatenate((pos, direction)).astype(np.float32).reshape(1, 6)
-                t_hit = float(scene.cast_rays(o3d.core.Tensor(ray))["t_hit"].numpy()[0])
-                # Reject void-facing rays so cameras look at observed geometry.
-                if not math.isfinite(t_hit) or t_hit > max_hit:
-                    continue
-                if t_hit >= clearance_floor:
-                    found.append((s_idx, t_hit, pos, pos + direction * min(t_hit, 2.0)))
+        for (s_idx, pos, direction), t_raw in zip(ray_meta, station_hits, strict=True):
+            t_hit = float(t_raw)
+            # Reject void-facing rays so cameras look at observed geometry.
+            if not math.isfinite(t_hit) or t_hit > max_hit:
+                continue
+            if t_hit >= clearance_floor:
+                found.append(
+                    (s_idx, t_hit, pos, pos + direction * min(t_hit, 2.0 * units_per_meter))
+                )
         return found
 
-    candidates = _collect_candidates(min_ray_clearance)
+    candidates = _collect_candidates(min_ray_clearance_units)
     if len(candidates) < 8:
-        candidates = _collect_candidates(0.35)
+        candidates = _collect_candidates(0.35 * units_per_meter)
     if not candidates:
         return [], 0.0, 0.0, 0.0
 
@@ -657,7 +778,8 @@ def _indoor_freespace_cameras(
         cameras.append(_camera_matrices(pos_norm, tgt_norm))
 
     scale = float(context["normalization_scale"])
-    near = max(0.08 * scale, 1e-4)
+    meter_scale = scale * units_per_meter
+    near = max(0.08 * meter_scale, 1e-4)
     far = max(diag_src * 1.5 * scale, near * 20.0)
     height = int(resolution[1])
     focal = height / (2.0 * math.tan(math.radians(fov_degrees) / 2.0))
@@ -911,6 +1033,7 @@ def _transfer_multiview(
     normal_weight_power: float = 0.0,
     batch_size: int = _FACE_BATCH_SIZE,
     include_probs: bool = False,
+    progress: Progress | None = None,
 ) -> dict[str, np.ndarray]:
     """Transfer sparse voxel semantic field to mesh faces in bounded-memory batches."""
     n_faces = len(mesh.faces)
@@ -956,6 +1079,8 @@ def _transfer_multiview(
     for start, end, c_batch, n_batch in _iter_face_geometry(
         mesh.vertices, mesh.faces, batch_size=batch_size
     ):
+        if progress is not None:
+            progress.update(start, n_faces, detail="transferring labels by face")
         if origin is not None:
             c_batch = c_batch + origin
         c_f32 = c_batch.astype(np.float32, copy=False)
@@ -1037,6 +1162,9 @@ def _sidecar_cache_key(
         "mesh_faces": int(len(mesh.faces)),
         "mesh_bounds": bounds,
     }
+    meters_per_unit = float(context.get("meters_per_unit", 1.0))
+    if meters_per_unit != 1.0:
+        payload["meters_per_unit"] = meters_per_unit
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -1091,7 +1219,7 @@ def _save_sidecar(path: Path, key: str, sidecar: dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _load_sidecar(path: Path, key: str) -> dict[str, Any] | None:
+def _load_sidecar(path: Path, key: str, *, voxel_field_only: bool = False) -> dict[str, Any] | None:
     if not path.exists():
         return None
     try:
@@ -1099,17 +1227,19 @@ def _load_sidecar(path: Path, key: str) -> dict[str, Any] | None:
             if str(archive["cache_key"].item()) != key:
                 return None
             metadata = json.loads(str(archive["metadata"].item()))
+            has_voxel = "voxel_centers" in archive.files
             result: dict[str, Any] = {
-                "labels": np.asarray(archive["labels"], dtype=np.int32),
-                "confidences": np.asarray(archive["confidences"], dtype=np.float32),
-                "views": np.asarray(archive["views"], dtype=np.int32),
                 "model": metadata.get("model"),
                 "commit": metadata.get("commit"),
                 "camera_count": int(metadata.get("camera_count", 0)),
                 "inference_seconds": float(metadata.get("inference_seconds", 0.0)),
                 "cache_reused": True,
             }
-            if "voxel_centers" in archive.files:
+            if not (voxel_field_only and has_voxel):
+                result["labels"] = np.asarray(archive["labels"], dtype=np.int32)
+                result["confidences"] = np.asarray(archive["confidences"], dtype=np.float32)
+                result["views"] = np.asarray(archive["views"], dtype=np.int32)
+            if has_voxel:
                 result["voxel_field"] = {
                     "centers": np.asarray(archive["voxel_centers"], dtype=np.float32),
                     "scores": np.asarray(archive["voxel_scores"], dtype=np.float32),
@@ -1126,10 +1256,24 @@ def _load_sidecar(path: Path, key: str) -> dict[str, Any] | None:
 
 
 def _load_eomt(model_id: str, device: torch.device):
+    from huggingface_hub import utils as hub_utils
+    from transformers.utils import logging as transformers_logging
+
     auto_processor_cls, model_cls, image_cls = _import_semantic_dependencies()
     dtype = torch.float16 if device.type == "cuda" else torch.float32
-    processor = auto_processor_cls.from_pretrained(model_id)
-    model = model_cls.from_pretrained(model_id, torch_dtype=dtype).to(device)
+    transformers_progress = transformers_logging.is_progress_bar_enabled()
+    hub_progress = not hub_utils.are_progress_bars_disabled()
+    transformers_logging.disable_progress_bar()
+    try:
+        processor = auto_processor_cls.from_pretrained(model_id)
+        model = model_cls.from_pretrained(model_id, dtype=dtype).to(device)
+    finally:
+        if transformers_progress:
+            transformers_logging.enable_progress_bar()
+        if hub_progress and hub_utils.are_progress_bars_disabled():
+            hub_utils.enable_progress_bars()
+        elif not hub_progress and not hub_utils.are_progress_bars_disabled():
+            hub_utils.disable_progress_bars()
     model.eval()
     commit = getattr(model.config, "_commit_hash", None)
     if commit is None:
@@ -1225,7 +1369,9 @@ def run_semantic_inference(
 
     # Compute mesh-based regions and indoor freespace cameras before loading PLY/EoMT
     # so the Embree BVH is released prior to Gaussian and model allocations.
-    occupied_cells = _occupied_surface_cells(mesh, source_origin, context)
+    log(f"[semantic] planning cameras mode={camera_mode} faces={len(mesh.faces):,}")
+    camera_progress = Progress("[semantic]", emit=log)
+    occupied_cells = _occupied_surface_cells(mesh, source_origin, context, progress=camera_progress)
     n_cells = max(1, len(occupied_cells))
     cameras_groups: list[tuple[list[tuple[np.ndarray, np.ndarray]], float, float, float]] = []
     if camera_mode in ("indoor_freespace", "combined"):
@@ -1237,14 +1383,20 @@ def run_semantic_inference(
             (width, height),
             fov_degrees,
             n_occupied_cells=n_cells,
+            progress=camera_progress,
         )
         if cams_f:
             cameras_groups.append((cams_f, focal_f, near_f, far_f))
+        from .mesh_simplification import _trim_free_heap_pages
 
-    log(f"[semantic] loading model={model_id} camera_mode={camera_mode} device={device}")
-    processor, model, image_cls, dtype, commit, id2label = _load_eomt(model_id, device)
+        _trim_free_heap_pages()
+
+    log(f"[semantic] loading model={model_id} on {device} (first use may download model files)")
+    with Progress("[semantic]", emit=log).waiting("loading model files"):
+        processor, model, image_cls, dtype, commit, id2label = _load_eomt(model_id, device)
     coarse_lut, _ = build_coarse_mapping(id2label)
 
+    log("[semantic] loading source Gaussians for color rendering")
     data = read_gaussian_ply(context["ply_path"])
     missing_dc = [f"f_dc_{c}" for c in range(3) if f"f_dc_{c}" not in data.columns]
     if missing_dc:
@@ -1303,6 +1455,8 @@ def run_semantic_inference(
         f"[semantic] rendering and inferring {total_cams} views "
         f"(regions={n_cells}, resolution={width}x{height})"
     )
+    view_progress = Progress("[semantic]", emit=log)
+    rendered_views = 0
 
     for cameras, focal, near, far in cameras_groups:
         intrinsic_matrix = np.asarray(
@@ -1315,7 +1469,7 @@ def run_semantic_inference(
 
         for _, w2c in cameras:
             camera_tensor = torch.as_tensor(w2c, dtype=torch.float32, device=device).unsqueeze(0)
-            with torch.inference_mode():
+            with _gsplat_first_use(device, log), torch.inference_mode():
                 rendered, alpha, _ = rasterization(
                     means=means_gpu,
                     quats=quats_gpu,
@@ -1368,14 +1522,22 @@ def run_semantic_inference(
                 coarse_probs=coarse_probs,
                 conf=conf,
             )
+            rendered_views += 1
+            view_progress.update(rendered_views, total_cams, detail="views inferred")
 
     del means_gpu, quats_gpu, scales_gpu, opacities_gpu, colors_gpu, model, processor
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
+    log(f"[semantic] transferring labels to {len(mesh.faces):,} mesh faces")
+    transfer_progress = Progress("[semantic]", emit=log)
     semantic_voxel_size = voxel_size * 2.0
     field = accumulator.finalize(source_origin=source_origin)
     del accumulator
+    gc.collect()
+    from .mesh_simplification import _trim_free_heap_pages
+
+    _trim_free_heap_pages()
     transferred = _transfer_multiview(
         mesh,
         field,
@@ -1383,6 +1545,7 @@ def run_semantic_inference(
         radius_voxels=1.5,
         normal_dot_min=0.3,
         normal_weight_power=0.0,
+        progress=transfer_progress,
     )
     voxel_field = {
         "centers": field["centers"],

@@ -82,16 +82,17 @@ targets and the reason each rejected candidate was dropped.
 `pipelines.mesh_postprocess.simplification.partitioned` defaults to `true`
 to reduce peak memory by processing spatial regions in sequence (set it to
 `false` to process the whole mesh in one pass). This option only applies to
-meshes with at least 5 million triangles and `preserve_border: true`; partitions
-above 25 million triangles split recursively up to 4 regions. Smaller meshes
+meshes with at least 5 million triangles and `preserve_border: true`; faces
+are split into flat spatial partitions targeting at most 20 million triangles
+each (up to 16 partitions, or 32 above 320 million triangles). Smaller meshes
 and meshes with unprotected borders use the whole mesh.
 
-The split follows the longest sampled axis and assigns whole
+Splits follow the longest sampled axis of each bucket and assign whole
 triangles by their centers. The conservative target rule above considers
 the full mesh before splitting, so a region with fewer protected faces
 does not lose detail simply because the global target is unreachable.
 
-The two regions share fixed vertices along the cut. If the rejoined mesh
+Partitions share fixed vertices along the cuts. If the rejoined mesh
 fails the topology or boundary checks, simplification retries the whole mesh
 and may need more memory. This option does not change per-tile simplification.
 A successful boundary check does not bound the surface error inside each
@@ -100,16 +101,28 @@ clearance with the original mesh before using the partitioned result.
 
 ### Hole filling checks
 
-Hole filling accepts or rejects each boundary loop atomically. A patch is
-rejected when it would create a non-manifold edge or duplicate an existing
-face. During reconstruction, every fill-triangle centroid must also have a
-Gaussian surface point within `2 x tsdf.voxel_size`, so patches over regions
-without source evidence (for example ghost geometry or real openings) are
-skipped. `fill-holes` applies the same evidence check when given `--source`
-with the original Gaussian PLY. The report's
-`postprocess_stage_metrics.hole_filling` records every loop with its
-acceptance, rejection reason, edge count, triangle count, area, center and
-bounds in source coordinates, and nearest evidence distance.
+Hole filling accepts or rejects each boundary loop as a whole. It checks
+for self-intersecting boundaries, duplicate faces, non-manifold edges,
+and uses the boundary face normals to reject patches that fold back over
+the surrounding surface.
+
+During reconstruction and in `fill-holes --source`, each fill-triangle
+centroid is checked for a Gaussian within `2 x tsdf.voxel_size` and closer
+than the nearest boundary segment. If this check fails, a small loop can
+still qualify when the patch follows the surrounding surface. The
+edge-length-weighted mean normal dot product must be at least 0.8 and the
+dot product must be nonnegative at every boundary edge.
+
+`geometric_fill_max_diameter` limits this fallback in input-coordinate units,
+using the diagonal of the loop's bounding box. The standard edge-count
+and diameter caps still apply. Both samples set the fallback to 0.04
+(4 cm for meter-based scenes). Set it to 0 or omit it to disable the
+fallback. Running `fill-holes` without `--source` skips the Gaussian check.
+
+The report's `postprocess_stage_metrics.hole_filling` records the loop
+locations and outcomes. When the fallback is enabled,
+`accepted_by_geometry` reports its loop count, triangle count, and area,
+and each patch accepted this way has `method: geometry`.
 
 If an older YAML reports an unknown setting, start from a current sample and
 copy over the settings you use.
@@ -173,10 +186,54 @@ Other GPU allocations require additional VRAM. Reconstruction stops if a tile
 exceeds the block capacity or available GPU memory. Tensor checkpoints are
 tied to their settings and Open3D version.
 
+`open3d_tensor` integrates only blocks touched by each view's truncation band
+(unlike `open3d_scalable`, which also carves nearby previously allocated
+blocks in front of later views), so cluttered multi-view scenes can retain more
+uncarved extra surfaces and open boundary edges. In addition, CUDA Marching
+Cubes mesh extraction (`ExtractTriangleMeshCUDA`) allocates substantial
+temporary VRAM beyond the TSDF block estimate (`vram_budget_mib`). Dense tiles
+at fine voxel sizes (such as `0.02`) can fail extraction on 12 GiB GPUs even
+when active blocks stay below `block_count`; use `open3d_scalable`, a coarser
+voxel size, or a smaller tile size in that case.
+
+### Truncation band limits
+
+`tsdf.truncation_voxels` sets the TSDF half-band distance in voxels
+(`truncation_voxels * voxel_size` in input-coordinate units; the full band
+spans `2 * truncation_voxels * voxel_size`). The reference default is `4.0`
+(0.12 m half-band at 0.03 m voxels, 0.08 m at 0.02 m voxels, 0.20 m at 0.05 m voxels).
+
+- **Minimum (`2.0` voxels, all backends):** Bands at or below `1.0` voxel can
+  drop axis-aligned planes completely depending on subvoxel lattice phase, and
+  bands below `sqrt(3)` (~1.73) voxels can leave phase-dependent holes on
+  oblique surfaces relative to the voxel grid. Validation rejects values below
+  `2.0`.
+- **Maximum (`24.0` voxels, `open3d_tensor` only):** Open3D 0.19.0's CUDA
+  depth-touch kernel samples four points across the integration band for
+  16³-voxel blocks (step `2 * truncation_voxels / 3` voxels). Above `24.0`
+  voxels, the kernel can skip the block containing the surface and extract zero
+  faces. Validation rejects values above `24.0` for `open3d_tensor`.
+- **Incidence-angle and trade-off notes:** Steep grazing views (above ~60°)
+  thin the optical-Z crossing relative to the voxel lattice, so narrow bands
+  are more vulnerable to dropouts. Narrower supported bands (for example
+  `2.5–3.5`) can sharpen closely spaced local features, but increase missing
+  returns and small boundary loops compared with `4.0`.
+- **Empty-extraction diagnostics:** If a tile has valid depth pixels but TSDF
+  extraction returns zero faces, the pipeline logs a warning and records the
+  tile status as `empty-after-extraction` (distinct from `empty-depth` when no
+  valid depth pixels exist and `empty-after-clip` when clipping removes all
+  extracted faces).
+
 ## Plane flattening
 
 All enabled surfaces are corrected after final simplification. The standalone
-`flatten-planes` command performs the same corrections on its input mesh.
+`flatten-planes` command performs the same corrections on its input mesh. When
+`plane_flattening.semantic.enabled` or `plane_flattening.stairs` is `true`,
+standalone `flatten-planes` requires `--source <gaussian.ply>` (and accepts
+`--device`, defaulting to `cuda:0`) to run semantic veto and stair flattening;
+omitting `--source` exits with an error. For USD inputs, standalone stage
+commands only override `scene.up_axis` and `scene.meters_per_unit` when those
+metadata fields are authored on the input stage.
 Walls and ceilings are processed first, followed by floors. Each surface uses
 its own detection rules. The correction groups nearby fragments, blends
 toward fixed edges, limits new height changes and checks for flipped or
@@ -206,7 +263,8 @@ diagonal of four voxels) are eligible for filling only when Gaussian positions
 support the proposed triangles and no nearby layer is detected on either side.
 Reconstruction supplies this evidence automatically. For standalone processing,
 pass `flatten-planes --source <gaussian.ply>` in the mesh coordinate frame.
-Without a source this stage leaves holes open.
+Without a source, geometry-only mode leaves holes open (and errors if
+`semantic.enabled` or `stairs` is enabled).
 
 Wall detection scores vertical planes and refines the fitted orientation.
 Ceiling detection requires at least 80% of the near-horizontal face area to
