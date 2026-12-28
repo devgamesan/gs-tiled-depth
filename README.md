@@ -102,22 +102,22 @@ options.
 
 Measurements were taken on Ubuntu 24.04.5 with an AMD Ryzen 5 7600,
 64 GiB RAM, and a GeForce RTX 3060 (12 GiB). The runs used the standard
-samples with 0.05-unit voxels, fresh checkpoints, and `--profile`. Peak RSS is
-the process memory high-water mark, and PyTorch peak VRAM is the peak allocated
-GPU memory across all reconstruction and postprocessing stages. The mesh images
-show earlier reconstructions with camera poses matching the 3DGS captures.
+samples (0.03-unit voxels), fresh checkpoints, and `--profile`. Peak RSS is the process
+memory high-water mark, and PyTorch peak VRAM is the peak allocated GPU memory
+across all reconstruction and postprocessing stages. The mesh images show
+these reconstructions with camera poses matching the 3DGS captures.
 
 **Indoor scenes**
 
 | Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
-| [Tucson Military Vehicle Museum, Arizona](https://superspl.at/scene/e15bf2d0) | <img src="docs/images/tucson-capture.png"> | <img src="docs/images/tucson-mesh-standard.png"> | 13.85 | 8.61 | 3.414 |
+| [Tucson Military Vehicle Museum, Arizona](https://superspl.at/scene/e15bf2d0) | <img src="docs/images/tucson-capture.png"> | <img src="docs/images/tucson-mesh-standard.png"> | 26.50 | 9.58 | 3.385 |
 
 **Outdoor scenes**
 
 | Scene | 3DGS capture | Reconstructed mesh | Time (min) | Peak RSS (GiB) | PyTorch peak VRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: |
-| [Main Square, Trogir, Croatia](https://superspl.at/scene/89f82474) | <img src="docs/images/main-square-trogir-capture.png"> | <img src="docs/images/main-square-trogir-mesh-standard.png"> | 12.51 | 11.79 | 2.947 |
+| [Main Square, Trogir, Croatia](https://superspl.at/scene/89f82474) | <img src="docs/images/main-square-trogir-capture.png"> | <img src="docs/images/main-square-trogir-mesh-standard.png"> | 25.74 | 13.47 | 1.854 |
 
 ## Reducing peak RAM use
 
