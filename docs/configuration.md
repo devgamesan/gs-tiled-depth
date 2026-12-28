@@ -201,7 +201,7 @@ voxel size, or a smaller tile size in that case.
 `tsdf.truncation_voxels` sets the TSDF half-band distance in voxels
 (`truncation_voxels * voxel_size` in input-coordinate units; the full band
 spans `2 * truncation_voxels * voxel_size`). The reference default is `4.0`
-(0.08 m half-band at 0.02 m voxels, 0.20 m at 0.05 m voxels).
+(0.12 m half-band at 0.03 m voxels, 0.08 m at 0.02 m voxels, 0.20 m at 0.05 m voxels).
 
 - **Minimum (`2.0` voxels, all backends):** Bands at or below `1.0` voxel can
   drop axis-aligned planes completely depending on subvoxel lattice phase, and
