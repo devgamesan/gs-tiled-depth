@@ -33,9 +33,9 @@ DEFAULT_FLOOR_BOX_SETTINGS: dict[str, float | int] = {
     "obstacle_clearance_max_voxels": 100.0,
     "removal_tolerance_voxels": 3.5,
     "terrain_band_voxels": 3.0,
-    "terrain_max_levels": 8,
+    "terrain_max_levels": 16,
     "terrain_max_terrace_border_ratio": 2.0,
-    "terrain_max_terrace_step_voxels": 1.25,
+    "terrain_max_terrace_step_voxels": 1.75,
     "perimeter_blend_width_voxels": 16.0,
     "perimeter_blend_max_delta_voxels": 1.5,
 }
@@ -862,7 +862,82 @@ def _region_connected_components(
     return [face_ids[order[bounds[i] : bounds[i + 1]]] for i in range(len(counts))]
 
 
+def _absorb_small_terrain_islands(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    centers: np.ndarray,
+    upward_areas: np.ndarray,
+    models: list[tuple[np.ndarray, float]],
+    owner: np.ndarray,
+    elig_ids: np.ndarray,
+    band_half: float,
+    min_region_area: float,
+) -> np.ndarray:
+    """Reassign tiny (< min_region_area) terrain islands to an adjacent larger plane."""
+    owned_pos = np.flatnonzero(owner >= 0)
+    if len(owned_pos) < 2 or len(models) < 2:
+        return owner
+    pairs = _face_adjacency_pairs(faces[elig_ids[owned_pos]], len(vertices))
+    if not len(pairs):
+        return owner
+    o_left = owner[owned_pos[pairs[:, 0]]]
+    o_right = owner[owned_pos[pairs[:, 1]]]
+    same = o_left == o_right
+    same_pairs = pairs[same]
+    graph = csr_matrix(
+        (np.ones(len(same_pairs), dtype=bool), (same_pairs[:, 0], same_pairs[:, 1])),
+        shape=(len(owned_pos), len(owned_pos)),
+    )
+    n_comp, labels = connected_components(graph, directed=False)
+    weights = np.maximum(upward_areas[elig_ids[owned_pos]], 0.0)
+    comp_areas = np.bincount(labels, weights=weights, minlength=n_comp)
+    is_small = comp_areas < min_region_area
+    if not np.any(is_small):
+        return owner
+
+    cross = pairs[~same]
+    if not len(cross):
+        return owner
+    l_comp = labels[cross[:, 0]]
+    r_comp = labels[cross[:, 1]]
+    l_small = is_small[l_comp]
+    r_small = is_small[r_comp]
+    # Collect adjacency votes: (small_comp, target_plane) -> count
+    votes: dict[int, dict[int, int]] = {}
+    for idx in np.flatnonzero(l_small & ~r_small).tolist():
+        sc = int(l_comp[idx])
+        tk = int(o_right[~same][idx])
+        d = votes.setdefault(sc, {})
+        d[tk] = d.get(tk, 0) + 1
+    for idx in np.flatnonzero(r_small & ~l_small).tolist():
+        sc = int(r_comp[idx])
+        tk = int(o_left[~same][idx])
+        d = votes.setdefault(sc, {})
+        d[tk] = d.get(tk, 0) + 1
+    if not votes:
+        return owner
+
+    # Precompute small component centroids for only voted small components.
+    order = np.argsort(labels, kind="stable")
+    counts = np.bincount(labels, minlength=n_comp)
+    bounds = np.r_[0, np.cumsum(counts)]
+    tol = 1.5 * band_half
+    updated = owner.copy()
+    for sc, target_counts in votes.items():
+        comp_pos = order[bounds[sc] : bounds[sc + 1]]
+        comp_fids = elig_ids[owned_pos[comp_pos]]
+        cent = centers[comp_fids].mean(axis=0)
+        for tk, _ in sorted(target_counts.items(), key=lambda kv: kv[1], reverse=True):
+            n_vec, d_val = models[tk]
+            if abs(float(cent @ n_vec + d_val)) <= tol:
+                updated[owned_pos[comp_pos]] = tk
+                break
+    return updated
+
+
 def _assign_nearest_planes(
+    vertices: np.ndarray,
+    faces: np.ndarray,
     centers: np.ndarray,
     upward_areas: np.ndarray,
     flat_eligible: np.ndarray,
@@ -884,6 +959,9 @@ def _assign_nearest_planes(
         better = (dist <= band_half) & (dist < best_dist)
         best_dist[better] = dist[better]
         owner[better] = k
+    owner = _absorb_small_terrain_islands(
+        vertices, faces, centers, upward_areas, models, owner, elig_ids, band_half, min_region_area
+    )
     extracted: list[tuple[float, np.ndarray, np.ndarray, float]] = []
     for k, (n_vec, d_val) in enumerate(models):
         inliers = np.zeros(len(flat_eligible), dtype=bool)
@@ -896,6 +974,8 @@ def _assign_nearest_planes(
 
 
 def _extract_flat_planes_from_terrain(
+    vertices: np.ndarray,
+    faces: np.ndarray,
     centers: np.ndarray,
     upward_areas: np.ndarray,
     total_areas: np.ndarray,
@@ -986,7 +1066,7 @@ def _extract_flat_planes_from_terrain(
         models.append((n_vec, float(d_val)))
 
     return _assign_nearest_planes(
-        centers, upward_areas, flat_eligible, models, band_half, min_region_area
+        vertices, faces, centers, upward_areas, flat_eligible, models, band_half, min_region_area
     )
 
 
@@ -1089,7 +1169,14 @@ def _filter_artificial_terraces(
     kept_models = [(sub_planes[i][1], sub_planes[i][2]) for i in accepted]
     flat_eligible = terrain_mask & (upward_areas > 0.5 * total_areas)
     reassigned = _assign_nearest_planes(
-        centers, upward_areas, flat_eligible, kept_models, band_half, min_region_area
+        vertices,
+        faces,
+        centers,
+        upward_areas,
+        flat_eligible,
+        kept_models,
+        band_half,
+        min_region_area,
     )
     return reassigned, rejected_info
 
@@ -1244,6 +1331,8 @@ def replace_floor_with_boxes(
         summary["detected"] = True
         if normal is None or offset is None:
             sub_planes = _extract_flat_planes_from_terrain(
+                vertices,
+                faces,
                 centers,
                 upward_areas,
                 total_areas,
