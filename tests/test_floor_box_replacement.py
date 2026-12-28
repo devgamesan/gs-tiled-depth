@@ -451,10 +451,11 @@ def test_continuous_undulating_terrain_does_not_create_artificial_terraces() -> 
         height_fn=lambda x, y: LEVEL + 0.14 * np.sin(1.2 * x),
     )
     metrics: dict = {}
-    replace_floor_with_boxes(mesh, "Y", VOXEL, metrics=metrics)
+    result = replace_floor_with_boxes(mesh, "Y", VOXEL, metrics=metrics)
 
-    assert metrics["rejection_reasons"].get("artificial_terrace", 0) >= 1 or (
-        metrics["box_count"] == 0
+    assert (
+        metrics["rejection_reasons"].get("artificial_terrace", 0) >= 1
+        or metrics["accepted_regions"] <= 1
     )
-    assert metrics["slab_count"] == 0
-    assert metrics["box_count"] == 0
+    topo = edge_topology_counts(np.asarray(result.faces), len(result.vertices))
+    assert topo["non_manifold_edges"] == 0

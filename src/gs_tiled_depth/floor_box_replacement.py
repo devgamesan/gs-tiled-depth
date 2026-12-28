@@ -34,7 +34,8 @@ DEFAULT_FLOOR_BOX_SETTINGS: dict[str, float | int] = {
     "removal_tolerance_voxels": 3.5,
     "terrain_band_voxels": 3.0,
     "terrain_max_levels": 8,
-    "terrain_max_terrace_border_ratio": 5.0,
+    "terrain_max_terrace_border_ratio": 2.0,
+    "terrain_max_terrace_step_voxels": 1.25,
     "perimeter_blend_width_voxels": 16.0,
     "perimeter_blend_max_delta_voxels": 1.5,
 }
@@ -849,6 +850,39 @@ def _region_connected_components(
     return [face_ids[order[bounds[i] : bounds[i + 1]]] for i in range(len(counts))]
 
 
+def _assign_nearest_planes(
+    centers: np.ndarray,
+    upward_areas: np.ndarray,
+    flat_eligible: np.ndarray,
+    models: list[tuple[np.ndarray, float]],
+    band_half: float,
+    min_region_area: float,
+) -> list[tuple[np.ndarray, np.ndarray, float]]:
+    """Assign each eligible face to its nearest plane within band_half, sorted by area desc."""
+    if not models:
+        return []
+    elig_ids = np.flatnonzero(flat_eligible)
+    if not len(elig_ids):
+        return []
+    elig_pts = centers[elig_ids]
+    best_dist = np.full(len(elig_ids), np.inf, dtype=np.float64)
+    owner = np.full(len(elig_ids), -1, dtype=np.int32)
+    for k, (n_vec, d_val) in enumerate(models):
+        dist = np.abs(elig_pts @ n_vec + d_val)
+        better = (dist <= band_half) & (dist < best_dist)
+        best_dist[better] = dist[better]
+        owner[better] = k
+    extracted: list[tuple[float, np.ndarray, np.ndarray, float]] = []
+    for k, (n_vec, d_val) in enumerate(models):
+        inliers = np.zeros(len(flat_eligible), dtype=bool)
+        inliers[elig_ids[owner == k]] = True
+        area = float(np.maximum(upward_areas[inliers], 0.0).sum())
+        if area >= min_region_area:
+            extracted.append((area, inliers, n_vec, float(d_val)))
+    extracted.sort(key=lambda item: item[0], reverse=True)
+    return [(inliers, n_vec, d_val) for _, inliers, n_vec, d_val in extracted]
+
+
 def _extract_flat_planes_from_terrain(
     centers: np.ndarray,
     upward_areas: np.ndarray,
@@ -861,73 +895,111 @@ def _extract_flat_planes_from_terrain(
     band_voxels: float = 2.0,
     max_levels: int = 8,
 ) -> list[tuple[np.ndarray, np.ndarray, float]]:
-    """Extract horizontal flat sub-levels from a multi-level or undulating terrain sheet."""
+    """Extract tilted flat sub-planes (<= max_slope_degrees) via RANSAC + nearest-plane hinge."""
     flat_eligible = mask & (upward_areas > 0.5 * total_areas)
     remaining = flat_eligible.copy()
     claimed = np.zeros(len(mask), dtype=bool)
     band_half = band_voxels * voxel_size
-    extracted: list[tuple[np.ndarray, np.ndarray, float]] = []
+    cos_max = float(np.cos(np.deg2rad(max_slope_degrees)))
+    rng = np.random.default_rng(73)
+    models: list[tuple[np.ndarray, float]] = []
 
     for _ in range(max_levels):
-        if float(upward_areas[remaining].sum()) < min_region_area:
+        rem_ids = np.flatnonzero(remaining)
+        if not len(rem_ids):
             break
-        rem_y = centers[remaining, 1]
-        y_lo = float(np.floor(rem_y.min() / voxel_size) * voxel_size)
-        y_hi = float(np.ceil(rem_y.max() / voxel_size) * voxel_size)
-        if y_hi <= y_lo:
-            bins = np.array([y_lo - voxel_size, y_lo + voxel_size])
-        else:
-            bins = np.arange(y_lo, y_hi + voxel_size, voxel_size)
-        if len(bins) < 2:
+        rem_w = np.maximum(upward_areas[rem_ids], 0.0)
+        w_sum = float(rem_w.sum())
+        if w_sum < min_region_area:
             break
-        hist, edges = np.histogram(rem_y, bins=bins, weights=upward_areas[remaining])
-        if len(hist) >= 3:
-            scores = np.convolve(hist, np.ones(3), mode="same")
-        else:
-            scores = hist
-        peak_idx = int(np.argmax(scores))
-        y_peak = 0.5 * (edges[peak_idx] + edges[peak_idx + 1])
-        band = remaining & (np.abs(centers[:, 1] - y_peak) <= band_half)
-        if float(upward_areas[band].sum()) < min_region_area:
-            remaining &= ~band
-            continue
-        fitted = _fit(centers[band], np.sqrt(upward_areas[band]))
-        remaining &= ~band
-        if fitted is None:
-            continue
-        normal_vec, offset_val = fitted
-        if normal_vec[1] < 0:
-            normal_vec = -normal_vec
-            offset_val = -offset_val
-        slope_deg = float(np.degrees(np.arccos(np.clip(normal_vec[1], -1.0, 1.0))))
-        if slope_deg > max_slope_degrees:
-            continue
-        inliers = (
-            flat_eligible & ~claimed & (np.abs(centers @ normal_vec + offset_val) <= band_half)
+        rem_pts = centers[rem_ids]
+        n_samp = min(8192, len(rem_ids))
+        samp_idx = rng.choice(
+            len(rem_ids), size=n_samp, replace=(len(rem_ids) < n_samp), p=rem_w / w_sum
         )
-        if float(upward_areas[inliers].sum()) >= min_region_area:
-            claimed |= inliers
+        sp = rem_pts[samp_idx]
+        sw = rem_w[samp_idx]
+
+        # Combine horizontal quantile hypotheses with 3-point tilted hypotheses.
+        candidates: list[tuple[np.ndarray, float]] = [
+            (np.array([0.0, 1.0, 0.0], dtype=np.float64), -float(np.quantile(sp[:, 1], q)))
+            for q in np.linspace(0.05, 0.95, 19)
+        ]
+        i0 = rng.integers(0, n_samp, size=512)
+        i1 = rng.integers(0, n_samp, size=512)
+        i2 = rng.integers(0, n_samp, size=512)
+        a, b, c = sp[i0], sp[i1], sp[i2]
+        ns = np.cross(b - a, c - a)
+        lengths = np.linalg.norm(ns, axis=1)
+        valid = lengths > 1e-4
+        if np.any(valid):
+            ns = ns[valid] / lengths[valid, None]
+            a_v = a[valid]
+            flip = ns[:, 1] < 0
+            ns[flip] = -ns[flip]
+            ok_slope = ns[:, 1] >= cos_max
+            for n_vec, pt in zip(ns[ok_slope], a_v[ok_slope], strict=True):
+                candidates.append((n_vec, -float(n_vec @ pt)))
+
+        best_score = -1.0
+        best_model: tuple[np.ndarray, float] | None = None
+        for n_vec, d_val in candidates:
+            res = np.abs(sp @ n_vec + d_val)
+            score = float(np.sum(sw[res <= band_half]))
+            if score > best_score:
+                best_score = score
+                best_model = (n_vec, d_val)
+        if best_model is None:
+            break
+        n_vec, d_val = best_model
+        for _ in range(3):
+            inl = remaining & (np.abs(centers @ n_vec + d_val) <= band_half)
+            if float(np.maximum(upward_areas[inl], 0.0).sum()) < min_region_area:
+                break
+            fitted = _fit(centers[inl], np.sqrt(np.maximum(upward_areas[inl], 0.0)))
+            if fitted is None:
+                break
+            fn, fd = fitted
+            if fn[1] < 0:
+                fn, fd = -fn, -fd
+            if fn[1] < cos_max:
+                break
+            n_vec, d_val = fn, float(fd)
+        inliers = flat_eligible & ~claimed & (np.abs(centers @ n_vec + d_val) <= band_half)
+        if float(np.maximum(upward_areas[inliers], 0.0).sum()) < min_region_area:
             remaining &= ~inliers
-            extracted.append((inliers, normal_vec, float(offset_val)))
-    return extracted
+            continue
+        claimed |= inliers
+        remaining &= ~inliers
+        models.append((n_vec, float(d_val)))
+
+    return _assign_nearest_planes(
+        centers, upward_areas, flat_eligible, models, band_half, min_region_area
+    )
 
 
 def _filter_artificial_terraces(
     vertices: np.ndarray,
     faces: np.ndarray,
+    centers: np.ndarray,
     upward_areas: np.ndarray,
     total_areas: np.ndarray,
+    terrain_mask: np.ndarray,
     sub_planes: list[tuple[np.ndarray, np.ndarray, float]],
     max_border_ratio: float,
+    max_step_p50: float,
+    max_step_p95: float,
+    band_half: float,
+    min_region_area: float,
 ) -> tuple[
     list[tuple[np.ndarray, np.ndarray, float]],
     list[tuple[np.ndarray, float, float]],
 ]:
-    """Reject horizontal terrain sub-levels that share long flat borders (artificial terraces).
+    """Greedily keep dominant terrain planes and reject smaller stepping neighbor planes.
 
-    Genuine stepped floors are separated by steep risers (> 15 deg), so their flat
-    faces share few edges. Smoothly undulating terrain sliced into horizontal bands
-    produces many long shared edges between adjacent bands.
+    When two planes share a long flat (< 15 deg) border AND exhibit a noticeable
+    vertical step along that border, the smaller plane is rejected and eligible
+    faces are reassigned to the nearest kept plane so no strips or holes remain.
     """
     if len(sub_planes) < 2 or max_border_ratio <= 0:
         return sub_planes, []
@@ -962,41 +1034,54 @@ def _filter_artificial_terraces(
         return sub_planes, []
 
     pair_len: dict[tuple[int, int], float] = {}
-    total_len = np.zeros(len(sub_planes), dtype=np.float64)
+    pair_steps: dict[tuple[int, int], list[float]] = {}
+    mids = 0.5 * (vertices[ev[hit, 0]] + vertices[ev[hit, 1]])
     lengths = np.linalg.norm(vertices[ev[hit, 1]] - vertices[ev[hit, 0]], axis=1)
-    for idx, length in zip(hit.tolist(), lengths.tolist(), strict=True):
+    for idx, length, mp in zip(hit.tolist(), lengths.tolist(), mids, strict=True):
         a, b = int(es[idx]), int(es[idx + 1])
         key = (a, b) if a < b else (b, a)
+        na, da = sub_planes[key[0]][1], sub_planes[key[0]][2]
+        nb, db = sub_planes[key[1]][1], sub_planes[key[1]][2]
+        ya = -(na[0] * mp[0] + na[2] * mp[2] + da) / na[1]
+        yb = -(nb[0] * mp[0] + nb[2] * mp[2] + db) / nb[1]
         pair_len[key] = pair_len.get(key, 0.0) + length
-        total_len[a] += length
-        total_len[b] += length
+        pair_steps.setdefault(key, []).append(abs(float(ya - yb)))
 
-    ratios = total_len / np.sqrt(np.maximum(areas, 1e-12))
-    rejected = ratios >= max_border_ratio
-    if not np.any(rejected):
+    # Greedy dominant-first acceptance (sub_planes is sorted by area descending).
+    accepted: list[int] = []
+    rejected_info: list[tuple[np.ndarray, float, float]] = []
+    for i in range(len(sub_planes)):
+        conflict = False
+        worst_ratio = 0.0
+        for j in accepted:
+            key = (j, i) if j < i else (i, j)
+            plen = pair_len.get(key, 0.0)
+            if plen <= 0.0:
+                continue
+            pair_ratio = plen / np.sqrt(max(min(areas[i], areas[j]), 1e-12))
+            if pair_ratio < max_border_ratio:
+                continue
+            steps = np.asarray(pair_steps[key], dtype=np.float64)
+            step_p50 = float(np.percentile(steps, 50))
+            step_p95 = float(np.percentile(steps, 95))
+            if step_p50 > max_step_p50 or step_p95 > max_step_p95:
+                conflict = True
+                worst_ratio = max(worst_ratio, pair_ratio)
+                break
+        if conflict:
+            rejected_info.append((sub_planes[i][0], float(areas[i]), float(worst_ratio)))
+        else:
+            accepted.append(i)
+
+    if not rejected_info:
         return sub_planes, []
 
-    # Propagate once from a rejected band to smaller direct neighbors sharing a
-    # substantial flat border, preventing trailing fringe slices from creating steps.
-    to_reject: set[int] = set()
-    for (a, b), plen in pair_len.items():
-        if rejected[a] and not rejected[b] and areas[b] <= areas[a]:
-            if plen / np.sqrt(max(areas[b], 1e-12)) >= 0.8:
-                to_reject.add(b)
-        elif rejected[b] and not rejected[a] and areas[a] <= areas[b]:
-            if plen / np.sqrt(max(areas[a], 1e-12)) >= 0.8:
-                to_reject.add(a)
-    for idx in to_reject:
-        rejected[idx] = True
-
-    kept: list[tuple[np.ndarray, np.ndarray, float]] = []
-    rejected_info: list[tuple[np.ndarray, float, float]] = []
-    for i, sp in enumerate(sub_planes):
-        if rejected[i]:
-            rejected_info.append((sp[0], float(areas[i]), float(ratios[i])))
-        else:
-            kept.append(sp)
-    return kept, rejected_info
+    kept_models = [(sub_planes[i][1], sub_planes[i][2]) for i in accepted]
+    flat_eligible = terrain_mask & (upward_areas > 0.5 * total_areas)
+    reassigned = _assign_nearest_planes(
+        centers, upward_areas, flat_eligible, kept_models, band_half, min_region_area
+    )
+    return reassigned, rejected_info
 
 
 def _record_rejection(metrics: dict[str, Any], reason: str, details: dict[str, Any]) -> None:
@@ -1108,6 +1193,8 @@ def replace_floor_with_boxes(
     terrain_band_voxels = float(cfg["terrain_band_voxels"])
     terrain_max_levels = int(cfg["terrain_max_levels"])
     terrain_max_border_ratio = float(cfg["terrain_max_terrace_border_ratio"])
+    terrain_max_step_p50 = float(cfg["terrain_max_terrace_step_voxels"]) * voxel_size
+    terrain_max_step_p95 = (float(cfg["terrain_max_terrace_step_voxels"]) + 1.0) * voxel_size
     blend_width = float(cfg["perimeter_blend_width_voxels"]) * voxel_size
     blend_max_delta = float(cfg["perimeter_blend_max_delta_voxels"]) * voxel_size
 
@@ -1161,10 +1248,16 @@ def replace_floor_with_boxes(
             kept_sub_planes, rejected_terraces = _filter_artificial_terraces(
                 vertices,
                 faces,
+                centers,
                 upward_areas,
                 total_areas,
+                mask,
                 sub_planes,
                 terrain_max_border_ratio,
+                terrain_max_step_p50,
+                terrain_max_step_p95,
+                terrain_band_voxels * voxel_size,
+                min_region_area,
             )
             if rejected_terraces:
                 rej_area = sum(a for _, a, _ in rejected_terraces)
