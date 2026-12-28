@@ -62,10 +62,11 @@ docker run --rm --gpus all -v "$PWD:/work" gs-tiled-depth \
 Copy the [indoor](pipeline_config.indoor.sample.yaml) or
 [outdoor](pipeline_config.outdoor.sample.yaml) sample to `scene-config.yaml`.
 Set `scene.up_axis` to `Y` or `Z` to match the input PLY. The exported mesh
-uses the source coordinate frame. Both samples default to a voxel size of 0.03
-input units (3 cm for meter-based scenes) as the starting point for routine
-reconstruction; lower it to 0.02 when fine detail such as stairs matters. If
-system RAM is limited, see [Reducing peak RAM use](#reducing-peak-ram-use).
+uses the source coordinate frame. Both samples default to a voxel size of
+`0.03` input units (3 cm for meter-based scenes). Lower `tsdf.voxel_size` to
+`0.02` (2 cm) when fine detail such as stairs matters, or use a value larger
+than `0.03` (for example `0.05`, 5 cm) if system RAM is limited; see
+[Reducing peak RAM use](#reducing-peak-ram-use).
 
 ```bash
 uv run gs-tiled-depth reconstruct /path/to/scene.ply \
@@ -121,11 +122,11 @@ show earlier reconstructions with camera poses matching the 3DGS captures.
 ## Reducing peak RAM use
 
 - **Increase `tsdf.voxel_size`.** Both samples default to `0.03` input units
-  (3 cm for meter-based scenes); lowering it to `0.02` preserves finer detail
-  such as stairs, while raising it reduces TSDF memory, extracted triangle
-  counts, and host RAM use. When fine detail is not needed or system RAM is
-  limited, increase `voxel_size` (for example to `0.05`) under
-  `pipelines.reconstruction.tsdf` in `scene-config.yaml`.
+  (3 cm for meter-based scenes). Use `0.02` (2 cm) when fine detail such as
+  stairs matters, or set a value larger than `0.03` (for example `0.05`,
+  5 cm) when system RAM is limited to reduce TSDF memory, extracted triangle
+  counts, and host RAM use under `pipelines.reconstruction.tsdf` in
+  `scene-config.yaml`.
 
   ```yaml
     tsdf:
