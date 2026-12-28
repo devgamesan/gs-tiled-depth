@@ -135,6 +135,32 @@ pipelines:
       preserve_border: true        # true / false. Keep open boundary vertices fixed so seams and openings survive; preserving borders can leave more faces than the target requests.
       partitioned: true            # Simplify in sequential spatial partitions (up to 20M faces each) at 5 million faces or more with preserve_border enabled.
 
+    local_shrinkwrap:
+      # Opt-in bounded sparse volumetric shrinkwrap / watertight reconstruction stage.
+      enabled: false               # true / false. Keep false for exact baseline parity.
+      method: occupancy_closing    # occupancy_closing or local_sdf.
+      sign_rule: consensus         # consensus, flood_fill, normal, or raycast.
+      min_sign_agreement: 0.7      # Minimum flood-fill vs normal sign agreement in consensus mode.
+      auto_propose_candidates: true # Propose bounded ROIs from topology defects and small loops.
+      regions: []                  # Optional explicit [{min: [x,y,z], max: [x,y,z]}, ...].
+      component_ids: []            # Optional explicit component IDs (0 = largest by face count).
+      voxel_size_scale: 1.0        # Multiplier on tsdf.voxel_size for local grids.
+      closing_radius_voxels: 1     # Bounded morphological closing radius (0 disables closing).
+      overlap_voxels: 3            # Overlap padding around each ROI in local voxels.
+      max_active_voxels: 2000000   # Per-region voxel grid budget; larger regions skip safely.
+      max_region_extent: 2.0       # Maximum ROI side length in input units.
+      max_regions: 16              # Maximum regions processed per run.
+      max_displacement: 0.06       # Maximum surface projection shift in input units.
+      max_surface_error: 0.06      # Maximum symmetric p95 surface error accepted by validation.
+      boundary_weld_tolerance_voxels: 0.75
+      remove_internal_faces: true
+      protect_structural: true     # Veto ROIs touching protected structural/stair labels.
+      free_space_clearance: 0.05   # Clearance required from independent free-space observations.
+      conservative_without_evidence: true
+      max_unverified_opening_diameter: 0.35
+      max_candidate_loop_edges: 64
+      max_candidate_loop_diameter: 0.5
+
     topology_validation:
       # Optional validation-only or bounded local repair stage. Open manifold surfaces are valid.
       enabled: false               # true / false. Keep false for exact baseline parity.
