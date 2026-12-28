@@ -8,7 +8,7 @@ from typing import Any
 import mapbox_earcut
 import numpy as np
 import trimesh
-from scipy.ndimage import binary_closing, distance_transform_edt
+from scipy.ndimage import binary_closing, binary_fill_holes, distance_transform_edt, gaussian_filter
 from scipy.ndimage import label as nd_label
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
@@ -32,10 +32,8 @@ DEFAULT_FLOOR_BOX_SETTINGS: dict[str, float | int] = {
     "obstacle_clearance_min_voxels": 1.5,
     "obstacle_clearance_max_voxels": 100.0,
     "removal_tolerance_voxels": 3.5,
-    "terrain_band_voxels": 3.0,
-    "terrain_max_levels": 16,
-    "terrain_max_terrace_border_ratio": 2.0,
-    "terrain_max_terrace_step_voxels": 1.75,
+    "smooth_slab_cell_voxels": 20.0,
+    "smooth_slab_sigma_voxels": 80.0,
     "perimeter_blend_width_voxels": 16.0,
     "perimeter_blend_max_delta_voxels": 1.5,
 }
@@ -736,6 +734,8 @@ def _blend_box_perimeters(
             continue
         cand_pos = cand_pos[in_grid]
         cand_vids = cand_vids[in_grid]
+        cu_in = cu[in_grid]
+        cv_in = cv[in_grid]
         iu = iu[in_grid]
         iv = iv[in_grid]
 
@@ -752,10 +752,14 @@ def _blend_box_perimeters(
         dist_m = dist_m[in_band]
         is_inside = is_inside[in_band]
 
-        plane_y = (
-            -(mv_x[cand_pos] * normal_vec[0] + mv_z[cand_pos] * normal_vec[2] + offset_val)
-            / normal_vec[1]
-        )
+        y_grid = rec.get("y_grid")
+        if y_grid is not None:
+            plane_y = _eval_y_grid(cu_in[in_band], cv_in[in_band], y_grid, u_min, v_min, cell_size)
+        else:
+            plane_y = (
+                -(mv_x[cand_pos] * normal_vec[0] + mv_z[cand_pos] * normal_vec[2] + offset_val)
+                / normal_vec[1]
+            )
         target_y = np.where(is_inside, plane_y - 0.002, plane_y)
         delta = target_y - mv_y[cand_pos]
         safe_delta = np.abs(delta) <= rec_max_delta
@@ -862,323 +866,342 @@ def _region_connected_components(
     return [face_ids[order[bounds[i] : bounds[i + 1]]] for i in range(len(counts))]
 
 
-def _absorb_small_terrain_islands(
-    vertices: np.ndarray,
-    faces: np.ndarray,
-    centers: np.ndarray,
-    upward_areas: np.ndarray,
-    models: list[tuple[np.ndarray, float]],
-    owner: np.ndarray,
-    elig_ids: np.ndarray,
-    band_half: float,
-    min_region_area: float,
+def _eval_y_grid(
+    u: np.ndarray,
+    v: np.ndarray,
+    y_grid: np.ndarray,
+    u_min: float,
+    v_min: float,
+    cell_size: float,
 ) -> np.ndarray:
-    """Reassign tiny (< min_region_area) terrain islands to an adjacent larger plane."""
-    owned_pos = np.flatnonzero(owner >= 0)
-    if len(owned_pos) < 2 or len(models) < 2:
-        return owner
-    pairs = _face_adjacency_pairs(faces[elig_ids[owned_pos]], len(vertices))
-    if not len(pairs):
-        return owner
-    o_left = owner[owned_pos[pairs[:, 0]]]
-    o_right = owner[owned_pos[pairs[:, 1]]]
-    same = o_left == o_right
-    same_pairs = pairs[same]
-    graph = csr_matrix(
-        (np.ones(len(same_pairs), dtype=bool), (same_pairs[:, 0], same_pairs[:, 1])),
-        shape=(len(owned_pos), len(owned_pos)),
+    """Bilinearly interpolate heights from a (nu + 1, nv + 1) grid in (u, v)."""
+    nu = y_grid.shape[0] - 1
+    nv = y_grid.shape[1] - 1
+    fu = np.clip((u - u_min) / cell_size, 0.0, float(nu))
+    fv = np.clip((v - v_min) / cell_size, 0.0, float(nv))
+    iu = np.minimum(np.floor(fu).astype(np.int64), nu - 1)
+    iv = np.minimum(np.floor(fv).astype(np.int64), nv - 1)
+    tu = fu - iu
+    tv = fv - iv
+    return (
+        (1.0 - tu) * (1.0 - tv) * y_grid[iu, iv]
+        + tu * (1.0 - tv) * y_grid[iu + 1, iv]
+        + (1.0 - tu) * tv * y_grid[iu, iv + 1]
+        + tu * tv * y_grid[iu + 1, iv + 1]
     )
-    n_comp, labels = connected_components(graph, directed=False)
-    weights = np.maximum(upward_areas[elig_ids[owned_pos]], 0.0)
-    comp_areas = np.bincount(labels, weights=weights, minlength=n_comp)
-    is_small = comp_areas < min_region_area
-    if not np.any(is_small):
-        return owner
-
-    cross = pairs[~same]
-    if not len(cross):
-        return owner
-    l_comp = labels[cross[:, 0]]
-    r_comp = labels[cross[:, 1]]
-    l_small = is_small[l_comp]
-    r_small = is_small[r_comp]
-    # Collect adjacency votes: (small_comp, target_plane) -> count
-    votes: dict[int, dict[int, int]] = {}
-    for idx in np.flatnonzero(l_small & ~r_small).tolist():
-        sc = int(l_comp[idx])
-        tk = int(o_right[~same][idx])
-        d = votes.setdefault(sc, {})
-        d[tk] = d.get(tk, 0) + 1
-    for idx in np.flatnonzero(r_small & ~l_small).tolist():
-        sc = int(r_comp[idx])
-        tk = int(o_left[~same][idx])
-        d = votes.setdefault(sc, {})
-        d[tk] = d.get(tk, 0) + 1
-    if not votes:
-        return owner
-
-    # Precompute small component centroids for only voted small components.
-    order = np.argsort(labels, kind="stable")
-    counts = np.bincount(labels, minlength=n_comp)
-    bounds = np.r_[0, np.cumsum(counts)]
-    tol = 1.5 * band_half
-    updated = owner.copy()
-    for sc, target_counts in votes.items():
-        comp_pos = order[bounds[sc] : bounds[sc + 1]]
-        comp_fids = elig_ids[owned_pos[comp_pos]]
-        cent = centers[comp_fids].mean(axis=0)
-        for tk, _ in sorted(target_counts.items(), key=lambda kv: kv[1], reverse=True):
-            n_vec, d_val = models[tk]
-            if abs(float(cent @ n_vec + d_val)) <= tol:
-                updated[owned_pos[comp_pos]] = tk
-                break
-    return updated
 
 
-def _assign_nearest_planes(
+def _remove_checkerboard_pinches(occupied: np.ndarray, support: np.ndarray) -> np.ndarray:
+    """Clear the lower-support cell in any 2x2 checkerboard pinch so vertices stay manifold."""
+    nu, nv = occupied.shape
+    if nu < 2 or nv < 2:
+        return occupied
+    out = occupied.copy()
+    for _ in range(16):
+        a = out[:-1, :-1]
+        b = out[1:, :-1]
+        c = out[:-1, 1:]
+        d = out[1:, 1:]
+        diag1 = a & d & ~b & ~c
+        diag2 = b & c & ~a & ~d
+        if not (np.any(diag1) or np.any(diag2)):
+            break
+        rs1, cs1 = np.nonzero(diag1)
+        for r, k in zip(rs1.tolist(), cs1.tolist(), strict=True):
+            if out[r, k] and out[r + 1, k + 1]:
+                if support[r, k] <= support[r + 1, k + 1]:
+                    out[r, k] = False
+                else:
+                    out[r + 1, k + 1] = False
+        rs2, cs2 = np.nonzero(diag2)
+        for r, k in zip(rs2.tolist(), cs2.tolist(), strict=True):
+            if out[r + 1, k] and out[r, k + 1]:
+                if support[r + 1, k] <= support[r, k + 1]:
+                    out[r + 1, k] = False
+                else:
+                    out[r, k + 1] = False
+    return out
+
+
+def _build_smooth_terrain_slab(
     vertices: np.ndarray,
     faces: np.ndarray,
     centers: np.ndarray,
     upward_areas: np.ndarray,
-    flat_eligible: np.ndarray,
-    models: list[tuple[np.ndarray, float]],
-    band_half: float,
-    min_region_area: float,
-) -> list[tuple[np.ndarray, np.ndarray, float]]:
-    """Assign each eligible face to its nearest plane within band_half, sorted by area desc."""
-    if not models:
-        return []
-    elig_ids = np.flatnonzero(flat_eligible)
-    if not len(elig_ids):
-        return []
-    elig_pts = centers[elig_ids]
-    best_dist = np.full(len(elig_ids), np.inf, dtype=np.float64)
-    owner = np.full(len(elig_ids), -1, dtype=np.int32)
-    for k, (n_vec, d_val) in enumerate(models):
-        dist = np.abs(elig_pts @ n_vec + d_val)
-        better = (dist <= band_half) & (dist < best_dist)
-        best_dist[better] = dist[better]
-        owner[better] = k
-    owner = _absorb_small_terrain_islands(
-        vertices, faces, centers, upward_areas, models, owner, elig_ids, band_half, min_region_area
-    )
-    extracted: list[tuple[float, np.ndarray, np.ndarray, float]] = []
-    for k, (n_vec, d_val) in enumerate(models):
-        inliers = np.zeros(len(flat_eligible), dtype=bool)
-        inliers[elig_ids[owner == k]] = True
-        area = float(np.maximum(upward_areas[inliers], 0.0).sum())
-        if area >= min_region_area:
-            extracted.append((area, inliers, n_vec, float(d_val)))
-    extracted.sort(key=lambda item: item[0], reverse=True)
-    return [(inliers, n_vec, d_val) for _, inliers, n_vec, d_val in extracted]
-
-
-def _extract_flat_planes_from_terrain(
-    vertices: np.ndarray,
-    faces: np.ndarray,
-    centers: np.ndarray,
-    upward_areas: np.ndarray,
-    total_areas: np.ndarray,
-    mask: np.ndarray,
+    comp_ids: np.ndarray,
     voxel_size: float,
     *,
-    min_region_area: float,
-    max_slope_degrees: float,
-    band_voxels: float = 2.0,
-    max_levels: int = 8,
-) -> list[tuple[np.ndarray, np.ndarray, float]]:
-    """Extract tilted flat sub-planes (<= max_slope_degrees) via RANSAC + nearest-plane hinge."""
-    flat_eligible = mask & (upward_areas > 0.5 * total_areas)
-    remaining = flat_eligible.copy()
-    claimed = np.zeros(len(mask), dtype=bool)
-    band_half = band_voxels * voxel_size
-    cos_max = float(np.cos(np.deg2rad(max_slope_degrees)))
-    rng = np.random.default_rng(73)
-    models: list[tuple[np.ndarray, float]] = []
+    cell_voxels: float,
+    sigma_voxels: float,
+    thickness: float,
+    removal_tol: float,
+    blend_max_delta: float,
+    non_floor_face_mask: np.ndarray | None,
+    max_slope_deg: float = 8.0,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Build a watertight smooth heightfield slab for a gentle non-planar terrain component."""
+    comp_centers = centers[comp_ids]
+    comp_w = np.maximum(upward_areas[comp_ids], 0.0)
+    w_sum = float(comp_w.sum())
+    if w_sum <= 1e-12:
+        return None, "insufficient_area"
 
-    for _ in range(max_levels):
-        rem_ids = np.flatnonzero(remaining)
-        if not len(rem_ids):
-            break
-        rem_w = np.maximum(upward_areas[rem_ids], 0.0)
-        w_sum = float(rem_w.sum())
-        if w_sum < min_region_area:
-            break
-        rem_pts = centers[rem_ids]
-        n_samp = min(8192, len(rem_ids))
-        samp_idx = rng.choice(
-            len(rem_ids), size=n_samp, replace=(len(rem_ids) < n_samp), p=rem_w / w_sum
+    cell_size = cell_voxels * voxel_size
+    pts_xz = comp_centers[:, [0, 2]]
+    angle = _minimum_area_yaw(pts_xz)
+    cos_a = float(np.cos(angle))
+    sin_a = float(np.sin(angle))
+    origin_xz = pts_xz.mean(axis=0)
+
+    comp_tris = vertices[faces[comp_ids]]
+    tri_u, tri_v = _project_xz(comp_tris[:, :, [0, 2]], origin_xz, cos_a, sin_a)
+    u_min = float(tri_u.min())
+    v_min = float(tri_v.min())
+    u_max = float(tri_u.max())
+    v_max = float(tri_v.max())
+    nu = max(1, int(np.ceil((u_max - u_min) / cell_size)))
+    nv = max(1, int(np.ceil((v_max - v_min) / cell_size)))
+    if nu * nv > 2_000_000:
+        return None, "footprint_unreliable"
+
+    occupied = np.zeros((nu, nv), dtype=bool)
+    _rasterize_triangles_uv(tri_u, tri_v, u_min, v_min, cell_size, nu, nv, occupied)
+    if nu > 2 and nv > 2:
+        padded = np.pad(occupied, 1, mode="constant", constant_values=False)
+        occupied = binary_closing(padded, iterations=1)[1:-1, 1:-1]
+
+    filled_occ = binary_fill_holes(occupied)
+    occ_holes = filled_occ & ~occupied
+    if np.any(occ_holes):
+        h_lab, h_n = nd_label(occ_holes)
+        max_hole_cells = max(1, int(np.floor(0.5 / (cell_size * cell_size))))
+        h_counts = np.bincount(h_lab.ravel())
+        for hid in range(1, h_n + 1):
+            if h_counts[hid] <= max_hole_cells:
+                occupied[h_lab == hid] = True
+
+    cent_u, cent_v = _project_xz(pts_xz, origin_xz, cos_a, sin_a)
+    support = np.zeros((nu, nv), dtype=np.float64)
+    cu_idx = np.clip(np.floor((cent_u - u_min) / cell_size).astype(np.int64), 0, nu - 1)
+    cv_idx = np.clip(np.floor((cent_v - v_min) / cell_size).astype(np.int64), 0, nv - 1)
+    np.add.at(support, (cu_idx, cv_idx), comp_w)
+    occupied = _remove_checkerboard_pinches(occupied, support)
+    if not np.any(occupied):
+        return None, "no_valid_boxes"
+
+    # Normalized Gaussian convolution of area-weighted heights onto grid corners.
+    sum_ay = np.zeros((nu + 1, nv + 1), dtype=np.float64)
+    sum_a = np.zeros((nu + 1, nv + 1), dtype=np.float64)
+    vu = np.clip(np.round((cent_u - u_min) / cell_size).astype(np.int64), 0, nu)
+    vv = np.clip(np.round((cent_v - v_min) / cell_size).astype(np.int64), 0, nv)
+    np.add.at(sum_ay, (vu, vv), comp_w * comp_centers[:, 1])
+    np.add.at(sum_a, (vu, vv), comp_w)
+    sigma_cells = max(0.5, sigma_voxels / max(cell_voxels, 1e-6))
+    smooth_ay = gaussian_filter(sum_ay, sigma=sigma_cells, mode="constant", cval=0.0)
+    smooth_a = gaussian_filter(sum_a, sigma=sigma_cells, mode="constant", cval=0.0)
+    mean_y = float(np.sum(comp_w * comp_centers[:, 1]) / w_sum)
+    y_top_grid = np.where(smooth_a > 1e-12, smooth_ay / np.maximum(smooth_a, 1e-12), mean_y)
+
+    # Verify local cell slope is gentle so stairs/steep ramps are left untouched.
+    cr, ck = np.nonzero(occupied)
+    du_slope = (
+        0.5
+        * (
+            (y_top_grid[cr + 1, ck] - y_top_grid[cr, ck])
+            + (y_top_grid[cr + 1, ck + 1] - y_top_grid[cr, ck + 1])
         )
-        sp = rem_pts[samp_idx]
-        sw = rem_w[samp_idx]
-
-        # Combine horizontal quantile hypotheses with 3-point tilted hypotheses.
-        candidates: list[tuple[np.ndarray, float]] = [
-            (np.array([0.0, 1.0, 0.0], dtype=np.float64), -float(np.quantile(sp[:, 1], q)))
-            for q in np.linspace(0.05, 0.95, 19)
-        ]
-        i0 = rng.integers(0, n_samp, size=512)
-        i1 = rng.integers(0, n_samp, size=512)
-        i2 = rng.integers(0, n_samp, size=512)
-        a, b, c = sp[i0], sp[i1], sp[i2]
-        ns = np.cross(b - a, c - a)
-        lengths = np.linalg.norm(ns, axis=1)
-        valid = lengths > 1e-4
-        if np.any(valid):
-            ns = ns[valid] / lengths[valid, None]
-            a_v = a[valid]
-            flip = ns[:, 1] < 0
-            ns[flip] = -ns[flip]
-            ok_slope = ns[:, 1] >= cos_max
-            for n_vec, pt in zip(ns[ok_slope], a_v[ok_slope], strict=True):
-                candidates.append((n_vec, -float(n_vec @ pt)))
-
-        best_score = -1.0
-        best_model: tuple[np.ndarray, float] | None = None
-        for n_vec, d_val in candidates:
-            res = np.abs(sp @ n_vec + d_val)
-            score = float(np.sum(sw[res <= band_half]))
-            if score > best_score:
-                best_score = score
-                best_model = (n_vec, d_val)
-        if best_model is None:
-            break
-        n_vec, d_val = best_model
-        for _ in range(3):
-            inl = remaining & (np.abs(centers @ n_vec + d_val) <= band_half)
-            if float(np.maximum(upward_areas[inl], 0.0).sum()) < min_region_area:
-                break
-            fitted = _fit(centers[inl], np.sqrt(np.maximum(upward_areas[inl], 0.0)))
-            if fitted is None:
-                break
-            fn, fd = fitted
-            if fn[1] < 0:
-                fn, fd = -fn, -fd
-            if fn[1] < cos_max:
-                break
-            n_vec, d_val = fn, float(fd)
-        inliers = flat_eligible & ~claimed & (np.abs(centers @ n_vec + d_val) <= band_half)
-        if float(np.maximum(upward_areas[inliers], 0.0).sum()) < min_region_area:
-            remaining &= ~inliers
-            continue
-        claimed |= inliers
-        remaining &= ~inliers
-        models.append((n_vec, float(d_val)))
-
-    return _assign_nearest_planes(
-        vertices, faces, centers, upward_areas, flat_eligible, models, band_half, min_region_area
+        / cell_size
     )
-
-
-def _filter_artificial_terraces(
-    vertices: np.ndarray,
-    faces: np.ndarray,
-    centers: np.ndarray,
-    upward_areas: np.ndarray,
-    total_areas: np.ndarray,
-    terrain_mask: np.ndarray,
-    sub_planes: list[tuple[np.ndarray, np.ndarray, float]],
-    max_border_ratio: float,
-    max_step_p50: float,
-    band_half: float,
-    min_region_area: float,
-) -> tuple[
-    list[tuple[np.ndarray, np.ndarray, float]],
-    list[tuple[np.ndarray, float, float]],
-]:
-    """Greedily keep dominant terrain planes and reject smaller stepping neighbor planes.
-
-    When two planes share a long flat (< 15 deg) border AND exhibit a noticeable
-    vertical step along that border, the smaller plane is rejected and eligible
-    faces are reassigned to the nearest kept plane so no strips or holes remain.
-    """
-    if len(sub_planes) < 2 or max_border_ratio <= 0:
-        return sub_planes, []
-
-    cos15 = float(np.cos(np.deg2rad(15.0)))
-    flat15 = upward_areas > cos15 * total_areas
-    sub_id = np.full(len(faces), -1, dtype=np.int32)
-    areas = np.zeros(len(sub_planes), dtype=np.float64)
-    for i, (sub_mask, _, _) in enumerate(sub_planes):
-        sub_id[sub_mask & flat15] = i
-        areas[i] = float(np.maximum(upward_areas[sub_mask], 0.0).sum())
-
-    owned = np.flatnonzero(sub_id >= 0)
-    if not len(owned):
-        return sub_planes, []
-
-    tri = faces[owned]
-    edges = np.vstack(
-        (
-            np.sort(tri[:, [0, 1]], axis=1),
-            np.sort(tri[:, [1, 2]], axis=1),
-            np.sort(tri[:, [2, 0]], axis=1),
+    dv_slope = (
+        0.5
+        * (
+            (y_top_grid[cr, ck + 1] - y_top_grid[cr, ck])
+            + (y_top_grid[cr + 1, ck + 1] - y_top_grid[cr + 1, ck])
         )
+        / cell_size
     )
-    edge_sub = np.tile(sub_id[owned], 3)
-    n_verts = np.uint64(len(vertices))
-    keys = edges[:, 0].astype(np.uint64) * n_verts + edges[:, 1].astype(np.uint64)
-    order = np.argsort(keys, kind="mergesort")
-    ks, es, ev = keys[order], edge_sub[order], edges[order]
-    hit = np.flatnonzero((ks[:-1] == ks[1:]) & (es[:-1] != es[1:]))
-    if not len(hit):
-        return sub_planes, []
+    cell_slopes_deg = np.degrees(np.arctan(np.hypot(du_slope, dv_slope)))
+    slope_p95 = float(np.percentile(cell_slopes_deg, 95))
+    if slope_p95 > max_slope_deg:
+        return None, "slope_exceeds_smooth_limit"
 
-    pair_len: dict[tuple[int, int], float] = {}
-    pair_steps: dict[tuple[int, int], list[float]] = {}
-    mids = 0.5 * (vertices[ev[hit, 0]] + vertices[ev[hit, 1]])
-    lengths = np.linalg.norm(vertices[ev[hit, 1]] - vertices[ev[hit, 0]], axis=1)
-    for idx, length, mp in zip(hit.tolist(), lengths.tolist(), mids, strict=True):
-        a, b = int(es[idx]), int(es[idx + 1])
-        key = (a, b) if a < b else (b, a)
-        na, da = sub_planes[key[0]][1], sub_planes[key[0]][2]
-        nb, db = sub_planes[key[1]][1], sub_planes[key[1]][2]
-        ya = -(na[0] * mp[0] + na[2] * mp[2] + da) / na[1]
-        yb = -(nb[0] * mp[0] + nb[2] * mp[2] + db) / nb[1]
-        pair_len[key] = pair_len.get(key, 0.0) + length
-        pair_steps.setdefault(key, []).append(abs(float(ya - yb)))
-
-    # Greedy dominant-first acceptance (sub_planes is sorted by area descending).
-    accepted: list[int] = []
-    rejected_info: list[tuple[np.ndarray, float, float]] = []
-    for i in range(len(sub_planes)):
-        conflict = False
-        worst_ratio = 0.0
-        for j in accepted:
-            key = (j, i) if j < i else (i, j)
-            plen = pair_len.get(key, 0.0)
-            if plen <= 0.0:
-                continue
-            pair_ratio = plen / np.sqrt(max(min(areas[i], areas[j]), 1e-12))
-            if pair_ratio < max_border_ratio:
-                continue
-            steps = np.asarray(pair_steps[key], dtype=np.float64)
-            step_p50 = float(np.percentile(steps, 50))
-            if step_p50 > max_step_p50:
-                conflict = True
-                worst_ratio = max(worst_ratio, pair_ratio)
-                break
-        if conflict:
-            rejected_info.append((sub_planes[i][0], float(areas[i]), float(worst_ratio)))
-        else:
-            accepted.append(i)
-
-    if not rejected_info:
-        return sub_planes, []
-
-    kept_models = [(sub_planes[i][1], sub_planes[i][2]) for i in accepted]
-    flat_eligible = terrain_mask & (upward_areas > 0.5 * total_areas)
-    reassigned = _assign_nearest_planes(
-        vertices,
-        faces,
-        centers,
-        upward_areas,
-        flat_eligible,
-        kept_models,
-        band_half,
-        min_region_area,
+    # Build watertight closed mesh over occupied cells (only referenced corners).
+    used_corner = np.zeros((nu + 1, nv + 1), dtype=bool)
+    used_corner[:-1, :-1] |= occupied
+    used_corner[1:, :-1] |= occupied
+    used_corner[:-1, 1:] |= occupied
+    used_corner[1:, 1:] |= occupied
+    ur, uk = np.nonzero(used_corner)
+    m = len(ur)
+    corner_idx = np.full((nu + 1, nv + 1), -1, dtype=np.int64)
+    corner_idx[ur, uk] = np.arange(m, dtype=np.int64)
+    cu_pts = u_min + ur * cell_size
+    cv_pts = v_min + uk * cell_size
+    xz = _unproject_xz(cu_pts, cv_pts, origin_xz, cos_a, sin_a)
+    y_top = y_top_grid[ur, uk]
+    y_bot = y_top - thickness
+    verts = np.vstack(
+        (np.column_stack((xz[:, 0], y_top, xz[:, 1])), np.column_stack((xz[:, 0], y_bot, xz[:, 1])))
     )
-    return reassigned, rejected_info
+
+    i00 = corner_idx[cr, ck]
+    i10 = corner_idx[cr + 1, ck]
+    i11 = corner_idx[cr + 1, ck + 1]
+    i01 = corner_idx[cr, ck + 1]
+    top_faces = np.vstack((np.column_stack((i00, i01, i11)), np.column_stack((i00, i11, i10))))
+    t_tris = verts[top_faces]
+    t_norm = np.cross(t_tris[:, 1] - t_tris[:, 0], t_tris[:, 2] - t_tris[:, 0])
+    flip_top = t_norm[:, 1] < 0
+    if np.any(flip_top):
+        top_faces[flip_top] = top_faces[flip_top][:, ::-1]
+    bot_faces = top_faces[:, ::-1] + m
+
+    # Collect outward side quads for every boundary edge.
+    side_a: list[np.ndarray] = []
+    side_b: list[np.ndarray] = []
+    side_out_u: list[np.ndarray] = []
+    side_out_v: list[np.ndarray] = []
+
+    b_neg_u = (cr == 0) | ~occupied[np.maximum(cr - 1, 0), ck]
+    if np.any(b_neg_u):
+        side_a.append(i00[b_neg_u])
+        side_b.append(i01[b_neg_u])
+        side_out_u.append(np.full(int(b_neg_u.sum()), -1.0))
+        side_out_v.append(np.zeros(int(b_neg_u.sum())))
+
+    b_pos_u = (cr == nu - 1) | ~occupied[np.minimum(cr + 1, nu - 1), ck]
+    if np.any(b_pos_u):
+        side_a.append(i11[b_pos_u])
+        side_b.append(i10[b_pos_u])
+        side_out_u.append(np.full(int(b_pos_u.sum()), 1.0))
+        side_out_v.append(np.zeros(int(b_pos_u.sum())))
+
+    b_neg_v = (ck == 0) | ~occupied[cr, np.maximum(ck - 1, 0)]
+    if np.any(b_neg_v):
+        side_a.append(i10[b_neg_v])
+        side_b.append(i00[b_neg_v])
+        side_out_u.append(np.zeros(int(b_neg_v.sum())))
+        side_out_v.append(np.full(int(b_neg_v.sum()), -1.0))
+
+    b_pos_v = (ck == nv - 1) | ~occupied[cr, np.minimum(ck + 1, nv - 1)]
+    if np.any(b_pos_v):
+        side_a.append(i01[b_pos_v])
+        side_b.append(i11[b_pos_v])
+        side_out_u.append(np.zeros(int(b_pos_v.sum())))
+        side_out_v.append(np.full(int(b_pos_v.sum()), 1.0))
+
+    ea = np.concatenate(side_a)
+    eb = np.concatenate(side_b)
+    eu = np.concatenate(side_out_u)
+    ev = np.concatenate(side_out_v)
+    out_x = eu * cos_a - ev * sin_a
+    out_z = eu * sin_a + ev * cos_a
+    sf1 = np.column_stack((ea, eb, eb + m))
+    sf2 = np.column_stack((ea, eb + m, ea + m))
+    side_faces = np.vstack((sf1, sf2))
+    side_ox = np.concatenate((out_x, out_x))
+    side_oz = np.concatenate((out_z, out_z))
+    s_tris = verts[side_faces]
+    s_norm = np.cross(s_tris[:, 1] - s_tris[:, 0], s_tris[:, 2] - s_tris[:, 0])
+    flip_side = (s_norm[:, 0] * side_ox + s_norm[:, 2] * side_oz) < 0
+    if np.any(flip_side):
+        side_faces[flip_side] = side_faces[flip_side][:, ::-1]
+
+    slab_faces = np.vstack((top_faces, bot_faces, side_faces))
+    if not np.isfinite(verts).all():
+        return None, "invalid_box_geometry"
+    tris = verts[slab_faces]
+    areas = np.linalg.norm(np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0]), axis=1)
+    if np.any(areas <= 2e-12):
+        return None, "invalid_box_geometry"
+    topo = edge_topology_counts(slab_faces, len(verts))
+    if topo["non_manifold_edges"] != 0 or topo["boundary_edges"] != 0:
+        return None, "invalid_box_geometry"
+
+    # Compute residuals against smooth surface and remove covered original faces.
+    y_smooth_comp = _eval_y_grid(cent_u, cent_v, y_top_grid, u_min, v_min, cell_size)
+    res_p95 = float(np.percentile(np.abs(comp_centers[:, 1] - y_smooth_comp), 95))
+    bump_clear_above = min(removal_tol, max(2.0 * voxel_size, 2.5 * res_p95))
+
+    verts_in_slab = _triangles_fully_inside_mask(
+        tri_u, tri_v, occupied, u_min, v_min, cell_size, nu, nv
+    )
+    comp_removable = (
+        verts_in_slab
+        & (np.abs(comp_centers[:, 1] - y_smooth_comp) <= removal_tol)
+        & (upward_areas[comp_ids] > 0.0)
+    )
+    removed_comp_ids = comp_ids[comp_removable]
+
+    world_x_min = float(comp_tris[:, :, 0].min())
+    world_x_max = float(comp_tris[:, :, 0].max())
+    world_z_min = float(comp_tris[:, :, 2].min())
+    world_z_max = float(comp_tris[:, :, 2].max())
+    in_xz = (
+        (centers[:, 0] >= world_x_min)
+        & (centers[:, 0] <= world_x_max)
+        & (centers[:, 2] >= world_z_min)
+        & (centers[:, 2] <= world_z_max)
+    )
+    if non_floor_face_mask is not None:
+        in_xz &= ~non_floor_face_mask
+    xz_ids = np.flatnonzero(in_xz)
+    slab_removable_ids = np.empty(0, dtype=np.int64)
+    if len(xz_ids):
+        xz_u, xz_v = _project_xz(centers[xz_ids][:, [0, 2]], origin_xz, cos_a, sin_a)
+        y_smooth_xz = _eval_y_grid(xz_u, xz_v, y_top_grid, u_min, v_min, cell_size)
+        ys_xz = vertices[faces[xz_ids], 1]
+        in_band = (ys_xz.min(axis=1) >= y_smooth_xz - removal_tol) & (
+            ys_xz.max(axis=1) <= y_smooth_xz + bump_clear_above
+        )
+        band_ids = xz_ids[in_band]
+        if len(band_ids):
+            band_tris = vertices[faces[band_ids]]
+            bu, bv = _project_xz(band_tris[:, :, [0, 2]], origin_xz, cos_a, sin_a)
+            b_hit = _triangles_fully_inside_mask(bu, bv, occupied, u_min, v_min, cell_size, nu, nv)
+            slab_removable_ids = band_ids[b_hit]
+
+    covered_area = float(occupied.sum() * cell_size * cell_size)
+    return (
+        {
+            "verts": verts,
+            "faces": slab_faces,
+            "removed_comp_ids": removed_comp_ids,
+            "slab_removable_ids": slab_removable_ids,
+            "covered_area": covered_area,
+            "width_u": float(nu * cell_size),
+            "length_v": float(nv * cell_size),
+            "yaw_degrees": float(np.degrees(angle)),
+            "center_local": np.array(
+                [
+                    float(xz[:, 0].mean()),
+                    float(y_top.mean() - 0.5 * thickness),
+                    float(xz[:, 1].mean()),
+                ]
+            ),
+            "slope_p95": slope_p95,
+            "res_p95": res_p95,
+            "bump_clear_above": bump_clear_above,
+            "record": {
+                "rect_mask": occupied,
+                "y_grid": y_top_grid,
+                "cell_size": cell_size,
+                "u_min": u_min,
+                "v_min": v_min,
+                "origin_xz": origin_xz,
+                "cos_a": cos_a,
+                "sin_a": sin_a,
+                "normal_vec": np.array([0.0, 1.0, 0.0], dtype=np.float64),
+                "offset_val": -mean_y,
+                "world_x_min": world_x_min,
+                "world_x_max": world_x_max,
+                "world_z_min": world_z_min,
+                "world_z_max": world_z_max,
+                "blend_max_delta": float(min(removal_tol, max(blend_max_delta, 1.5 * res_p95))),
+            },
+        },
+        None,
+    )
 
 
 def _record_rejection(metrics: dict[str, Any], reason: str, details: dict[str, Any]) -> None:
@@ -1287,10 +1310,8 @@ def replace_floor_with_boxes(
     min_coverage_ratio = float(cfg["min_coverage_ratio"])
     thickness = float(cfg["box_thickness_voxels"]) * voxel_size
     removal_tol = float(cfg["removal_tolerance_voxels"]) * voxel_size
-    terrain_band_voxels = float(cfg["terrain_band_voxels"])
-    terrain_max_levels = int(cfg["terrain_max_levels"])
-    terrain_max_border_ratio = float(cfg["terrain_max_terrace_border_ratio"])
-    terrain_max_step_p50 = float(cfg["terrain_max_terrace_step_voxels"]) * voxel_size
+    smooth_slab_cell_voxels = float(cfg["smooth_slab_cell_voxels"])
+    smooth_slab_sigma_voxels = float(cfg["smooth_slab_sigma_voxels"])
     blend_width = float(cfg["perimeter_blend_width_voxels"]) * voxel_size
     blend_max_delta = float(cfg["perimeter_blend_max_delta_voxels"]) * voxel_size
 
@@ -1326,75 +1347,83 @@ def replace_floor_with_boxes(
         emit(f"[floor_box] detecting flat floors across {len(faces):,} faces")
         raw_iter = detect_floors(vertices, faces, voxel_size)
 
+    cos25 = float(np.cos(np.deg2rad(25.0)))
     raw_candidates: list[tuple[int, str, np.ndarray, np.ndarray, float]] = []
+    smooth_terrain_comps: list[tuple[int, str, np.ndarray, float]] = []
     for raw_idx, (mask, normal, offset) in enumerate(raw_iter, start=1):
         summary["detected"] = True
         if normal is None or offset is None:
-            sub_planes = _extract_flat_planes_from_terrain(
-                vertices,
-                faces,
-                centers,
-                upward_areas,
-                total_areas,
-                mask,
-                voxel_size,
-                min_region_area=min_region_area,
-                max_slope_degrees=max_slope_deg,
-                band_voxels=terrain_band_voxels,
-                max_levels=terrain_max_levels,
-            )
-            kept_sub_planes, rejected_terraces = _filter_artificial_terraces(
-                vertices,
-                faces,
-                centers,
-                upward_areas,
-                total_areas,
-                mask,
-                sub_planes,
-                terrain_max_border_ratio,
-                terrain_max_step_p50,
-                terrain_band_voxels * voxel_size,
-                min_region_area,
-            )
-            if rejected_terraces:
-                rej_area = sum(a for _, a, _ in rejected_terraces)
-                for rej_mask, rej_a, rej_r in rejected_terraces:
+            flat_mask = mask & (upward_areas > cos25 * total_areas)
+            if (
+                use_floor_veto
+                and not (used_predetected and predetected_vetoed)
+                and non_floor_face_mask is not None
+            ):
+                veto_faces = flat_mask & non_floor_face_mask
+                summary["vetoed_faces"] += int(veto_faces.sum())
+                flat_mask = flat_mask & ~veto_faces
+            terrain_comps = _region_connected_components(vertices, faces, np.flatnonzero(flat_mask))
+            for t_idx, t_comp_ids in enumerate(terrain_comps, start=1):
+                t_area = float(np.maximum(upward_areas[t_comp_ids], 0.0).sum())
+                if t_area < min_region_area:
                     _record_rejection(
                         summary,
-                        "artificial_terrace",
+                        "insufficient_area",
                         {
                             "candidate": raw_idx,
-                            "faces": int(rej_mask.sum()),
-                            "area": rej_a,
-                            "border_ratio": rej_r,
+                            "component": t_idx,
+                            "faces": int(len(t_comp_ids)),
+                            "area": t_area,
                         },
                     )
-                emit(
-                    f"[floor_box] candidate {raw_idx} rejected {len(rejected_terraces)} "
-                    f"artificial_terrace sub-levels (area={rej_area:.3f})"
-                )
-            claimed_terrain = np.zeros(len(faces), dtype=bool)
-            for sub_idx, (sub_mask, sub_n, sub_d) in enumerate(kept_sub_planes, start=1):
-                claimed_terrain |= sub_mask
-                raw_candidates.append((raw_idx, f"{raw_idx}.t{sub_idx}", sub_mask, sub_n, sub_d))
-            unclaimed = mask & ~claimed_terrain
-            unclaimed_area = float(np.maximum(upward_areas[unclaimed], 0.0).sum())
-            if not kept_sub_planes or unclaimed_area >= min_region_area:
-                _record_rejection(
-                    summary,
-                    "terrain_non_planar",
-                    {
-                        "candidate": raw_idx,
-                        "faces": int(unclaimed.sum()),
-                        "area": unclaimed_area,
-                        "extracted_levels": len(kept_sub_planes),
-                    },
-                )
-                emit(
-                    f"[floor_box] candidate {raw_idx} terrain unclaimed: "
-                    f"extracted_levels={len(kept_sub_planes)} "
-                    f"unclaimed_faces={int(unclaimed.sum()):,} unclaimed_area={unclaimed_area:.3f}"
-                )
+                    continue
+                t_mask = np.zeros(len(faces), dtype=bool)
+                t_mask[t_comp_ids] = True
+                if (
+                    use_floor_veto
+                    and not (used_predetected and predetected_vetoed)
+                    and semantic_data is not None
+                    and semantic_settings is not None
+                ):
+                    from .semantic_inference import semantic_breakdown
+
+                    sem = semantic_breakdown(
+                        t_mask,
+                        np.maximum(upward_areas, 0.0),
+                        semantic_data["labels"],
+                        semantic_data["confidences"],
+                        semantic_data["views"],
+                        min_conf,
+                        min_views,
+                        veto_stairs=True,
+                    )
+                    if (
+                        sem["known_frac"] >= 0.15
+                        and sem["non_floor_frac_of_known"] >= 0.5
+                        and sem["floor_frac_of_known"] < 0.2
+                    ):
+                        summary["vetoed_candidates"] += 1
+                        _record_rejection(
+                            summary,
+                            "semantic_veto",
+                            {"candidate": f"{raw_idx}.{t_idx}", "faces": int(len(t_comp_ids))},
+                        )
+                        emit(f"[floor_box] candidate {raw_idx}.{t_idx} rejected: semantic_veto")
+                        continue
+                weights = np.sqrt(np.maximum(upward_areas[t_comp_ids], 0.0))
+                fitted = _fit(centers[t_comp_ids], weights)
+                if fitted is not None:
+                    fn, fd = fitted
+                    if fn[1] < 0:
+                        fn, fd = -fn, -fd
+                    f_slope = float(np.degrees(np.arccos(np.clip(fn[1], -1.0, 1.0))))
+                    f_res_p95 = float(np.percentile(np.abs(centers[t_comp_ids] @ fn + fd), 95))
+                    if f_slope <= max_slope_deg and f_res_p95 <= max_res_p95:
+                        raw_candidates.append(
+                            (raw_idx, f"{raw_idx}.t{t_idx}", t_mask, fn, float(fd))
+                        )
+                        continue
+                smooth_terrain_comps.append((raw_idx, f"{raw_idx}.s{t_idx}", t_comp_ids, t_area))
             continue
         raw_candidates.append(
             (raw_idx, str(raw_idx), mask, np.asarray(normal, dtype=np.float64), float(offset))
@@ -1666,6 +1695,19 @@ def replace_floor_with_boxes(
             for r0, c0, r1, c1 in accepted_rects:
                 rect_mask[r0:r1, c0:c1] = True
 
+            # Close tiny interior gaps left by greedy rectangle packing (< min_box_area,
+            # e.g. < 0.25 m^2) while keeping genuine openings intact.
+            filled_rect = binary_fill_holes(rect_mask)
+            interior_gaps = filled_rect & ~rect_mask
+            if np.any(interior_gaps):
+                gap_labels, gap_count = nd_label(interior_gaps)
+                small_gap_max_cells = max(1, int(np.floor(min_box_area / (cell_size * cell_size))))
+                gap_counts = np.bincount(gap_labels.ravel())
+                for gap_id in range(1, gap_count + 1):
+                    if gap_counts[gap_id] < small_gap_max_cells:
+                        rect_mask[gap_labels == gap_id] = True
+                covered_area = float(rect_mask.sum() * cell_size * cell_size)
+
             # Remove original upward-facing floor faces whose vertices, edge midpoints,
             # and centroid all lie inside accepted boxes and within removal_tol of the
             # fitted plane so straddling/concave-corner border triangles are retained
@@ -1683,7 +1725,7 @@ def replace_floor_with_boxes(
             # floors (small res_p95), bump_clear_above stays at 1.5*voxel (3 cm) so
             # real 4 cm thresholds survive; on undulating real TSDF floors it expands
             # up to removal_tol (7 cm) to remove bumps poking above the box top.
-            bump_clear_above = min(removal_tol, max(1.5 * voxel_size, 1.5 * res_p95))
+            bump_clear_above = min(removal_tol, max(2.0 * voxel_size, 2.5 * res_p95))
             plane_y_all = (
                 -(centers[:, 0] * normal_vec[0] + centers[:, 2] * normal_vec[2] + offset_val)
                 / normal_vec[1]
@@ -1811,6 +1853,73 @@ def replace_floor_with_boxes(
                 f"added={region_added_faces:,} "
                 f"slope={slope_deg:.2f} deg res_p95={res_p95:.4f} clear_above={bump_clear_above:.4f}"
             )
+
+    for _raw_idx, cand_label, t_comp_ids, t_area in smooth_terrain_comps:
+        slab_res, rej_reason = _build_smooth_terrain_slab(
+            vertices,
+            faces,
+            centers,
+            upward_areas,
+            t_comp_ids,
+            voxel_size,
+            cell_voxels=smooth_slab_cell_voxels,
+            sigma_voxels=smooth_slab_sigma_voxels,
+            thickness=thickness,
+            removal_tol=removal_tol,
+            blend_max_delta=blend_max_delta,
+            non_floor_face_mask=non_floor_face_mask if use_floor_veto else None,
+        )
+        if slab_res is None:
+            reason = rej_reason or "terrain_non_planar"
+            _record_rejection(
+                summary,
+                reason,
+                {"candidate": cand_label, "faces": int(len(t_comp_ids)), "area": t_area},
+            )
+            emit(
+                f"[floor_box] candidate {cand_label} rejected: {reason} "
+                f"(area={t_area:.3f}, faces={len(t_comp_ids):,})"
+            )
+            continue
+
+        sv = slab_res["verts"]
+        sf = slab_res["faces"]
+        removed_comp_ids = slab_res["removed_comp_ids"]
+        slab_removable_ids = slab_res["slab_removable_ids"]
+        covered_area = slab_res["covered_area"]
+        remove_mask[removed_comp_ids] = True
+        if len(slab_removable_ids):
+            remove_mask[slab_removable_ids] = True
+        box_vertices_list.append(sv)
+        box_faces_list.append(sf + next_vertex_offset)
+        next_vertex_offset += len(sv)
+        center_world = (slab_res["center_local"][restore] + world_origin).tolist()
+        summary["accepted_regions"] += 1
+        summary["slab_count"] += 1
+        summary["boxes"].append(
+            {
+                "candidate": cand_label,
+                "component": 1,
+                "kind": "smooth_slab",
+                "width_u": slab_res["width_u"],
+                "length_v": slab_res["length_v"],
+                "thickness": float(thickness),
+                "area": covered_area,
+                "yaw_degrees": slab_res["yaw_degrees"],
+                "center": center_world,
+                "slope_p95_degrees": slab_res["slope_p95"],
+                "residual_p95": slab_res["res_p95"],
+            }
+        )
+        summary["replaced_area"] += covered_area
+        accepted_region_records.append(slab_res["record"])
+        emit(
+            f"[floor_box] accepted smooth terrain {cand_label}: "
+            f"area={covered_area:.3f} removed_comp={len(removed_comp_ids):,} "
+            f"removed_slab={len(slab_removable_ids):,} added={len(sf):,} "
+            f"slope_p95={slab_res['slope_p95']:.2f} deg res_p95={slab_res['res_p95']:.4f} "
+            f"clear_above={slab_res['bump_clear_above']:.4f}"
+        )
 
     if not box_faces_list:
         emit(f"[floor_box] no regions replaced (rejected={len(summary['rejected_regions'])})")
