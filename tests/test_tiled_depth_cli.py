@@ -1468,7 +1468,7 @@ def test_environment_sample_configs(filename, mode, semantic_model):
     assert reconstruction["virtual_depth"]["method"] == "median"
     assert reconstruction["virtual_depth"]["nbv"]["orbit_views"] == 24
     assert reconstruction["virtual_depth"]["views"] == 24
-    assert reconstruction["tsdf"]["voxel_size"] == 0.02
+    assert reconstruction["tsdf"]["voxel_size"] == 0.03
     assert (
         config["pipelines"]["mesh_postprocess"]["hole_filling"]["geometric_fill_max_diameter"]
         == 0.04
