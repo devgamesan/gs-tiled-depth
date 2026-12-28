@@ -149,14 +149,17 @@ def _run_stage(args, config: dict) -> None:
     semantic_settings = settings.get("semantic", {"enabled": False})
     semantic_enabled = bool(semantic_settings.get("enabled", False))
     stairs_enabled = bool(settings.get("stairs", False))
+    stairs_mode = str(settings.get("stairs_mode", "flatten"))
+    stair_replace_enabled = stairs_enabled and stairs_mode == "replace"
     if (
         args.command == "flatten-planes"
-        and (semantic_enabled or stairs_enabled)
+        and (semantic_enabled or (stairs_enabled and stairs_mode == "flatten"))
         and getattr(args, "source", None) is None
     ):
         raise ValueError(
             "flatten-planes requires --source <gaussian.ply> when "
-            "plane_flattening.semantic.enabled or plane_flattening.stairs is true"
+            "plane_flattening.semantic.enabled or plane_flattening.stairs "
+            "(with stairs_mode: flatten) is true"
         )
     usd_metadata = (
         usd_scene_settings(source) if source.suffix.lower() in {".usd", ".usda", ".usdc"} else {}
@@ -221,7 +224,7 @@ def _run_stage(args, config: dict) -> None:
             semantic_sidecar = run_semantic_inference(
                 mesh, semantic_settings, semantic_context, log=_log
             )
-            if stairs_enabled:
+            if stairs_enabled and stairs_mode == "flatten":
                 from .stair_flattening import flatten_stairs
 
                 mesh, _ = flatten_stairs(
@@ -231,7 +234,7 @@ def _run_stage(args, config: dict) -> None:
                     scene_up_axis,
                     log=_log,
                 )
-        if settings["floor"] or settings["walls"] or settings["ceiling"]:
+        if settings["floor"] or settings["walls"] or settings["ceiling"] or stair_replace_enabled:
             plane_semantic = None
             if semantic_sidecar is not None:
                 if len(mesh.faces) == len(semantic_sidecar["labels"]):

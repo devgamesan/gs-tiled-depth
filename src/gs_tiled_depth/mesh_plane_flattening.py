@@ -437,6 +437,41 @@ def _correct_floor(
     return mesh
 
 
+def _reproject_semantic_safe(
+    semantic_data: dict | None,
+    src_mesh: trimesh.Trimesh | None,
+    dst_mesh: trimesh.Trimesh,
+    voxel_size: float,
+) -> dict | None:
+    if semantic_data is None:
+        return None
+    n_src = len(semantic_data["labels"])
+    if len(dst_mesh.faces) == n_src:
+        return semantic_data
+    if "voxel_field" in semantic_data or (
+        "face_centroids" in semantic_data and "probs" in semantic_data
+    ):
+        from .semantic_inference import reproject_semantic_labels
+
+        return reproject_semantic_labels(semantic_data, dst_mesh, voxel_size)
+    if src_mesh is not None and len(src_mesh.faces) == n_src and len(dst_mesh.faces):
+        from scipy.spatial import cKDTree
+
+        src_centroids = src_mesh.triangles_center.astype(np.float32, copy=False)
+        dst_centroids = dst_mesh.triangles_center.astype(np.float32, copy=False)
+        tree = cKDTree(src_centroids)
+        _, idxs = tree.query(dst_centroids, k=1, distance_upper_bound=3.0 * voxel_size)
+        valid = idxs < n_src
+        labels = np.zeros(len(dst_mesh.faces), dtype=np.asarray(semantic_data["labels"]).dtype)
+        confs = np.zeros(len(dst_mesh.faces), dtype=np.asarray(semantic_data["confidences"]).dtype)
+        views = np.zeros(len(dst_mesh.faces), dtype=np.asarray(semantic_data["views"]).dtype)
+        labels[valid] = semantic_data["labels"][idxs[valid]]
+        confs[valid] = semantic_data["confidences"][idxs[valid]]
+        views[valid] = semantic_data["views"][idxs[valid]]
+        return {"labels": labels, "confidences": confs, "views": views}
+    return None
+
+
 def flatten_mesh_planes(
     mesh: trimesh.Trimesh,
     settings: dict,
@@ -461,6 +496,10 @@ def flatten_mesh_planes(
     if source_origin is None:
         source_origin = np.zeros(3)
     use_floor_box = bool(settings["floor"]) and settings.get("floor_mode", "planar") == "box"
+    use_stair_replace = (
+        bool(settings.get("stairs", False)) and settings.get("stairs_mode", "flatten") == "replace"
+    )
+    semantic_src_mesh = mesh if semantic_data is not None else None
     mesh = _flatten_walls_and_ceilings(
         mesh,
         settings,
@@ -567,14 +606,7 @@ def flatten_mesh_planes(
     if use_floor_box:
         from .floor_box_replacement import replace_floor_with_boxes
 
-        box_semantic = None
-        if semantic_data is not None:
-            if len(mesh.faces) == len(semantic_data["labels"]):
-                box_semantic = semantic_data
-            else:
-                from .semantic_inference import reproject_semantic_labels
-
-                box_semantic = reproject_semantic_labels(semantic_data, mesh, voxel_size)
+        box_semantic = _reproject_semantic_safe(semantic_data, semantic_src_mesh, mesh, voxel_size)
         predetected_floors = None
         predetected_vetoed = False
         if stage1_floors and face_cand_ids is not None and len(face_cand_ids) == len(mesh.faces):
@@ -605,6 +637,32 @@ def flatten_mesh_planes(
             f"reused_stage1={floor_box.get('reused_stage1_detection', False)} "
             f"net_face_delta={floor_box['net_face_delta']}"
         )
+    if use_stair_replace:
+        from .stair_mesh_replacement import replace_stairs_with_mesh
+
+        stair_semantic = _reproject_semantic_safe(
+            semantic_data, semantic_src_mesh, mesh, voxel_size
+        )
+        stair_replace: dict = {}
+        mesh = replace_stairs_with_mesh(
+            mesh,
+            up_axis,
+            voxel_size,
+            semantic_data=stair_semantic,
+            semantic_settings=semantic_settings if stair_semantic is not None else None,
+            source_origin=source_origin,
+            metrics=stair_replace,
+            log=log,
+        )
+        metrics["stair_mesh_replacement"] = stair_replace
+        log(
+            f"[stair_replace] detected={stair_replace['detected']} "
+            f"flights={stair_replace['flight_count']} "
+            f"total_steps={stair_replace['total_steps']} "
+            f"blended_vertices={stair_replace['blended_vertices']} "
+            f"net_face_delta={stair_replace['net_face_delta']}"
+        )
+    del semantic_src_mesh
     return mesh
 
 
