@@ -11,7 +11,9 @@ import resource
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -68,6 +70,628 @@ from .virtual_depth import _render_depth_view as _render_depth_view
 from .virtual_depth import _render_opacity_median as _render_opacity_median
 from .virtual_depth import _tile_cameras as _tile_cameras
 from .virtual_depth import _valid_depth as _valid_depth
+
+
+@dataclass(slots=True)
+class _AssembledStitchedMesh:
+    mesh: Any
+    source_origin: np.ndarray
+    stitched_key: str
+    checkpoint_reused: bool
+    seam_metrics: dict[str, Any]
+    mesh_topology: dict[str, dict[str, int]]
+    report_timings: dict[str, float]
+
+
+def _tile_cache_key(run_hash: str, key: tuple[int, ...]) -> str:
+    return hashlib.sha256(
+        json.dumps({"run": run_hash, "tile": key}, sort_keys=True).encode()
+    ).hexdigest()
+
+
+def _stitched_cache_key(run_hash: str, tsdf_backend: str) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            {"run": run_hash, "stitched_mesh": 2 if tsdf_backend == "shared_grid" else 1},
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+
+
+def _build_generation_metadata(
+    *,
+    source_sha256: str,
+    tile_size: float,
+    overlap: float,
+    voxel_size: float,
+    views: int,
+    resolution: tuple[int, ...],
+    fov_degrees: float,
+    alpha_threshold: float,
+    camera_margin: float,
+    clip_radius_factor: float,
+    truncation_voxels: float,
+    anchor_center: Any,
+    anchor_size: Any,
+    weld_match_tolerance_voxels: float,
+    seam_plane_tolerance_voxels: float,
+    normalization_scale: float,
+    normalization_center: np.ndarray,
+    normalized_tile_size: float,
+    normalized_overlap: float,
+    normalized_voxel_size: float,
+    depth_method: str,
+    camera_layout: str,
+    nbv_settings: dict[str, Any],
+    meters_per_unit: float,
+    tsdf_backend: str,
+    tsdf_settings: dict[str, Any],
+    use_3d_tiling: bool,
+    vertical_tile_size: float | None,
+    vertical_overlap: float,
+    vertical_grid_origin: float,
+    normalized_vertical_origin: float | None,
+    floater_removal: dict[str, Any],
+    tile_simplification_enabled: bool,
+    tile_simplification_ratio: float,
+    tile_simplification_preserve_border: bool,
+    up_axis: str,
+    selected_tiles: list[tuple[int, ...]] | None,
+) -> dict[str, Any]:
+    generation: dict[str, Any] = {
+        "algorithm": 3,
+        "tile_assignment": 2,
+        "input_sha256": source_sha256,
+        "tile_size": tile_size,
+        "overlap": overlap,
+        "voxel_size": voxel_size,
+        "views": views,
+        "resolution": list(resolution),
+        "fov_degrees": fov_degrees,
+        "alpha_threshold": alpha_threshold,
+        "camera_margin": camera_margin,
+        "clip_radius_factor": clip_radius_factor,
+        "truncation_voxels": truncation_voxels,
+        "grid_anchor_center": list(anchor_center) if anchor_center is not None else None,
+        "grid_anchor_size": list(anchor_size) if anchor_size is not None else None,
+        "weld_match_tolerance_voxels": weld_match_tolerance_voxels,
+        "seam_plane_tolerance_voxels": seam_plane_tolerance_voxels,
+        "normalization_scale": normalization_scale,
+        "normalization_center": normalization_center.tolist(),
+        "normalized_tile_size": normalized_tile_size,
+        "normalized_overlap": normalized_overlap,
+        "normalized_voxel_size": normalized_voxel_size,
+        "virtual_depth_framing_algorithm": 3,
+    }
+    if depth_method != "expected":
+        generation["virtual_depth_method"] = depth_method
+        generation["virtual_depth_algorithm"] = 2
+    if camera_layout != "orbit":
+        generation["virtual_depth_camera_layout"] = camera_layout
+        generation["virtual_depth_nbv_algorithm"] = 3
+        generation["virtual_depth_nbv_settings"] = nbv_settings
+        if meters_per_unit != 1.0:
+            generation["meters_per_unit"] = meters_per_unit
+    if tsdf_backend == "open3d_tensor":
+        generation["tsdf_backend"] = tsdf_backend
+        generation["tsdf_settings"] = tsdf_settings
+        generation["open3d_version"] = importlib.metadata.version("open3d")
+    elif tsdf_backend == "shared_grid":
+        generation["algorithm"] = 7
+        generation["tsdf_backend"] = tsdf_backend
+        generation["tsdf_settings"] = tsdf_settings
+        generation["open3d_version"] = importlib.metadata.version("open3d")
+    if use_3d_tiling:
+        assert vertical_tile_size is not None
+        assert normalized_vertical_origin is not None
+        generation.update(
+            {
+                "algorithm": 4,
+                "tiling_mode": "3d",
+                "vertical_tile_size": vertical_tile_size,
+                "vertical_overlap": vertical_overlap,
+                "vertical_grid_origin": vertical_grid_origin,
+                "normalized_vertical_tile_size": vertical_tile_size * normalization_scale,
+                "normalized_vertical_overlap": vertical_overlap * normalization_scale,
+                "normalized_vertical_grid_origin": normalized_vertical_origin,
+            }
+        )
+    if floater_removal["enabled"]:
+        generation["algorithm"] = 6 if use_3d_tiling else 5
+        generation["floater_removal"] = {
+            "algorithm": 6,
+            **floater_removal,
+        }
+    if tile_simplification_enabled:
+        generation["tile_simplification"] = {
+            "algorithm": 3,
+            "target_face_ratio": tile_simplification_ratio,
+            "preserve_border": tile_simplification_preserve_border,
+        }
+    if up_axis == "Z":
+        generation["up_axis"] = "Z"
+    if selected_tiles is not None:
+        generation["selected_tiles"] = sorted(selected_tiles)
+    generation["tsdf_projection_algorithm"] = 2
+    if tsdf_backend == "open3d_scalable":
+        generation["tsdf_core_depth_masking"] = 1
+    if tsdf_backend != "shared_grid":
+        # Version 3 also changed tile simplification in the experimental branch.
+        generation["seam_algorithm"] = 6
+    return generation
+
+
+def _reconstruct_single_tile(
+    *,
+    key: tuple[int, ...],
+    tile_label: str,
+    tile_bounds: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    normalized_minimum: np.ndarray,
+    normalized_maximum: np.ndarray,
+    run_root: Path,
+    run_hash: str,
+    tsdf_backend: str,
+    use_3d_tiling: bool,
+    core_counts: dict[tuple[int, ...], int],
+    candidate_indices: dict[tuple[int, ...], np.ndarray],
+    data: Any,
+    normalization_center: np.ndarray,
+    normalization_scale: float,
+    normalized_voxel_size: float,
+    truncation_voxels: float,
+    views: int,
+    resolution: tuple[int, ...],
+    fov_degrees: float,
+    alpha_threshold: float,
+    camera_margin: float,
+    clip_radius_factor: float,
+    device: torch.device,
+    up_axis: str,
+    profiler: RunProfiler | None,
+    tsdf_settings: dict[str, Any],
+    depth_method: str,
+    camera_layout: str,
+    nbv_settings: dict[str, Any],
+    meters_per_unit: float,
+    artifact_dir: Path | None,
+    shared_volume: Any,
+    capture: Callable[[str, tuple[int, ...] | None, np.ndarray, np.ndarray], None] | None,
+    capture_tile: Callable[[str, tuple[int, ...], np.ndarray, np.ndarray], None],
+    tile_simplification_enabled: bool,
+    tile_simplification_ratio: float,
+    tile_simplification_preserve_border: bool,
+    run_gpu_peak_memory_bytes: int,
+) -> tuple[dict[str, Any], Path, int, str, str]:
+    if profiler is not None:
+        profiler.set_tile(key, "tile_checkpoint_lookup")
+    lower, upper, clip_lower, clip_upper = tile_bounds
+    render_lower = np.maximum(lower, normalized_minimum[: len(lower)])
+    render_upper = np.minimum(upper, normalized_maximum[: len(upper)])
+    tile_name = f"tile-{'-'.join(map(str, key))}.npz"
+    tile_path = run_root / tile_name
+    cache_key = _tile_cache_key(run_hash, key)
+    cached = (
+        _load_tile(tile_path, cache_key)
+        if tsdf_backend != "shared_grid" and tile_path.exists()
+        else None
+    )
+    if cached is not None:
+        vertices, faces, tile_report = cached
+        if profiler is not None:
+            profiler.buffers(checkpoint_vertices=vertices.nbytes, checkpoint_faces=faces.nbytes)
+        status = "checkpoint reused"
+        face_count = f"{len(faces):,}"
+        tile_gpu_peak_memory_bytes = None
+        historical_gpu_peak_memory_bytes = tile_report.get("gpu_peak_memory_bytes")
+        historical_gpu_peak_memory_scope = tile_report.get(
+            "gpu_peak_memory_scope", "run-cumulative"
+        )
+    else:
+        if profiler is not None:
+            profiler.set_stage("tile_preprocessing")
+        else:
+            torch.cuda.reset_peak_memory_stats(device)
+        if use_3d_tiling:
+            core_count = core_counts.get(key, 0)
+            indices = candidate_indices.get(key, np.empty(0, dtype=np.int64))
+            rendered_count = int(len(indices))
+            should_render = rendered_count > 0
+            valid_pixels = 0
+            status = "empty-candidates"
+        else:
+            core_count = core_counts.get(key, 0)
+            indices = candidate_indices[key]
+            rendered_count = int(len(indices))
+            should_render = rendered_count > 0
+            valid_pixels = 0
+            status = "empty-core"
+        if not should_render:
+            vertices = np.empty((0, 3), dtype=np.float64)
+            faces = np.empty((0, 3), dtype=np.int64)
+        else:
+            vertices, faces, valid_pixels = _render_tile_mesh(
+                data,
+                indices,
+                normalization_center,
+                normalization_scale,
+                normalized_voxel_size,
+                truncation_voxels,
+                views,
+                resolution,
+                fov_degrees,
+                alpha_threshold,
+                camera_margin,
+                clip_radius_factor,
+                str(device),
+                up_axis,
+                profiler,
+                tsdf_settings,
+                depth_method=depth_method,
+                camera_layout=camera_layout,
+                nbv_settings=nbv_settings,
+                meters_per_unit=meters_per_unit,
+                artifact_dir=artifact_dir,
+                tile_key=key,
+                tile_lower=render_lower,
+                tile_upper=render_upper,
+                progress_label=tile_label,
+                **(
+                    {
+                        "shared_volume": shared_volume,
+                        "shared_core_lower": lower,
+                        "shared_core_upper": upper,
+                        "shared_dimensions": len(key),
+                    }
+                    if tsdf_backend == "shared_grid"
+                    else (
+                        {"clip_lower": clip_lower, "clip_upper": clip_upper}
+                        if tsdf_backend == "open3d_scalable"
+                        else {}
+                    )
+                ),
+            )
+            faces_before_clip = int(len(faces))
+            if tsdf_backend != "shared_grid":
+                if profiler is not None:
+                    profiler.set_stage("tile_clipping")
+                if capture is not None:
+                    capture_tile("extracted", key, vertices, faces)
+                clip_started = time.perf_counter()
+                vertices, faces = clip_tile(vertices, faces, clip_lower, clip_upper)
+                if profiler is not None:
+                    profiler.record("tile_clipping", time.perf_counter() - clip_started)
+            rendered_count = int(len(indices))
+            if tsdf_backend == "shared_grid":
+                status = "integrated-into-shared-grid"
+            elif len(faces):
+                status = "completed"
+            elif not valid_pixels:
+                status = "empty-depth"
+            elif not faces_before_clip:
+                status = "empty-after-extraction"
+            else:
+                status = "empty-after-clip"
+            del indices
+            torch.cuda.empty_cache()
+        if capture is not None:
+            capture_tile("clipped", key, vertices, faces)
+        faces_before_tile_simplification = int(len(faces))
+        tile_simplification_seconds = 0.0
+        if tile_simplification_enabled:
+            if profiler is not None:
+                profiler.set_stage("tile_simplification")
+            simplify_started_at = time.perf_counter()
+            vertices, faces = simplify_tile_mesh(
+                vertices,
+                faces,
+                tile_simplification_ratio,
+                preserve_border=tile_simplification_preserve_border,
+            )
+            tile_simplification_seconds = time.perf_counter() - simplify_started_at
+            if profiler is not None:
+                profiler.record("tile_simplification", tile_simplification_seconds)
+            if capture is not None:
+                capture_tile("tile_simplified", key, vertices, faces)
+            if faces_before_tile_simplification and not len(faces):
+                status = "empty-after-tile-simplification"
+        tile_gpu_peak_memory_bytes = (
+            profiler.tile_peak_allocated()
+            if profiler is not None
+            else int(torch.cuda.max_memory_allocated(device))
+        )
+        run_gpu_peak_memory_bytes = max(run_gpu_peak_memory_bytes, tile_gpu_peak_memory_bytes)
+        historical_gpu_peak_memory_bytes = None
+        historical_gpu_peak_memory_scope = None
+        tile_report = {
+            "status": status,
+            "core_gaussians": core_count,
+            "rendered_gaussians": rendered_count,
+            "valid_depth_pixels": int(valid_pixels),
+            "faces": int(len(faces)),
+            "elapsed_seconds": 0.0,
+            "gpu_peak_memory_bytes": tile_gpu_peak_memory_bytes,
+            "gpu_peak_memory_scope": "tile",
+        }
+        if tile_simplification_enabled:
+            tile_report.update(
+                {
+                    "faces_before_tile_simplification": faces_before_tile_simplification,
+                    "faces_after_tile_simplification": int(len(faces)),
+                    "tile_simplification_seconds": tile_simplification_seconds,
+                }
+            )
+        if tsdf_backend != "shared_grid":
+            if profiler is not None:
+                profiler.set_stage("tile_checkpoint_write")
+                profiler.buffers(vertices=vertices.nbytes, faces=faces.nbytes)
+            _save_tile(tile_path, cache_key, vertices, faces, tile_report)
+        face_count = f"{len(faces):,}"
+        if tile_simplification_enabled and len(faces) != faces_before_tile_simplification:
+            face_count = f"{faces_before_tile_simplification:,}->{face_count}"
+    tile_entry = {
+        "tile": list(key),
+        "checkpoint_reused": cached is not None,
+        **tile_report,
+        "gpu_peak_memory_bytes": tile_gpu_peak_memory_bytes,
+        "historical_gpu_peak_memory_bytes": historical_gpu_peak_memory_bytes,
+        "historical_gpu_peak_memory_scope": historical_gpu_peak_memory_scope,
+    }
+    del cached, vertices, faces, tile_report
+    return tile_entry, tile_path, run_gpu_peak_memory_bytes, status, face_count
+
+
+def _extract_shared_grid_mesh(
+    shared_volume_owner: list[Any],
+    tiles: dict[tuple[int, ...], Any],
+    normalization_scale: float,
+    normalized_voxel_size: float,
+    seam_plane_tolerance_voxels: float,
+    profiler: RunProfiler | None,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any], float]:
+    if profiler is not None:
+        profiler.set_stage("mesh_extraction")
+    extraction_started = time.perf_counter()
+    log_message("[tsdf] extracting shared grid")
+    shared_volume = shared_volume_owner.pop()
+    shared_mesh = None
+    try:
+        shared_mesh = shared_volume.extract_triangle_mesh()
+        vertices = np.asarray(shared_mesh.vertices, dtype=np.float64)
+        faces = np.asarray(shared_mesh.triangles, dtype=np.int64)
+    except RuntimeError as exc:
+        if "Tensor has shape {0}" not in str(exc):
+            raise
+        vertices = np.empty((0, 3), dtype=np.float64)
+        faces = np.empty((0, 3), dtype=np.int64)
+    extraction_seconds = time.perf_counter() - extraction_started
+    if profiler is not None:
+        profiler.record("mesh_extraction", extraction_seconds)
+        profiler.buffers(vertices=vertices.nbytes, faces=faces.nbytes)
+        profiler.set_stage("topology_aggregation")
+    shared_grid_topology = edge_topology_counts(faces, len(vertices))
+    shared_seam_edges, shared_seam_length = _shared_grid_seam_metrics(
+        vertices,
+        faces,
+        tiles,
+        len(next(iter(tiles))) if tiles else 2,
+        normalized_voxel_size * seam_plane_tolerance_voxels,
+    )
+    seam_metrics: dict[str, Any] = {
+        "welded_pairs": 0,
+        "seam_boundary_edges": shared_seam_edges,
+        "seam_boundary_length": shared_seam_length / normalization_scale,
+        "shared_grid": True,
+        "mesh_topology": {"stitched": shared_grid_topology},
+    }
+    del shared_mesh, shared_volume
+    _trim_free_heap_pages()
+    return vertices, faces, seam_metrics, extraction_seconds
+
+
+def _stitch_tile_checkpoints(
+    tile_paths: dict[tuple[int, ...], Path],
+    tiles: dict[tuple[int, ...], Any],
+    run_hash: str,
+    normalization_scale: float,
+    normalized_voxel_size: float,
+    weld_match_tolerance_voxels: float,
+    seam_plane_tolerance_voxels: float,
+    stitch_topology_elapsed: dict[str, float],
+    profiler: RunProfiler | None,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    log_message(f"[stitch] joining {len(tile_paths)} clipped tiles")
+    if profiler is not None:
+        profiler.set_stage("tile_stitching")
+
+    def load_stitch_part(key):
+        tile_path = tile_paths[key]
+        if profiler is not None:
+            profiler.set_tile(key, "tile_checkpoint_read")
+        cached = _load_tile(tile_path, _tile_cache_key(run_hash, key))
+        if cached is None:
+            raise RuntimeError(f"invalid tile checkpoint: {tile_path}")
+        _, _, clip_lower, clip_upper = tiles[key]
+        if profiler is not None:
+            profiler.buffers(
+                checkpoint_vertices=cached[0].nbytes, checkpoint_faces=cached[1].nbytes
+            )
+            profiler.set_tile(None, "tile_stitching")
+        return cached[0], cached[1], clip_lower, clip_upper
+
+    vertices, faces, seam_metrics = join_tiles_from_loader(
+        tile_paths,
+        load_stitch_part,
+        normalized_voxel_size,
+        match_tolerance_voxels=weld_match_tolerance_voxels,
+        plane_tolerance_voxels=seam_plane_tolerance_voxels,
+        stage_elapsed_seconds=(stitch_topology_elapsed if profiler is not None else None),
+        profiler=profiler,
+        progress=Progress("[stitch]"),
+    )
+    seam_metrics["seam_boundary_length"] /= normalization_scale
+    return vertices, faces, seam_metrics
+
+
+def _assemble_stitched_mesh(
+    *,
+    run_root: Path,
+    run_hash: str,
+    tsdf_backend: str,
+    shared_volume_owner: list[Any],
+    tile_paths: dict[tuple[int, ...], Path],
+    tiles: dict[tuple[int, ...], Any],
+    normalization_center: np.ndarray,
+    normalization_scale: float,
+    coordinate_transform: np.ndarray,
+    normalized_voxel_size: float,
+    weld_match_tolerance_voxels: float,
+    seam_plane_tolerance_voxels: float,
+    profiler: RunProfiler | None,
+) -> _AssembledStitchedMesh:
+    if profiler is not None:
+        profiler.set_stage("stitched_checkpoint_lookup")
+    stitch_started = time.perf_counter()
+    stitched_path = run_root / "stitched.npz"
+    stitched_key = _stitched_cache_key(run_hash, tsdf_backend)
+    stitched = _load_tile(stitched_path, stitched_key) if stitched_path.exists() else None
+    checkpoint_reused = stitched is not None
+    report_timings: dict[str, float] = {}
+    stitch_topology_elapsed: dict[str, float] = {}
+    if stitched is not None:
+        vertices, faces, seam_metrics = stitched
+        del stitched
+        shared_volume_owner.clear()
+        log_message("[stitch] reusing stitched mesh checkpoint")
+    elif tsdf_backend == "shared_grid":
+        vertices, faces, seam_metrics, extraction_seconds = _extract_shared_grid_mesh(
+            shared_volume_owner,
+            tiles,
+            normalization_scale,
+            normalized_voxel_size,
+            seam_plane_tolerance_voxels,
+            profiler,
+        )
+        report_timings["mesh_extraction_seconds"] = extraction_seconds
+        if profiler is not None:
+            profiler.set_stage("stitched_checkpoint_write")
+        _save_tile(stitched_path, stitched_key, vertices, faces, seam_metrics)
+    else:
+        vertices, faces, seam_metrics = _stitch_tile_checkpoints(
+            tile_paths,
+            tiles,
+            run_hash,
+            normalization_scale,
+            normalized_voxel_size,
+            weld_match_tolerance_voxels,
+            seam_plane_tolerance_voxels,
+            stitch_topology_elapsed,
+            profiler,
+        )
+        if profiler is not None:
+            profiler.set_stage("stitched_checkpoint_write")
+        _save_tile(stitched_path, stitched_key, vertices, faces, seam_metrics)
+    mesh_topology: dict[str, dict[str, int]] | None = seam_metrics.get("mesh_topology")
+    if mesh_topology is None or "stitched" not in mesh_topology:
+        if profiler is not None:
+            profiler.set_stage("topology_aggregation")
+        mesh_topology = {"stitched": edge_topology_counts(faces, len(vertices))}
+        seam_metrics["mesh_topology"] = mesh_topology
+    if tsdf_backend == "shared_grid":
+        report_timings["mesh_extraction_and_topology_seconds"] = (
+            time.perf_counter() - stitch_started
+        )
+    else:
+        report_timings["stitching_seconds"] = time.perf_counter() - stitch_started
+    if profiler is not None:
+        topology_seconds = stitch_topology_elapsed.get("topology_aggregation", 0.0)
+        if tsdf_backend != "shared_grid":
+            profiler.record(
+                "tile_stitching", max(0.0, report_timings["stitching_seconds"] - topology_seconds)
+            )
+        if topology_seconds:
+            profiler.record("topology_aggregation", topology_seconds)
+    if profiler is not None:
+        profiler.set_stage("scene_transform")
+        profiler.buffers(vertices=vertices.nbytes, faces=faces.nbytes)
+    # Match the reference import transform in place, then restore the source PLY frame.
+    source_origin = normalization_center @ coordinate_transform
+    vertices = np.array(vertices, dtype=np.float64, copy=False)
+    vertices /= normalization_scale
+    for start in range(0, len(vertices), _FACE_BATCH_SIZE):
+        stop = min(start + _FACE_BATCH_SIZE, len(vertices))
+        vertices[start:stop] = vertices[start:stop] @ coordinate_transform
+    mesh = mesh_from_arrays(vertices, faces)
+    del vertices, faces
+    _trim_free_heap_pages()
+    return _AssembledStitchedMesh(
+        mesh=mesh,
+        source_origin=source_origin,
+        stitched_key=stitched_key,
+        checkpoint_reused=checkpoint_reused,
+        seam_metrics=seam_metrics,
+        mesh_topology=mesh_topology,
+        report_timings=report_timings,
+    )
+
+
+def _build_postprocess_inputs(
+    *,
+    config: dict,
+    reconstruction: dict,
+    data: Any,
+    active_indices: np.ndarray | None,
+    source: Path,
+    normalization_center: np.ndarray,
+    normalization_scale: float,
+    coordinate_transform: np.ndarray,
+    up_axis: str,
+    meters_per_unit: float,
+    voxel_size: float,
+    run_root: Path,
+    source_origin: np.ndarray,
+    device: torch.device,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    hole_evidence = None
+    semantic_context = None
+    post = config["pipelines"]["mesh_postprocess"]
+    pf = post["plane_flattening"]
+    if pf.get("semantic", {}).get("enabled", False):
+        vdepth = reconstruction["virtual_depth"]
+        semantic_context = {
+            "ply_path": source,
+            "source_sha256": data.source_sha256,
+            "active_indices": None if active_indices is None else active_indices.copy(),
+            "normalization_center": normalization_center,
+            "normalization_scale": normalization_scale,
+            "coordinate_transform": coordinate_transform,
+            "up_axis": up_axis,
+            "meters_per_unit": meters_per_unit,
+            "voxel_size": voxel_size,
+            "resolution": list(vdepth["resolution"]),
+            "vertical_fov_degrees": float(vdepth["vertical_fov_degrees"]),
+            "min_alpha": float(vdepth["min_alpha"]),
+            "work_dir": run_root,
+            "source_origin": source_origin,
+            "device": device,
+        }
+    if post["hole_filling"]["enabled"] or any(
+        pf.get(k, False) for k in ("floor", "walls", "ceiling")
+    ):
+        # Fill the centered evidence in batches without retaining a second
+        # full copy of the Gaussian positions through postprocessing.
+        count = data.count if active_indices is None else len(active_indices)
+        hole_positions = np.empty((count, 3), dtype=np.float32)
+        for start in range(0, count, 250_000):
+            batch = slice(start, start + 250_000)
+            rows = batch if active_indices is None else active_indices[batch]
+            hole_positions[batch] = data.positions_at(rows)
+        hole_positions -= np.asarray(source_origin, dtype=np.float32)
+        hole_evidence = {
+            "positions": hole_positions,
+            "tolerance": HOLE_EVIDENCE_TOLERANCE_VOXELS * voxel_size,
+        }
+        del hole_positions
+    return semantic_context, hole_evidence
 
 
 def reconstruct_stitched(
@@ -289,7 +913,7 @@ def _reconstruct_stitched(
         vertical_tile_size = float(tiling["vertical_tile_size"])
         vertical_overlap = float(tiling.get("vertical_overlap", 0.0))
         vertical_grid_origin = float(tiling.get("vertical_grid_origin", 0.0))
-        normalized_vertical_origin = (
+        normalized_vertical_origin: float | None = (
             vertical_grid_origin - normalization_center[2]
         ) * normalization_scale
         if normalized_anchor_center is None or normalized_anchor_size is None:
@@ -323,6 +947,7 @@ def _reconstruct_stitched(
         vertical_tile_size = None
         vertical_overlap = float(tiling.get("vertical_overlap", 0.0))
         vertical_grid_origin = float(tiling.get("vertical_grid_origin", 0.0))
+        normalized_vertical_origin = None
         tiles = _tile_grid(
             normalized_minimum,
             normalized_maximum,
@@ -331,86 +956,48 @@ def _reconstruct_stitched(
             normalized_anchor_center,
             normalized_anchor_size,
         )
-    generation = {
-        "algorithm": 3,
-        "tile_assignment": 2,
-        "input_sha256": data.source_sha256,
-        "tile_size": tile_size,
-        "overlap": overlap,
-        "voxel_size": voxel_size,
-        "views": views,
-        "resolution": list(resolution),
-        "fov_degrees": fov_degrees,
-        "alpha_threshold": alpha_threshold,
-        "camera_margin": camera_margin,
-        "clip_radius_factor": clip_radius_factor,
-        "truncation_voxels": truncation_voxels,
-        "grid_anchor_center": list(anchor_center) if anchor_center is not None else None,
-        "grid_anchor_size": list(anchor_size) if anchor_size is not None else None,
-        "weld_match_tolerance_voxels": weld_match_tolerance_voxels,
-        "seam_plane_tolerance_voxels": seam_plane_tolerance_voxels,
-        "normalization_scale": normalization_scale,
-        "normalization_center": normalization_center.tolist(),
-        "normalized_tile_size": normalized_tile_size,
-        "normalized_overlap": normalized_overlap,
-        "normalized_voxel_size": normalized_voxel_size,
-        "virtual_depth_framing_algorithm": 3,
-    }
-    if depth_method != "expected":
-        generation["virtual_depth_method"] = depth_method
-        generation["virtual_depth_algorithm"] = 2
+    generation = _build_generation_metadata(
+        source_sha256=data.source_sha256,
+        tile_size=tile_size,
+        overlap=overlap,
+        voxel_size=voxel_size,
+        views=views,
+        resolution=resolution,
+        fov_degrees=fov_degrees,
+        alpha_threshold=alpha_threshold,
+        camera_margin=camera_margin,
+        clip_radius_factor=clip_radius_factor,
+        truncation_voxels=truncation_voxels,
+        anchor_center=anchor_center,
+        anchor_size=anchor_size,
+        weld_match_tolerance_voxels=weld_match_tolerance_voxels,
+        seam_plane_tolerance_voxels=seam_plane_tolerance_voxels,
+        normalization_scale=normalization_scale,
+        normalization_center=normalization_center,
+        normalized_tile_size=normalized_tile_size,
+        normalized_overlap=normalized_overlap,
+        normalized_voxel_size=normalized_voxel_size,
+        depth_method=depth_method,
+        camera_layout=camera_layout,
+        nbv_settings=nbv_settings,
+        meters_per_unit=meters_per_unit,
+        tsdf_backend=tsdf_backend,
+        tsdf_settings=tsdf_settings,
+        use_3d_tiling=use_3d_tiling,
+        vertical_tile_size=vertical_tile_size,
+        vertical_overlap=vertical_overlap,
+        vertical_grid_origin=vertical_grid_origin,
+        normalized_vertical_origin=normalized_vertical_origin,
+        floater_removal=reconstruction["floater_removal"],
+        tile_simplification_enabled=tile_simplification_enabled,
+        tile_simplification_ratio=tile_simplification_ratio,
+        tile_simplification_preserve_border=tile_simplification_preserve_border,
+        up_axis=up_axis,
+        selected_tiles=selected_tiles,
+    )
     if camera_layout != "orbit":
-        generation["virtual_depth_camera_layout"] = camera_layout
-        generation["virtual_depth_nbv_algorithm"] = 3
-        generation["virtual_depth_nbv_settings"] = nbv_settings
-        if meters_per_unit != 1.0:
-            generation["meters_per_unit"] = meters_per_unit
         report["virtual_depth_nbv_settings"] = nbv_settings
     artifact_dir = output.with_name(f"{output.stem}_artifacts") if depth.get("save_maps") else None
-    if tsdf_backend == "open3d_tensor":
-        generation["tsdf_backend"] = tsdf_backend
-        generation["tsdf_settings"] = tsdf_settings
-        generation["open3d_version"] = importlib.metadata.version("open3d")
-    elif tsdf_backend == "shared_grid":
-        generation["algorithm"] = 7
-        generation["tsdf_backend"] = tsdf_backend
-        generation["tsdf_settings"] = tsdf_settings
-        generation["open3d_version"] = importlib.metadata.version("open3d")
-    if use_3d_tiling:
-        generation.update(
-            {
-                "algorithm": 4,
-                "tiling_mode": "3d",
-                "vertical_tile_size": vertical_tile_size,
-                "vertical_overlap": vertical_overlap,
-                "vertical_grid_origin": vertical_grid_origin,
-                "normalized_vertical_tile_size": vertical_tile_size * normalization_scale,
-                "normalized_vertical_overlap": vertical_overlap * normalization_scale,
-                "normalized_vertical_grid_origin": normalized_vertical_origin,
-            }
-        )
-    if reconstruction["floater_removal"]["enabled"]:
-        generation["algorithm"] = 6 if use_3d_tiling else 5
-        generation["floater_removal"] = {
-            "algorithm": 6,
-            **reconstruction["floater_removal"],
-        }
-    if tile_simplification_enabled:
-        generation["tile_simplification"] = {
-            "algorithm": 3,
-            "target_face_ratio": tile_simplification_ratio,
-            "preserve_border": tile_simplification_preserve_border,
-        }
-    if up_axis == "Z":
-        generation["up_axis"] = "Z"
-    if selected_tiles is not None:
-        generation["selected_tiles"] = sorted(selected_tiles)
-    generation["tsdf_projection_algorithm"] = 2
-    if tsdf_backend == "open3d_scalable":
-        generation["tsdf_core_depth_masking"] = 1
-    if tsdf_backend != "shared_grid":
-        # Version 3 also changed tile simplification in the experimental branch.
-        generation["seam_algorithm"] = 6
     run_hash = hashlib.sha256(json.dumps(generation, sort_keys=True).encode()).hexdigest()
     cache_root = (
         Path(work_dir).resolve()
@@ -537,192 +1124,54 @@ def _reconstruct_stitched(
         for tile_index, key in enumerate(tile_keys, 1):
             tile_started_at = time.perf_counter()
             tile_label = f"[tile {tile_index}/{len(tile_keys)} {key}]"
-            if profiler is not None:
-                profiler.set_tile(key, "tile_checkpoint_lookup")
-            lower, upper, clip_lower, clip_upper = tiles[key]
-            render_lower = np.maximum(lower, normalized_minimum[: len(lower)])
-            render_upper = np.minimum(upper, normalized_maximum[: len(upper)])
-            tile_name = f"tile-{'-'.join(map(str, key))}.npz"
-            tile_path = run_root / tile_name
-            cache_key = hashlib.sha256(
-                json.dumps({"run": run_hash, "tile": key}, sort_keys=True).encode()
-            ).hexdigest()
-            cached = (
-                _load_tile(tile_path, cache_key)
-                if tsdf_backend != "shared_grid" and tile_path.exists()
-                else None
+            tile_entry, tile_path, run_gpu_peak_memory_bytes, status, face_count = (
+                _reconstruct_single_tile(
+                    key=key,
+                    tile_label=tile_label,
+                    tile_bounds=tiles[key],
+                    normalized_minimum=normalized_minimum,
+                    normalized_maximum=normalized_maximum,
+                    run_root=run_root,
+                    run_hash=run_hash,
+                    tsdf_backend=tsdf_backend,
+                    use_3d_tiling=use_3d_tiling,
+                    core_counts=core_counts,
+                    candidate_indices=candidate_indices,
+                    data=data,
+                    normalization_center=normalization_center,
+                    normalization_scale=normalization_scale,
+                    normalized_voxel_size=normalized_voxel_size,
+                    truncation_voxels=truncation_voxels,
+                    views=views,
+                    resolution=resolution,
+                    fov_degrees=fov_degrees,
+                    alpha_threshold=alpha_threshold,
+                    camera_margin=camera_margin,
+                    clip_radius_factor=clip_radius_factor,
+                    device=device,
+                    up_axis=up_axis,
+                    profiler=profiler,
+                    tsdf_settings=tsdf_settings,
+                    depth_method=depth_method,
+                    camera_layout=camera_layout,
+                    nbv_settings=nbv_settings,
+                    meters_per_unit=meters_per_unit,
+                    artifact_dir=artifact_dir,
+                    shared_volume=shared_volume,
+                    capture=capture,
+                    capture_tile=capture_tile,
+                    tile_simplification_enabled=tile_simplification_enabled,
+                    tile_simplification_ratio=tile_simplification_ratio,
+                    tile_simplification_preserve_border=tile_simplification_preserve_border,
+                    run_gpu_peak_memory_bytes=run_gpu_peak_memory_bytes,
+                )
             )
-            if cached is not None:
-                vertices, faces, tile_report = cached
-                if profiler is not None:
-                    profiler.buffers(
-                        checkpoint_vertices=vertices.nbytes, checkpoint_faces=faces.nbytes
-                    )
-                status = "checkpoint reused"
-                face_count = f"{len(faces):,}"
-                tile_gpu_peak_memory_bytes = None
-                historical_gpu_peak_memory_bytes = tile_report.get("gpu_peak_memory_bytes")
-                historical_gpu_peak_memory_scope = tile_report.get(
-                    "gpu_peak_memory_scope", "run-cumulative"
-                )
-            else:
-                if profiler is not None:
-                    profiler.set_stage("tile_preprocessing")
-                else:
-                    torch.cuda.reset_peak_memory_stats(device)
-                if use_3d_tiling:
-                    core_count = core_counts.get(key, 0)
-                    indices = candidate_indices.get(key, np.empty(0, dtype=np.int64))
-                    rendered_count = int(len(indices))
-                    should_render = rendered_count > 0
-                    valid_pixels = 0
-                    status = "empty-candidates"
-                else:
-                    core_count = core_counts.get(key, 0)
-                    indices = candidate_indices[key]
-                    rendered_count = int(len(indices))
-                    should_render = rendered_count > 0
-                    valid_pixels = 0
-                    status = "empty-core"
-                if not should_render:
-                    vertices = np.empty((0, 3), dtype=np.float64)
-                    faces = np.empty((0, 3), dtype=np.int64)
-                else:
-                    vertices, faces, valid_pixels = _render_tile_mesh(
-                        data,
-                        indices,
-                        normalization_center,
-                        normalization_scale,
-                        normalized_voxel_size,
-                        truncation_voxels,
-                        views,
-                        resolution,
-                        fov_degrees,
-                        alpha_threshold,
-                        camera_margin,
-                        clip_radius_factor,
-                        str(device),
-                        up_axis,
-                        profiler,
-                        tsdf_settings,
-                        depth_method=depth_method,
-                        camera_layout=camera_layout,
-                        nbv_settings=nbv_settings,
-                        meters_per_unit=meters_per_unit,
-                        artifact_dir=artifact_dir,
-                        tile_key=key,
-                        tile_lower=render_lower,
-                        tile_upper=render_upper,
-                        progress_label=tile_label,
-                        **(
-                            {
-                                "shared_volume": shared_volume,
-                                "shared_core_lower": lower,
-                                "shared_core_upper": upper,
-                                "shared_dimensions": len(key),
-                            }
-                            if tsdf_backend == "shared_grid"
-                            else (
-                                {"clip_lower": clip_lower, "clip_upper": clip_upper}
-                                if tsdf_backend == "open3d_scalable"
-                                else {}
-                            )
-                        ),
-                    )
-                    faces_before_clip = int(len(faces))
-                    if tsdf_backend != "shared_grid":
-                        if profiler is not None:
-                            profiler.set_stage("tile_clipping")
-                        if capture is not None:
-                            capture_tile("extracted", key, vertices, faces)
-                        clip_started = time.perf_counter()
-                        vertices, faces = clip_tile(vertices, faces, clip_lower, clip_upper)
-                        if profiler is not None:
-                            profiler.record("tile_clipping", time.perf_counter() - clip_started)
-                    rendered_count = int(len(indices))
-                    if tsdf_backend == "shared_grid":
-                        status = "integrated-into-shared-grid"
-                    elif len(faces):
-                        status = "completed"
-                    elif not valid_pixels:
-                        status = "empty-depth"
-                    elif not faces_before_clip:
-                        status = "empty-after-extraction"
-                    else:
-                        status = "empty-after-clip"
-                    del indices
-                    torch.cuda.empty_cache()
-                if capture is not None:
-                    capture_tile("clipped", key, vertices, faces)
-                faces_before_tile_simplification = int(len(faces))
-                tile_simplification_seconds = 0.0
-                if tile_simplification_enabled:
-                    if profiler is not None:
-                        profiler.set_stage("tile_simplification")
-                    simplify_started_at = time.perf_counter()
-                    vertices, faces = simplify_tile_mesh(
-                        vertices,
-                        faces,
-                        tile_simplification_ratio,
-                        preserve_border=tile_simplification_preserve_border,
-                    )
-                    tile_simplification_seconds = time.perf_counter() - simplify_started_at
-                    if profiler is not None:
-                        profiler.record("tile_simplification", tile_simplification_seconds)
-                    if capture is not None:
-                        capture_tile("tile_simplified", key, vertices, faces)
-                    if faces_before_tile_simplification and not len(faces):
-                        status = "empty-after-tile-simplification"
-                tile_gpu_peak_memory_bytes = (
-                    profiler.tile_peak_allocated()
-                    if profiler is not None
-                    else int(torch.cuda.max_memory_allocated(device))
-                )
-                run_gpu_peak_memory_bytes = max(
-                    run_gpu_peak_memory_bytes, tile_gpu_peak_memory_bytes
-                )
-                historical_gpu_peak_memory_bytes = None
-                historical_gpu_peak_memory_scope = None
-                tile_report = {
-                    "status": status,
-                    "core_gaussians": core_count,
-                    "rendered_gaussians": rendered_count,
-                    "valid_depth_pixels": int(valid_pixels),
-                    "faces": int(len(faces)),
-                    "elapsed_seconds": time.perf_counter() - tile_started_at,
-                    "gpu_peak_memory_bytes": tile_gpu_peak_memory_bytes,
-                    "gpu_peak_memory_scope": "tile",
-                }
-                if tile_simplification_enabled:
-                    tile_report.update(
-                        {
-                            "faces_before_tile_simplification": faces_before_tile_simplification,
-                            "faces_after_tile_simplification": int(len(faces)),
-                            "tile_simplification_seconds": tile_simplification_seconds,
-                        }
-                    )
-                if tsdf_backend != "shared_grid":
-                    if profiler is not None:
-                        profiler.set_stage("tile_checkpoint_write")
-                        profiler.buffers(vertices=vertices.nbytes, faces=faces.nbytes)
-                    _save_tile(tile_path, cache_key, vertices, faces, tile_report)
-                face_count = f"{len(faces):,}"
-                if tile_simplification_enabled and len(faces) != faces_before_tile_simplification:
-                    face_count = f"{faces_before_tile_simplification:,}->{face_count}"
+            if not tile_entry["checkpoint_reused"]:
+                tile_entry["elapsed_seconds"] = time.perf_counter() - tile_started_at
             candidate_indices.pop(key, None)
             core_counts.pop(key, None)
             tile_paths[key] = tile_path
-            tile_reports.append(
-                {
-                    "tile": list(key),
-                    "checkpoint_reused": cached is not None,
-                    **tile_report,
-                    "gpu_peak_memory_bytes": tile_gpu_peak_memory_bytes,
-                    "historical_gpu_peak_memory_bytes": historical_gpu_peak_memory_bytes,
-                    "historical_gpu_peak_memory_scope": historical_gpu_peak_memory_scope,
-                }
-            )
-            del cached, vertices, faces, tile_report
+            tile_reports.append(tile_entry)
             _trim_free_heap_pages()
             log_message(
                 f"{tile_label} {status} faces={face_count} "
@@ -736,146 +1185,41 @@ def _reconstruct_stitched(
         if profiler is not None:
             profiler.record("tile_depth_generation", report["tile_depth_generation_seconds"])
         if tile_simplification_enabled:
-            # tile_reports values are Unknown dicts, so sum()'s numeric overloads do not match.
-            report["tile_simplification_elapsed_seconds"] = sum(  # ty: ignore[no-matching-overload]
+            report["tile_simplification_elapsed_seconds"] = sum(
                 tile.get("tile_simplification_seconds", 0.0) for tile in tile_reports
             )
-            report["tile_simplification_input_faces"] = sum(  # ty: ignore[no-matching-overload]
+            report["tile_simplification_input_faces"] = sum(
                 tile.get("faces_before_tile_simplification", tile["faces"]) for tile in tile_reports
             )
-            report["tile_simplification_output_faces"] = sum(  # ty: ignore[no-matching-overload]
+            report["tile_simplification_output_faces"] = sum(
                 tile.get("faces_after_tile_simplification", tile["faces"]) for tile in tile_reports
             )
 
-        if profiler is not None:
-            profiler.set_stage("stitched_checkpoint_lookup")
-        stitch_started = time.perf_counter()
-        stitched_path = run_root / "stitched.npz"
-        stitched_key = hashlib.sha256(
-            json.dumps(
-                {"run": run_hash, "stitched_mesh": 2 if tsdf_backend == "shared_grid" else 1},
-                sort_keys=True,
-            ).encode()
-        ).hexdigest()
-        stitched = _load_tile(stitched_path, stitched_key) if stitched_path.exists() else None
-        report["stitched_checkpoint_reused"] = stitched is not None
-        stitch_topology_elapsed: dict[str, float] = {}
-        if stitched is not None:
-            vertices, faces, seam_metrics = stitched
-            del stitched
-            log_message("[stitch] reusing stitched mesh checkpoint")
-        elif tsdf_backend == "shared_grid":
-            if profiler is not None:
-                profiler.set_stage("mesh_extraction")
-            extraction_started = time.perf_counter()
-            log_message("[tsdf] extracting shared grid")
-            # The None member of shared_volume is only the unused default.
-            shared_mesh = None
-            try:
-                shared_mesh = shared_volume.extract_triangle_mesh()  # ty: ignore[missing-union-attribute]
-                vertices = np.asarray(shared_mesh.vertices, dtype=np.float64)
-                faces = np.asarray(shared_mesh.triangles, dtype=np.int64)
-            except RuntimeError as exc:
-                if "Tensor has shape {0}" not in str(exc):
-                    raise
-                vertices = np.empty((0, 3), dtype=np.float64)
-                faces = np.empty((0, 3), dtype=np.int64)
-            report["mesh_extraction_seconds"] = time.perf_counter() - extraction_started
-            if profiler is not None:
-                profiler.record("mesh_extraction", report["mesh_extraction_seconds"])
-                profiler.buffers(vertices=vertices.nbytes, faces=faces.nbytes)
-                profiler.set_stage("topology_aggregation")
-            shared_grid_topology = edge_topology_counts(faces, len(vertices))
-            shared_seam_edges, shared_seam_length = _shared_grid_seam_metrics(
-                vertices,
-                faces,
-                tiles,
-                len(next(iter(tiles))) if tiles else 2,
-                normalized_voxel_size * seam_plane_tolerance_voxels,
-            )
-            seam_metrics = {
-                "welded_pairs": 0,
-                "seam_boundary_edges": shared_seam_edges,
-                "seam_boundary_length": shared_seam_length / normalization_scale,
-                "shared_grid": True,
-                "mesh_topology": {"stitched": shared_grid_topology},
-            }
-            del shared_mesh, shared_volume
-            _trim_free_heap_pages()
-            if profiler is not None:
-                profiler.set_stage("stitched_checkpoint_write")
-            _save_tile(stitched_path, stitched_key, vertices, faces, seam_metrics)
-        else:
-            log_message(f"[stitch] joining {len(tile_paths)} clipped tiles")
-            if profiler is not None:
-                profiler.set_stage("tile_stitching")
-
-            def load_stitch_part(key):
-                tile_path = tile_paths[key]
-                if profiler is not None:
-                    profiler.set_tile(key, "tile_checkpoint_read")
-                cached = _load_tile(
-                    tile_path,
-                    hashlib.sha256(
-                        json.dumps({"run": run_hash, "tile": key}, sort_keys=True).encode()
-                    ).hexdigest(),
-                )
-                if cached is None:
-                    raise RuntimeError(f"invalid tile checkpoint: {tile_path}")
-                _, _, clip_lower, clip_upper = tiles[key]
-                if profiler is not None:
-                    profiler.buffers(
-                        checkpoint_vertices=cached[0].nbytes, checkpoint_faces=cached[1].nbytes
-                    )
-                    profiler.set_tile(None, "tile_stitching")
-                return cached[0], cached[1], clip_lower, clip_upper
-
-            vertices, faces, seam_metrics = join_tiles_from_loader(
-                tile_paths,
-                load_stitch_part,
-                normalized_voxel_size,
-                match_tolerance_voxels=weld_match_tolerance_voxels,
-                plane_tolerance_voxels=seam_plane_tolerance_voxels,
-                stage_elapsed_seconds=(stitch_topology_elapsed if profiler is not None else None),
-                profiler=profiler,
-                progress=Progress("[stitch]"),
-            )
-            seam_metrics["seam_boundary_length"] /= normalization_scale
-            if profiler is not None:
-                profiler.set_stage("stitched_checkpoint_write")
-            _save_tile(stitched_path, stitched_key, vertices, faces, seam_metrics)
-        # The dict value union comes from heterogeneous seam_metrics; runtime value is the topology dict.
-        mesh_topology: dict[str, dict[str, int]] | None = seam_metrics.get("mesh_topology")  # ty: ignore[invalid-assignment]
-        if mesh_topology is None or "stitched" not in mesh_topology:
-            if profiler is not None:
-                profiler.set_stage("topology_aggregation")
-            mesh_topology = {"stitched": edge_topology_counts(faces, len(vertices))}
-            seam_metrics["mesh_topology"] = mesh_topology
-        if tsdf_backend == "shared_grid":
-            report["mesh_extraction_and_topology_seconds"] = time.perf_counter() - stitch_started
-        else:
-            report["stitching_seconds"] = time.perf_counter() - stitch_started
-        if profiler is not None:
-            topology_seconds = stitch_topology_elapsed.get("topology_aggregation", 0.0)
-            if tsdf_backend != "shared_grid":
-                profiler.record(
-                    "tile_stitching", max(0.0, report["stitching_seconds"] - topology_seconds)
-                )
-            if topology_seconds:
-                profiler.record("topology_aggregation", topology_seconds)
-        if profiler is not None:
-            profiler.set_stage("scene_transform")
-            profiler.buffers(vertices=vertices.nbytes, faces=faces.nbytes)
-        # Match the reference import transform in place, then restore the source PLY frame.
-        source_origin = normalization_center @ coordinate_transform
-        vertices = np.array(vertices, dtype=np.float64, copy=False)
-        vertices /= normalization_scale
-        for start in range(0, len(vertices), _FACE_BATCH_SIZE):
-            stop = min(start + _FACE_BATCH_SIZE, len(vertices))
-            vertices[start:stop] = vertices[start:stop] @ coordinate_transform
-        mesh = mesh_from_arrays(vertices, faces)
-        del vertices, faces
-        _trim_free_heap_pages()
+        shared_volume_owner = [shared_volume] if shared_volume is not None else []
+        shared_volume = None
+        assembled = _assemble_stitched_mesh(
+            run_root=run_root,
+            run_hash=run_hash,
+            tsdf_backend=tsdf_backend,
+            shared_volume_owner=shared_volume_owner,
+            tile_paths=tile_paths,
+            tiles=tiles,
+            normalization_center=normalization_center,
+            normalization_scale=normalization_scale,
+            coordinate_transform=coordinate_transform,
+            normalized_voxel_size=normalized_voxel_size,
+            weld_match_tolerance_voxels=weld_match_tolerance_voxels,
+            seam_plane_tolerance_voxels=seam_plane_tolerance_voxels,
+            profiler=profiler,
+        )
+        report["stitched_checkpoint_reused"] = assembled.checkpoint_reused
+        report.update(assembled.report_timings)
+        mesh = assembled.mesh
+        source_origin = assembled.source_origin
+        stitched_key = assembled.stitched_key
+        seam_metrics = assembled.seam_metrics
+        mesh_topology = assembled.mesh_topology
+        del assembled
 
         def capture_mesh(stage, result):
             # capture_mesh is only invoked when capture is set; ty cannot narrow closure variables.
@@ -886,46 +1230,22 @@ def _reconstruct_stitched(
         report["raw_vertices"] = int(len(mesh.vertices))
         report["raw_faces"] = int(len(mesh.faces))
         report.update(seam_metrics)
-        hole_evidence = None
-        semantic_context = None
-        post = config["pipelines"]["mesh_postprocess"]
-        pf = post["plane_flattening"]
-        if pf.get("semantic", {}).get("enabled", False):
-            vdepth = reconstruction["virtual_depth"]
-            semantic_context = {
-                "ply_path": source,
-                "source_sha256": data.source_sha256,
-                "active_indices": None if active_indices is None else active_indices.copy(),
-                "normalization_center": normalization_center,
-                "normalization_scale": normalization_scale,
-                "coordinate_transform": coordinate_transform,
-                "up_axis": up_axis,
-                "meters_per_unit": meters_per_unit,
-                "voxel_size": voxel_size,
-                "resolution": list(vdepth["resolution"]),
-                "vertical_fov_degrees": float(vdepth["vertical_fov_degrees"]),
-                "min_alpha": float(vdepth["min_alpha"]),
-                "work_dir": run_root,
-                "source_origin": source_origin,
-                "device": device,
-            }
-        if post["hole_filling"]["enabled"] or any(
-            pf.get(k, False) for k in ("floor", "walls", "ceiling")
-        ):
-            # Fill the centered evidence in batches without retaining a second
-            # full copy of the Gaussian positions through postprocessing.
-            count = data.count if active_indices is None else len(active_indices)
-            hole_positions = np.empty((count, 3), dtype=np.float32)
-            for start in range(0, count, 250_000):
-                batch = slice(start, start + 250_000)
-                rows = batch if active_indices is None else active_indices[batch]
-                hole_positions[batch] = data.positions_at(rows)
-            hole_positions -= np.asarray(source_origin, dtype=np.float32)
-            hole_evidence = {
-                "positions": hole_positions,
-                "tolerance": HOLE_EVIDENCE_TOLERANCE_VOXELS * voxel_size,
-            }
-            del hole_positions
+        semantic_context, hole_evidence = _build_postprocess_inputs(
+            config=config,
+            reconstruction=reconstruction,
+            data=data,
+            active_indices=active_indices,
+            source=source,
+            normalization_center=normalization_center,
+            normalization_scale=normalization_scale,
+            coordinate_transform=coordinate_transform,
+            up_axis=up_axis,
+            meters_per_unit=meters_per_unit,
+            voxel_size=voxel_size,
+            run_root=run_root,
+            source_origin=source_origin,
+            device=device,
+        )
         del data, active_indices
         _trim_free_heap_pages()
 
@@ -1000,7 +1320,7 @@ def _reconstruct_stitched(
                 "tiling_mode": "3d" if use_3d_tiling else "2d",
                 "tile_count": len(tile_reports),
                 "grid_tile_count": len(tiles),
-                "checkpoint_reused_tiles": sum(tile["checkpoint_reused"] for tile in tile_reports),  # ty: ignore[no-matching-overload]
+                "checkpoint_reused_tiles": sum(tile["checkpoint_reused"] for tile in tile_reports),
                 "tiles": tile_reports,
                 "tile_cache_directory": str(run_root),
                 "elapsed_seconds": time.perf_counter() - started,
