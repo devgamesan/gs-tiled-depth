@@ -1476,7 +1476,9 @@ def test_environment_sample_configs(filename, mode, semantic_model):
     assert config["pipelines"]["mesh_postprocess"]["smoothing"]["iterations"] == 15
     assert config["pipelines"]["mesh_postprocess"]["plane_flattening"] == {
         "floor": True,
+        "floor_mode": "planar",
         "stairs": True,
+        "stairs_mode": "flatten",
         "walls": False,
         "ceiling": False,
         "semantic": {

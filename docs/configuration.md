@@ -342,6 +342,16 @@ disable simplification.
 Check `postprocess_stage_metrics.plane_flattening` for surface results.
 The `intersections`, `gap_filling` and `remesh` sections summarize the shared
 operations when fitted planes are available.
+
+### Stairs
+
+Stair handling follows `plane_flattening.stairs_mode`. The default `flatten`
+mode runs semantic-seeded, geometry-verified stair-tread flattening and
+requires `plane_flattening.semantic.enabled`. Set `stairs_mode` to `replace`
+to detect straight stair flights and rebuild each flight as a clean closed
+triangle patch. `replace` uses semantic evidence to veto candidates when
+available and does not require it. Replacement results are reported under
+`stair_mesh_replacement` in the plane flattening metrics.
 Its `floor_replacement` section includes floor plane equations
 (`normal · position + offset = 0`), projected areas in squared scene units
 and rejected patch counts. The optional `terrain` section summarizes the
