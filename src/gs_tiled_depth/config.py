@@ -119,6 +119,7 @@ def _validate(config: dict[str, Any]) -> None:
             "smoothing",
             "plane_flattening",
             "simplification",
+            "remeshing",
             "local_shrinkwrap",
             "topology_validation",
             "appearance",
@@ -526,6 +527,38 @@ def _validate(config: dict[str, Any]) -> None:
     target_count = simplification.get("target_face_count")
     if target_count is not None:
         _integer(target_count, "simplification.target_face_count", 1)
+
+    remeshing_defaults = {
+        "enabled": False,
+        "min_edge_length": 0.02,
+        "max_edge_length": 0.10,
+        "feature_angle_degrees": 45.0,
+        "max_displacement": 0.01,
+        "max_surface_error": 0.01,
+        "max_triangle_growth_ratio": 1.20,
+        "iterations": 2,
+    }
+    remeshing = mesh.setdefault("remeshing", {})
+    _expect_mapping(remeshing, "mesh_postprocess.remeshing", set(remeshing_defaults))
+    for key, default_value in remeshing_defaults.items():
+        remeshing.setdefault(key, default_value)
+    _boolean(remeshing["enabled"], "remeshing.enabled")
+    min_edge_length = _finite_number(
+        remeshing["min_edge_length"], "remeshing.min_edge_length", 0, minimum_inclusive=False
+    )
+    _finite_number(remeshing["max_edge_length"], "remeshing.max_edge_length", min_edge_length)
+    _finite_number(
+        remeshing["feature_angle_degrees"],
+        "remeshing.feature_angle_degrees",
+        0,
+        minimum_inclusive=False,
+        maximum=180,
+    )
+    _finite_number(remeshing["max_displacement"], "remeshing.max_displacement", 0)
+    _finite_number(remeshing["max_surface_error"], "remeshing.max_surface_error", 0)
+    _finite_number(remeshing["max_triangle_growth_ratio"], "remeshing.max_triangle_growth_ratio", 1)
+    _integer(remeshing["iterations"], "remeshing.iterations", 1)
+
     from .local_shrinkwrap import default_local_shrinkwrap_settings
 
     shrinkwrap_defaults = default_local_shrinkwrap_settings()

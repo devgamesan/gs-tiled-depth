@@ -92,6 +92,17 @@ to run geometry-only plane flattening, or set `floor` to `false` to disable
 floor correction. See the [configuration guide](docs/configuration.md) for
 depth methods and postprocessing settings.
 
+Set `pipelines.mesh_postprocess.remeshing.enabled` to `true` to try
+experimental adaptive remeshing of the assembled mesh. It runs after structural
+correction and before local shrinkwrap. It targets poor triangle shapes and
+uneven edge lengths while protecting openings, sharp edges, tile seams,
+corrected structures, and semantic boundaries when labels are available.
+Edge lengths, displacement, and surface error use input-coordinate units.
+The stage works on bounded patches and keeps the original faces when a
+patch exceeds the geometry or topology limits. Dense regions can be skipped.
+Use `--report` to review triangle quality and accepted, skipped, or rolled-back
+patches.
+
 ## Examples and performance measurements
 
 The examples use cropped [SuperSplat scenes by Paolo Tosolini](https://superspl.at/user/tosolini)
