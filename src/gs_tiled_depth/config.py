@@ -601,6 +601,7 @@ def _validate(config: dict[str, Any]) -> None:
     _boolean(
         tol_cfg["check_self_intersections"], "simplification.tolerance.check_self_intersections"
     )
+    _boolean(tol_cfg["post_plane_flattening"], "simplification.tolerance.post_plane_flattening")
 
     remeshing_defaults = {
         "enabled": False,
