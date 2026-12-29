@@ -325,30 +325,34 @@ def _validate(config: dict[str, Any]) -> None:
         {"block_count", "weight_threshold", "vram_budget_mib"},
     )
     _boolean(floater.get("enabled"), "floater_removal.enabled")
-    _boolean(floater.get("low_opacity_enabled", True), "floater_removal.low_opacity_enabled")
-    _boolean(floater.get("isolated_scale_enabled", True), "floater_removal.isolated_scale_enabled")
-    _finite_number(floater.get("opacity_max"), "floater_removal.opacity_max", 0, maximum=1)
+    _boolean(floater.setdefault("low_opacity_enabled", True), "floater_removal.low_opacity_enabled")
+    _boolean(
+        floater.setdefault("isolated_scale_enabled", True), "floater_removal.isolated_scale_enabled"
+    )
     _finite_number(
-        floater.get("neighbor_radius_voxels"),
+        floater.setdefault("opacity_max", 0.1), "floater_removal.opacity_max", 0, maximum=1
+    )
+    _finite_number(
+        floater.setdefault("neighbor_radius_voxels", 3),
         "floater_removal.neighbor_radius_voxels",
         0,
         minimum_inclusive=False,
     )
-    _integer(floater.get("min_neighbors"), "floater_removal.min_neighbors", 1)
+    _integer(floater.setdefault("min_neighbors", 3), "floater_removal.min_neighbors", 1)
     _finite_number(
-        floater.get("isolated_scale_threshold_voxels", 4.0),
+        floater.setdefault("isolated_scale_threshold_voxels", 4),
         "floater_removal.isolated_scale_threshold_voxels",
         0,
         minimum_inclusive=False,
     )
     _finite_number(
-        floater.get("isolated_scale_neighbor_radius_voxels", 12.0),
+        floater.setdefault("isolated_scale_neighbor_radius_voxels", 12),
         "floater_removal.isolated_scale_neighbor_radius_voxels",
         0,
         minimum_inclusive=False,
     )
     _integer(
-        floater.get("isolated_scale_min_neighbors", 1),
+        floater.setdefault("isolated_scale_min_neighbors", 1),
         "floater_removal.isolated_scale_min_neighbors",
         1,
     )
@@ -392,13 +396,13 @@ def _validate(config: dict[str, Any]) -> None:
     if (anchor_values["grid_anchor_center"] is None) != (anchor_values["grid_anchor_size"] is None):
         raise ValueError("tiling.grid_anchor_center and grid_anchor_size must be set together")
     _finite_number(
-        tiling.get("weld_match_tolerance_voxels", 0.25),
+        tiling.setdefault("weld_match_tolerance_voxels", 0.25),
         "tiling.weld_match_tolerance_voxels",
         0,
         minimum_inclusive=False,
     )
     _finite_number(
-        tiling.get("seam_plane_tolerance_voxels", 0.0001),
+        tiling.setdefault("seam_plane_tolerance_voxels", 0.0001),
         "tiling.seam_plane_tolerance_voxels",
         0,
         minimum_inclusive=False,
@@ -410,16 +414,16 @@ def _validate(config: dict[str, Any]) -> None:
     _integer(resolution[0], "virtual_depth.resolution[0]", 32)
     _integer(resolution[1], "virtual_depth.resolution[1]", 32)
     _finite_number(
-        depth.get("vertical_fov_degrees"),
+        depth.setdefault("vertical_fov_degrees", 60),
         "virtual_depth.vertical_fov_degrees",
         0,
         minimum_inclusive=False,
         maximum=179,
         maximum_inclusive=False,
     )
-    _finite_number(depth.get("camera_margin"), "virtual_depth.camera_margin", 1)
+    _finite_number(depth.setdefault("camera_margin", 1.35), "virtual_depth.camera_margin", 1)
     _finite_number(
-        depth.get("clip_radius_factor", 1.15),
+        depth.setdefault("clip_radius_factor", 1.15),
         "virtual_depth.clip_radius_factor",
         0,
         minimum_inclusive=False,
@@ -434,7 +438,7 @@ def _validate(config: dict[str, Any]) -> None:
     }:
         raise ValueError("tsdf.backend must be open3d_scalable, open3d_tensor, or shared_grid")
     _finite_number(
-        tsdf.get("truncation_voxels"),
+        tsdf.setdefault("truncation_voxels", 4.0),
         "tsdf.truncation_voxels",
         MIN_TSDF_TRUNCATION_VOXELS,
         maximum=MAX_TENSOR_TSDF_TRUNCATION_VOXELS if backend == "open3d_tensor" else None,
@@ -478,39 +482,41 @@ def _validate(config: dict[str, Any]) -> None:
         _expect_mapping(mesh.get(key), f"mesh_postprocess.{key}", allowed)
     for key in ("cleaning", "hole_filling", "smoothing", "simplification"):
         _boolean(mesh[key].get("enabled"), f"mesh_postprocess.{key}.enabled")
+    smoothing = mesh["smoothing"]
+    _boolean(smoothing.setdefault("preserve_boundary", True), "smoothing.preserve_boundary")
     if backend == "shared_grid":
         tile_simplification = reconstruction.get("tile_simplification", {})
         if tile_simplification.get("enabled", False):
             raise ValueError("tsdf.backend shared_grid does not support tile simplification")
         if mesh["hole_filling"].get("enabled"):
             raise ValueError("tsdf.backend shared_grid does not support hole_filling")
-        if mesh["smoothing"].get("enabled") and not mesh["smoothing"].get("preserve_boundary"):
+        if smoothing["enabled"] and not smoothing["preserve_boundary"]:
             raise ValueError(
                 "tsdf.backend shared_grid requires smoothing.preserve_boundary when smoothing"
             )
     cleaning = mesh["cleaning"]
     _finite_number(cleaning.get("min_component_area"), "cleaning.min_component_area", 0)
-    _finite_number(cleaning.get("min_triangle_area"), "cleaning.min_triangle_area", 0)
+    _finite_number(cleaning.setdefault("min_triangle_area", 0.0), "cleaning.min_triangle_area", 0)
     holes = mesh["hole_filling"]
-    _integer(holes.get("max_boundary_edges"), "hole_filling.max_boundary_edges", 3)
+    _integer(holes.setdefault("max_boundary_edges", 32), "hole_filling.max_boundary_edges", 3)
     _finite_number(
         holes.get("max_diameter"), "hole_filling.max_diameter", 0, minimum_inclusive=False
     )
     _finite_number(
         holes.get("geometric_fill_max_diameter", 0), "hole_filling.geometric_fill_max_diameter", 0
     )
-    smoothing = mesh["smoothing"]
     _integer(smoothing.get("iterations"), "smoothing.iterations", 1)
     lam = _finite_number(
-        smoothing.get("lambda"),
+        smoothing.setdefault("lambda", 0.5),
         "smoothing.lambda",
         0,
         minimum_inclusive=False,
         maximum=1,
         maximum_inclusive=False,
     )
-    _finite_number(smoothing.get("mu"), "smoothing.mu", -1, maximum=-lam, maximum_inclusive=False)
-    _boolean(smoothing.get("preserve_boundary"), "smoothing.preserve_boundary")
+    _finite_number(
+        smoothing.setdefault("mu", -0.53), "smoothing.mu", -1, maximum=-lam, maximum_inclusive=False
+    )
     simplification = mesh["simplification"]
     mode = simplification.setdefault("mode", "ratio")
     if not isinstance(mode, str) or mode not in {"ratio", "tolerance"}:

@@ -9,77 +9,77 @@ Each table is scoped to the full path in its heading; nested names in the
 Distances use input-coordinate units unless marked in voxels or meters; area
 values use squared input-coordinate units. Voxel values are relative to
 tsdf.voxel_size. “Required” means the loader needs the value when its
-containing mapping is present. Sample values are shared by the indoor and
-outdoor samples unless both are shown. A dash means the setting is absent from
-both samples. A single value in the Default / sample column is both the
-implementation default and the value in both samples. When supplying
-class_tolerances_m explicitly, include all seven listed classes.
+containing mapping is present. The [full template](templates/pipeline_config.full.yaml)
+shows all settings with indoor starting values. A single value in the
+Default / template column is both the implementation default and the value
+in the full template. When supplying class_tolerances_m explicitly, include
+all seven listed classes.
 
 ### scene
 
-| Setting | Purpose and accepted value | Default / sample |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **up_axis** | Input scene up direction: Y or Z. Output stays in the input coordinate frame. | Required; sample Y |
-| **meters_per_unit** | Meters represented by one input-coordinate unit; finite number > 0. | Required; sample 1.0 |
+| **up_axis** | Input scene up direction: Y or Z. Output stays in the input coordinate frame. | Required; template Y |
+| **meters_per_unit** | Meters represented by one input-coordinate unit; finite number > 0. | Required; template 1.0 |
 
 ### pipelines.reconstruction.floater_removal
 
-| Setting | Purpose and accepted value | Default / sample |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **enabled** | Master switch for floater filtering; boolean. | Required; sample false |
-| **low_opacity_enabled** | Check isolated low-opacity Gaussians; boolean. | Default true; sample true |
-| **isolated_scale_enabled** | Check unsupported large Gaussians regardless of opacity; boolean. | Default true; sample true |
-| **opacity_max** | Activated-opacity cutoff in [0, 1]. | Required; sample 0.1 |
-| **neighbor_radius_voxels** | Neighborhood radius in voxels; finite number > 0. | Required; sample 3 |
-| **min_neighbors** | Minimum nearby Gaussians; integer >= 1. | Required; sample 3 |
-| **isolated_scale_threshold_voxels** | Largest-scale threshold in voxels; finite number > 0. | Default 4.0; sample 4 |
-| **isolated_scale_neighbor_radius_voxels** | Search radius for smaller supporting Gaussians; finite number > 0 voxels. | Default 12.0; sample 12 |
-| **isolated_scale_min_neighbors** | Minimum supporting Gaussians; integer >= 1. | Default 1; sample 1 |
+| **enabled** | Master switch for floater filtering; boolean. | Required; template true |
+| **low_opacity_enabled** | Check isolated low-opacity Gaussians; boolean. | Default true; template true |
+| **isolated_scale_enabled** | Check unsupported large Gaussians regardless of opacity; boolean. | Default true; template true |
+| **opacity_max** | Activated-opacity cutoff in [0, 1]. | 0.1 |
+| **neighbor_radius_voxels** | Neighborhood radius in voxels; finite number > 0. | 3 |
+| **min_neighbors** | Minimum nearby Gaussians; integer >= 1. | 3 |
+| **isolated_scale_threshold_voxels** | Largest-scale threshold in voxels; finite number > 0. | Default 4.0; template 4 |
+| **isolated_scale_neighbor_radius_voxels** | Search radius for smaller supporting Gaussians; finite number > 0 voxels. | Default 12.0; template 12 |
+| **isolated_scale_min_neighbors** | Minimum supporting Gaussians; integer >= 1. | Default 1; template 1 |
 
 ### pipelines.reconstruction.tiling
 
-| Setting | Purpose and accepted value | Default / sample |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **mode** | Tile in the horizontal plane (2d) or also along the up axis (3d). | Default 2d; sample 2d |
-| **tile_size** | Horizontal tile width; finite number > 0. | Required; sample 10.0 |
-| **overlap** | Horizontal overlap; finite number >= 0. | Required; sample 1.0 |
-| **vertical_tile_size** | Vertical tile height; finite number > 0, required when mode is 3d. | Optional in 2d; sample 5.0 |
-| **vertical_overlap** | Vertical overlap; finite number >= 0. | Default 0.0; sample 1.0 |
-| **vertical_grid_origin** | Height offset for vertical grid planes; any finite number. | Default 0.0; sample 0.0 |
-| **grid_anchor_center** | Optional finite [x, y, z] grid anchor center; set together with grid_anchor_size. | Default null; sample null |
-| **grid_anchor_size** | Optional [x, y, z] grid anchor size with each component > 0; set together with grid_anchor_center. | Default null; sample null |
-| **weld_match_tolerance_voxels** | Seam vertex matching tolerance; finite number > 0 voxels. | Default 0.25; sample 0.25 |
-| **seam_plane_tolerance_voxels** | Tolerance for identifying vertices on tile planes; finite number > 0 voxels. | Default 0.0001; sample 0.0001 |
+| **mode** | Tile in the horizontal plane (2d) or also along the up axis (3d). | Default 2d; template 2d |
+| **tile_size** | Horizontal tile width; finite number > 0. | Required; template 10.0 |
+| **overlap** | Horizontal overlap; finite number >= 0. | Required; template 1.0 |
+| **vertical_tile_size** | Vertical tile height; finite number > 0, required when mode is 3d. | Optional in 2d; template 5.0 |
+| **vertical_overlap** | Vertical overlap; finite number >= 0. | Default 0.0; template 1.0 |
+| **vertical_grid_origin** | Height offset for vertical grid planes; any finite number. | Default 0.0; template 0.0 |
+| **grid_anchor_center** | Optional finite [x, y, z] grid anchor center; set together with grid_anchor_size. | Default null; template null |
+| **grid_anchor_size** | Optional [x, y, z] grid anchor size with each component > 0; set together with grid_anchor_center. | Default null; template null |
+| **weld_match_tolerance_voxels** | Seam vertex matching tolerance; finite number > 0 voxels. | Default 0.25; template 0.25 |
+| **seam_plane_tolerance_voxels** | Tolerance for identifying vertices on tile planes; finite number > 0 voxels. | Default 0.0001; template 0.0001 |
 
 ### pipelines.reconstruction.tile_simplification
 
 This mapping is optional. Omitting it disables tile simplification.
 
-| Setting | Purpose and accepted value | Default / sample |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **enabled** | Enable simplification of clipped tile meshes; boolean. | Required when configured; sample — |
-| **target_face_ratio** | Target fraction of each clipped tile's faces; finite number in (0, 1]. | Required when configured; sample — |
-| **preserve_border** | Keep tile-core border vertices fixed; boolean. | Default true; sample — |
+| **enabled** | Enable simplification of clipped tile meshes; boolean. | Required when configured; template false |
+| **target_face_ratio** | Target fraction of each clipped tile's faces; finite number in (0, 1]. | Required when configured; template 1.0 |
+| **preserve_border** | Keep tile-core border vertices fixed; boolean. | true |
 
 ### pipelines.reconstruction.virtual_depth
 
-| Setting | Purpose and accepted value | Default / sample |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **method** | Depth estimator: expected or median. Default is median for nbv and expected for orbit. | Layout-dependent; sample median |
-| **camera_layout** | Adaptive enclosed-view layout (nbv) or fixed external Fibonacci orbit (orbit). | Default nbv; sample nbv |
-| **save_maps** | Save per-tile depth, opacity, and validity arrays; boolean. | Default false; sample false |
-| **views** | Number of external orbit views; integer >= 4. Used with camera_layout orbit. | Required; sample 24 |
-| **resolution** | [width, height] in pixels; each dimension is an integer >= 32. | Required; sample [768, 768] |
-| **vertical_fov_degrees** | Vertical field of view; finite number in (0, 179). | Required; sample 60 |
-| **camera_margin** | Camera distance multiplier; finite number >= 1. | Required; sample 1.35 |
-| **clip_radius_factor** | Factor used for camera clipping planes; finite number > 0. | Default 1.15; sample 1.15 |
-| **min_alpha** | Minimum rendered opacity for a depth observation; finite number in [0, 1]. | Required; sample 0.5 |
+| **method** | Depth estimator: expected or median. Default is median for nbv and expected for orbit. | Layout-dependent; template median |
+| **camera_layout** | Adaptive enclosed-view layout (nbv) or fixed external Fibonacci orbit (orbit). | Default nbv; template nbv |
+| **save_maps** | Save per-tile depth, opacity, and validity arrays; boolean. | Default false; template false |
+| **views** | Number of external orbit views; integer >= 4. Used with camera_layout orbit. | Required; template 24 |
+| **resolution** | [width, height] in pixels; each dimension is an integer >= 32. | Required; template [768, 768] |
+| **vertical_fov_degrees** | Vertical field of view; finite number in (0, 179). | 60 |
+| **camera_margin** | Camera distance multiplier; finite number >= 1. | 1.35 |
+| **clip_radius_factor** | Factor used for camera clipping planes; finite number > 0. | Default 1.15; template 1.15 |
+| **min_alpha** | Minimum rendered opacity for a depth observation; finite number in [0, 1]. | Required; template 0.5 |
 
 ### pipelines.reconstruction.virtual_depth.nbv
 
 All fields in this optional mapping have defaults.
 
-| Setting | Purpose and accepted value | Default / sample |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
 | **orbit_views** | Initial external Fibonacci views; integer >= 0. | 24 |
 | **max_positions** | Maximum adaptive interior camera positions per tile; integer >= 1. | 12 |
@@ -93,84 +93,84 @@ All fields in this optional mapping have defaults.
 
 ### pipelines.reconstruction.tsdf
 
-| Setting | Purpose and accepted value | Default / sample |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **backend** | TSDF path: open3d_scalable, open3d_tensor, or shared_grid. | Default open3d_scalable; sample open3d_scalable |
-| **voxel_size** | TSDF voxel size; finite number > 0 in input-coordinate units. | Required; sample 0.03 |
-| **truncation_voxels** | TSDF half-band in voxels; finite number >= 2, and <= 24 with open3d_tensor. | Required; sample 4.0 |
+| **backend** | TSDF path: open3d_scalable, open3d_tensor, or shared_grid. | Default open3d_scalable; template open3d_scalable |
+| **voxel_size** | TSDF voxel size; finite number > 0 in input-coordinate units. | Required; template 0.03 |
+| **truncation_voxels** | TSDF half-band in voxels; finite number >= 2, and <= 24 with open3d_tensor. | 4.0 |
 
 ### pipelines.reconstruction.tsdf.open3d_tensor
 
 These options apply to the open3d_tensor backend.
 
-| Setting | Purpose and accepted value | Default / sample |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **block_count** | Maximum 16³-voxel blocks per tile; integer >= 1. | Default 16384; sample 16384 |
-| **weight_threshold** | Minimum TSDF weight for mesh extraction; finite number >= 0. | Default 0.0; sample 0.0 |
-| **vram_budget_mib** | Estimated TSDF allocation limit in MiB; integer >= 1. | Default 4096; sample 4096 |
+| **block_count** | Maximum 16³-voxel blocks per tile; integer >= 1. | Default 16384; template 16384 |
+| **weight_threshold** | Minimum TSDF weight for mesh extraction; finite number >= 0. | Default 0.0; template 0.0 |
+| **vram_budget_mib** | Estimated TSDF allocation limit in MiB; integer >= 1. | Default 4096; template 4096 |
 
 ### pipelines.mesh_postprocess.cleaning
 
-| Setting | Purpose and accepted value | Default / sample |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **enabled** | Run mesh cleaning; boolean. | Required; sample true |
-| **min_component_area** | Remove smaller edge-connected components; finite number >= 0 in squared input-coordinate units. | Required; sample 0.5 |
-| **min_triangle_area** | Remove triangles below this area; finite number >= 0 in squared input-coordinate units. | Required; sample 0.0 |
+| **enabled** | Run mesh cleaning; boolean. | Required; template true |
+| **min_component_area** | Remove smaller edge-connected components; finite number >= 0 in squared input-coordinate units. | Required; template 0.5 |
+| **min_triangle_area** | Remove triangles below this area; finite number >= 0 in squared input-coordinate units. | 0.0 |
 
 ### pipelines.mesh_postprocess.hole_filling
 
-| Setting | Purpose and accepted value | Default / sample |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **enabled** | Fill eligible boundary loops; boolean. | Required; sample true |
-| **max_boundary_edges** | Largest loop edge count considered; integer >= 3. | Required; sample 32 |
-| **max_diameter** | Largest loop diameter considered; finite number > 0 in input-coordinate units. | Required; sample 0.1 |
-| **geometric_fill_max_diameter** | Diameter cap for geometry-supported fallback; finite number >= 0 in input-coordinate units. 0 disables it. | Default 0; sample 0.04 |
+| **enabled** | Fill eligible boundary loops; boolean. | Required; template true |
+| **max_boundary_edges** | Largest loop edge count considered; integer >= 3. | 32 |
+| **max_diameter** | Largest loop diameter considered; finite number > 0 in input-coordinate units. | Required; template 0.1 |
+| **geometric_fill_max_diameter** | Diameter cap for geometry-supported fallback; finite number >= 0 in input-coordinate units. 0 disables it. | Default 0; template 0.04 |
 
 ### pipelines.mesh_postprocess.smoothing
 
-| Setting | Purpose and accepted value | Default / sample |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **enabled** | Run Taubin smoothing; boolean. | Required; sample true |
-| **iterations** | Maximum pass pairs; integer >= 1. | Required; sample 15 |
-| **lambda** | Forward smoothing step; finite number in (0, 1). | Required; sample 0.5 |
-| **mu** | Shrinkage correction; finite number >= -1 and < -lambda. | Required; sample -0.53 |
-| **preserve_boundary** | Keep open boundary vertices fixed; boolean. | Required; sample true |
+| **enabled** | Run Taubin smoothing; boolean. | Required; template true |
+| **iterations** | Maximum pass pairs; integer >= 1. | Required; template 15 |
+| **lambda** | Forward smoothing step; finite number in (0, 1). | 0.5 |
+| **mu** | Shrinkage correction; finite number >= -1 and < -lambda. | -0.53 |
+| **preserve_boundary** | Keep open boundary vertices fixed; boolean. | true |
 
 ### pipelines.mesh_postprocess.plane_flattening
 
-| Setting | Purpose and accepted value | Default / sample |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **floor** | Correct floor surfaces; boolean. | Default true; sample true |
-| **floor_mode** | Floor correction mode: planar or bounded box/slab replacement with box. | Default planar; sample planar |
-| **stairs** | Process stairs; boolean. | Default false; sample true |
-| **stairs_mode** | Stair handling: semantic-seeded flatten or geometry-based replace. | Default flatten; sample flatten |
-| **walls** | Correct wall surfaces; boolean. | Default false; sample false |
-| **ceiling** | Correct ceiling surfaces; boolean. | Default false; sample false |
-| **semantic.enabled** | Enable semantic inference and semantic stair flattening; boolean. Flatten-mode stairs require this. | Default false; sample true |
-| **semantic.model** | Non-empty model ID string used for semantic inference. | Default tue-mps/coco_panoptic_eomt_small_640_2x; indoor sample tue-mps/ade20k_semantic_eomt_large_512; outdoor sample tue-mps/coco_panoptic_eomt_small_640_2x |
-| **semantic.camera_mode** | Semantic camera selection: combined, auto_surface, or indoor_freespace. | Default combined; sample combined |
-| **semantic.floor_veto** | Reject semantic obstacles, walls, ceilings, and stairs during floor replacement; boolean. | Default true; sample true |
-| **semantic.ceiling_veto** | Prevent floor-dominated planes from being accepted as ceilings; boolean. | Default true; sample true |
-| **semantic.min_confidence** | Minimum semantic confidence; finite number in [0, 1]. | Default 0.5; sample 0.5 |
-| **semantic.min_views** | Minimum supporting semantic views; integer >= 1. | Default 2; sample 2 |
+| **floor** | Correct floor surfaces; boolean. | Default true; template true |
+| **floor_mode** | Floor correction mode: planar or bounded box/slab replacement with box. | Default planar; template planar |
+| **stairs** | Process stairs; boolean. | Default false; template true |
+| **stairs_mode** | Stair handling: semantic-seeded flatten or geometry-based replace. | Default flatten; template flatten |
+| **walls** | Correct wall surfaces; boolean. | Default false; template false |
+| **ceiling** | Correct ceiling surfaces; boolean. | Default false; template false |
+| **semantic.enabled** | Enable semantic inference and semantic stair flattening; boolean. Flatten-mode stairs require this. | Default false; template true |
+| **semantic.model** | Non-empty string identifying a compatible EoMT model. Use a Hugging Face owner/model ID or a local model directory. | Default and outdoor sample tue-mps/coco_panoptic_eomt_small_640_2x; template and indoor sample tue-mps/ade20k_semantic_eomt_large_512 |
+| **semantic.camera_mode** | Semantic camera selection: combined, auto_surface, or indoor_freespace. | Default combined; template combined |
+| **semantic.floor_veto** | Reject semantic obstacles, walls, ceilings, and stairs during floor replacement; boolean. | Default true; template true |
+| **semantic.ceiling_veto** | Prevent floor-dominated planes from being accepted as ceilings; boolean. | Default true; template true |
+| **semantic.min_confidence** | Minimum semantic confidence; finite number in [0, 1]. | Default 0.5; template 0.5 |
+| **semantic.min_views** | Minimum supporting semantic views; integer >= 1. | Default 2; template 2 |
 
 ### pipelines.mesh_postprocess.simplification
 
-| Setting | Purpose and accepted value | Default / sample |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **enabled** | Run final simplification; boolean. | Required; sample true |
-| **mode** | Face-budget simplification (ratio) or error-limited semantic decimation (tolerance). | Default ratio; sample ratio |
-| **target_face_ratio** | Target fraction of faces in ratio mode; finite number in (0, 1]. | Required; sample 0.1 |
-| **target_face_count** | Optional face target; null or integer >= 1. Overrides ratio target or sets the tolerance-mode face floor. | Default null; sample null |
-| **preserve_border** | Keep open boundary vertices fixed; boolean. | Default true; sample true |
-| **partitioned** | Process qualifying large meshes in spatial partitions; boolean. | Default true; sample true |
+| **enabled** | Run final simplification; boolean. | Required; template true |
+| **mode** | Face-budget simplification (ratio) or error-limited semantic decimation (tolerance). | Default ratio; template ratio |
+| **target_face_ratio** | Target fraction of faces in ratio mode; finite number in (0, 1]. | Required; template 0.1 |
+| **target_face_count** | Optional face target; null or integer >= 1. Overrides ratio target or sets the tolerance-mode face floor. | Default null; template null |
+| **preserve_border** | Keep open boundary vertices fixed; boolean. | Default true; template true |
+| **partitioned** | Process qualifying large meshes in spatial partitions; boolean. | Default true; template true |
 
 ### pipelines.mesh_postprocess.simplification.tolerance
 
 Error and thickness values below are in meters; confidence values and counts
 are unitless. This mapping is used with simplification.mode tolerance.
 
-| Setting | Purpose and accepted value | Default / sample |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
 | **global_max_error_m** | Global symmetric surface-error cap; finite number > 0. | 0.030 |
 | **class_tolerances_m.floor** | Error cap for floors; finite number > 0. | 0.005 |
@@ -192,7 +192,7 @@ are unitless. This mapping is used with simplification.mode tolerance.
 
 ### pipelines.mesh_postprocess.remeshing
 
-| Setting | Purpose and accepted value | Default / sample |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
 | **enabled** | Enable adaptive remeshing; boolean. | false |
 | **min_edge_length** | Minimum target edge length; finite number > 0 in input-coordinate units. | 0.02 |
@@ -205,7 +205,7 @@ are unitless. This mapping is used with simplification.mode tolerance.
 
 ### pipelines.mesh_postprocess.local_shrinkwrap
 
-| Setting | Purpose and accepted value | Default / sample |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
 | **enabled** | Enable bounded local shrinkwrap; boolean. | false |
 | **method** | Reconstruction method: occupancy_closing or local_sdf. | occupancy_closing |
@@ -233,7 +233,7 @@ are unitless. This mapping is used with simplification.mode tolerance.
 
 ### pipelines.mesh_postprocess.topology_validation
 
-| Setting | Purpose and accepted value | Default / sample |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
 | **enabled** | Enable topology validation; boolean. | false |
 | **mode** | Read-only validation (validate) or bounded repair (repair). | validate |
@@ -256,9 +256,9 @@ are unitless. This mapping is used with simplification.mode tolerance.
 
 ### pipelines.mesh_postprocess.appearance
 
-| Setting | Purpose and accepted value | Default / sample |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **color_srgb** | RGB display color for the whole output mesh; three finite components in [0, 1]. | Required; sample [0.72, 0.72, 0.72] |
+| **color_srgb** | RGB display color for the whole output mesh; three finite components in [0, 1]. | Required; template [0.72, 0.72, 0.72] |
 
 ## Adjust reconstruction and postprocessing
 
@@ -456,7 +456,7 @@ voxel size, or a smaller tile size in that case.
 
 `tsdf.truncation_voxels` sets the TSDF half-band distance in voxels
 (`truncation_voxels * voxel_size` in input-coordinate units; the full band
-spans `2 * truncation_voxels * voxel_size`). Both samples use `4.0`
+spans `2 * truncation_voxels * voxel_size`). The default is `4.0`
 (0.12 m half-band at 0.03 m voxels, 0.08 m at 0.02 m voxels, 0.20 m at 0.05 m voxels).
 
 - **Minimum (`2.0` voxels, all backends):** Bands at or below `1.0` voxel can
