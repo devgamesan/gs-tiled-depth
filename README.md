@@ -164,11 +164,14 @@ these reconstructions with camera poses matching the 3DGS captures.
   Default per-class budgets are 5 mm (`floor`, `stairs`, `ramp`), 10 mm
   (`obstacle`), 15 mm (`wall`, `unknown`), and 30 mm (`ceiling`, applied only to
   downward-facing horizontal surfaces above the scene median height). Missing
-  or low-confidence labels fall back conservatively to `unknown`. Open
-  boundaries, sharp features, semantic class boundaries, corrected surfaces,
-  and thin two-sided obstacles are locked, and patches that exceed error or
-  topology checks are rolled back. Leave `mode: ratio` (default) for existing
-  face-budget QEM behavior.
+  or low-confidence labels fall back conservatively to `unknown`. Shared patch
+  boundaries, tile seams, corrected surfaces, curve corners, and thin two-sided
+  obstacles are locked, while straight ridge, semantic-boundary, and open
+  boundary segments permit 1D collinear collapses. When enabled together with
+  `plane_flattening`, `post_plane_flattening: true` (default) runs tolerance
+  decimation after plane flattening so planarized surfaces simplify at near-zero
+  error. Patches that exceed error or topology checks are rolled back. Leave
+  `mode: ratio` (default) for existing face-budget QEM behavior.
 
 - **Partitioned final simplification.**
   `pipelines.mesh_postprocess.simplification.partitioned` defaults to

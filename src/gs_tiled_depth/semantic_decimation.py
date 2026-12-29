@@ -40,11 +40,18 @@ DEFAULT_CLASS_TOLERANCES_M: dict[str, float] = {
     "ceiling": 0.030,
 }
 
-_MAX_EXACT_MERGED_VERTICES = 64
+_MAX_EXACT_MERGED_VERTICES = 128
 _FACE_CLASS_BATCH = 500_000
 _THIN_RAY_BATCH = 100_000
 _QUERY_BATCH = 20_000
 _FLOAT32_QUANT_EPS = 1e-6
+_COS_COLLINEAR_ANGLE = float(np.cos(np.deg2rad(5.0)))
+_COLLINEAR_MAX_DIST_M = 0.0005
+_BOUNDARY_POLYLINE_TOL_M = 0.001
+
+_EDGE_KIND_FEATURE = np.uint8(1)
+_EDGE_KIND_SEMANTIC = np.uint8(2)
+_EDGE_KIND_BOUNDARY = np.uint8(4)
 
 
 def default_tolerance_decimation_settings() -> dict[str, Any]:
@@ -57,9 +64,10 @@ def default_tolerance_decimation_settings() -> dict[str, Any]:
         "thin_obstacle_thickness_m": 0.04,
         "min_confidence": 0.5,
         "min_views": 2,
-        "patch_target_faces": 50_000,
+        "patch_target_faces": 150_000,
         "validation_samples_per_patch": 4096,
         "check_self_intersections": False,
+        "post_plane_flattening": True,
     }
 
 
@@ -220,19 +228,20 @@ def resolve_face_classes(
     }
 
 
-def _detect_feature_and_class_boundary_vertices(
+def _detect_feature_and_class_boundary_edges(
     faces: np.ndarray,
     face_normals: np.ndarray,
     class_ids: np.ndarray,
     vertex_count: int,
     feature_angle_degrees: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Identify vertices on sharp feature edges and semantic class boundaries."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Identify sharp feature edges, semantic class boundary edges, and their vertex masks."""
     n_faces = len(faces)
     feature_verts = np.zeros(vertex_count, dtype=bool)
     semantic_boundary_verts = np.zeros(vertex_count, dtype=bool)
+    empty_i32 = np.empty(0, dtype=np.int32)
     if n_faces < 2:
-        return feature_verts, semantic_boundary_verts
+        return empty_i32, empty_i32, empty_i32, empty_i32, feature_verts, semantic_boundary_verts
 
     cos_threshold = float(np.cos(np.deg2rad(feature_angle_degrees)))
     u_arr = np.empty(n_faces * 3, dtype=np.int64)
@@ -258,7 +267,7 @@ def _detect_feature_and_class_boundary_vertices(
 
     pair_idx = np.flatnonzero(same)
     if not len(pair_idx):
-        return feature_verts, semantic_boundary_verts
+        return empty_i32, empty_i32, empty_i32, empty_i32, feature_verts, semantic_boundary_verts
 
     u_s = u_arr[order]
     v_s = v_arr[order]
@@ -270,16 +279,199 @@ def _detect_feature_and_class_boundary_vertices(
 
     diff_class = class_ids[f0] != class_ids[f1]
     if np.any(diff_class):
-        semantic_boundary_verts[pu[diff_class]] = True
-        semantic_boundary_verts[pv[diff_class]] = True
+        sem_u = pu[diff_class].astype(np.int32)
+        sem_v = pv[diff_class].astype(np.int32)
+        semantic_boundary_verts[sem_u] = True
+        semantic_boundary_verts[sem_v] = True
+    else:
+        sem_u = empty_i32
+        sem_v = empty_i32
 
     dots = np.einsum("ij,ij->i", face_normals[f0], face_normals[f1])
     sharp = dots < cos_threshold
     if np.any(sharp):
-        feature_verts[pu[sharp]] = True
-        feature_verts[pv[sharp]] = True
+        feat_u = pu[sharp].astype(np.int32)
+        feat_v = pv[sharp].astype(np.int32)
+        feature_verts[feat_u] = True
+        feature_verts[feat_v] = True
+    else:
+        feat_u = empty_i32
+        feat_v = empty_i32
 
+    return feat_u, feat_v, sem_u, sem_v, feature_verts, semantic_boundary_verts
+
+
+def _detect_feature_and_class_boundary_vertices(
+    faces: np.ndarray,
+    face_normals: np.ndarray,
+    class_ids: np.ndarray,
+    vertex_count: int,
+    feature_angle_degrees: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Identify vertices on sharp feature edges and semantic class boundaries."""
+    _, _, _, _, feature_verts, semantic_boundary_verts = _detect_feature_and_class_boundary_edges(
+        faces, face_normals, class_ids, vertex_count, feature_angle_degrees
+    )
     return feature_verts, semantic_boundary_verts
+
+
+def _unpack_boundary_edges(
+    boundary_mask: np.ndarray, boundary_keys: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Decode sorted rank-indexed boundary edge keys back into local vertex pairs."""
+    if not len(boundary_keys):
+        empty = np.empty(0, dtype=np.int32)
+        return empty, empty
+    boundary_ids = np.flatnonzero(boundary_mask).astype(np.int32)
+    keys_u64 = boundary_keys.view(np.uint64)
+    low_rank = (keys_u64 >> np.uint64(32)).astype(np.int64)
+    high_rank = (keys_u64 & np.uint64(0xFFFFFFFF)).astype(np.int64)
+    return boundary_ids[low_rank], boundary_ids[high_rank]
+
+
+@njit(cache=True)
+def _build_1d_vertex_constraints_numba(
+    n_verts,
+    hard_locked_in,
+    eu,
+    ev,
+    ekind,
+):
+    """Classify vertices into hard-locked, 1D collinear degree-2, or free interior."""
+    hard_locked = hard_locked_in.copy()
+    collinear_1d = np.zeros(n_verts, dtype=np.bool_)
+    col_n0 = np.full(n_verts, -1, dtype=np.int32)
+    col_n1 = np.full(n_verts, -1, dtype=np.int32)
+    v_kind = np.zeros(n_verts, dtype=np.uint8)
+    v_kind_union = np.zeros(n_verts, dtype=np.uint8)
+    deg = np.zeros(n_verts, dtype=np.int32)
+    kind_mismatch = np.zeros(n_verts, dtype=np.bool_)
+
+    for idx in range(len(eu)):
+        u = eu[idx]
+        v = ev[idx]
+        k = ekind[idx]
+        if u == v:
+            continue
+        v_kind_union[u] |= k
+        v_kind_union[v] |= k
+        du = deg[u] + 1
+        deg[u] = du
+        if du == 1:
+            col_n0[u] = v
+            v_kind[u] = k
+        elif du == 2:
+            col_n1[u] = v
+            if v_kind[u] != k:
+                kind_mismatch[u] = True
+        else:
+            kind_mismatch[u] = True
+
+        dv = deg[v] + 1
+        deg[v] = dv
+        if dv == 1:
+            col_n0[v] = u
+            v_kind[v] = k
+        elif dv == 2:
+            col_n1[v] = u
+            if v_kind[v] != k:
+                kind_mismatch[v] = True
+        else:
+            kind_mismatch[v] = True
+
+    for x in range(n_verts):
+        if hard_locked[x]:
+            continue
+        if deg[x] == 2 and not kind_mismatch[x] and col_n0[x] != col_n1[x]:
+            collinear_1d[x] = True
+        elif deg[x] > 0:
+            hard_locked[x] = True
+
+    return hard_locked, collinear_1d, col_n0, col_n1, v_kind, v_kind_union
+
+
+def _build_1d_constraints(
+    n_verts: int,
+    hard_locked_in: np.ndarray,
+    feat_u: np.ndarray,
+    feat_v: np.ndarray,
+    sem_u: np.ndarray,
+    sem_v: np.ndarray,
+    bound_u: np.ndarray,
+    bound_v: np.ndarray,
+    local_shared: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Merge feature, semantic, and open-boundary edges into per-vertex 1D constraints."""
+    hard_in = np.array(hard_locked_in, dtype=bool, copy=True)
+    # Lock real-boundary vertices directly adjacent to shared patch vertices so
+    # boundary edges touching local_shared stay completely untouched.
+    if local_shared is not None and np.any(local_shared) and len(bound_u):
+        touches_shared_u = local_shared[bound_u]
+        touches_shared_v = local_shared[bound_v]
+        if np.any(touches_shared_u):
+            hard_in[bound_v[touches_shared_u]] = True
+        if np.any(touches_shared_v):
+            hard_in[bound_u[touches_shared_v]] = True
+
+    parts_u = []
+    parts_v = []
+    parts_k = []
+    if len(feat_u):
+        parts_u.append(feat_u)
+        parts_v.append(feat_v)
+        parts_k.append(np.full(len(feat_u), _EDGE_KIND_FEATURE, dtype=np.uint8))
+    if len(sem_u):
+        parts_u.append(sem_u)
+        parts_v.append(sem_v)
+        parts_k.append(np.full(len(sem_u), _EDGE_KIND_SEMANTIC, dtype=np.uint8))
+    if len(bound_u):
+        # Exclude pure shared-cut edges (both endpoints shared); they are already hard-locked.
+        if local_shared is not None and np.any(local_shared):
+            keep_e = ~(local_shared[bound_u] & local_shared[bound_v])
+            bu = bound_u[keep_e]
+            bv = bound_v[keep_e]
+        else:
+            bu = bound_u
+            bv = bound_v
+        if len(bu):
+            parts_u.append(bu)
+            parts_v.append(bv)
+            parts_k.append(np.full(len(bu), _EDGE_KIND_BOUNDARY, dtype=np.uint8))
+
+    if not parts_u:
+        return (
+            hard_in,
+            np.zeros(n_verts, dtype=bool),
+            np.full(n_verts, -1, dtype=np.int32),
+            np.full(n_verts, -1, dtype=np.int32),
+            np.zeros(n_verts, dtype=np.uint8),
+            np.zeros(n_verts, dtype=np.uint8),
+        )
+
+    all_u = np.concatenate(parts_u).astype(np.int64, copy=False)
+    all_v = np.concatenate(parts_v).astype(np.int64, copy=False)
+    all_k = np.concatenate(parts_k)
+    fwd = all_u < all_v
+    eu = np.where(fwd, all_u, all_v)
+    ev = np.where(fwd, all_v, all_u)
+
+    keys = (eu.astype(np.uint64) << np.uint64(32)) | ev.astype(np.uint64)
+    order = np.argsort(keys, kind="quicksort")
+    keys_s = keys[order]
+    eu_s = eu[order]
+    ev_s = ev[order]
+    ek_s = all_k[order]
+
+    # Merge duplicate (u, v) edges across kinds by OR-ing kind bitmasks.
+    first = np.empty(len(keys_s), dtype=bool)
+    first[0] = True
+    first[1:] = keys_s[1:] != keys_s[:-1]
+    group_starts = np.flatnonzero(first)
+    merged_u = eu_s[group_starts].astype(np.int32)
+    merged_v = ev_s[group_starts].astype(np.int32)
+    merged_k = np.bitwise_or.reduceat(ek_s, group_starts)
+
+    return _build_1d_vertex_constraints_numba(n_verts, hard_in, merged_u, merged_v, merged_k)
 
 
 def _detect_thin_obstacle_vertices(
@@ -542,6 +734,39 @@ def _checks_normal_deviation(
 
 
 @njit(cache=True)
+def _is_collinear_drop(positions, keep, drop, other_n, max_perp_dist, cos_min_angle):
+    """Return True if drop lies strictly between keep and other_n along a straight segment."""
+    if other_n < 0 or other_n == keep or other_n == drop:
+        return False
+    abx = positions[other_n, 0] - positions[keep, 0]
+    aby = positions[other_n, 1] - positions[keep, 1]
+    abz = positions[other_n, 2] - positions[keep, 2]
+    ab2 = abx * abx + aby * aby + abz * abz
+    if ab2 <= 1e-24:
+        return False
+    apx = positions[drop, 0] - positions[keep, 0]
+    apy = positions[drop, 1] - positions[keep, 1]
+    apz = positions[drop, 2] - positions[keep, 2]
+    t = (apx * abx + apy * aby + apz * abz) / ab2
+    if t <= 0.0 or t >= 1.0:
+        return False
+    rx = apx - t * abx
+    ry = apy - t * aby
+    rz = apz - t * abz
+    if rx * rx + ry * ry + rz * rz > max_perp_dist * max_perp_dist:
+        return False
+    pbx = positions[other_n, 0] - positions[drop, 0]
+    pby = positions[other_n, 1] - positions[drop, 1]
+    pbz = positions[other_n, 2] - positions[drop, 2]
+    ap_len = np.sqrt(apx * apx + apy * apy + apz * apz)
+    pb_len = np.sqrt(pbx * pbx + pby * pby + pbz * pbz)
+    if ap_len <= 1e-12 or pb_len <= 1e-12:
+        return False
+    cos_ang = (apx * pbx + apy * pby + apz * pbz) / (ap_len * pb_len)
+    return cos_ang >= cos_min_angle
+
+
+@njit(cache=True)
 def _evaluate_candidate(
     faces,
     head,
@@ -554,35 +779,38 @@ def _evaluate_candidate(
     cx,
     cy,
     cz,
-    bound_k,
-    bound_d,
+    fwd_bound_k,
+    fwd_bound_d,
+    bwd_bound_k,
+    bwd_bound_d,
+    max_init_err_merged,
     merged_head,
     merged_next,
     merged_count,
     budget,
     cos_max_dev,
 ):
-    """Evaluate a collapse candidate; return (ok, new_bound, step_err)."""
+    """Evaluate a collapse candidate; return (ok, new_fwd, new_bwd, step_err)."""
     pt = np.empty(3, dtype=np.float64)
     pt[0] = cx
     pt[1] = cy
     pt[2] = cz
     if not _preserves_surface(faces, head, links, positions, keep, drop, pt):
-        return False, 1e300, 1e300
+        return False, 1e300, 1e300, 1e300
     if not _preserves_surface(faces, head, links, positions, drop, keep, pt):
-        return False, 1e300, 1e300
+        return False, 1e300, 1e300, 1e300
     if not _checks_normal_deviation(
         faces, head, links, positions, orig_normals, keep, drop, cx, cy, cz, cos_max_dev
     ):
-        return False, 1e300, 1e300
+        return False, 1e300, 1e300, 1e300
     if not _checks_normal_deviation(
         faces, head, links, positions, orig_normals, drop, keep, cx, cy, cz, cos_max_dev
     ):
-        return False, 1e300, 1e300
+        return False, 1e300, 1e300, 1e300
 
     fwd = _min_dist_to_old_ring(cx, cy, cz, faces, head, links, positions, keep, drop)
     if fwd > budget:
-        return False, fwd, fwd
+        return False, fwd, 1e300, fwd
 
     step_k = _min_dist_to_new_ring(
         positions[keep, 0],
@@ -613,7 +841,7 @@ def _evaluate_candidate(
         cz,
     )
     if step_k >= 1e299 or step_d >= 1e299:
-        return False, 1e300, 1e300
+        return False, 1e300, 1e300, 1e300
 
     # Check chord deviation of new surviving 1-ring triangle centroids and edge midpoints
     # against the current 1-ring so long edges spanning curved bumps are caught before rollback.
@@ -635,7 +863,7 @@ def _evaluate_candidate(
             if d_tri > chord_err:
                 chord_err = d_tri
             if chord_err > budget:
-                return False, chord_err, chord_err
+                return False, chord_err, 1e300, chord_err
             ex = 0.5 * (cx + positions[a, 0])
             ey = 0.5 * (cy + positions[a, 1])
             ez = 0.5 * (cz + positions[a, 2])
@@ -643,11 +871,13 @@ def _evaluate_candidate(
             if d_e > chord_err:
                 chord_err = d_e
             if chord_err > budget:
-                return False, chord_err, chord_err
+                return False, chord_err, 1e300, chord_err
 
-    # Conservative bound propagates previous accumulated deviation + step shift.
-    step_max = max(step_k, step_d, fwd, chord_err)
-    propagated = max(bound_k + step_max, bound_d + step_max)
+    fwd_step = fwd if fwd >= chord_err else chord_err
+    new_fwd = (fwd_bound_k if fwd_bound_k >= fwd_bound_d else fwd_bound_d) + fwd_step
+    if new_fwd > budget:
+        return False, new_fwd, 1e300, fwd_step
+
     total_merged = merged_count[keep] + merged_count[drop]
     if total_merged <= _MAX_EXACT_MERGED_VERTICES:
         bwd_exact = 0.0
@@ -670,17 +900,17 @@ def _evaluate_candidate(
                 )
                 if d > bwd_exact:
                     bwd_exact = d
-                if bwd_exact > budget:
-                    return False, bwd_exact, max(fwd, bwd_exact, chord_err)
+                if bwd_exact + max_init_err_merged > budget:
+                    return False, new_fwd, bwd_exact + max_init_err_merged, max(fwd_step, bwd_exact)
                 cur = merged_next[cur]
-        new_bound = max(fwd, bwd_exact, chord_err, propagated)
+        new_bwd = bwd_exact + max_init_err_merged
     else:
-        bwd_exact = max(step_k, step_d)
-        new_bound = propagated
+        bwd_exact = step_k if step_k >= step_d else step_d
+        new_bwd = (bwd_bound_k if bwd_bound_k >= bwd_bound_d else bwd_bound_d) + bwd_exact
 
-    if new_bound > budget:
-        return False, new_bound, max(fwd, bwd_exact, chord_err)
-    return True, new_bound, max(fwd, bwd_exact, chord_err)
+    if new_bwd > budget:
+        return False, new_fwd, new_bwd, max(fwd_step, bwd_exact)
+    return True, new_fwd, new_bwd, max(fwd_step, bwd_exact)
 
 
 @njit(cache=True)
@@ -689,23 +919,38 @@ def _replay_tolerance_numba(
     orig_positions,
     orig_normals,
     vertex_tol,
-    protected,
+    hard_locked_in,
+    collinear_1d_in,
+    col_n0_in,
+    col_n1_in,
+    v_kind,
+    v_kind_union,
     collapses,
     order,
     native_points,
     has_native,
     cos_max_dev,
     min_face_count,
+    collinear_max_dist_units,
+    cos_collinear_angle,
+    init_fwd_bound,
+    init_bwd_bound,
+    init_base_err,
 ):
-    """Replay QEM collapses while enforcing local tolerance, link condition, and normal bounds."""
+    """Replay QEM collapses with 1D collinear, one-sided, and tightened error bounds."""
     vcount = len(orig_positions)
     fcount = len(original_faces)
     positions = orig_positions.copy()
     faces = original_faces.copy()
     tol = vertex_tol.copy()
-    frozen = protected.copy()
+    hard_locked = hard_locked_in.copy()
+    collinear_1d = collinear_1d_in.copy()
+    col_n0 = col_n0_in.copy()
+    col_n1 = col_n1_in.copy()
     dirty = np.zeros(vcount, dtype=np.bool_)
-    bound = np.zeros(vcount, dtype=np.float64)
+    fwd_bound = init_fwd_bound.copy()
+    bwd_bound = init_bwd_bound.copy()
+    max_init_err = init_base_err.copy()
 
     merged_head = np.arange(vcount, dtype=np.int32)
     merged_tail = np.arange(vcount, dtype=np.int32)
@@ -733,6 +978,8 @@ def _replay_tolerance_numba(
     face_alive = np.ones(fcount, dtype=np.bool_)
     alive_faces = fcount
     accepted = 0
+    accepted_collinear_1d = 0
+    accepted_one_sided = 0
     rejected_protected = 0
     rejected_topology = 0
     rejected_error = 0
@@ -746,9 +993,72 @@ def _replay_tolerance_numba(
             continue
         if head[keep] < 0 or head[drop] < 0:
             continue
-        if frozen[keep] or frozen[drop]:
+
+        # Swap symmetrically when drop is constrained and keep is less constrained,
+        # so hard-locked vertices (including local_shared) and 1D curves are never lost.
+        swapped = False
+        if (hard_locked[drop] or collinear_1d[drop]) and (
+            not hard_locked[keep] and not collinear_1d[keep]
+        ):
+            keep, drop = drop, keep
+            swapped = True
+        elif hard_locked[drop] and collinear_1d[keep]:
+            if (drop == col_n0[keep] or drop == col_n1[keep]) and (
+                (v_kind_union[drop] & v_kind[keep]) == v_kind[keep]
+            ):
+                keep, drop = drop, keep
+                swapped = True
+
+        if hard_locked[drop]:
             rejected_protected += 1
             continue
+
+        keep_constrained = hard_locked[keep] or collinear_1d[keep]
+        drop_col = collinear_1d[drop]
+        mode = 0  # 0: free-free, 1: one-sided interior->constrained, 2: collinear 1D
+        col_other = -1
+
+        budget = tol[keep] if tol[keep] < tol[drop] else tol[drop]
+        if budget <= 0.0:
+            rejected_protected += 1
+            continue
+
+        if drop_col:
+            # Case 3: 1D collinear collapse along drop's curve onto neighbor keep.
+            if keep == col_n0[drop]:
+                col_other = col_n1[drop]
+            elif keep == col_n1[drop]:
+                col_other = col_n0[drop]
+            else:
+                rejected_protected += 1
+                continue
+            if (v_kind_union[keep] & v_kind[drop]) != v_kind[drop]:
+                rejected_protected += 1
+                continue
+            # Prevent collapsing a 3-edge 1D loop into a 2-edge loop.
+            if collinear_1d[keep] and (col_other == col_n0[keep] or col_other == col_n1[keep]):
+                rejected_protected += 1
+                continue
+            if (
+                col_other >= 0
+                and collinear_1d[col_other]
+                and (col_n0[col_other] == keep or col_n1[col_other] == keep)
+            ):
+                rejected_protected += 1
+                continue
+            max_perp = budget * 0.1
+            if collinear_max_dist_units < max_perp:
+                max_perp = collinear_max_dist_units
+            if not _is_collinear_drop(
+                positions, keep, drop, col_other, max_perp, cos_collinear_angle
+            ):
+                rejected_protected += 1
+                continue
+            mode = 2
+        elif keep_constrained:
+            # Case 2: one-sided collapse of free interior drop onto constrained keep.
+            mode = 1
+
         first, second = _neighbors(faces, head, links, keep, drop, marks, stamp * 2)
         if first == -1:
             rejected_topology += 1
@@ -757,30 +1067,22 @@ def _replay_tolerance_numba(
             rejected_topology += 1
             continue
 
-        budget = tol[keep] if tol[keep] < tol[drop] else tol[drop]
-        if budget <= 0.0:
-            rejected_protected += 1
-            continue
+        max_init_merged = (
+            max_init_err[keep] if max_init_err[keep] >= max_init_err[drop] else max_init_err[drop]
+        )
 
         best_ok = False
         best_cx = 0.0
         best_cy = 0.0
         best_cz = 0.0
-        best_bound = 1e300
+        best_fwd = 1e300
+        best_bwd = 1e300
         best_step = 1e300
 
-        # Try native final QEM position first when clean, then fallback candidates.
-        if (
-            has_native
-            and last[keep] == stamp
-            and native[keep] >= 0
-            and not dirty[keep]
-            and not dirty[drop]
-        ):
-            nx = native_points[native[keep], 0]
-            ny = native_points[native[keep], 1]
-            nz = native_points[native[keep], 2]
-            ok, nb, se = _evaluate_candidate(
+        if mode > 0:
+            # Keep stays strictly fixed at its current position.
+            cx, cy, cz = positions[keep, 0], positions[keep, 1], positions[keep, 2]
+            ok, nf, nb, se = _evaluate_candidate(
                 faces,
                 head,
                 links,
@@ -789,11 +1091,14 @@ def _replay_tolerance_numba(
                 orig_normals,
                 keep,
                 drop,
-                nx,
-                ny,
-                nz,
-                bound[keep],
-                bound[drop],
+                cx,
+                cy,
+                cz,
+                fwd_bound[keep],
+                fwd_bound[drop],
+                bwd_bound[keep],
+                bwd_bound[drop],
+                max_init_merged,
                 merged_head,
                 merged_next,
                 merged_count,
@@ -802,23 +1107,22 @@ def _replay_tolerance_numba(
             )
             if ok:
                 best_ok = True
-                best_cx, best_cy, best_cz = nx, ny, nz
-                best_bound = nb
-                best_step = se
-
-        if not best_ok:
-            # Evaluate keep, drop, and midpoint positions.
-            mx = 0.5 * (positions[keep, 0] + positions[drop, 0])
-            my = 0.5 * (positions[keep, 1] + positions[drop, 1])
-            mz = 0.5 * (positions[keep, 2] + positions[drop, 2])
-            for ci in range(3):
-                if ci == 0:
-                    cx, cy, cz = positions[keep, 0], positions[keep, 1], positions[keep, 2]
-                elif ci == 1:
-                    cx, cy, cz = positions[drop, 0], positions[drop, 1], positions[drop, 2]
-                else:
-                    cx, cy, cz = mx, my, mz
-                ok, nb, se = _evaluate_candidate(
+                best_cx, best_cy, best_cz = cx, cy, cz
+                best_fwd, best_bwd, best_step = nf, nb, se
+        else:
+            # Case 1: free-free collapse; try native final QEM position first when clean.
+            if (
+                not swapped
+                and has_native
+                and last[keep] == stamp
+                and native[keep] >= 0
+                and not dirty[keep]
+                and not dirty[drop]
+            ):
+                nx = native_points[native[keep], 0]
+                ny = native_points[native[keep], 1]
+                nz = native_points[native[keep], 2]
+                ok, nf, nb, se = _evaluate_candidate(
                     faces,
                     head,
                     links,
@@ -827,25 +1131,73 @@ def _replay_tolerance_numba(
                     orig_normals,
                     keep,
                     drop,
-                    cx,
-                    cy,
-                    cz,
-                    bound[keep],
-                    bound[drop],
+                    nx,
+                    ny,
+                    nz,
+                    fwd_bound[keep],
+                    fwd_bound[drop],
+                    bwd_bound[keep],
+                    bwd_bound[drop],
+                    max_init_merged,
                     merged_head,
                     merged_next,
                     merged_count,
                     budget,
                     cos_max_dev,
                 )
-                if ok and (not best_ok or se < best_step or (se == best_step and nb < best_bound)):
+                if ok:
                     best_ok = True
-                    best_cx, best_cy, best_cz = cx, cy, cz
-                    best_bound = nb
-                    best_step = se
+                    best_cx, best_cy, best_cz = nx, ny, nz
+                    best_fwd, best_bwd, best_step = nf, nb, se
+
+            if not best_ok:
+                mx = 0.5 * (positions[keep, 0] + positions[drop, 0])
+                my = 0.5 * (positions[keep, 1] + positions[drop, 1])
+                mz = 0.5 * (positions[keep, 2] + positions[drop, 2])
+                for ci in range(3):
+                    if ci == 0:
+                        cx, cy, cz = positions[keep, 0], positions[keep, 1], positions[keep, 2]
+                    elif ci == 1:
+                        cx, cy, cz = positions[drop, 0], positions[drop, 1], positions[drop, 2]
+                    else:
+                        cx, cy, cz = mx, my, mz
+                    ok, nf, nb, se = _evaluate_candidate(
+                        faces,
+                        head,
+                        links,
+                        positions,
+                        orig_positions,
+                        orig_normals,
+                        keep,
+                        drop,
+                        cx,
+                        cy,
+                        cz,
+                        fwd_bound[keep],
+                        fwd_bound[drop],
+                        bwd_bound[keep],
+                        bwd_bound[drop],
+                        max_init_merged,
+                        merged_head,
+                        merged_next,
+                        merged_count,
+                        budget,
+                        cos_max_dev,
+                    )
+                    best_bound = best_fwd if best_fwd >= best_bwd else best_bwd
+                    cur_bound = nf if nf >= nb else nb
+                    if ok and (
+                        not best_ok
+                        or se < best_step
+                        or (se == best_step and cur_bound < best_bound)
+                    ):
+                        best_ok = True
+                        best_cx, best_cy, best_cz = cx, cy, cz
+                        best_fwd, best_bwd, best_step = nf, nb, se
 
         if not best_ok:
-            dirty[keep] = True
+            if mode == 0:
+                dirty[keep] = True
             dirty[drop] = True
             rejected_error += 1
             continue
@@ -855,7 +1207,36 @@ def _replay_tolerance_numba(
         positions[keep, 1] = best_cy
         positions[keep, 2] = best_cz
         tol[keep] = budget
-        bound[keep] = best_bound
+        fwd_bound[keep] = best_fwd
+        bwd_bound[keep] = best_bwd
+        max_init_err[keep] = max_init_merged
+
+        # Update 1D neighbor links when collapsing a collinear vertex.
+        if mode == 2:
+            collinear_1d[drop] = False
+            if col_other >= 0 and collinear_1d[col_other]:
+                if col_n0[col_other] == drop:
+                    col_n0[col_other] = keep
+                elif col_n1[col_other] == drop:
+                    col_n1[col_other] = keep
+                if (
+                    col_n0[col_other] == col_n1[col_other]
+                    or col_n0[col_other] == col_other
+                    or col_n1[col_other] == col_other
+                ):
+                    collinear_1d[col_other] = False
+                    hard_locked[col_other] = True
+            if collinear_1d[keep]:
+                if col_n0[keep] == drop:
+                    col_n0[keep] = col_other
+                elif col_n1[keep] == drop:
+                    col_n1[keep] = col_other
+                if col_n0[keep] == col_n1[keep] or col_n0[keep] == keep or col_n1[keep] == keep:
+                    collinear_1d[keep] = False
+                    hard_locked[keep] = True
+            accepted_collinear_1d += 1
+        elif mode == 1:
+            accepted_one_sided += 1
 
         # Splice merged original-vertex lists.
         merged_next[merged_tail[keep]] = merged_head[drop]
@@ -907,9 +1288,12 @@ def _replay_tolerance_numba(
             out_idx += 1
 
     out_vertices = positions[comp_order]
+    out_bounds = np.empty(len(comp_order), dtype=np.float64)
     max_bound = 0.0
     for i in range(len(comp_order)):
-        bval = bound[comp_order[i]]
+        vi = comp_order[i]
+        bval = fwd_bound[vi] if fwd_bound[vi] >= bwd_bound[vi] else bwd_bound[vi]
+        out_bounds[i] = bval
         if bval > max_bound:
             max_bound = bval
 
@@ -918,9 +1302,12 @@ def _replay_tolerance_numba(
         out_faces,
         surv_orig_ids,
         comp_order,
-        bound[comp_order],
+        out_bounds,
+        max_init_err[comp_order],
         max_bound,
         accepted,
+        accepted_collinear_1d,
+        accepted_one_sided,
         rejected_protected,
         rejected_topology,
         rejected_error,
@@ -939,6 +1326,36 @@ def _distance_stats(values: np.ndarray, scale: float) -> dict[str, float]:
     }
 
 
+def _build_raycasting_scene(vertices_f32: np.ndarray, faces: np.ndarray):
+    import open3d as o3d
+
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(
+        o3d.core.Tensor(
+            np.ascontiguousarray(vertices_f32, dtype=np.float32), dtype=o3d.core.Dtype.Float32
+        ),
+        o3d.core.Tensor(np.ascontiguousarray(faces, dtype=np.uint32), dtype=o3d.core.Dtype.UInt32),
+    )
+    return scene
+
+
+def _query_closest_distances(scene, points: np.ndarray) -> np.ndarray:
+    import open3d as o3d
+
+    pts32 = np.ascontiguousarray(points, dtype=np.float32)
+    if not len(pts32):
+        return np.empty(0, dtype=np.float64)
+    chunks = []
+    for start in range(0, len(pts32), _QUERY_BATCH):
+        stop = min(start + _QUERY_BATCH, len(pts32))
+        closest = scene.compute_closest_points(
+            o3d.core.Tensor(pts32[start:stop], dtype=o3d.core.Dtype.Float32)
+        )
+        diff = pts32[start:stop] - closest["points"].numpy()
+        chunks.append(np.linalg.norm(diff, axis=1).astype(np.float64))
+    return np.concatenate(chunks)
+
+
 def compute_bidirectional_surface_distances(
     vertices_a: np.ndarray,
     faces_a: np.ndarray,
@@ -947,10 +1364,9 @@ def compute_bidirectional_surface_distances(
     *,
     sample_count: int = 20_000,
     seed: int = 42,
+    scene_a=None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return (d_ab, face_ids_a, d_ba, face_ids_b) using Open3D RaycastingScene."""
-    import open3d as o3d
-
     if len(faces_a) == 0 or len(faces_b) == 0:
         empty_f = np.empty(0, dtype=np.float64)
         empty_i = np.empty(0, dtype=np.int64)
@@ -966,30 +1382,11 @@ def compute_bidirectional_surface_distances(
     samples_a, fids_a = trimesh.sample.sample_surface(mesh_a, n, seed=seed)
     samples_b, fids_b = trimesh.sample.sample_surface(mesh_b, n, seed=seed + 1)
 
-    def _build_scene(v: np.ndarray, f: np.ndarray) -> o3d.t.geometry.RaycastingScene:
-        scene = o3d.t.geometry.RaycastingScene()
-        scene.add_triangles(
-            o3d.core.Tensor(v, dtype=o3d.core.Dtype.Float32),
-            o3d.core.Tensor(np.ascontiguousarray(f, dtype=np.uint32), dtype=o3d.core.Dtype.UInt32),
-        )
-        return scene
-
-    def _query(scene: o3d.t.geometry.RaycastingScene, pts: np.ndarray) -> np.ndarray:
-        pts32 = np.ascontiguousarray(pts, dtype=np.float32)
-        chunks = []
-        for start in range(0, len(pts32), _QUERY_BATCH):
-            stop = min(start + _QUERY_BATCH, len(pts32))
-            closest = scene.compute_closest_points(
-                o3d.core.Tensor(pts32[start:stop], dtype=o3d.core.Dtype.Float32)
-            )
-            diff = pts32[start:stop] - closest["points"].numpy()
-            chunks.append(np.linalg.norm(diff, axis=1).astype(np.float64))
-        return np.concatenate(chunks)
-
-    scene_a = _build_scene(va, faces_a)
-    scene_b = _build_scene(vb, faces_b)
-    d_ab = _query(scene_b, np.asarray(samples_a))
-    d_ba = _query(scene_a, np.asarray(samples_b))
+    if scene_a is None:
+        scene_a = _build_raycasting_scene(va, faces_a)
+    scene_b = _build_raycasting_scene(vb, faces_b)
+    d_ab = _query_closest_distances(scene_b, np.asarray(samples_a))
+    d_ba = _query_closest_distances(scene_a, np.asarray(samples_b))
     return (
         d_ab,
         np.asarray(fids_a, dtype=np.int64),
@@ -998,12 +1395,341 @@ def compute_bidirectional_surface_distances(
     )
 
 
+def _edge_keys_from_pairs(u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    if not len(u):
+        return np.empty(0, dtype=np.uint64)
+    u64 = u.astype(np.uint64)
+    v64 = v.astype(np.uint64)
+    lo = np.minimum(u64, v64)
+    hi = np.maximum(u64, v64)
+    keys = (lo << np.uint64(32)) | hi
+    keys.sort()
+    return keys
+
+
+def _validate_patch_boundary(
+    before_boundary: np.ndarray,
+    before_bound_u: np.ndarray,
+    before_bound_v: np.ndarray,
+    before_keys_len: int,
+    before_nm: int,
+    before_v: np.ndarray,
+    local_shared: np.ndarray,
+    after_v: np.ndarray,
+    after_f: np.ndarray,
+    comp_order: np.ndarray,
+    preserve_border: bool,
+) -> str | None:
+    after_boundary, after_keys, after_nm, after_dup = topology_with_boundary(after_f, len(after_v))
+    if after_dup:
+        return "duplicate_faces"
+    if after_nm > before_nm:
+        return "non_manifold_edges"
+
+    has_shared = bool(np.any(local_shared))
+    if has_shared:
+        # All shared patch vertices must survive at exact original positions.
+        shared_in_after = local_shared[comp_order]
+        if int(np.count_nonzero(shared_in_after)) != int(np.count_nonzero(local_shared)):
+            return "shared_vertex_dropped"
+        after_shared_ids = comp_order[shared_in_after]
+        if not np.array_equal(after_v[shared_in_after], before_v[after_shared_ids]):
+            return "shared_vertex_displaced"
+
+        # Every original boundary edge touching a shared vertex must remain intact.
+        touches_shared_before = local_shared[before_bound_u] | local_shared[before_bound_v]
+        if np.any(touches_shared_before):
+            after_bu, after_bv = _unpack_boundary_edges(after_boundary, after_keys)
+            after_bu_orig = comp_order[after_bu]
+            after_bv_orig = comp_order[after_bv]
+            touches_shared_after = local_shared[after_bu_orig] | local_shared[after_bv_orig]
+            req_keys = _edge_keys_from_pairs(
+                before_bound_u[touches_shared_before], before_bound_v[touches_shared_before]
+            )
+            got_keys = _edge_keys_from_pairs(
+                after_bu_orig[touches_shared_after], after_bv_orig[touches_shared_after]
+            )
+            if len(req_keys) != len(got_keys) or not np.array_equal(req_keys, got_keys):
+                return "shared_boundary_changed"
+
+    if preserve_border:
+        if len(after_keys) > before_keys_len:
+            return "boundary_changed"
+        if len(before_boundary):
+            if not len(after_boundary):
+                return "boundary_changed"
+            before_bpts = before_v[before_boundary]
+            after_bpts = after_v[after_boundary]
+            if not np.array_equal(after_bpts, before_bpts):
+                dist_b, _ = cKDTree(before_bpts).query(after_bpts)
+                if float(dist_b.max()) > 1e-10:
+                    return "boundary_displaced"
+    return None
+
+
+def _run_patch_replay_and_validate(
+    local_v: np.ndarray,
+    local_f: np.ndarray,
+    orig_v: np.ndarray,
+    orig_f: np.ndarray,
+    orig_class_ids: np.ndarray,
+    cur_class_ids: np.ndarray,
+    vertex_tol: np.ndarray,
+    hard_locked_in: np.ndarray,
+    local_shared: np.ndarray,
+    orig_shared_mask: np.ndarray,
+    feature_angle: float,
+    preserve_border: bool,
+    class_tols_units: np.ndarray,
+    global_tol_units: float,
+    scale_m: float,
+    cos_max_dev: float,
+    collinear_max_dist_units: float,
+    voxel_size: float,
+    validation_samples: int,
+    check_self_intersections: bool,
+    min_face_count: int,
+    seed: int,
+    scene_orig,
+    before_boundary: np.ndarray,
+    before_bound_u: np.ndarray,
+    before_bound_v: np.ndarray,
+    before_keys_len: int,
+    before_nm: int,
+    before_topo_counts: dict[str, int],
+    init_fwd_bound: np.ndarray,
+    init_bwd_bound: np.ndarray,
+    init_base_err: np.ndarray,
+    has_base_err: bool,
+    orig_map_v: np.ndarray | None = None,
+    orig_map_f: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Run one QEM replay pass and validate against the reference patch."""
+    import fast_simplification
+
+    n_faces = len(local_f)
+    n_verts = len(local_v)
+    out: dict[str, Any] = {
+        "accepted": False,
+        "reason": None,
+        "collapse_stats": {
+            "accepted": 0,
+            "accepted_collinear_1d": 0,
+            "accepted_one_sided": 0,
+            "rejected_protected": 0,
+            "rejected_topology": 0,
+            "rejected_error": 0,
+        },
+    }
+    target_count = max(4, min(n_faces - 1, max(int(min_face_count), 4)))
+    if target_count >= n_faces or n_faces < 4:
+        out["reason"] = "min_face_count_reached"
+        return out
+
+    try:
+        native_pts, native_tris, collapses = fast_simplification.simplify(
+            local_v * scale_m,
+            local_f,
+            target_count=target_count,
+            preserve_border=preserve_border,
+            return_collapses=True,
+            agg=7,
+        )
+    except Exception as exc:
+        out["reason"] = f"simplifier_error:{type(exc).__name__}"
+        return out
+
+    collapses_arr = np.asarray(collapses, dtype=np.int32).reshape(-1, 2)
+    if not len(collapses_arr):
+        out["reason"] = "no_collapses_proposed"
+        return out
+
+    native_pts_arr = np.asarray(native_pts, dtype=np.float64).reshape(-1, 3) / scale_m
+    native_tris_arr = np.asarray(native_tris).reshape(-1, 3)
+    order = native_roots(local_f, n_verts, native_tris_arr, collapses_arr)
+    has_native = order is not None and len(order) == len(native_pts_arr)
+    order_arr = np.asarray(order, dtype=np.int32) if has_native else np.empty(0, dtype=np.int32)
+    del native_tris, native_tris_arr, collapses
+
+    cur_normals, _, _ = _face_normals_and_centers(local_v, local_f)
+    feat_u, feat_v, sem_u, sem_v, _, _ = _detect_feature_and_class_boundary_edges(
+        local_f, cur_normals, cur_class_ids, n_verts, feature_angle
+    )
+    if preserve_border:
+        cur_bound_mask, cur_bound_keys, _, _ = topology_with_boundary(local_f, n_verts)
+        cur_bu, cur_bv = _unpack_boundary_edges(cur_bound_mask, cur_bound_keys)
+    else:
+        cur_bu = np.empty(0, dtype=np.int32)
+        cur_bv = np.empty(0, dtype=np.int32)
+
+    hard_locked, collinear_1d, col_n0, col_n1, v_kind, v_kind_union = _build_1d_constraints(
+        n_verts, hard_locked_in, feat_u, feat_v, sem_u, sem_v, cur_bu, cur_bv, local_shared
+    )
+    del feat_u, feat_v, sem_u, sem_v, cur_bu, cur_bv
+
+    (
+        cand_v,
+        cand_f,
+        surv_local_ids,
+        comp_local,
+        cand_vertex_bounds,
+        cand_max_init_err,
+        max_bound,
+        n_acc,
+        n_acc_col,
+        n_acc_one,
+        n_rej_prot,
+        n_rej_topo,
+        n_rej_err,
+    ) = _replay_tolerance_numba(
+        local_f,
+        local_v,
+        cur_normals,
+        np.ascontiguousarray(vertex_tol, dtype=np.float64),
+        np.ascontiguousarray(hard_locked, dtype=np.bool_),
+        np.ascontiguousarray(collinear_1d, dtype=np.bool_),
+        col_n0,
+        col_n1,
+        v_kind,
+        v_kind_union,
+        collapses_arr,
+        order_arr,
+        native_pts_arr,
+        bool(has_native),
+        float(cos_max_dev),
+        int(max(4, min_face_count)),
+        float(collinear_max_dist_units),
+        float(_COS_COLLINEAR_ANGLE),
+        np.ascontiguousarray(init_fwd_bound, dtype=np.float64),
+        np.ascontiguousarray(init_bwd_bound, dtype=np.float64),
+        np.ascontiguousarray(init_base_err, dtype=np.float64),
+    )
+    out["collapse_stats"] = {
+        "accepted": int(n_acc),
+        "accepted_collinear_1d": int(n_acc_col),
+        "accepted_one_sided": int(n_acc_one),
+        "rejected_protected": int(n_rej_prot),
+        "rejected_topology": int(n_rej_topo),
+        "rejected_error": int(n_rej_err),
+    }
+    if n_acc == 0 or len(cand_f) >= n_faces:
+        out["reason"] = "no_valid_collapses"
+        return out
+    if len(cand_f) < 4:
+        out["reason"] = "empty_result"
+        return out
+
+    comp_orig = comp_local if orig_map_v is None else orig_map_v[comp_local]
+    surv_orig_ids = surv_local_ids if orig_map_f is None else orig_map_f[surv_local_ids]
+
+    b_reason = _validate_patch_boundary(
+        before_boundary,
+        before_bound_u,
+        before_bound_v,
+        before_keys_len,
+        before_nm,
+        orig_v,
+        orig_shared_mask,
+        cand_v,
+        cand_f,
+        comp_orig,
+        preserve_border,
+    )
+    if b_reason is not None:
+        out["reason"] = b_reason
+        return out
+
+    topo_opts = {
+        "check_self_intersections": bool(check_self_intersections),
+        "check_t_junctions": False,
+        "max_reported_locations": 8,
+    }
+    after_mesh = trimesh.Trimesh(vertices=cand_v, faces=cand_f, process=False)
+    after_topo = validate_mesh_topology(after_mesh, voxel_size=voxel_size, settings=topo_opts)
+    checked_keys = ["non_manifold_edges", "duplicate_faces", "degenerate_faces"]
+    if check_self_intersections:
+        checked_keys.append("self_intersections")
+    for key in checked_keys:
+        if after_topo["counts"][key] > before_topo_counts[key]:
+            out["reason"] = f"topology_{key}_increased"
+            return out
+
+    # Bidirectional surface distance validation against orig_v / orig_f.
+    n_samples = max(64, min(int(validation_samples), max(64, len(orig_f) * 4)))
+    d_ab, fids_a, d_ba, fids_b = compute_bidirectional_surface_distances(
+        orig_v, orig_f, cand_v, cand_f, sample_count=n_samples, seed=seed, scene_a=scene_orig
+    )
+    c_ab = orig_class_ids[fids_a]
+    cand_classes = orig_class_ids[surv_orig_ids]
+    c_ba = cand_classes[fids_b]
+
+    if has_base_err:
+        orig_face_base = init_base_err[orig_f].max(axis=1)
+        cand_face_base = cand_max_init_err[cand_f].max(axis=1)
+        d_ab_chk = d_ab + orig_face_base[fids_a]
+        d_ba_chk = d_ba + cand_face_base[fids_b]
+    else:
+        d_ab_chk = d_ab
+        d_ba_chk = d_ba
+
+    sym = np.concatenate((d_ab_chk, d_ba_chk))
+    eps = _FLOAT32_QUANT_EPS
+    sym_p95 = float(np.percentile(sym, 95))
+    if sym_p95 > global_tol_units + eps:
+        out["reason"] = "global_tolerance_p95_exceeded"
+        return out
+    if float(np.max(sym)) > global_tol_units * 1.1 + eps:
+        out["reason"] = "global_tolerance_max_exceeded"
+        return out
+
+    for cid in range(len(CLASS_NAMES_DECIMATION)):
+        cls_d = np.concatenate((d_ab_chk[c_ab == cid], d_ba_chk[c_ba == cid]))
+        if not len(cls_d):
+            continue
+        cls_tol = float(class_tols_units[cid])
+        if float(np.percentile(cls_d, 95)) > cls_tol + eps:
+            out["reason"] = f"class_tolerance_p95_exceeded:{CLASS_NAMES_DECIMATION[cid]}"
+            return out
+        if float(np.max(cls_d)) > cls_tol * 1.1 + eps:
+            out["reason"] = f"class_tolerance_max_exceeded:{CLASS_NAMES_DECIMATION[cid]}"
+            return out
+
+    class_bounds: dict[int, float] = {}
+    face_bounds = cand_vertex_bounds[cand_f].max(axis=1)
+    for cid in range(len(CLASS_NAMES_DECIMATION)):
+        mask = cand_classes == cid
+        if np.any(mask):
+            class_bounds[cid] = float(np.max(face_bounds[mask]))
+
+    out.update(
+        accepted=True,
+        reason=None,
+        vertices=cand_v,
+        faces=cand_f,
+        surv_orig_ids=surv_orig_ids,
+        comp_order=comp_orig,
+        cand_classes=cand_classes,
+        cand_max_init_err=cand_max_init_err,
+        sym_p95=sym_p95,
+        conservative_bound_units=float(max_bound),
+        class_bounds_units=class_bounds,
+        d_ab=d_ab_chk,
+        c_ab=c_ab,
+        d_ba=d_ba_chk,
+        c_ba=c_ba,
+    )
+    return out
+
+
 def _decimate_single_patch(
     vertices: np.ndarray,
     faces: np.ndarray,
     class_ids: np.ndarray,
     vertex_tol: np.ndarray,
-    protected: np.ndarray,
+    hard_locked_in: np.ndarray,
+    local_shared: np.ndarray,
+    preserve_border: bool,
+    feature_angle: float,
     class_tols_units: np.ndarray,
     global_tol_units: float,
     scale_m: float,
@@ -1013,12 +1739,17 @@ def _decimate_single_patch(
     check_self_intersections: bool,
     min_face_count: int,
     seed: int,
+    local_base_err: np.ndarray | None = None,
+    enable_intra_pass2: bool = True,
 ) -> dict[str, Any]:
-    """Run error-limited QEM replay and #266 + bidirectional validation on one patch."""
-    import fast_simplification
-
+    """Run error-limited QEM replay (plus optional intra-patch Pass 2) and validation on one patch."""
     n_faces = len(faces)
     n_verts = len(vertices)
+    base_err = (
+        np.zeros(n_verts, dtype=np.float64)
+        if local_base_err is None
+        else np.ascontiguousarray(local_base_err, dtype=np.float64)
+    )
     result: dict[str, Any] = {
         "accepted": False,
         "reason": None,
@@ -1026,188 +1757,509 @@ def _decimate_single_patch(
         "faces": faces,
         "surv_orig_ids": np.arange(n_faces, dtype=np.int32),
         "comp_order": np.arange(n_verts, dtype=np.int32),
+        "vertex_err_units": base_err,
         "conservative_bound_units": 0.0,
         "class_bounds_units": {},
         "d_ab": np.empty(0, dtype=np.float64),
         "c_ab": np.empty(0, dtype=np.int8),
         "d_ba": np.empty(0, dtype=np.float64),
         "c_ba": np.empty(0, dtype=np.int8),
+        "intra_pass2_accepted": False,
         "collapse_stats": {
             "accepted": 0,
+            "accepted_collinear_1d": 0,
+            "accepted_one_sided": 0,
             "rejected_protected": 0,
             "rejected_topology": 0,
             "rejected_error": 0,
         },
     }
-    if n_faces < 4 or np.all(protected):
+    if n_faces < 4 or np.all(hard_locked_in):
         result["reason"] = "fully_protected"
         return result
 
     origin = np.mean(vertices, axis=0)
-    local_v = np.ascontiguousarray(vertices - origin, dtype=np.float64)
+    # Work in meter-scaled local coordinates inside each patch for exact unit invariance
+    # across mm/cm/m/km input coordinate frames (including RaycastingScene float32 queries).
+    local_v = np.ascontiguousarray((vertices - origin) * scale_m, dtype=np.float64)
     local_f = np.ascontiguousarray(faces, dtype=np.int32)
+    patch_vtol = vertex_tol * scale_m
+    patch_class_tols = class_tols_units * scale_m
+    patch_global_tol = global_tol_units * scale_m
+    patch_voxel_size = voxel_size * scale_m
+    patch_base_err = base_err * scale_m
     before_boundary, before_keys, before_nm, _ = topology_with_boundary(local_f, n_verts)
-    before_boundary_pts = local_v[before_boundary].copy()
-    orig_normals, _, _ = _face_normals_and_centers(local_v, local_f)
-
-    target_count = max(4, min(n_faces - 1, max(int(min_face_count), 4)))
-    if target_count >= n_faces:
-        result["reason"] = "min_face_count_reached"
-        return result
-
-    try:
-        # Feed meter-scaled coordinates so QEM collapse ordering is scale-invariant.
-        native_pts, native_tris, collapses = fast_simplification.simplify(
-            local_v * scale_m,
-            local_f,
-            target_count=target_count,
-            preserve_border=True,
-            return_collapses=True,
-            agg=7,
-        )
-    except Exception as exc:
-        result["reason"] = f"simplifier_error:{type(exc).__name__}"
-        return result
-
-    collapses_arr = np.asarray(collapses, dtype=np.int32).reshape(-1, 2)
-    if not len(collapses_arr):
-        result["reason"] = "no_collapses_proposed"
-        return result
-
-    native_pts_arr = np.asarray(native_pts, dtype=np.float64).reshape(-1, 3) / scale_m
-    native_tris_arr = np.asarray(native_tris).reshape(-1, 3)
-    order = native_roots(local_f, n_verts, native_tris_arr, collapses_arr)
-    has_native = order is not None and len(order) == len(native_pts_arr)
-    order_arr = np.asarray(order, dtype=np.int32) if has_native else np.empty(0, dtype=np.int32)
-    del native_tris, native_tris_arr, collapses
-
-    (
-        cand_v,
-        cand_f,
-        surv_orig_ids,
-        comp_order,
-        cand_vertex_bounds,
-        max_bound,
-        n_acc,
-        n_rej_prot,
-        n_rej_topo,
-        n_rej_err,
-    ) = _replay_tolerance_numba(
-        local_f,
-        local_v,
-        orig_normals,
-        np.ascontiguousarray(vertex_tol, dtype=np.float64),
-        np.ascontiguousarray(protected, dtype=np.bool_),
-        collapses_arr,
-        order_arr,
-        native_pts_arr,
-        bool(has_native),
-        float(cos_max_dev),
-        int(max(4, min_face_count)),
-    )
-    result["collapse_stats"] = {
-        "accepted": int(n_acc),
-        "rejected_protected": int(n_rej_prot),
-        "rejected_topology": int(n_rej_topo),
-        "rejected_error": int(n_rej_err),
-    }
-    if n_acc == 0 or len(cand_f) >= n_faces:
-        result["reason"] = "no_valid_collapses"
-        return result
-    if len(cand_f) < 4:
-        result["reason"] = "empty_result"
-        return result
-
-    # Boundary preservation check.
-    after_boundary, after_keys, after_nm, after_dup = topology_with_boundary(cand_f, len(cand_v))
-    if after_dup:
-        result["reason"] = "duplicate_faces"
-        return result
-    if after_nm > before_nm:
-        result["reason"] = "non_manifold_edges"
-        return result
-    if len(after_keys) != len(before_keys) or not np.array_equal(after_keys, before_keys):
-        result["reason"] = "boundary_changed"
-        return result
-    if len(before_boundary):
-        after_bpts = cand_v[after_boundary]
-        if not np.array_equal(after_bpts, before_boundary_pts):
-            dist_b, _ = cKDTree(after_bpts).query(before_boundary_pts)
-            if float(dist_b.max()) > 1e-10:
-                result["reason"] = "boundary_displaced"
-                return result
-
-    # #266 topology validation gate.
+    before_bu, before_bv = _unpack_boundary_edges(before_boundary, before_keys)
     topo_opts = {
         "check_self_intersections": bool(check_self_intersections),
         "check_t_junctions": False,
         "max_reported_locations": 8,
     }
     before_mesh = trimesh.Trimesh(vertices=local_v, faces=local_f, process=False)
-    after_mesh = trimesh.Trimesh(vertices=cand_v, faces=cand_f, process=False)
-    before_topo = validate_mesh_topology(before_mesh, voxel_size=voxel_size, settings=topo_opts)
-    after_topo = validate_mesh_topology(after_mesh, voxel_size=voxel_size, settings=topo_opts)
-    checked_keys = ["non_manifold_edges", "duplicate_faces", "degenerate_faces"]
-    if check_self_intersections:
-        checked_keys.append("self_intersections")
-    for key in checked_keys:
-        if after_topo["counts"][key] > before_topo["counts"][key]:
-            result["reason"] = f"topology_{key}_increased"
-            return result
+    before_topo_counts = validate_mesh_topology(
+        before_mesh, voxel_size=patch_voxel_size, settings=topo_opts
+    )["counts"]
+    scene_orig = _build_raycasting_scene(local_v.astype(np.float32), local_f)
+    collinear_max_dist_m = _COLLINEAR_MAX_DIST_M
+    has_base_err = local_base_err is not None
 
-    # Bidirectional surface distance validation.
-    n_samples = max(64, min(int(validation_samples), max(64, n_faces * 4)))
-    d_ab, fids_a, d_ba, fids_b = compute_bidirectional_surface_distances(
-        local_v, local_f, cand_v, cand_f, sample_count=n_samples, seed=seed
+    pass1 = _run_patch_replay_and_validate(
+        local_v=local_v,
+        local_f=local_f,
+        orig_v=local_v,
+        orig_f=local_f,
+        orig_class_ids=class_ids,
+        cur_class_ids=class_ids,
+        vertex_tol=patch_vtol,
+        hard_locked_in=hard_locked_in,
+        local_shared=local_shared,
+        orig_shared_mask=local_shared,
+        feature_angle=feature_angle,
+        preserve_border=preserve_border,
+        class_tols_units=patch_class_tols,
+        global_tol_units=patch_global_tol,
+        scale_m=1.0,
+        cos_max_dev=cos_max_dev,
+        collinear_max_dist_units=collinear_max_dist_m,
+        voxel_size=patch_voxel_size,
+        validation_samples=validation_samples,
+        check_self_intersections=check_self_intersections,
+        min_face_count=min_face_count,
+        seed=seed,
+        scene_orig=scene_orig,
+        before_boundary=before_boundary,
+        before_bound_u=before_bu,
+        before_bound_v=before_bv,
+        before_keys_len=len(before_keys),
+        before_nm=before_nm,
+        before_topo_counts=before_topo_counts,
+        init_fwd_bound=patch_base_err,
+        init_bwd_bound=patch_base_err,
+        init_base_err=patch_base_err,
+        has_base_err=has_base_err,
     )
-    c_ab = class_ids[fids_a]
-    cand_classes = class_ids[surv_orig_ids]
-    c_ba = cand_classes[fids_b]
-
-    sym = np.concatenate((d_ab, d_ba))
-    eps = _FLOAT32_QUANT_EPS
-    if float(np.percentile(sym, 95)) > global_tol_units + eps:
-        result["reason"] = "global_tolerance_p95_exceeded"
-        return result
-    if float(np.max(sym)) > global_tol_units * 1.1 + eps:
-        result["reason"] = "global_tolerance_max_exceeded"
+    stats = dict(pass1["collapse_stats"])
+    if not pass1["accepted"]:
+        result["reason"] = pass1["reason"]
+        result["collapse_stats"] = stats
         return result
 
-    for cid in range(len(CLASS_NAMES_DECIMATION)):
-        cls_d = np.concatenate((d_ab[c_ab == cid], d_ba[c_ba == cid]))
-        if not len(cls_d):
-            continue
-        cls_tol = float(class_tols_units[cid])
-        if float(np.percentile(cls_d, 95)) > cls_tol + eps:
-            result["reason"] = f"class_tolerance_p95_exceeded:{CLASS_NAMES_DECIMATION[cid]}"
-            return result
-        if float(np.max(cls_d)) > cls_tol * 1.1 + eps:
-            result["reason"] = f"class_tolerance_max_exceeded:{CLASS_NAMES_DECIMATION[cid]}"
-            return result
+    chosen = pass1
+    intra_pass2_accepted = False
 
-    # Per-class conservative error bounds from vertex bounds on surviving faces.
-    class_bounds: dict[int, float] = {}
-    face_bounds = cand_vertex_bounds[cand_f].max(axis=1)
-    for cid in range(len(CLASS_NAMES_DECIMATION)):
-        mask = cand_classes == cid
-        if np.any(mask):
-            class_bounds[cid] = float(np.max(face_bounds[mask]))
+    # Intra-patch Pass 2: reset vertex error bounds to exact measured distances to M0
+    # when Pass 1 still has substantial headroom.
+    if (
+        enable_intra_pass2
+        and not has_base_err
+        and len(pass1["faces"]) > max(4, min_face_count)
+        and len(pass1["faces"]) > 0.15 * n_faces
+        and pass1["sym_p95"] < 0.65 * patch_global_tol
+    ):
+        cand1_v = pass1["vertices"]
+        cand1_f = pass1["faces"]
+        cand1_comp = pass1["comp_order"]
+        cand1_surv = pass1["surv_orig_ids"]
+        cand1_classes = pass1["cand_classes"]
+        v_err_1 = _query_closest_distances(scene_orig, cand1_v)
 
+        cand1_vtol = np.full(len(cand1_v), patch_global_tol, dtype=np.float64)
+        cls_tol_f = patch_class_tols[cand1_classes]
+        for corner in range(3):
+            np.minimum.at(cand1_vtol, cand1_f[:, corner], cls_tol_f)
+        np.minimum(cand1_vtol, patch_vtol[cand1_comp], out=cand1_vtol)
+
+        pass2 = _run_patch_replay_and_validate(
+            local_v=cand1_v,
+            local_f=cand1_f,
+            orig_v=local_v,
+            orig_f=local_f,
+            orig_class_ids=class_ids,
+            cur_class_ids=cand1_classes,
+            vertex_tol=cand1_vtol,
+            hard_locked_in=hard_locked_in[cand1_comp],
+            local_shared=local_shared[cand1_comp],
+            orig_shared_mask=local_shared,
+            feature_angle=feature_angle,
+            preserve_border=preserve_border,
+            class_tols_units=patch_class_tols,
+            global_tol_units=patch_global_tol,
+            scale_m=1.0,
+            cos_max_dev=cos_max_dev,
+            collinear_max_dist_units=collinear_max_dist_m,
+            voxel_size=patch_voxel_size,
+            validation_samples=validation_samples,
+            check_self_intersections=check_self_intersections,
+            min_face_count=min_face_count,
+            seed=seed + 1009,
+            scene_orig=scene_orig,
+            before_boundary=before_boundary,
+            before_bound_u=before_bu,
+            before_bound_v=before_bv,
+            before_keys_len=len(before_keys),
+            before_nm=before_nm,
+            before_topo_counts=before_topo_counts,
+            init_fwd_bound=v_err_1,
+            init_bwd_bound=v_err_1,
+            init_base_err=v_err_1,
+            has_base_err=False,
+            orig_map_v=cand1_comp,
+            orig_map_f=cand1_surv,
+        )
+        for k, v in pass2["collapse_stats"].items():
+            stats[k] = stats.get(k, 0) + v
+        if pass2["accepted"] and len(pass2["faces"]) < len(cand1_f):
+            chosen = pass2
+            intra_pass2_accepted = True
+
+    final_v_err_m = _query_closest_distances(scene_orig, chosen["vertices"])
+    if has_base_err:
+        final_v_err_m = final_v_err_m + chosen["cand_max_init_err"]
+
+    inv_scale = 1.0 / scale_m
     result.update(
         accepted=True,
         reason=None,
-        vertices=cand_v + origin,
-        faces=cand_f,
-        surv_orig_ids=surv_orig_ids,
-        comp_order=comp_order,
-        conservative_bound_units=float(max_bound),
-        class_bounds_units=class_bounds,
-        d_ab=d_ab,
-        c_ab=c_ab,
-        d_ba=d_ba,
-        c_ba=c_ba,
+        vertices=chosen["vertices"] * inv_scale + origin,
+        faces=chosen["faces"],
+        surv_orig_ids=chosen["surv_orig_ids"],
+        comp_order=chosen["comp_order"],
+        vertex_err_units=final_v_err_m * inv_scale,
+        conservative_bound_units=chosen["conservative_bound_units"] * inv_scale,
+        class_bounds_units={
+            cid: val * inv_scale for cid, val in chosen["class_bounds_units"].items()
+        },
+        d_ab=chosen["d_ab"] * inv_scale,
+        c_ab=chosen["c_ab"],
+        d_ba=chosen["d_ba"] * inv_scale,
+        c_ba=chosen["c_ba"],
+        intra_pass2_accepted=intra_pass2_accepted,
+        collapse_stats=stats,
     )
     return result
+
+
+def _run_patch_pass(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    class_ids: np.ndarray,
+    vertex_tol: np.ndarray,
+    hard_protected_base: np.ndarray,
+    *,
+    class_tols_units: np.ndarray,
+    global_tol_units: float,
+    scale_m: float,
+    thin_thickness_units: float,
+    feature_angle: float,
+    cos_max_dev: float,
+    preserve_border: bool,
+    patch_target_faces: int,
+    validation_samples: int,
+    check_si: bool,
+    voxel_size: float,
+    global_floor: int,
+    partition_shift: int,
+    base_vertex_err: np.ndarray | None,
+    enable_intra_pass2: bool,
+    seed_offset: int,
+    log=log_message,
+    label: str = "pass1",
+) -> dict[str, Any]:
+    """Run one multi-patch tolerance decimation pass with direct O(V) shared-vertex merge."""
+    from .mesh_simplification import _trim_free_heap_pages
+
+    n_verts = len(vertices)
+    n_faces = len(faces)
+    boundary_verts = np.zeros(n_verts, dtype=bool)
+    feature_verts = np.zeros(n_verts, dtype=bool)
+    semantic_boundary_verts = np.zeros(n_verts, dtype=bool)
+    thin_verts = np.zeros(n_verts, dtype=bool)
+    all_protected_verts = hard_protected_base.copy()
+    thin_face_count = 0
+
+    if n_faces <= patch_target_faces:
+        part_id = np.zeros(n_faces, dtype=np.uint8)
+        shared_mask = np.zeros(n_verts, dtype=bool)
+    else:
+        desired = max(2, int(np.ceil(n_faces / patch_target_faces)))
+        n_parts = 1
+        while n_parts < desired and n_parts < 256:
+            n_parts *= 2
+        if n_parts > 255:
+            n_parts = 254
+        part_id = _assign_partitions(vertices, faces, min(n_parts, 250), shift=partition_shift)
+        shared_mask = _shared_vertices(faces, part_id, n_verts)
+
+    counts = np.bincount(part_id, minlength=int(part_id.max()) + 1)
+    unique_parts = np.flatnonzero(counts > 0)
+    part_bounds = np.r_[0, np.cumsum(counts)]
+    part_order = np.argsort(part_id, kind="stable")
+    del part_id
+    gc.collect()
+    _trim_free_heap_pages()
+
+    use_direct_merge = len(unique_parts) > 1
+    if use_direct_merge:
+        shared_global_ids = np.flatnonzero(shared_mask)
+        n_shared = len(shared_global_ids)
+        shared_remap = np.full(n_verts, -1, dtype=np.int64)
+        shared_remap[shared_global_ids] = np.arange(n_shared, dtype=np.int64)
+        part_vertices_list: list[np.ndarray | None] = [vertices[shared_global_ids]]
+        part_verr_list: list[np.ndarray | None] = [
+            np.zeros(n_shared, dtype=np.float64)
+            if base_vertex_err is None
+            else base_vertex_err[shared_global_ids].copy()
+        ]
+        global_vertex_offset = n_shared
+        del shared_global_ids
+    else:
+        shared_remap = np.empty(0, dtype=np.int64)
+        part_vertices_list = []
+        part_verr_list = []
+        global_vertex_offset = 0
+
+    part_faces_list: list[np.ndarray | None] = []
+    part_classes_list: list[np.ndarray | None] = []
+    part_surv_global_fids_list: list[np.ndarray | None] = []
+    accepted_patches = 0
+    intra_pass2_patches = 0
+    rolled_back_patches = 0
+    rollback_reasons: Counter[str] = Counter()
+    skipped_reasons: Counter[str] = Counter()
+    collapse_totals: Counter[str] = Counter()
+    overall_bound_units = 0.0
+    class_bound_units = np.zeros(len(CLASS_NAMES_DECIMATION), dtype=np.float64)
+    all_d_ab: list[np.ndarray] = []
+    all_c_ab: list[np.ndarray] = []
+    all_d_ba: list[np.ndarray] = []
+    all_c_ba: list[np.ndarray] = []
+    class_out_counts = np.zeros(len(CLASS_NAMES_DECIMATION), dtype=np.int64)
+
+    for pid in unique_parts:
+        f_idx = part_order[part_bounds[pid] : part_bounds[pid + 1]]
+        if not len(f_idx):
+            continue
+        p_faces_global = faces[f_idx]
+        p_classes = class_ids[f_idx]
+        orig_v_ids, inverse = np.unique(p_faces_global.ravel(), return_inverse=True)
+        local_f = inverse.reshape(-1, 3)
+        local_v = vertices[orig_v_ids]
+        local_vtol = vertex_tol[orig_v_ids]
+        local_shared = shared_mask[orig_v_ids]
+        local_hard = hard_protected_base[orig_v_ids] | local_shared
+        local_base_err = None if base_vertex_err is None else base_vertex_err[orig_v_ids]
+
+        p_normals, _, p_centers = _face_normals_and_centers(local_v, local_f)
+        if preserve_border:
+            p_bound, _, _, _ = topology_with_boundary(local_f, len(local_v))
+            real_bound = p_bound & ~local_shared if use_direct_merge else p_bound
+            if np.any(real_bound):
+                boundary_verts[orig_v_ids[real_bound]] = True
+                all_protected_verts[orig_v_ids[real_bound]] = True
+
+        p_feat, p_sem_bound = _detect_feature_and_class_boundary_vertices(
+            local_f, p_normals, p_classes, len(local_v), feature_angle
+        )
+        if np.any(p_feat):
+            feature_verts[orig_v_ids[p_feat]] = True
+            all_protected_verts[orig_v_ids[p_feat]] = True
+        if np.any(p_sem_bound):
+            semantic_boundary_verts[orig_v_ids[p_sem_bound]] = True
+            all_protected_verts[orig_v_ids[p_sem_bound]] = True
+
+        if thin_thickness_units > 0.0:
+            p_thin_v, p_thin_f = _detect_thin_obstacle_vertices(
+                local_v, local_f, p_normals, p_centers, thin_thickness_units
+            )
+            if p_thin_f:
+                local_hard |= p_thin_v
+                thin_face_count += p_thin_f
+                thin_verts[orig_v_ids[p_thin_v]] = True
+            del p_thin_v
+        del p_normals, p_centers, p_feat, p_sem_bound
+
+        if np.any(local_hard):
+            all_protected_verts[orig_v_ids[local_hard]] = True
+
+        patch_floor = (
+            max(4, int(round(global_floor * len(f_idx) / n_faces))) if global_floor > 0 else 4
+        )
+
+        outcome = _decimate_single_patch(
+            local_v,
+            local_f,
+            p_classes,
+            local_vtol,
+            local_hard,
+            local_shared,
+            preserve_border,
+            feature_angle,
+            class_tols_units,
+            global_tol_units,
+            scale_m,
+            cos_max_dev,
+            voxel_size,
+            validation_samples,
+            check_si,
+            patch_floor,
+            seed=seed_offset + int(pid) * 17,
+            local_base_err=local_base_err,
+            enable_intra_pass2=enable_intra_pass2,
+        )
+        for k, v in outcome["collapse_stats"].items():
+            collapse_totals[k] += v
+
+        if outcome["accepted"]:
+            accepted_patches += 1
+            if outcome["intra_pass2_accepted"]:
+                intra_pass2_patches += 1
+            overall_bound_units = max(overall_bound_units, outcome["conservative_bound_units"])
+            for cid, bval in outcome["class_bounds_units"].items():
+                class_bound_units[cid] = max(class_bound_units[cid], bval)
+            all_d_ab.append(outcome["d_ab"])
+            all_c_ab.append(outcome["c_ab"])
+            all_d_ba.append(outcome["d_ba"])
+            all_c_ba.append(outcome["c_ba"])
+            surv_orig_local = outcome["surv_orig_ids"]
+            surv_classes = p_classes[surv_orig_local]
+            class_out_counts += np.bincount(
+                surv_classes.astype(np.int64), minlength=len(CLASS_NAMES_DECIMATION)
+            )
+            out_v = outcome["vertices"]
+            out_f = outcome["faces"].astype(np.int64)
+            out_verr = outcome["vertex_err_units"]
+            surv_local = outcome["comp_order"]
+            part_classes_list.append(surv_classes)
+            part_surv_global_fids_list.append(f_idx[surv_orig_local])
+        else:
+            reason = str(outcome["reason"] or "unknown")
+            if reason in {"fully_protected", "min_face_count_reached", "no_collapses_proposed"}:
+                skipped_reasons[reason] += 1
+            else:
+                rolled_back_patches += 1
+                rollback_reasons[reason] += 1
+            class_out_counts += np.bincount(
+                p_classes.astype(np.int64), minlength=len(CLASS_NAMES_DECIMATION)
+            )
+            out_v = local_v
+            out_f = local_f.astype(np.int64)
+            out_verr = (
+                np.zeros(len(local_v), dtype=np.float64)
+                if local_base_err is None
+                else local_base_err
+            )
+            surv_local = np.arange(len(local_v), dtype=np.int32)
+            part_classes_list.append(p_classes)
+            part_surv_global_fids_list.append(f_idx)
+
+        if use_direct_merge:
+            local_global = orig_v_ids[surv_local]
+            mapped_shared = shared_remap[local_global]
+            is_priv = mapped_shared < 0
+            n_priv = int(np.count_nonzero(is_priv))
+            out_map = np.empty(len(surv_local), dtype=np.int64)
+            out_map[~is_priv] = mapped_shared[~is_priv]
+            out_map[is_priv] = np.arange(
+                global_vertex_offset, global_vertex_offset + n_priv, dtype=np.int64
+            )
+            if n_priv:
+                part_vertices_list.append(out_v[is_priv])
+                part_verr_list.append(out_verr[is_priv])
+                global_vertex_offset += n_priv
+            part_faces_list.append(out_map[out_f])
+        else:
+            part_vertices_list.append(out_v)
+            part_verr_list.append(out_verr)
+            part_faces_list.append(out_f + global_vertex_offset)
+            global_vertex_offset += len(out_v)
+
+    del part_order, shared_remap, shared_mask
+    gc.collect()
+    _trim_free_heap_pages()
+
+    log(
+        f"[simplification] tolerance {label}: patches={len(unique_parts)} "
+        f"accepted={accepted_patches} (intra_pass2={intra_pass2_patches}) "
+        f"rolled_back={rolled_back_patches}"
+    )
+
+    if accepted_patches == 0:
+        part_vertices_list.clear()
+        part_verr_list.clear()
+        part_faces_list.clear()
+        part_classes_list.clear()
+        part_surv_global_fids_list.clear()
+        merged_v = vertices
+        merged_f = faces
+        merged_verr = (
+            np.zeros(n_verts, dtype=np.float64) if base_vertex_err is None else base_vertex_err
+        )
+        merged_classes = class_ids
+        merged_surv_global_fids = np.arange(n_faces, dtype=np.int64)
+    else:
+        total_v = sum(len(a) for a in part_vertices_list if a is not None)
+        merged_v = np.empty((total_v, 3), dtype=np.float64)
+        merged_verr = np.empty(total_v, dtype=np.float64)
+        cursor_v = 0
+        for i in range(len(part_vertices_list)):
+            chunk = part_vertices_list[i]
+            echunk = part_verr_list[i]
+            if chunk is not None and echunk is not None:
+                merged_v[cursor_v : cursor_v + len(chunk)] = chunk
+                merged_verr[cursor_v : cursor_v + len(chunk)] = echunk
+                cursor_v += len(chunk)
+                part_vertices_list[i] = None
+                part_verr_list[i] = None
+        del part_vertices_list, part_verr_list
+
+        total_f = sum(len(a) for a in part_faces_list if a is not None)
+        merged_f = np.empty((total_f, 3), dtype=np.int64)
+        merged_classes = np.empty(total_f, dtype=np.int8)
+        merged_surv_global_fids = np.empty(total_f, dtype=np.int64)
+        cursor_f = 0
+        for i in range(len(part_faces_list)):
+            chunk = part_faces_list[i]
+            cchunk = part_classes_list[i]
+            schunk = part_surv_global_fids_list[i]
+            if chunk is not None and cchunk is not None and schunk is not None:
+                merged_f[cursor_f : cursor_f + len(chunk)] = chunk
+                merged_classes[cursor_f : cursor_f + len(chunk)] = cchunk
+                merged_surv_global_fids[cursor_f : cursor_f + len(chunk)] = schunk
+                cursor_f += len(chunk)
+                part_faces_list[i] = None
+                part_classes_list[i] = None
+                part_surv_global_fids_list[i] = None
+        del part_faces_list, part_classes_list, part_surv_global_fids_list
+        gc.collect()
+        _trim_free_heap_pages()
+
+    return {
+        "vertices": merged_v,
+        "faces": merged_f,
+        "vertex_err_units": merged_verr,
+        "class_ids": merged_classes,
+        "surv_global_fids": merged_surv_global_fids,
+        "patch_count": int(len(unique_parts)),
+        "accepted_patches": accepted_patches,
+        "intra_pass2_patches": intra_pass2_patches,
+        "rolled_back_patches": rolled_back_patches,
+        "rollback_reasons": rollback_reasons,
+        "skipped_reasons": skipped_reasons,
+        "collapse_stats": collapse_totals,
+        "overall_bound_units": overall_bound_units,
+        "class_bound_units": class_bound_units,
+        "d_ab": all_d_ab,
+        "c_ab": all_c_ab,
+        "d_ba": all_d_ba,
+        "c_ba": all_c_ba,
+        "class_out_counts": class_out_counts,
+        "boundary_verts": boundary_verts,
+        "feature_verts": feature_verts,
+        "semantic_boundary_verts": semantic_boundary_verts,
+        "thin_verts": thin_verts,
+        "thin_face_count": thin_face_count,
+        "all_protected_verts": all_protected_verts,
+    }
 
 
 def decimate_mesh_tolerance(
@@ -1289,247 +2341,162 @@ def decimate_mesh_tolerance(
         min_views=int(cfg["min_views"]),
     )
 
-    # Vertex tolerance uses strictest (minimum) incident face tolerance.
-    vertex_tol = np.full(n_verts, global_tol_units, dtype=np.float64)
-    for start in range(0, n_faces, _FACE_CLASS_BATCH):
-        stop = min(start + _FACE_CLASS_BATCH, n_faces)
-        tol_b = class_tols_units[class_ids[start:stop]]
-        f_b = faces[start:stop]
-        for corner in range(3):
-            np.minimum.at(vertex_tol, f_b[:, corner], tol_b)
+    def _compute_vertex_tol(f_arr: np.ndarray, c_arr: np.ndarray, vcount: int) -> np.ndarray:
+        vtol = np.full(vcount, global_tol_units, dtype=np.float64)
+        for start in range(0, len(f_arr), _FACE_CLASS_BATCH):
+            stop = min(start + _FACE_CLASS_BATCH, len(f_arr))
+            tol_b = class_tols_units[c_arr[start:stop]]
+            f_b = f_arr[start:stop]
+            for corner in range(3):
+                np.minimum.at(vtol, f_b[:, corner], tol_b)
+        return vtol
 
-    # Build global protection mask only for corrected faces and seam planes;
-    # boundary, feature, semantic-boundary, and thin-obstacle checks run per patch
-    # to avoid multi-gigabyte full-mesh edge sorts and raycast BVHs.
-    protected = np.zeros(n_verts, dtype=bool)
+    vertex_tol = _compute_vertex_tol(faces, class_ids, n_verts)
+
+    # Build global hard-lock mask only for corrected faces and seam planes;
+    # boundary, feature, semantic-boundary, and thin-obstacle checks run per patch.
+    hard_protected = np.zeros(n_verts, dtype=bool)
     protected_face_count = 0
+    prot_face_mask_bool: np.ndarray | None = None
     if protected_face_mask is not None and np.any(protected_face_mask):
-        mask = np.asarray(protected_face_mask, dtype=bool)
-        protected_face_count = int(np.count_nonzero(mask))
-        protected[faces[mask].ravel()] = True
+        prot_face_mask_bool = np.asarray(protected_face_mask, dtype=bool)
+        protected_face_count = int(np.count_nonzero(prot_face_mask_bool))
+        hard_protected[faces[prot_face_mask_bool].ravel()] = True
 
     seam_verts = _seam_locked_vertices(vertices, seam_planes, seam_tolerance)
-    protected |= seam_verts
+    hard_protected |= seam_verts
 
-    boundary_verts = np.zeros(n_verts, dtype=bool)
-    feature_verts = np.zeros(n_verts, dtype=bool)
-    semantic_boundary_verts = np.zeros(n_verts, dtype=bool)
-    thin_verts = np.zeros(n_verts, dtype=bool)
-    all_protected_verts = protected.copy()
-    thin_face_count = 0
-
-    from .mesh_simplification import _trim_free_heap_pages
-
-    # Determine spatial patch count.
-    if n_faces <= patch_target_faces:
-        part_id = np.zeros(n_faces, dtype=np.uint8)
-        shared_mask = np.zeros(n_verts, dtype=bool)
-    else:
-        desired = max(2, int(np.ceil(n_faces / patch_target_faces)))
-        n_parts = 1
-        while n_parts < desired and n_parts < 256:
-            n_parts *= 2
-        if n_parts > 255:
-            n_parts = 254
-        part_id = _assign_partitions(vertices, faces, min(n_parts, 250))
-        shared_mask = _shared_vertices(faces, part_id, n_verts)
-
-    # Pre-group face indices by partition ID once (avoids O(P * F) scans).
-    counts = np.bincount(part_id, minlength=int(part_id.max()) + 1)
-    unique_parts = np.flatnonzero(counts > 0)
-    part_bounds = np.r_[0, np.cumsum(counts)]
-    part_order = np.argsort(part_id, kind="stable")
-    del part_id
-    gc.collect()
-    _trim_free_heap_pages()
+    global_floor = int(target_face_count) if target_face_count is not None else 0
 
     log(
         f"[simplification] tolerance mode: faces={n_faces:,}, scale={scale_m} m/unit, "
-        f"patches={len(unique_parts)}, semantics={class_info['semantics_available']}, "
+        f"patch_target={patch_target_faces:,}, semantics={class_info['semantics_available']}, "
         f"unknown={class_info['unknown_face_ratio']:.1%}"
     )
 
-    # Direct O(V) shared-vertex merge: locked shared vertices keep fixed global IDs [0, n_shared).
-    use_direct_merge = len(unique_parts) > 1
-    if use_direct_merge:
-        shared_global_ids = np.flatnonzero(shared_mask)
-        n_shared = len(shared_global_ids)
-        shared_remap = np.full(n_verts, -1, dtype=np.int64)
-        shared_remap[shared_global_ids] = np.arange(n_shared, dtype=np.int64)
-        part_vertices_list: list[np.ndarray | None] = [vertices[shared_global_ids]]
-        global_vertex_offset = n_shared
-        del shared_global_ids
-    else:
-        shared_remap = np.empty(0, dtype=np.int64)
-        part_vertices_list = []
-        global_vertex_offset = 0
+    pass1 = _run_patch_pass(
+        vertices,
+        faces,
+        class_ids,
+        vertex_tol,
+        hard_protected,
+        class_tols_units=class_tols_units,
+        global_tol_units=global_tol_units,
+        scale_m=scale_m,
+        thin_thickness_units=thin_thickness_units,
+        feature_angle=feature_angle,
+        cos_max_dev=cos_max_dev,
+        preserve_border=preserve_border,
+        patch_target_faces=patch_target_faces,
+        validation_samples=validation_samples,
+        check_si=check_si,
+        voxel_size=voxel_size,
+        global_floor=global_floor,
+        partition_shift=0,
+        base_vertex_err=None,
+        enable_intra_pass2=True,
+        seed_offset=42,
+        log=log,
+        label="pass1",
+    )
 
-    part_faces_list: list[np.ndarray | None] = []
-    accepted_patches = 0
-    rolled_back_patches = 0
-    rollback_reasons: Counter[str] = Counter()
-    skipped_reasons: Counter[str] = Counter()
-    collapse_totals: Counter[str] = Counter()
-    overall_bound_units = 0.0
-    class_bound_units = np.zeros(len(CLASS_NAMES_DECIMATION), dtype=np.float64)
-    all_d_ab: list[np.ndarray] = []
-    all_c_ab: list[np.ndarray] = []
-    all_d_ba: list[np.ndarray] = []
-    all_c_ba: list[np.ndarray] = []
-    class_out_counts = np.zeros(len(CLASS_NAMES_DECIMATION), dtype=np.int64)
+    del hard_protected, vertex_tol, class_ids
 
-    # Distribute optional target_face_count floor proportionally across patches.
-    global_floor = int(target_face_count) if target_face_count is not None else 0
+    final_v = pass1["vertices"]
+    final_f = pass1["faces"]
+    final_classes = pass1["class_ids"]
+    final_class_out_counts = pass1["class_out_counts"]
+    accepted_patches = pass1["accepted_patches"]
+    rolled_back_patches = pass1["rolled_back_patches"]
+    rollback_reasons = Counter(pass1["rollback_reasons"])
+    skipped_reasons = Counter(pass1["skipped_reasons"])
+    collapse_totals = Counter(pass1["collapse_stats"])
+    overall_bound_units = pass1["overall_bound_units"]
+    class_bound_units = pass1["class_bound_units"].copy()
+    all_d_ab = list(pass1["d_ab"])
+    all_c_ab = list(pass1["c_ab"])
+    all_d_ba = list(pass1["d_ba"])
+    all_c_ba = list(pass1["c_ba"])
 
-    for pid in unique_parts:
-        f_idx = part_order[part_bounds[pid] : part_bounds[pid + 1]]
-        if not len(f_idx):
-            continue
-        p_faces_global = faces[f_idx]
-        p_classes = class_ids[f_idx]
-        orig_v_ids, inverse = np.unique(p_faces_global.ravel(), return_inverse=True)
-        local_f = inverse.reshape(-1, 3)
-        local_v = vertices[orig_v_ids]
-        local_vtol = vertex_tol[orig_v_ids]
-        local_shared = shared_mask[orig_v_ids]
-        local_prot = protected[orig_v_ids] | local_shared
+    pass2_summary: dict[str, Any] | None = None
+    if (
+        pass1["patch_count"] > 1
+        and pass1["accepted_patches"] > 0
+        and len(final_f) > max(4, global_floor)
+    ):
+        p2_verts = final_v
+        p2_faces = final_f
+        p2_classes = final_classes
+        p2_base_err = pass1["vertex_err_units"]
+        p2_base_vtol = _compute_vertex_tol(p2_faces, p2_classes, len(p2_verts))
+        # _decimate_single_patch already initializes fwd/bwd/base bounds from p2_base_err,
+        # so apply only a 5% safety margin here to avoid double-subtracting base error.
+        p2_vtol = p2_base_vtol * 0.95
+        p2_hard = _seam_locked_vertices(p2_verts, seam_planes, seam_tolerance)
+        if prot_face_mask_bool is not None:
+            p2_prot_faces = prot_face_mask_bool[pass1["surv_global_fids"]]
+            if np.any(p2_prot_faces):
+                p2_hard[p2_faces[p2_prot_faces].ravel()] = True
 
-        p_normals, _, p_centers = _face_normals_and_centers(local_v, local_f)
-        if preserve_border:
-            p_bound, _, _, _ = topology_with_boundary(local_f, len(local_v))
-            local_prot |= p_bound
-            real_bound = p_bound & ~local_shared if use_direct_merge else p_bound
-            if np.any(real_bound):
-                boundary_verts[orig_v_ids[real_bound]] = True
-
-        p_feat, p_sem_bound = _detect_feature_and_class_boundary_vertices(
-            local_f, p_normals, p_classes, len(local_v), feature_angle
+        pass2 = _run_patch_pass(
+            p2_verts,
+            p2_faces,
+            p2_classes,
+            p2_vtol,
+            p2_hard,
+            class_tols_units=class_tols_units,
+            global_tol_units=global_tol_units,
+            scale_m=scale_m,
+            thin_thickness_units=thin_thickness_units,
+            feature_angle=feature_angle,
+            cos_max_dev=cos_max_dev,
+            preserve_border=preserve_border,
+            patch_target_faces=patch_target_faces,
+            validation_samples=validation_samples,
+            check_si=check_si,
+            voxel_size=voxel_size,
+            global_floor=global_floor,
+            partition_shift=1,
+            base_vertex_err=p2_base_err,
+            enable_intra_pass2=False,
+            seed_offset=10_000,
+            log=log,
+            label="pass2_shifted",
         )
-        local_prot |= p_feat | p_sem_bound
-        if np.any(p_feat):
-            feature_verts[orig_v_ids[p_feat]] = True
-        if np.any(p_sem_bound):
-            semantic_boundary_verts[orig_v_ids[p_sem_bound]] = True
+        del p2_vtol, p2_base_vtol, p2_hard
 
-        if thin_thickness_units > 0.0:
-            p_thin_v, p_thin_f = _detect_thin_obstacle_vertices(
-                local_v, local_f, p_normals, p_centers, thin_thickness_units
-            )
-            if p_thin_f:
-                local_prot |= p_thin_v
-                thin_face_count += p_thin_f
-                thin_verts[orig_v_ids[p_thin_v]] = True
-            del p_thin_v
-        del p_normals, p_centers, p_feat, p_sem_bound
-
-        if np.any(local_prot):
-            all_protected_verts[orig_v_ids[local_prot]] = True
-
-        patch_floor = (
-            max(4, int(round(global_floor * len(f_idx) / n_faces))) if global_floor > 0 else 4
-        )
-
-        outcome = _decimate_single_patch(
-            local_v,
-            local_f,
-            p_classes,
-            local_vtol,
-            local_prot,
-            class_tols_units,
-            global_tol_units,
-            scale_m,
-            cos_max_dev,
-            voxel_size,
-            validation_samples,
-            check_si,
-            patch_floor,
-            seed=42 + int(pid) * 17,
-        )
-        for k, v in outcome["collapse_stats"].items():
+        for k, v in pass2["collapse_stats"].items():
             collapse_totals[k] += v
+        pass2_summary = {
+            "patch_count": pass2["patch_count"],
+            "accepted_patches": pass2["accepted_patches"],
+            "rolled_back_patches": pass2["rolled_back_patches"],
+            "rollback_reasons": dict(pass2["rollback_reasons"]),
+            "skipped_reasons": dict(pass2["skipped_reasons"]),
+            "input_faces": int(len(p2_faces)),
+            "output_faces": int(len(pass2["faces"])),
+        }
+        if pass2["accepted_patches"] > 0 and len(pass2["faces"]) < len(final_f):
+            final_v = pass2["vertices"]
+            final_f = pass2["faces"]
+            final_classes = pass2["class_ids"]
+            final_class_out_counts = pass2["class_out_counts"]
+            accepted_patches += pass2["accepted_patches"]
+            rolled_back_patches += pass2["rolled_back_patches"]
+            rollback_reasons.update(pass2["rollback_reasons"])
+            skipped_reasons.update(pass2["skipped_reasons"])
+            overall_bound_units = max(overall_bound_units, pass2["overall_bound_units"])
+            np.maximum(class_bound_units, pass2["class_bound_units"], out=class_bound_units)
+            all_d_ab.extend(pass2["d_ab"])
+            all_c_ab.extend(pass2["c_ab"])
+            all_d_ba.extend(pass2["d_ba"])
+            all_c_ba.extend(pass2["c_ba"])
 
-        if outcome["accepted"]:
-            accepted_patches += 1
-            overall_bound_units = max(overall_bound_units, outcome["conservative_bound_units"])
-            for cid, bval in outcome["class_bounds_units"].items():
-                class_bound_units[cid] = max(class_bound_units[cid], bval)
-            all_d_ab.append(outcome["d_ab"])
-            all_c_ab.append(outcome["c_ab"])
-            all_d_ba.append(outcome["d_ba"])
-            all_c_ba.append(outcome["c_ba"])
-            surv_classes = p_classes[outcome["surv_orig_ids"]]
-            class_out_counts += np.bincount(
-                surv_classes.astype(np.int64), minlength=len(CLASS_NAMES_DECIMATION)
-            )
-            out_v = outcome["vertices"]
-            out_f = outcome["faces"].astype(np.int64)
-            surv_local = outcome["comp_order"]
-        else:
-            reason = str(outcome["reason"] or "unknown")
-            if reason in {"fully_protected", "min_face_count_reached", "no_collapses_proposed"}:
-                skipped_reasons[reason] += 1
-            else:
-                rolled_back_patches += 1
-                rollback_reasons[reason] += 1
-            class_out_counts += np.bincount(
-                p_classes.astype(np.int64), minlength=len(CLASS_NAMES_DECIMATION)
-            )
-            out_v = local_v
-            out_f = local_f.astype(np.int64)
-            surv_local = np.arange(len(local_v), dtype=np.int32)
-
-        if use_direct_merge:
-            local_global = orig_v_ids[surv_local]
-            mapped_shared = shared_remap[local_global]
-            is_priv = mapped_shared < 0
-            n_priv = int(np.count_nonzero(is_priv))
-            out_map = np.empty(len(surv_local), dtype=np.int64)
-            out_map[~is_priv] = mapped_shared[~is_priv]
-            out_map[is_priv] = np.arange(
-                global_vertex_offset, global_vertex_offset + n_priv, dtype=np.int64
-            )
-            if n_priv:
-                part_vertices_list.append(out_v[is_priv])
-                global_vertex_offset += n_priv
-            part_faces_list.append(out_map[out_f])
-        else:
-            part_vertices_list.append(out_v)
-            part_faces_list.append(out_f + global_vertex_offset)
-            global_vertex_offset += len(out_v)
-
-    del part_order, shared_remap, shared_mask, protected, vertex_tol, class_ids
-    gc.collect()
-    _trim_free_heap_pages()
-
+    del prot_face_mask_bool
     if accepted_patches == 0:
-        part_vertices_list.clear()
-        part_faces_list.clear()
         result_mesh = mesh
     else:
-        total_v = sum(len(a) for a in part_vertices_list if a is not None)
-        merged_v = np.empty((total_v, 3), dtype=np.float64)
-        cursor_v = 0
-        for i in range(len(part_vertices_list)):
-            chunk = part_vertices_list[i]
-            if chunk is not None:
-                merged_v[cursor_v : cursor_v + len(chunk)] = chunk
-                cursor_v += len(chunk)
-                part_vertices_list[i] = None
-        del part_vertices_list
-
-        total_f = sum(len(a) for a in part_faces_list if a is not None)
-        merged_f = np.empty((total_f, 3), dtype=np.int64)
-        cursor_f = 0
-        for i in range(len(part_faces_list)):
-            chunk = part_faces_list[i]
-            if chunk is not None:
-                merged_f[cursor_f : cursor_f + len(chunk)] = chunk
-                cursor_f += len(chunk)
-                part_faces_list[i] = None
-        del part_faces_list
-        gc.collect()
-        _trim_free_heap_pages()
-        result_mesh = trimesh.Trimesh(vertices=merged_v, faces=merged_f, process=False)
+        result_mesh = trimesh.Trimesh(vertices=final_v, faces=final_f, process=False)
 
     out_faces = len(result_mesh.faces)
     achieved_reduction = 1.0 - (float(out_faces) / n_faces) if n_faces else 0.0
@@ -1550,7 +2517,7 @@ def decimate_mesh_tolerance(
     per_class: dict[str, dict[str, Any]] = {}
     for cid, name in enumerate(CLASS_NAMES_DECIMATION):
         in_c = int(class_info["class_face_counts"][name])
-        out_c = int(class_out_counts[cid])
+        out_c = int(final_class_out_counts[cid])
         ab_c = d_ab_all[c_ab_all == cid]
         ba_c = d_ba_all[c_ba_all == cid]
         sym_c = np.concatenate((ab_c, ba_c)) if len(ab_c) or len(ba_c) else ab_c
@@ -1597,24 +2564,29 @@ def decimate_mesh_tolerance(
             },
             ramp_faces=int(class_info["ramp_faces"]),
             protection_counts={
-                "boundary_vertices": int(np.count_nonzero(boundary_verts)),
-                "feature_vertices": int(np.count_nonzero(feature_verts)),
-                "semantic_boundary_vertices": int(np.count_nonzero(semantic_boundary_verts)),
-                "thin_obstacle_faces": int(thin_face_count),
-                "thin_obstacle_vertices": int(np.count_nonzero(thin_verts)),
+                "boundary_vertices": int(np.count_nonzero(pass1["boundary_verts"])),
+                "feature_vertices": int(np.count_nonzero(pass1["feature_verts"])),
+                "semantic_boundary_vertices": int(
+                    np.count_nonzero(pass1["semantic_boundary_verts"])
+                ),
+                "thin_obstacle_faces": int(pass1["thin_face_count"]),
+                "thin_obstacle_vertices": int(np.count_nonzero(pass1["thin_verts"])),
                 "protected_corrected_faces": int(protected_face_count),
                 "seam_vertices": int(np.count_nonzero(seam_verts)),
-                "total_protected_vertices": int(np.count_nonzero(all_protected_verts)),
+                "total_protected_vertices": int(np.count_nonzero(pass1["all_protected_verts"])),
             },
             conservative_error_bound_m=float(overall_bound_units * scale_m),
             measured_surface_error_m=measured_surface_error_m,
             per_class=per_class,
-            patch_count=int(len(unique_parts)),
+            patch_count=int(pass1["patch_count"]),
             accepted_patches=int(accepted_patches),
+            intra_pass2_patches=int(pass1["intra_pass2_patches"]),
             rolled_back_patches=int(rolled_back_patches),
             rollback_reasons=dict(rollback_reasons),
             skipped_reasons=dict(skipped_reasons),
             collapse_stats=dict(collapse_totals),
+            pass1_output_faces=int(len(pass1["faces"])),
+            pass2_shifted=pass2_summary,
             runtime_seconds=float(runtime_seconds),
         )
     return result_mesh

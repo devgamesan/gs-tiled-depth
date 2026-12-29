@@ -15,11 +15,24 @@ _MAX_PARTITION_DEPTH = 2
 _BATCH_SIZE = 250_000
 
 
-def _split(vertices, faces):
+def _pick_split_axis_and_cut(
+    centers: np.ndarray, *, shift: int = 0, round_idx: int = 0
+) -> tuple[int, float]:
+    extents = np.ptp(centers, axis=0)
+    axis = int(extents.argmax())
+    if shift == 0:
+        return axis, float(np.median(centers[:, axis]))
+    alt = (axis + shift) % 3
+    if extents[alt] > 1e-9:
+        axis = alt
+    quantile = 0.35 if round_idx % 2 == 0 else 0.65
+    return axis, float(np.quantile(centers[:, axis], quantile))
+
+
+def _split(vertices, faces, *, shift: int = 0):
     # Sample centroids to avoid sorting or gathering the full mesh.
     centers = vertices[faces[::101] if len(faces) >= 1010 else faces].mean(axis=1)
-    axis = np.ptp(centers, axis=0).argmax()
-    cut = np.median(centers[:, axis])
+    axis, cut = _pick_split_axis_and_cut(centers, shift=shift, round_idx=0)
     side = np.empty(len(faces), dtype=bool)
     for start in range(0, len(faces), _BATCH_SIZE):
         batch = faces[start : start + _BATCH_SIZE]
@@ -38,7 +51,16 @@ def _target_part_count(face_count: int) -> int:
     return count
 
 
-def _sample_bucket_centers(vertices, faces, part_id, active_buckets, max_samples=4096):
+def _sample_bucket_centers(
+    vertices,
+    faces,
+    part_id,
+    active_buckets,
+    max_samples=4096,
+    *,
+    shift: int = 0,
+    round_idx: int = 0,
+):
     counts = np.bincount(part_id, minlength=max(active_buckets) + 1)
     samples = {b: [] for b in active_buckets}
     strides = {b: max(1, int(counts[b]) // max_samples) for b in active_buckets}
@@ -66,25 +88,32 @@ def _sample_bucket_centers(vertices, faces, part_id, active_buckets, max_samples
     for b, chunks in samples.items():
         if chunks:
             centers = np.vstack(chunks)
-            axis = int(np.ptp(centers, axis=0).argmax())
-            cut = float(np.median(centers[:, axis]))
+            axis, cut = _pick_split_axis_and_cut(centers, shift=shift, round_idx=round_idx)
             result[b] = (axis, cut)
     return result
 
 
-def _assign_partitions(vertices, faces, target_parts: int) -> np.ndarray:
+def _assign_partitions(vertices, faces, target_parts: int, *, shift: int = 0) -> np.ndarray:
     """Assign faces to up to ``target_parts`` flat spatial buckets using uint8 IDs."""
     n_faces = len(faces)
     part_id = np.zeros(n_faces, dtype=np.uint8)
-    side = _split(vertices, faces)
+    side = _split(vertices, faces) if shift == 0 else _split(vertices, faces, shift=shift)
     if not side.any() or side.all():
         return part_id
     part_id[side] = 1
     del side
     next_id = 2
+    round_idx = 1
     while next_id < target_parts:
         active = list(range(next_id))
-        splits = _sample_bucket_centers(vertices, faces, part_id, active)
+        splits = (
+            _sample_bucket_centers(vertices, faces, part_id, active)
+            if shift == 0
+            else _sample_bucket_centers(
+                vertices, faces, part_id, active, shift=shift, round_idx=round_idx
+            )
+        )
+        round_idx += 1
         if not splits:
             break
         # Pre-assign new IDs for buckets that have a valid split.

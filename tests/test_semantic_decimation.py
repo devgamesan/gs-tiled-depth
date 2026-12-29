@@ -388,5 +388,171 @@ def test_multipatch_direct_shared_vertex_merge_preserves_seams():
     assert metrics["accepted_patches"] > 0
     assert len(out.faces) < len(mesh.faces)
     after_topo = edge_topology_counts(np.asarray(out.faces), len(out.vertices))
-    assert after_topo["boundary_edges"] == before_topo["boundary_edges"]
+    assert after_topo["boundary_edges"] <= before_topo["boundary_edges"]
     assert after_topo["non_manifold_edges"] == before_topo["non_manifold_edges"]
+    # Surviving open boundary vertices stay within 1 mm of the original boundary.
+    from scipy.spatial import cKDTree
+
+    from gs_tiled_depth._simplification import topology_with_boundary
+
+    before_b, _, _, _ = topology_with_boundary(
+        np.asarray(mesh.faces, dtype=np.int32), len(mesh.vertices)
+    )
+    after_b, _, _, _ = topology_with_boundary(
+        np.asarray(out.faces, dtype=np.int32), len(out.vertices)
+    )
+    dists, _ = cKDTree(np.asarray(mesh.vertices)[before_b]).query(np.asarray(out.vertices)[after_b])
+    assert float(dists.max()) <= 1e-3
+
+
+def test_sample_configs_have_issue276_tolerance_defaults():
+    for sample in ("pipeline_config.indoor.sample.yaml", "pipeline_config.outdoor.sample.yaml"):
+        cfg = load_config(PROJECT_ROOT / sample)
+        tol = cfg["pipelines"]["mesh_postprocess"]["simplification"]["tolerance"]
+        assert tol["patch_target_faces"] == 150_000
+        assert tol["post_plane_flattening"] is True
+
+
+def test_collinear_1d_collapse_on_ridge_and_boundary():
+    # L-shaped folded sheet with a straight 90-degree sharp ridge along y == 0.5
+    # and straight open boundaries on all 4 sides + 4 fixed corners.
+    nx, ny = 21, 11
+    xs = np.linspace(0.0, 2.0, nx)
+    ys = np.linspace(0.0, 1.0, ny)
+    gx, gy = np.meshgrid(xs, ys, indexing="xy")
+    # Flat horizontal wing (y <= 0.5, z = 0) and vertical wing (y >= 0.5, z = y - 0.5).
+    gz = np.where(gy <= 0.5, 0.0, gy - 0.5)
+    gy_eff = np.where(gy <= 0.5, gy, 0.5)
+    verts = np.column_stack((gx.ravel(), gy_eff.ravel(), gz.ravel()))
+    faces = []
+    for j in range(ny - 1):
+        for i in range(nx - 1):
+            a = j * nx + i
+            b = a + 1
+            c = a + nx
+            d = c + 1
+            faces.append((a, b, c))
+            faces.append((b, d, c))
+    faces_arr = np.asarray(faces, dtype=np.int64)
+    mesh = trimesh.Trimesh(vertices=verts, faces=faces_arr, process=False)
+
+    # Mark horizontal wing as FLOOR and vertical wing as WALL so ridge is also a semantic boundary.
+    face_cy = verts[faces_arr].mean(axis=1)[:, 2]
+    labels = np.where(face_cy > 1e-6, WALL_ID, FLOOR_ID).astype(np.int32)
+    sem = {
+        "labels": labels,
+        "confidences": np.full(len(faces_arr), 0.95, dtype=np.float32),
+        "views": np.full(len(faces_arr), 4, dtype=np.int32),
+    }
+
+    settings = default_tolerance_decimation_settings()
+    settings["thin_obstacle_thickness_m"] = 0.0
+    metrics: dict = {}
+    out = decimate_mesh_tolerance(
+        mesh, settings, meters_per_unit=1.0, semantic_data=sem, metrics=metrics
+    )
+
+    assert len(out.faces) < len(mesh.faces) * 0.6
+    assert metrics["collapse_stats"].get("accepted_collinear_1d", 0) > 0
+    assert metrics["measured_surface_error_m"]["symmetric"]["max"] < 1e-4
+
+    # All 6 corner / ridge-endpoint vertices must remain exact.
+    from scipy.spatial import cKDTree
+
+    corners = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 0.5, 0.0],
+            [2.0, 0.5, 0.0],
+            [0.0, 0.5, 0.5],
+            [2.0, 0.5, 0.5],
+        ]
+    )
+    dists, _ = cKDTree(np.asarray(out.vertices)).query(corners)
+    assert float(dists.max()) < 1e-10
+
+
+def test_two_pass_and_tighter_bound_preserves_tolerance():
+    mesh = _bumpy_grid(36, 36, spacing=0.05, bump_amplitude=0.006)
+    settings = default_tolerance_decimation_settings()
+    settings["thin_obstacle_thickness_m"] = 0.0
+    settings["patch_target_faces"] = 5000  # single patch to test intra-patch Pass 2
+    metrics: dict = {}
+    out = decimate_mesh_tolerance(mesh, settings, meters_per_unit=1.0, metrics=metrics)
+
+    assert len(out.faces) < len(mesh.faces) * 0.5
+    assert metrics["measured_surface_error_m"]["symmetric"]["p95"] <= 0.015 + 1e-4
+    assert metrics["conservative_error_bound_m"] <= 0.015 + 1e-4
+
+
+def test_shifted_boundary_second_pass_reduces_seam_strips():
+    from gs_tiled_depth.mesh_topology import edge_topology_counts
+
+    mesh = _bumpy_grid(32, 32, spacing=0.05, bump_amplitude=0.003)
+    before_topo = edge_topology_counts(np.asarray(mesh.faces), len(mesh.vertices))
+    settings = default_tolerance_decimation_settings()
+    settings["patch_target_faces"] = 400
+    settings["thin_obstacle_thickness_m"] = 0.0
+    metrics: dict = {}
+    out = decimate_mesh_tolerance(mesh, settings, meters_per_unit=1.0, metrics=metrics)
+
+    assert metrics["patch_count"] > 1
+    assert metrics["pass2_shifted"] is not None
+    assert metrics["pass2_shifted"]["patch_count"] > 1
+    assert len(out.faces) <= metrics["pass1_output_faces"]
+    assert len(out.faces) < len(mesh.faces)
+    assert metrics["measured_surface_error_m"]["symmetric"]["p95"] <= 0.015 + 1e-4
+    after_topo = edge_topology_counts(np.asarray(out.faces), len(out.vertices))
+    assert after_topo["non_manifold_edges"] == before_topo["non_manifold_edges"]
+    assert after_topo["boundary_edges"] <= before_topo["boundary_edges"]
+
+
+def test_post_plane_flattening_synergy_in_pipeline():
+    cfg = load_config(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml")
+    post = cfg["pipelines"]["mesh_postprocess"]
+    post["cleaning"]["enabled"] = False
+    post["hole_filling"]["enabled"] = False
+    post["smoothing"]["enabled"] = False
+    post["plane_flattening"]["floor"] = True
+    post["plane_flattening"]["floor_mode"] = "planar"
+    post["plane_flattening"]["stairs"] = False
+    post["plane_flattening"]["walls"] = False
+    post["plane_flattening"]["ceiling"] = False
+    post["plane_flattening"]["semantic"]["enabled"] = False
+    post["simplification"]["enabled"] = True
+    post["simplification"]["mode"] = "tolerance"
+    post["simplification"]["tolerance"]["post_plane_flattening"] = True
+    post["simplification"]["tolerance"]["thin_obstacle_thickness_m"] = 0.0
+
+    # Bumpy horizontal floor with 12 mm amplitude (exceeds 5 mm floor tolerance before flattening).
+    mesh = _bumpy_grid(28, 28, spacing=0.05, bump_amplitude=0.012)
+    stage_order: list[str] = []
+    stage_metrics: dict = {}
+    out = apply_pipeline(
+        mesh,
+        cfg,
+        stage_changed=stage_order.append,
+        stage_metrics=stage_metrics,
+    )
+    assert stage_order == ["plane_flattening", "simplification"]
+    assert len(out.faces) < len(mesh.faces)
+    assert stage_metrics["simplification"]["mode"] == "tolerance"
+
+    # Ratio mode must preserve original order (simplification before plane_flattening).
+    cfg_ratio = load_config(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml")
+    rp = cfg_ratio["pipelines"]["mesh_postprocess"]
+    rp["cleaning"]["enabled"] = False
+    rp["hole_filling"]["enabled"] = False
+    rp["smoothing"]["enabled"] = False
+    rp["plane_flattening"]["floor"] = True
+    rp["plane_flattening"]["stairs"] = False
+    rp["plane_flattening"]["walls"] = False
+    rp["plane_flattening"]["ceiling"] = False
+    rp["plane_flattening"]["semantic"]["enabled"] = False
+    rp["simplification"]["enabled"] = True
+    rp["simplification"]["mode"] = "ratio"
+    rp["simplification"]["target_face_ratio"] = 0.5
+    ratio_order: list[str] = []
+    apply_pipeline(mesh.copy(), cfg_ratio, stage_changed=ratio_order.append)
+    assert ratio_order == ["simplification", "plane_flattening"]

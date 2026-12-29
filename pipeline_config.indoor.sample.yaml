@@ -153,9 +153,10 @@ pipelines:
         thin_obstacle_thickness_m: 0.04 # Protect two-sided barriers thinner than this thickness (meters).
         min_confidence: 0.5        # Minimum semantic confidence before falling back to unknown.
         min_views: 2               # Minimum supporting semantic views before falling back to unknown.
-        patch_target_faces: 50000  # Target faces per spatial patch for bounded validation and rollback.
+        patch_target_faces: 150000 # Target faces per spatial patch for bounded validation and rollback.
         validation_samples_per_patch: 4096 # Surface samples per direction for patch validation.
         check_self_intersections: false # Check self-intersections inside #266 patch validation gate.
+        post_plane_flattening: true # Run tolerance decimation after plane_flattening when both are enabled.
 
     remeshing:
       # Experimental adaptive remeshing of the assembled mesh.
