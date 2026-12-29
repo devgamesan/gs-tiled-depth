@@ -279,6 +279,12 @@ to the input reconstruction.
 Floor correction rebuilds supported ground in the output mesh and can change
 the vertex and triangle counts. Set `floor: false` to disable it.
 
+Set `floor_mode` to `box` under `plane_flattening` to replace detected flat
+floor regions with bounded box/slab geometry instead of planar correction.
+Regions that fail reliability, flatness, footprint or clearance gates keep
+their original triangles, and the rejection reasons are reported in the stage
+logs and the `floor_box_replacement` section of the plane flattening metrics.
+
 The detector favors the lowest well-supported surface in each neighborhood.
 It fits planes up to 15 degrees from horizontal and can retain separate
 elevations side by side. Where floors overlap vertically, the lower one takes
@@ -336,6 +342,16 @@ disable simplification.
 Check `postprocess_stage_metrics.plane_flattening` for surface results.
 The `intersections`, `gap_filling` and `remesh` sections summarize the shared
 operations when fitted planes are available.
+
+### Stairs
+
+Stair handling follows `plane_flattening.stairs_mode`. The default `flatten`
+mode runs semantic-seeded, geometry-verified stair-tread flattening and
+requires `plane_flattening.semantic.enabled`. Set `stairs_mode` to `replace`
+to detect straight stair flights and rebuild each flight as a clean closed
+triangle patch. `replace` uses semantic evidence to veto candidates when
+available and does not require it. Replacement results are reported under
+`stair_mesh_replacement` in the plane flattening metrics.
 Its `floor_replacement` section includes floor plane equations
 (`normal · position + offset = 0`), projected areas in squared scene units
 and rejected patch counts. The optional `terrain` section summarizes the

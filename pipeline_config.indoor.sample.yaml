@@ -24,9 +24,9 @@ pipelines:
       opacity_max: 0.1             # 0 to 1. Points at or below this activated opacity are checked for isolation.
       neighbor_radius_voxels: 3    # Finite number > 0, in voxels. Radius uses tsdf.voxel_size and input coordinates.
       min_neighbors: 3             # Integer >= 1. Counts other points within neighbor_radius_voxels.
-      isolated_scale_threshold_voxels: 4  # Check Gaussians whose largest scale meets this threshold, in voxels.
-      isolated_scale_neighbor_radius_voxels: 12 # Search within this radius for Gaussians below the scale threshold.
-      isolated_scale_min_neighbors: 1  # Remove candidates with fewer supporting Gaussians.
+      isolated_scale_threshold_voxels: 4  # Finite number > 0, in voxels. Check Gaussians whose largest scale meets this threshold.
+      isolated_scale_neighbor_radius_voxels: 12 # Finite number > 0, in voxels. Search within this radius for Gaussians below the scale threshold.
+      isolated_scale_min_neighbors: 1  # Integer >= 1. Remove candidates with fewer supporting Gaussians.
 
     tiling:
       # mode accepts 2d or 3d. 2d divides only horizontally and is recommended with camera_layout: nbv;
@@ -39,7 +39,7 @@ pipelines:
       vertical_overlap: 1.0        # In 3d, finite number >= 0. Expands Gaussian-support selection and compute vertically.
       vertical_grid_origin: 0.0    # In 3d, any finite input-coordinate height. Vertical planes are origin + k * vertical_tile_size.
       grid_anchor_center: null     # Optional [x, y, z] input-coordinate center; set with grid_anchor_size for exact grid alignment.
-      grid_anchor_size: null       # Optional [x, y, z] input-coordinate size; both anchor values must be set together.
+      grid_anchor_size: null       # Optional [x, y, z] input-coordinate size (components > 0); both anchor values must be set together.
       weld_match_tolerance_voxels: 0.25 # Finite number > 0, in voxels. Larger values merge more seam vertices.
       seam_plane_tolerance_voxels: 0.0001 # Finite number > 0, in voxels. Identifies vertices on tile planes.
 
@@ -51,9 +51,9 @@ pipelines:
         max_positions: 12         # Integer >= 1. Maximum adaptive interior camera positions per tile.
         interior_fov_degrees: 90  # Finite number > 0 and < 179 degrees for interior axial views.
         interior_near_units: 0.05 # Finite number > 0, near plane for interior views in input-coordinate units.
-        target_coverage: 0.88     # Stop adding interior views once >= target fraction of tile probes match 2+ views.
-        min_gain: 0.008           # Minimum combined (1+ and 2+) coverage gain per interior position.
-        patience: 3               # Consecutive low-gain interior positions allowed before stopping.
+        target_coverage: 0.88     # Finite number > 0 and <= 1. Stop adding interior views once >= target fraction of tile probes match 2+ views.
+        min_gain: 0.008           # 0 to 1. Minimum combined (1+ and 2+) coverage gain per interior position.
+        patience: 3               # Integer >= 1. Consecutive low-gain interior positions allowed before stopping.
         preview_shortlist_size: 6 # Integer >= 0. Re-rank top-K coarse candidates with low-res expected depth previews (0/1 disables).
         preview_resolution: 96    # Integer >= 32. Target height in pixels for aspect-preserving NBV preview renders.
       save_maps: false            # Save per-tile depth, opacity, and validity arrays for evaluation.
@@ -76,9 +76,9 @@ pipelines:
       truncation_voxels: 4.0       # Finite number >= 2.0 (and <= 24.0 for open3d_tensor). Half-band is truncation_voxels * voxel_size; reference default is 4.0.
       # Tensor-only options, when needed, go under tsdf.open3d_tensor.
       open3d_tensor:
-        block_count: 16384
-        weight_threshold: 0.0
-        vram_budget_mib: 4096
+        block_count: 16384          # Integer >= 1. Sparse volume capacity in voxel blocks; integration errors when active blocks exceed this.
+        weight_threshold: 0.0       # Finite number >= 0. Minimum TSDF weight for a vertex to appear in the extracted tile mesh.
+        vram_budget_mib: 4096       # Integer >= 1. Estimated volume size is checked against this budget and free VRAM before allocation.
       # shared_grid requires tile simplification and hole filling disabled.
 
   mesh_postprocess:
@@ -116,12 +116,14 @@ pipelines:
       # stair-tread flattening run after smoothing (protecting treads during simplification),
       # and floor/ceiling veto is applied when flattening floors and ceilings.
       floor: true
+      floor_mode: planar           # planar (default) or box. box replaces flat floor regions with bounded box/slab geometry.
       stairs: true
+      stairs_mode: flatten         # flatten (default) or replace. replace rebuilds detected straight stair flights as clean closed triangle patches.
       walls: false
       ceiling: false
       semantic:
         enabled: true
-        model: tue-mps/ade20k_semantic_eomt_large_512 # Permissive MIT EoMT model tuned for indoor stairs and furniture.
+        model: tue-mps/ade20k_semantic_eomt_large_512 # Hugging Face model ID; any non-empty string is accepted (labels come from the model's own id2label). Permissive MIT EoMT model tuned for indoor stairs and furniture.
         camera_mode: combined        # combined, auto_surface, or indoor_freespace.
         floor_veto: true             # Veto obstacle, wall/ceiling, and stair faces during floor replacement.
         ceiling_veto: true           # Prevent floor-dominated planes from being accepted as ceilings.
@@ -139,22 +141,22 @@ pipelines:
       partitioned: true            # Simplify in sequential spatial partitions (up to 20M faces each) at 5 million faces or more with preserve_border enabled.
       tolerance:
         # Used when mode is tolerance. Metric values are converted using scene.meters_per_unit.
-        global_max_error_m: 0.030  # Global symmetric error cap in meters.
+        global_max_error_m: 0.030  # Finite number > 0. Global symmetric error cap in meters.
         class_tolerances_m:
-          floor: 0.005             # Flat walkable floor (meters).
-          stairs: 0.005            # Stair surfaces (meters).
-          ramp: 0.005              # Sloped walkable ramp (meters).
-          wall: 0.015              # Walls and structural verticals (meters).
-          obstacle: 0.010          # Objects and obstacles (meters).
-          unknown: 0.015           # Conservative fallback for missing/uncertain labels (meters).
-          ceiling: 0.030           # Downward-facing horizontal ceiling above scene median height (meters).
-        feature_angle_degrees: 60.0 # Dihedral angle threshold for locking sharp edges.
-        max_normal_deviation_degrees: 30.0 # Maximum cumulative face normal deviation per collapse.
-        thin_obstacle_thickness_m: 0.04 # Protect two-sided barriers thinner than this thickness (meters).
-        min_confidence: 0.5        # Minimum semantic confidence before falling back to unknown.
-        min_views: 2               # Minimum supporting semantic views before falling back to unknown.
-        patch_target_faces: 150000 # Target faces per spatial patch for bounded validation and rollback.
-        validation_samples_per_patch: 4096 # Surface samples per direction for patch validation.
+          floor: 0.005             # Finite number > 0. Flat walkable floor (meters).
+          stairs: 0.005            # Finite number > 0. Stair surfaces (meters).
+          ramp: 0.005              # Finite number > 0. Sloped walkable ramp (meters).
+          wall: 0.015              # Finite number > 0. Walls and structural verticals (meters).
+          obstacle: 0.010          # Finite number > 0. Objects and obstacles (meters).
+          unknown: 0.015           # Finite number > 0. Conservative fallback for missing/uncertain labels (meters).
+          ceiling: 0.030           # Finite number > 0. Downward-facing horizontal ceiling above scene median height (meters).
+        feature_angle_degrees: 60.0 # Finite number > 0 and <= 180. Dihedral angle threshold for locking sharp edges.
+        max_normal_deviation_degrees: 30.0 # Finite number > 0 and <= 180. Maximum cumulative face normal deviation per collapse.
+        thin_obstacle_thickness_m: 0.04 # Finite number >= 0. Protect two-sided barriers thinner than this thickness (meters).
+        min_confidence: 0.5        # 0 to 1. Minimum semantic confidence before falling back to unknown.
+        min_views: 2               # Integer >= 1. Minimum supporting semantic views before falling back to unknown.
+        patch_target_faces: 150000 # Integer >= 100. Target faces per spatial patch for bounded validation and rollback.
+        validation_samples_per_patch: 4096 # Integer >= 64. Surface samples per direction for patch validation.
         check_self_intersections: false # Check self-intersections inside #266 patch validation gate.
         post_plane_flattening: true # Run tolerance decimation after plane_flattening when both are enabled.
 
@@ -163,9 +165,9 @@ pipelines:
       enabled: false               # Opt in after structural correction and before local shrinkwrap.
       min_edge_length: 0.02        # Positive minimum target edge length in input-coordinate units.
       max_edge_length: 0.10        # Maximum target edge length, at least min_edge_length.
-      feature_angle_degrees: 45.0  # Dihedral angle threshold for protecting sharp edges.
-      max_displacement: 0.01       # Maximum vertex displacement in input-coordinate units.
-      max_surface_error: 0.01      # Maximum bidirectional surface-distance P95 in input-coordinate units.
+      feature_angle_degrees: 45.0  # Finite number > 0 and <= 180. Dihedral angle threshold for protecting sharp edges.
+      max_displacement: 0.01       # Finite number >= 0. Maximum vertex displacement in input-coordinate units.
+      max_surface_error: 0.01      # Finite number >= 0. Maximum bidirectional surface-distance P95 in input-coordinate units.
       max_triangle_growth_ratio: 1.20  # Maximum output face count divided by input face count (>= 1).
       iterations: 2                # Positive number of remeshing iterations.
     local_shrinkwrap:
@@ -177,22 +179,22 @@ pipelines:
       auto_propose_candidates: true # Propose bounded ROIs from topology defects and small loops.
       regions: []                  # Optional explicit [{min: [x,y,z], max: [x,y,z]}, ...].
       component_ids: []            # Optional explicit component IDs (0 = largest by face count).
-      voxel_size_scale: 1.0        # Multiplier on tsdf.voxel_size for local grids.
-      closing_radius_voxels: 1     # Bounded morphological closing radius (0 disables closing).
-      overlap_voxels: 3            # Overlap padding around each ROI in local voxels.
-      max_active_voxels: 2000000   # Per-region voxel grid budget; larger regions skip safely.
-      max_region_extent: 2.0       # Maximum ROI side length in input units.
-      max_regions: 16              # Maximum regions processed per run.
-      max_displacement: 0.06       # Maximum surface projection shift in input units.
-      max_surface_error: 0.06      # Maximum symmetric p95 surface error accepted by validation.
-      boundary_weld_tolerance_voxels: 0.75
+      voxel_size_scale: 1.0        # Finite number > 0. Multiplier on tsdf.voxel_size for local grids.
+      closing_radius_voxels: 1     # Integer >= 0. Bounded morphological closing radius (0 disables closing).
+      overlap_voxels: 3            # Integer >= 1. Overlap padding around each ROI in local voxels.
+      max_active_voxels: 2000000   # Integer >= 64. Per-region voxel grid budget; larger regions skip safely.
+      max_region_extent: 2.0       # Finite number > 0. Maximum ROI side length in input units.
+      max_regions: 16              # Integer >= 1. Maximum regions processed per run.
+      max_displacement: 0.06       # Finite number > 0. Maximum surface projection shift in input units.
+      max_surface_error: 0.06      # Finite number > 0. Maximum symmetric p95 surface error accepted by validation.
+      boundary_weld_tolerance_voxels: 0.75 # Finite number > 0, in voxels. Weld tolerance for vertices across neighboring region boundaries.
       remove_internal_faces: true
       protect_structural: true     # Veto ROIs touching protected structural/stair labels.
-      free_space_clearance: 0.05   # Clearance required from independent free-space observations.
+      free_space_clearance: 0.05   # Finite number >= 0. Clearance required from independent free-space observations.
       conservative_without_evidence: true
-      max_unverified_opening_diameter: 0.35
-      max_candidate_loop_edges: 64
-      max_candidate_loop_diameter: 0.5
+      max_unverified_opening_diameter: 0.35 # Finite number > 0, in input-coordinate units. Candidates enclosing larger openings are rejected without independent evidence.
+      max_candidate_loop_edges: 64 # Integer >= 3. Boundary loops with more edges are not proposed as candidate ROIs.
+      max_candidate_loop_diameter: 0.5 # Finite number > 0, in input-coordinate units. Larger boundary loops are not proposed as candidate ROIs.
 
     topology_validation:
       # Optional validation-only or bounded local repair stage. Open manifold surfaces are valid.
@@ -205,14 +207,14 @@ pipelines:
       repair_self_intersections: true
       repair_winding: true
       merge_coincident_vertices: true
-      vertex_merge_tolerance_voxels: 0.05
-      t_junction_tolerance_voxels: 0.1
-      max_t_junction_face_growth_ratio: 0.05
-      small_loop_max_edges: 32
-      small_loop_max_diameter: 0.1
-      small_component_max_area: 0.5
-      chunk_face_budget: 250000
-      max_reported_locations: 256
+      vertex_merge_tolerance_voxels: 0.05 # Finite number > 0, in voxels. Distance below which coincident vertices are merged.
+      t_junction_tolerance_voxels: 0.1 # Finite number > 0, in voxels. Maximum gap for a vertex-on-edge T-junction.
+      max_t_junction_face_growth_ratio: 0.05 # Finite number >= 0. Maximum face-count growth allowed by a T-junction repair.
+      small_loop_max_edges: 32     # Integer >= 3. Boundary loops with more edges are not small-loop repair candidates.
+      small_loop_max_diameter: 0.1 # Finite number > 0, in input-coordinate units. Diameter cap for small-loop repair candidates.
+      small_component_max_area: 0.5 # Finite number >= 0, in squared input-coordinate units. Area cap for small-component repair candidates.
+      chunk_face_budget: 250000    # Integer >= 1. Faces processed per chunk in validation checks.
+      max_reported_locations: 256  # Integer >= 1. Cap on issue locations listed in the report.
       validate_usd_readback: false
 
     appearance:

@@ -211,14 +211,14 @@ def test_config_floor_mode_validation_and_default(tmp_path: Path) -> None:
 
     text = sample.read_text(encoding="utf-8")
     valid_path = tmp_path / "box.yaml"
-    valid_path.write_text(text.replace("floor: true", "floor: true\n      floor_mode: box"))
+    valid_path.write_text(text.replace("floor_mode: planar", "floor_mode: box"))
     assert (
         load_config(valid_path)["pipelines"]["mesh_postprocess"]["plane_flattening"]["floor_mode"]
         == "box"
     )
 
     bad_path = tmp_path / "bad.yaml"
-    bad_path.write_text(text.replace("floor: true", "floor: true\n      floor_mode: sphere"))
+    bad_path.write_text(text.replace("floor_mode: planar", "floor_mode: sphere"))
     with pytest.raises(ValueError, match="floor_mode"):
         load_config(bad_path)
 
