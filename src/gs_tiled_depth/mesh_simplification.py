@@ -295,13 +295,40 @@ def simplify_mesh(
     scratch_dir: str | Path | None = None,
     log=log_message,
     metrics: dict | None = None,
+    meters_per_unit: float | None = None,
+    up_axis: str = "Z",
+    voxel_size: float = 0.03,
+    semantic_data: dict | None = None,
+    protected_face_mask: np.ndarray | None = None,
+    seam_planes: dict[int, np.ndarray] | None = None,
+    seam_tolerance: float = 1e-6,
 ) -> trimesh.Trimesh:
     """Simplify a mesh; ``scratch_dir`` enables file-backed, consuming input mode.
 
-    Candidates with duplicate faces, more non-manifold edges, or displaced
-    protected border vertices are rejected. A milder target is retried once, and the input mesh is kept
-    when no candidate preserves topology.
+    When ``settings["mode"] == "tolerance"``, dispatches to semantic-aware
+    tolerance-based decimation. Otherwise uses guarded QEM targeting a face
+    count or ratio. Candidates with duplicate faces, more non-manifold edges,
+    or displaced protected border vertices are rejected. A milder target is
+    retried once, and the input mesh is kept when no candidate preserves topology.
     """
+    if settings.get("mode", "ratio") == "tolerance":
+        from .semantic_decimation import decimate_mesh_tolerance
+
+        return decimate_mesh_tolerance(
+            mesh,
+            settings.get("tolerance"),
+            meters_per_unit=meters_per_unit,
+            up_axis=up_axis,
+            voxel_size=voxel_size,
+            preserve_border=bool(settings.get("preserve_border", True)),
+            target_face_count=settings.get("target_face_count"),
+            semantic_data=semantic_data,
+            protected_face_mask=protected_face_mask,
+            seam_planes=seam_planes,
+            seam_tolerance=seam_tolerance,
+            log=log,
+            metrics=metrics,
+        )
     face_count = len(mesh.faces)
     if face_count < 4:
         return mesh.copy()

@@ -1,0 +1,392 @@
+"""Unit tests for semantic-aware tolerance-based decimation (Issue #269)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+import trimesh
+
+from gs_tiled_depth.config import load_config
+from gs_tiled_depth.mesh_simplification import simplify_mesh
+from gs_tiled_depth.meshops import _postprocess_stage_key, apply_pipeline
+from gs_tiled_depth.semantic_decimation import (
+    CLASS_TO_ID,
+    decimate_mesh_tolerance,
+    default_tolerance_decimation_settings,
+    resolve_face_classes,
+)
+from gs_tiled_depth.semantic_inference import FLOOR_ID, OBSTACLE_ID, STAIRS_ID, WALL_ID
+
+PROJECT_ROOT = Path(__file__).parents[1]
+
+
+def _bumpy_grid(
+    nx: int = 24,
+    ny: int = 24,
+    *,
+    spacing: float = 0.05,
+    bump_amplitude: float = 0.015,
+    z_offset: float = 0.0,
+    flip_winding: bool = False,
+) -> trimesh.Trimesh:
+    """Create an open triangulated grid with sinusoidal z variation."""
+    xs = np.arange(nx, dtype=np.float64) * spacing
+    ys = np.arange(ny, dtype=np.float64) * spacing
+    gx, gy = np.meshgrid(xs, ys, indexing="xy")
+    # Smooth interior bumps that taper to zero at borders.
+    wx = np.sin(np.pi * np.arange(nx) / (nx - 1))
+    wy = np.sin(np.pi * np.arange(ny) / (ny - 1))
+    window = np.outer(wy, wx)
+    gz = z_offset + bump_amplitude * window * np.sin(2.0 * np.pi * gx / (nx * spacing * 0.5))
+    verts = np.column_stack((gx.ravel(), gy.ravel(), gz.ravel()))
+    faces = []
+    for j in range(ny - 1):
+        for i in range(nx - 1):
+            a = j * nx + i
+            b = a + 1
+            c = a + nx
+            d = c + 1
+            if flip_winding:
+                faces.append((a, c, b))
+                faces.append((b, c, d))
+            else:
+                faces.append((a, b, c))
+                faces.append((b, d, c))
+    return trimesh.Trimesh(vertices=verts, faces=np.asarray(faces, dtype=np.int64), process=False)
+
+
+def _uniform_semantic(n_faces: int, label: int, conf: float = 0.9, views: int = 4) -> dict:
+    return {
+        "labels": np.full(n_faces, label, dtype=np.int32),
+        "confidences": np.full(n_faces, conf, dtype=np.float32),
+        "views": np.full(n_faces, views, dtype=np.int32),
+    }
+
+
+def test_sample_configs_load_with_default_ratio_mode():
+    for sample in ("pipeline_config.indoor.sample.yaml", "pipeline_config.outdoor.sample.yaml"):
+        cfg = load_config(PROJECT_ROOT / sample)
+        simp = cfg["pipelines"]["mesh_postprocess"]["simplification"]
+        assert simp["mode"] == "ratio"
+        assert simp["tolerance"]["class_tolerances_m"]["floor"] == pytest.approx(0.005)
+        assert simp["tolerance"]["class_tolerances_m"]["wall"] == pytest.approx(0.015)
+        assert simp["tolerance"]["class_tolerances_m"]["unknown"] == pytest.approx(0.015)
+        assert simp["tolerance"]["class_tolerances_m"]["ceiling"] == pytest.approx(0.030)
+        assert simp["tolerance"]["feature_angle_degrees"] == pytest.approx(60.0)
+
+
+def test_scale_validation_and_unit_conversion():
+    mesh = _bumpy_grid(16, 16, spacing=0.05, bump_amplitude=0.012)
+    with pytest.raises(ValueError, match="meters_per_unit"):
+        decimate_mesh_tolerance(mesh, meters_per_unit=None)
+    with pytest.raises(ValueError, match="meters_per_unit"):
+        decimate_mesh_tolerance(mesh, meters_per_unit=0.0)
+    with pytest.raises(ValueError, match="meters_per_unit"):
+        decimate_mesh_tolerance(mesh, meters_per_unit=-1.0)
+    with pytest.raises(ValueError, match="meters_per_unit"):
+        decimate_mesh_tolerance(mesh, meters_per_unit=float("nan"))
+
+    metrics_m: dict = {}
+    out_m = decimate_mesh_tolerance(
+        mesh, default_tolerance_decimation_settings(), meters_per_unit=1.0, metrics=metrics_m
+    )
+
+    # Same geometry expressed in centimeters (meters_per_unit=0.01) must produce identical reduction.
+    mesh_cm = mesh.copy()
+    mesh_cm.vertices = mesh_cm.vertices * 100.0
+    metrics_cm: dict = {}
+    out_cm = decimate_mesh_tolerance(
+        mesh_cm, default_tolerance_decimation_settings(), meters_per_unit=0.01, metrics=metrics_cm
+    )
+    assert abs(len(out_m.faces) - len(out_cm.faces)) <= 4
+    assert metrics_m["achieved_reduction"] == pytest.approx(
+        metrics_cm["achieved_reduction"], abs=0.01
+    )
+    assert metrics_m["conservative_error_bound_m"] == pytest.approx(
+        metrics_cm["conservative_error_bound_m"], abs=1.5e-3
+    )
+    assert metrics_m["measured_surface_error_m"]["symmetric"]["p95"] == pytest.approx(
+        metrics_cm["measured_surface_error_m"]["symmetric"]["p95"], abs=5e-4
+    )
+    assert metrics_cm["meters_per_unit"] == pytest.approx(0.01)
+
+
+def test_tolerance_controls_reduction_monotonically():
+    mesh = _bumpy_grid(24, 24, spacing=0.05, bump_amplitude=0.015)
+
+    tight = default_tolerance_decimation_settings()
+    tight["global_max_error_m"] = 0.002
+    tight["class_tolerances_m"] = {k: 0.002 for k in tight["class_tolerances_m"]}
+    tight["thin_obstacle_thickness_m"] = 0.0
+
+    loose = default_tolerance_decimation_settings()
+    loose["global_max_error_m"] = 0.030
+    loose["class_tolerances_m"] = {k: 0.030 for k in loose["class_tolerances_m"]}
+    loose["thin_obstacle_thickness_m"] = 0.0
+
+    m_tight: dict = {}
+    m_loose: dict = {}
+    out_tight = decimate_mesh_tolerance(mesh, tight, meters_per_unit=1.0, metrics=m_tight)
+    out_loose = decimate_mesh_tolerance(mesh, loose, meters_per_unit=1.0, metrics=m_loose)
+
+    assert len(out_loose.faces) < len(out_tight.faces) < len(mesh.faces)
+    assert m_tight["measured_surface_error_m"]["symmetric"]["p95"] <= 0.002 + 1e-4
+    assert m_loose["measured_surface_error_m"]["symmetric"]["p95"] <= 0.030 + 1e-4
+    # Conservative bound and measured sample max must both be reported separately.
+    assert "conservative_error_bound_m" in m_loose
+    assert "max" in m_loose["measured_surface_error_m"]["symmetric"]
+
+
+def test_class_dependent_tolerance_floor_vs_ceiling():
+    # Ceiling faces downward (-Z) and is above median height.
+    floor_mesh = _bumpy_grid(20, 20, spacing=0.05, bump_amplitude=0.015, z_offset=0.0)
+    ceil_mesh = _bumpy_grid(
+        20, 20, spacing=0.05, bump_amplitude=0.015, z_offset=2.5, flip_winding=True
+    )
+    combined = trimesh.util.concatenate([floor_mesh, ceil_mesh])
+    n_floor = len(floor_mesh.faces)
+    n_ceil = len(ceil_mesh.faces)
+
+    labels = np.empty(n_floor + n_ceil, dtype=np.int32)
+    labels[:n_floor] = FLOOR_ID
+    labels[n_floor:] = WALL_ID
+    sem = {
+        "labels": labels,
+        "confidences": np.full(len(labels), 0.95, dtype=np.float32),
+        "views": np.full(len(labels), 5, dtype=np.int32),
+    }
+
+    settings = default_tolerance_decimation_settings()
+    settings["thin_obstacle_thickness_m"] = 0.0
+    metrics: dict = {}
+    decimate_mesh_tolerance(
+        combined, settings, meters_per_unit=1.0, up_axis="Z", semantic_data=sem, metrics=metrics
+    )
+
+    assert metrics["semantics_available"] is True
+    assert metrics["ceiling_classification"]["accepted"] == n_ceil
+    floor_stats = metrics["per_class"]["floor"]
+    ceil_stats = metrics["per_class"]["ceiling"]
+    # Ceiling (30 mm) should reduce more aggressively than floor (5 mm) on identical bumps.
+    assert ceil_stats["reduction"] > floor_stats["reduction"]
+    assert floor_stats["measured_symmetric_m"]["p95"] <= 0.005 + 1e-4
+
+
+def test_ceiling_misclassification_guard():
+    # Upward-facing floor wrongly labeled as WALL_ID must NOT be treated as ceiling.
+    floor_mesh = _bumpy_grid(12, 12, spacing=0.05, bump_amplitude=0.005, z_offset=0.0)
+    ceil_mesh = _bumpy_grid(
+        12, 12, spacing=0.05, bump_amplitude=0.005, z_offset=2.5, flip_winding=True
+    )
+    combined = trimesh.util.concatenate([floor_mesh, ceil_mesh])
+    n_floor = len(floor_mesh.faces)
+    sem = _uniform_semantic(len(combined.faces), WALL_ID, conf=0.95, views=5)
+    class_ids, info = resolve_face_classes(
+        np.asarray(combined.vertices),
+        np.asarray(combined.faces),
+        up_axis="Z",
+        semantic_data=sem,
+    )
+    # Upward-facing floor stays "wall" (10 mm), NOT "ceiling" (30 mm).
+    assert np.all(class_ids[:n_floor] == CLASS_TO_ID["wall"])
+    assert np.all(class_ids[n_floor:] == CLASS_TO_ID["ceiling"])
+    assert info["ceiling_rejected_as_wall"] == n_floor
+
+
+def test_missing_and_uncertain_semantics_fallback_to_unknown():
+    mesh = _bumpy_grid(16, 16, spacing=0.05, bump_amplitude=0.01)
+
+    m_missing: dict = {}
+    decimate_mesh_tolerance(
+        mesh, default_tolerance_decimation_settings(), meters_per_unit=1.0, metrics=m_missing
+    )
+    assert m_missing["semantics_available"] is False
+    assert m_missing["unknown_face_ratio"] == pytest.approx(1.0)
+
+    # Low confidence -> unknown
+    low_conf = _uniform_semantic(len(mesh.faces), WALL_ID, conf=0.2, views=5)
+    ids_lc, info_lc = resolve_face_classes(
+        np.asarray(mesh.vertices), np.asarray(mesh.faces), semantic_data=low_conf
+    )
+    assert np.all(ids_lc == CLASS_TO_ID["unknown"])
+    assert info_lc["unknown_face_ratio"] == pytest.approx(1.0)
+
+    # Insufficient views -> unknown
+    low_views = _uniform_semantic(len(mesh.faces), OBSTACLE_ID, conf=0.99, views=1)
+    ids_lv, info_lv = resolve_face_classes(
+        np.asarray(mesh.vertices), np.asarray(mesh.faces), semantic_data=low_views
+    )
+    assert np.all(ids_lv == CLASS_TO_ID["unknown"])
+    assert info_lv["unknown_face_ratio"] == pytest.approx(1.0)
+
+
+def test_protects_corrected_faces_and_thin_obstacles():
+    # Protected corrected faces remain untouched.
+    mesh = _bumpy_grid(20, 20, spacing=0.05, bump_amplitude=0.002)
+    mask = np.zeros(len(mesh.faces), dtype=bool)
+    mask[:40] = True
+    orig_protected_verts = np.asarray(mesh.vertices)[np.asarray(mesh.faces)[mask].ravel()].copy()
+
+    settings = default_tolerance_decimation_settings()
+    settings["thin_obstacle_thickness_m"] = 0.0
+    metrics: dict = {}
+    out = decimate_mesh_tolerance(
+        mesh, settings, meters_per_unit=1.0, protected_face_mask=mask, metrics=metrics
+    )
+    assert metrics["protection_counts"]["protected_corrected_faces"] == 40
+    # Every vertex from protected faces must still exist at identical coordinates.
+    from scipy.spatial import cKDTree
+
+    dists, _ = cKDTree(np.asarray(out.vertices)).query(orig_protected_verts)
+    assert float(dists.max()) < 1e-10
+
+    # Thin two-sided barrier (thickness 0.02 m < threshold 0.04 m) must be protected.
+    barrier = trimesh.creation.box(extents=(0.02, 1.0, 1.0))
+    barrier = barrier.subdivide().subdivide()
+    m_thin: dict = {}
+    thin_settings = default_tolerance_decimation_settings()
+    thin_settings["thin_obstacle_thickness_m"] = 0.04
+    thin_settings["feature_angle_degrees"] = 85.0
+    decimate_mesh_tolerance(barrier, thin_settings, meters_per_unit=1.0, metrics=m_thin)
+    assert m_thin["protection_counts"]["thin_obstacle_faces"] > 0
+    assert m_thin["output_faces"] == len(barrier.faces)
+
+
+def test_patch_rollback_and_rejection_reason_on_validation_failure():
+    mesh = _bumpy_grid(18, 18, spacing=0.05, bump_amplitude=0.002)
+    settings = default_tolerance_decimation_settings()
+    settings["thin_obstacle_thickness_m"] = 0.0
+
+    bad_report = {
+        "counts": {
+            "non_manifold_edges": 0,
+            "duplicate_faces": 0,
+            "degenerate_faces": 0,
+            "self_intersections": 0,
+        }
+    }
+    worse_report = {
+        "counts": {
+            "non_manifold_edges": 1,
+            "duplicate_faces": 0,
+            "degenerate_faces": 0,
+            "self_intersections": 0,
+        }
+    }
+    metrics: dict = {}
+    with patch(
+        "gs_tiled_depth.semantic_decimation.validate_mesh_topology",
+        side_effect=[bad_report, worse_report],
+    ):
+        out = decimate_mesh_tolerance(mesh, settings, meters_per_unit=1.0, metrics=metrics)
+
+    assert len(out.faces) == len(mesh.faces)
+    assert metrics["kept_input"] is True
+    assert metrics["rolled_back_patches"] == 1
+    assert metrics["rollback_reasons"].get("topology_non_manifold_edges_increased") == 1
+
+
+def test_ratio_mode_backward_compatibility_and_checkpoint_key():
+    mesh = _bumpy_grid(16, 16, spacing=0.05, bump_amplitude=0.002)
+    ratio_settings = {
+        "enabled": True,
+        "mode": "ratio",
+        "target_face_ratio": 0.5,
+        "target_face_count": None,
+        "preserve_border": True,
+        "partitioned": False,
+    }
+    m_ratio: dict = {}
+    out_ratio = simplify_mesh(mesh, ratio_settings, metrics=m_ratio)
+    assert len(out_ratio.faces) < len(mesh.faces)
+    assert "mode" not in m_ratio  # existing ratio metrics shape unchanged
+
+    # Checkpoint key for tolerance mode changes when meters_per_unit changes.
+    cfg_m = load_config(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml")
+    cfg_m["pipelines"]["mesh_postprocess"]["simplification"]["mode"] = "tolerance"
+    cfg_cm = load_config(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml")
+    cfg_cm["pipelines"]["mesh_postprocess"]["simplification"]["mode"] = "tolerance"
+    cfg_cm["scene"]["meters_per_unit"] = 0.01
+
+    simp_m = cfg_m["pipelines"]["mesh_postprocess"]["simplification"]
+    simp_cm = cfg_cm["pipelines"]["mesh_postprocess"]["simplification"]
+    k_m = _postprocess_stage_key(
+        "base",
+        "simplification",
+        {**simp_m, "_meters_per_unit": 1.0, "_up_axis": "Z"},
+        cfg_m,
+        stairs_enabled=False,
+    )
+    k_cm = _postprocess_stage_key(
+        "base",
+        "simplification",
+        {**simp_cm, "_meters_per_unit": 0.01, "_up_axis": "Z"},
+        cfg_cm,
+        stairs_enabled=False,
+    )
+    assert k_m != k_cm
+
+
+def test_pipeline_tolerance_mode_end_to_end():
+    cfg = load_config(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml")
+    post = cfg["pipelines"]["mesh_postprocess"]
+    post["cleaning"]["enabled"] = False
+    post["hole_filling"]["enabled"] = False
+    post["smoothing"]["enabled"] = False
+    post["plane_flattening"]["floor"] = False
+    post["plane_flattening"]["stairs"] = False
+    post["plane_flattening"]["walls"] = False
+    post["plane_flattening"]["ceiling"] = False
+    post["plane_flattening"]["semantic"]["enabled"] = False
+    post["simplification"]["enabled"] = True
+    post["simplification"]["mode"] = "tolerance"
+    post["simplification"]["tolerance"]["thin_obstacle_thickness_m"] = 0.0
+
+    mesh = _bumpy_grid(18, 18, spacing=0.05, bump_amplitude=0.002)
+    stage_metrics: dict = {}
+    out = apply_pipeline(mesh, cfg, stage_metrics=stage_metrics)
+    assert len(out.faces) < len(mesh.faces)
+    assert stage_metrics["simplification"]["mode"] == "tolerance"
+    assert stage_metrics["simplification"]["semantics_available"] is False
+
+
+def test_ramp_and_stairs_classification():
+    # Tilted plane (~25 deg slope from horizontal) labeled FLOOR_ID -> "ramp".
+    ramp = _bumpy_grid(8, 8, spacing=0.05, bump_amplitude=0.0)
+    rot = trimesh.transformations.rotation_matrix(np.deg2rad(25.0), [1.0, 0.0, 0.0])
+    ramp.apply_transform(rot)
+    sem_ramp = _uniform_semantic(len(ramp.faces), FLOOR_ID, conf=0.95, views=3)
+    ids_ramp, info_ramp = resolve_face_classes(
+        np.asarray(ramp.vertices), np.asarray(ramp.faces), up_axis="Z", semantic_data=sem_ramp
+    )
+    assert np.all(ids_ramp == CLASS_TO_ID["ramp"])
+    assert info_ramp["ramp_faces"] == len(ramp.faces)
+
+    # Stairs label -> "stairs" (5 mm).
+    sem_stairs = _uniform_semantic(len(ramp.faces), STAIRS_ID, conf=0.95, views=3)
+    ids_stairs, _ = resolve_face_classes(
+        np.asarray(ramp.vertices), np.asarray(ramp.faces), up_axis="Z", semantic_data=sem_stairs
+    )
+    assert np.all(ids_stairs == CLASS_TO_ID["stairs"])
+
+
+def test_multipatch_direct_shared_vertex_merge_preserves_seams():
+    from gs_tiled_depth.mesh_topology import edge_topology_counts
+
+    mesh = _bumpy_grid(24, 24, spacing=0.05, bump_amplitude=0.004)
+    before_topo = edge_topology_counts(np.asarray(mesh.faces), len(mesh.vertices))
+    settings = default_tolerance_decimation_settings()
+    settings["patch_target_faces"] = 200
+    settings["thin_obstacle_thickness_m"] = 0.0
+    metrics: dict = {}
+    out = decimate_mesh_tolerance(mesh, settings, meters_per_unit=1.0, metrics=metrics)
+
+    assert metrics["patch_count"] > 1
+    assert metrics["accepted_patches"] > 0
+    assert len(out.faces) < len(mesh.faces)
+    after_topo = edge_topology_counts(np.asarray(out.faces), len(out.vertices))
+    assert after_topo["boundary_edges"] == before_topo["boundary_edges"]
+    assert after_topo["non_manifold_edges"] == before_topo["non_manifold_edges"]
