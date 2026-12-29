@@ -15,6 +15,7 @@ import trimesh
 
 from .checkpoints import _load_postprocess_stage, _save_postprocess_stage
 from .console import log as log_message
+from .local_shrinkwrap import shrinkwrap_mesh as shrinkwrap_mesh
 from .mesh_cleaning import clean_mesh as clean_mesh
 from .mesh_hole_filling import HOLE_EVIDENCE_TOLERANCE_VOXELS as HOLE_EVIDENCE_TOLERANCE_VOXELS
 from .mesh_hole_filling import _shift_hole_fill_locations
@@ -322,6 +323,9 @@ def apply_pipeline(
     semantic_sidecar_ref: dict[str, str] | None = None
     semantic_face_order_valid = False
     tread_face_mask: np.ndarray | None = None
+    shrinkwrap_enabled = bool(settings.get("local_shrinkwrap", {}).get("enabled", False))
+    shrinkwrap_semantic: dict[str, Any] | None = None
+    shrinkwrap_protected_mask: np.ndarray | None = None
     if mesh_source is None and mesh is None:
         raise ValueError("mesh is required when mesh_source is not provided")
     if mesh_source is not None and mesh is not None:
@@ -333,6 +337,7 @@ def apply_pipeline(
         ("smoothing", smooth_mesh),
         ("simplification", simplify_mesh),
         ("plane_flattening", flatten_mesh_planes),
+        ("local_shrinkwrap", shrinkwrap_mesh),
         ("topology_validation", repair_mesh_topology),
     ]
     if semantic_enabled:
@@ -347,7 +352,7 @@ def apply_pipeline(
                 or stage["ceiling"]
                 or (stage.get("stairs") and stage.get("stairs_mode", "flatten") == "replace")
             )
-        elif name == "topology_validation":
+        elif name in {"local_shrinkwrap", "topology_validation"}:
             enabled = bool(stage.get("enabled", False))
         else:
             enabled = bool(stage["enabled"])
@@ -591,6 +596,8 @@ def apply_pipeline(
                     semantic_settings=semantic_settings if plane_semantic is not None else None,
                 )
                 plane_semantic = None
+                if shrinkwrap_enabled and semantic_sidecar is not None:
+                    shrinkwrap_semantic = semantic_sidecar
                 semantic_sidecar = None
                 semantic_sidecar_ref = None
                 semantic_face_order_valid = False
@@ -645,9 +652,45 @@ def apply_pipeline(
                 saved_metrics[name] = metrics
                 if stage_metrics is not None:
                     stage_metrics[name] = metrics
+                if (
+                    shrinkwrap_enabled
+                    and tread_face_mask is not None
+                    and len(tread_face_mask) == len(result.faces)
+                ):
+                    shrinkwrap_protected_mask = tread_face_mask
                 tread_face_mask = None
             elif name == "cleaning":
                 result = operation(result, stage, consume_input=mesh_source is not None, log=log)
+            elif name == "local_shrinkwrap":
+                metrics = {}
+                sw_semantic = None
+                if shrinkwrap_semantic is not None and "labels" in shrinkwrap_semantic:
+                    if len(shrinkwrap_semantic["labels"]) == len(result.faces):
+                        sw_semantic = shrinkwrap_semantic
+                sw_protected = (
+                    shrinkwrap_protected_mask
+                    if shrinkwrap_protected_mask is not None
+                    and len(shrinkwrap_protected_mask) == len(result.faces)
+                    else None
+                )
+                result = operation(
+                    result,
+                    stage,
+                    voxel_size=config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
+                    source_origin=source_origin,
+                    evidence=evidence,
+                    semantic_data=sw_semantic,
+                    protected_face_mask=sw_protected,
+                    log=log,
+                    metrics=metrics,
+                )
+                shrinkwrap_semantic = None
+                shrinkwrap_protected_mask = None
+                evidence = None
+                saved_metrics[name] = metrics
+                if stage_metrics is not None:
+                    stage_metrics[name] = metrics
+                connectivity_changed = result is not previous
             elif name == "topology_validation":
                 metrics = {}
                 result = operation(
@@ -685,8 +728,10 @@ def apply_pipeline(
             del previous
             gc.collect()
             _trim_free_heap_pages()
-        if name == "hole_filling" and not (
-            pf_settings["floor"] or pf_settings["walls"] or pf_settings["ceiling"]
+        if (
+            name == "hole_filling"
+            and not shrinkwrap_enabled
+            and not (pf_settings["floor"] or pf_settings["walls"] or pf_settings["ceiling"])
         ):
             evidence = None
         if stage_topology is not None:

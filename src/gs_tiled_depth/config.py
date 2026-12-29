@@ -119,6 +119,7 @@ def _validate(config: dict[str, Any]) -> None:
             "smoothing",
             "plane_flattening",
             "simplification",
+            "local_shrinkwrap",
             "topology_validation",
             "appearance",
         },
@@ -525,6 +526,99 @@ def _validate(config: dict[str, Any]) -> None:
     target_count = simplification.get("target_face_count")
     if target_count is not None:
         _integer(target_count, "simplification.target_face_count", 1)
+    from .local_shrinkwrap import default_local_shrinkwrap_settings
+
+    shrinkwrap_defaults = default_local_shrinkwrap_settings()
+    local_shrinkwrap = mesh.setdefault("local_shrinkwrap", {})
+    _expect_mapping(
+        local_shrinkwrap,
+        "mesh_postprocess.local_shrinkwrap",
+        set(shrinkwrap_defaults),
+    )
+    for key, default_value in shrinkwrap_defaults.items():
+        if isinstance(default_value, list):
+            local_shrinkwrap.setdefault(key, list(default_value))
+        else:
+            local_shrinkwrap.setdefault(key, default_value)
+    for key in (
+        "enabled",
+        "auto_propose_candidates",
+        "remove_internal_faces",
+        "protect_structural",
+        "conservative_without_evidence",
+    ):
+        _boolean(local_shrinkwrap[key], f"local_shrinkwrap.{key}")
+    if local_shrinkwrap["method"] not in {"occupancy_closing", "local_sdf"}:
+        raise ValueError("local_shrinkwrap.method must be occupancy_closing or local_sdf")
+    if local_shrinkwrap["sign_rule"] not in {"consensus", "flood_fill", "normal", "raycast"}:
+        raise ValueError(
+            "local_shrinkwrap.sign_rule must be consensus, flood_fill, normal, or raycast"
+        )
+    _finite_number(
+        local_shrinkwrap["min_sign_agreement"],
+        "local_shrinkwrap.min_sign_agreement",
+        0.0,
+        maximum=1.0,
+    )
+    if not isinstance(local_shrinkwrap["regions"], list):
+        raise ValueError("local_shrinkwrap.regions must be a list")
+    for idx, region in enumerate(local_shrinkwrap["regions"]):
+        _expect_mapping(region, f"local_shrinkwrap.regions[{idx}]", {"min", "max"})
+        rmin = region.get("min")
+        rmax = region.get("max")
+        if not isinstance(rmin, list) or len(rmin) != 3:
+            raise ValueError(f"local_shrinkwrap.regions[{idx}].min must contain [x, y, z]")
+        if not isinstance(rmax, list) or len(rmax) != 3:
+            raise ValueError(f"local_shrinkwrap.regions[{idx}].max must contain [x, y, z]")
+        for axis in range(3):
+            lo = _finite_number(
+                rmin[axis],
+                f"local_shrinkwrap.regions[{idx}].min[{axis}]",
+                float("-inf"),
+            )
+            hi = _finite_number(
+                rmax[axis],
+                f"local_shrinkwrap.regions[{idx}].max[{axis}]",
+                float("-inf"),
+            )
+            if lo >= hi:
+                raise ValueError(
+                    f"local_shrinkwrap.regions[{idx}].min[{axis}] must be < max[{axis}]"
+                )
+    if not isinstance(local_shrinkwrap["component_ids"], list):
+        raise ValueError("local_shrinkwrap.component_ids must be a list")
+    for idx, cid in enumerate(local_shrinkwrap["component_ids"]):
+        _integer(cid, f"local_shrinkwrap.component_ids[{idx}]", 0)
+    for key in (
+        "voxel_size_scale",
+        "max_region_extent",
+        "max_displacement",
+        "max_surface_error",
+        "boundary_weld_tolerance_voxels",
+        "max_unverified_opening_diameter",
+        "max_candidate_loop_diameter",
+    ):
+        _finite_number(
+            local_shrinkwrap[key],
+            f"local_shrinkwrap.{key}",
+            0.0,
+            minimum_inclusive=False,
+        )
+    _finite_number(
+        local_shrinkwrap["free_space_clearance"],
+        "local_shrinkwrap.free_space_clearance",
+        0.0,
+    )
+    _integer(local_shrinkwrap["closing_radius_voxels"], "local_shrinkwrap.closing_radius_voxels", 0)
+    _integer(local_shrinkwrap["overlap_voxels"], "local_shrinkwrap.overlap_voxels", 1)
+    _integer(local_shrinkwrap["max_active_voxels"], "local_shrinkwrap.max_active_voxels", 64)
+    _integer(local_shrinkwrap["max_regions"], "local_shrinkwrap.max_regions", 1)
+    _integer(
+        local_shrinkwrap["max_candidate_loop_edges"],
+        "local_shrinkwrap.max_candidate_loop_edges",
+        3,
+    )
+
     from .mesh_validation import default_topology_validation_settings
 
     topology_defaults = default_topology_validation_settings()
