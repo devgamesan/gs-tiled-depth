@@ -374,3 +374,96 @@ def test_cli_shrinkwrap_subcommand(tmp_path: Path) -> None:
     assert report_path.is_file()
     loaded = trimesh.load_mesh(out_path, process=False)
     assert loaded.is_watertight
+
+
+def test_parallel_workers_match_sequential_and_emit_phase_timings() -> None:
+    box_a = _make_hole_box(hole_radius=0.09)
+    box_b = _make_hole_box(hole_radius=0.09)
+    box_b.apply_translation([2.0, 0.0, 0.0])
+    combined = trimesh.Trimesh(
+        vertices=np.vstack((box_a.vertices, box_b.vertices)),
+        faces=np.vstack((box_a.faces, box_b.faces + len(box_a.vertices))),
+        process=False,
+    )
+
+    cfg = default_local_shrinkwrap_settings()
+    cfg.update(
+        {
+            "enabled": True,
+            "method": "occupancy_closing",
+            "auto_propose_candidates": False,
+            "regions": [
+                {"min": [-0.45, -0.45, 0.2], "max": [0.45, 0.45, 0.5]},
+                {"min": [-0.25, -0.25, 0.25], "max": [0.25, 0.25, 0.5]},
+                {"min": [1.55, -0.45, 0.2], "max": [2.45, 0.45, 0.5]},
+            ],
+            "component_ids": [0, 1],
+            "closing_radius_voxels": 3,
+            "max_surface_error": 0.08,
+            "sign_rule": "flood_fill",
+            "conservative_without_evidence": False,
+        }
+    )
+
+    logs_seq: list[str] = []
+    metrics_seq: dict = {}
+    out_seq = shrinkwrap_mesh(
+        combined, cfg, voxel_size=0.04, max_workers=1, metrics=metrics_seq, log=logs_seq.append
+    )
+
+    logs_par: list[str] = []
+    metrics_par: dict = {}
+    out_par = shrinkwrap_mesh(
+        combined, cfg, voxel_size=0.04, max_workers=4, metrics=metrics_par, log=logs_par.append
+    )
+
+    # Open3D's VoxelBlockGrid.extract_triangle_mesh emits vertices/faces in hashmap order,
+    # so compare canonicalized vertex and triangle geometry sets along with region statuses.
+    np.testing.assert_array_equal(
+        np.sort(out_par.vertices.view("f8,f8,f8").ravel()),
+        np.sort(out_seq.vertices.view("f8,f8,f8").ravel()),
+    )
+    seq_tris = sorted(
+        tuple(sorted(map(tuple, tri))) for tri in out_seq.vertices[out_seq.faces].tolist()
+    )
+    par_tris = sorted(
+        tuple(sorted(map(tuple, tri))) for tri in out_par.vertices[out_par.faces].tolist()
+    )
+    assert par_tris == seq_tris
+    assert [(r["id"], r["status"], r.get("reason")) for r in metrics_par["regions"]] == [
+        (r["id"], r["status"], r.get("reason")) for r in metrics_seq["regions"]
+    ]
+    assert metrics_seq["workers"] == 1
+    assert metrics_par["workers"] == 4
+    for m in (metrics_seq, metrics_par):
+        pt = m["phase_timings"]
+        assert set(pt.keys()) == {
+            "candidate_scan_seconds",
+            "region_eval_seconds",
+            "commit_seconds",
+        }
+        assert all(v >= 0.0 for v in pt.values())
+    assert any("candidate scan completed" in line for line in logs_par)
+    assert any("evaluating 5 regions (workers=4)" in line for line in logs_par)
+    assert any("region 1/5" in line for line in logs_par)
+
+
+def test_merge_boxes_transitive_and_deterministic_order() -> None:
+    from gs_tiled_depth.local_shrinkwrap import _merge_boxes
+
+    boxes = [
+        (np.array([0.0, 0.0, 0.0]), np.array([1.0, 1.0, 1.0]), "boundary_loop"),
+        (np.array([10.0, 0.0, 0.0]), np.array([11.0, 1.0, 1.0]), "t_junction"),
+        (np.array([2.0, 0.0, 0.0]), np.array([3.0, 1.0, 1.0]), "boundary_loop"),
+        # Bridges box 0 and box 2 transitively within merge_margin=0.1.
+        (np.array([1.05, 0.0, 0.0]), np.array([1.95, 1.0, 1.0]), "non_manifold_edge"),
+    ]
+    merged = _merge_boxes(boxes, merge_margin=0.1)
+    assert len(merged) == 2
+    # Box 1 (t_junction) stays first because merged bridge box is appended at the end.
+    np.testing.assert_array_equal(merged[0][0], [10.0, 0.0, 0.0])
+    np.testing.assert_array_equal(merged[0][1], [11.0, 1.0, 1.0])
+    assert merged[0][2] == "t_junction"
+    np.testing.assert_array_equal(merged[1][0], [0.0, 0.0, 0.0])
+    np.testing.assert_array_equal(merged[1][1], [3.0, 1.0, 1.0])
+    assert merged[1][2] == "mixed_defects"

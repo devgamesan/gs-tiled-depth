@@ -638,3 +638,91 @@ def test_cli_validate_topology_and_usd_readback(tmp_path):
     data = json.loads(report_path.read_text(encoding="utf-8"))
     assert data["mode"] == "repair"
     assert data["after"]["is_valid_open_manifold"] is True
+
+
+def test_non_manifold_vertex_fans_fast_path_parity():
+    from gs_tiled_depth.mesh_validation import _non_manifold_vertex_fans
+
+    # Clean manifold quad: no pinch or branching vertices.
+    quad = _open_quad_mesh()
+    pinch_q, fans_q = _non_manifold_vertex_fans(
+        quad.faces, np.ones(len(quad.faces), dtype=bool), [], len(quad.vertices)
+    )
+    assert pinch_q == []
+    assert fans_q == {}
+
+    # Pinch vertex (vertex 0 shared by two edge-disjoint triangles).
+    verts_p = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    faces_p = np.array([[0, 1, 2], [0, 3, 4]], dtype=np.int64)
+    pinch_p, fans_p = _non_manifold_vertex_fans(
+        faces_p, np.ones(len(faces_p), dtype=bool), [], len(verts_p)
+    )
+    assert pinch_p == [0]
+    assert len(fans_p[0]) == 2
+    assert sorted(sorted(f) for f in fans_p[0]) == [[0], [1]]
+
+    # Branching spoke (edge 0-1 shared by 3 faces): vertices 0 and 1 flagged.
+    verts_b = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.5, 1.0, 0.0],
+            [0.5, -1.0, 0.0],
+            [0.5, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    faces_b = np.array([[0, 1, 2], [0, 1, 3], [0, 1, 4]], dtype=np.int64)
+    pinch_b, fans_b = _non_manifold_vertex_fans(
+        faces_b, np.ones(len(faces_b), dtype=bool), [(0, 1, [0, 1, 2])], len(verts_b)
+    )
+    assert pinch_b == [0, 1]
+    assert sorted(fans_b[0][0]) == [0, 1, 2]
+    assert sorted(fans_b[1][0]) == [0, 1, 2]
+
+
+def test_detect_self_intersections_oversized_sweep_and_prune():
+    from gs_tiled_depth.mesh_validation import _detect_self_intersections_chunked
+
+    # Build 12 small (normal) triangles so p90 is ~0.05 (cell_size ~0.075, large_threshold ~0.15).
+    verts: list[list[float]] = []
+    faces: list[list[int]] = []
+
+    def add_tri(p0, p1, p2) -> int:
+        base = len(verts)
+        verts.extend([p0, p1, p2])
+        faces.append([base, base + 1, base + 2])
+        return len(faces) - 1
+
+    # 10 separated normal triangles along x.
+    for i in range(10):
+        x0 = 10.0 + i * 2.0
+        add_tri([x0, 0.0, 0.0], [x0 + 0.04, 0.0, 0.0], [x0, 0.04, 0.0])
+
+    # Small normal triangle at origin that will be crossed by large_0.
+    normal_hit = add_tri([0.0, -0.02, -0.02], [0.0, 0.02, -0.02], [0.0, 0.0, 0.02])
+    # Separated normal triangle near x=5.
+    add_tri([5.0, 0.0, 0.0], [5.04, 0.0, 0.0], [5.0, 0.04, 0.0])
+
+    # Two oversized triangles intersecting each other, and large_0 intersecting normal_hit.
+    large_0 = add_tri([-2.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0])
+    large_1 = add_tri([0.5, -1.0, -1.0], [0.5, -1.0, 1.0], [0.5, 1.5, 0.0])
+    # Non-intersecting oversized triangle far away.
+    add_tri([50.0, 0.0, 0.0], [54.0, 0.0, 0.0], [50.0, 4.0, 0.0])
+
+    v_arr = np.asarray(verts, dtype=np.float64)
+    f_arr = np.asarray(faces, dtype=np.int64)
+    valid = np.ones(len(f_arr), dtype=bool)
+    pairs = _detect_self_intersections_chunked(
+        v_arr, f_arr, valid, voxel_size=0.03, chunk_face_budget=4
+    )
+    assert pairs == sorted([(normal_hit, large_0), (large_0, large_1)])

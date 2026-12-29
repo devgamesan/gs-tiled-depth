@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+import os
 import resource
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
 import open3d as o3d
 import trimesh
+from numba import njit
 from scipy import ndimage
 from scipy.spatial import cKDTree
 
 from .console import log as log_message
 from .mesh_cleaning import _packed_edge_component_labels
 from .mesh_geometry import _face_geometry_arrays
-from .mesh_topology import _boundary_loops, _unique_face_keep_mask
+from .mesh_topology import _UINT32_MAX, _boundary_loops, _unique_face_keep_mask
 from .mesh_validation import (
     _DEGENERATE_AREA_EPS,
     validate_local_edit,
@@ -25,6 +28,11 @@ from .mesh_validation import (
 _STAIRS_SEMANTIC_ID = 3
 _VALID_METHODS = frozenset({"occupancy_closing", "local_sdf"})
 _VALID_SIGN_RULES = frozenset({"consensus", "flood_fill", "normal", "raycast"})
+
+
+def _default_shrinkwrap_workers() -> int:
+    """Return bounded worker count for concurrent shrinkwrap region evaluation."""
+    return min(6, max(1, os.cpu_count() or 1))
 
 
 def default_local_shrinkwrap_settings() -> dict[str, Any]:
@@ -194,35 +202,113 @@ def _keep_exterior_shell(
     return kept_v, kept_f, removed
 
 
+@njit(cache=True, nogil=True)
+def _merge_boxes_numba(
+    bmins: np.ndarray,
+    bmaxs: np.ndarray,
+    src_ids: np.ndarray,
+    merge_margin: float,
+    mixed_id: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Greedily merge overlapping defect boxes with exact order and expansion parity."""
+    n = len(bmins)
+    m_min = np.empty((n, 3), dtype=np.float64)
+    m_max = np.empty((n, 3), dtype=np.float64)
+    m_src = np.empty(n, dtype=np.int64)
+    n_min = np.empty((n, 3), dtype=np.float64)
+    n_max = np.empty((n, 3), dtype=np.float64)
+    n_src = np.empty(n, dtype=np.int64)
+    m_count = 0
+
+    for i in range(n):
+        cmin0 = bmins[i, 0]
+        cmin1 = bmins[i, 1]
+        cmin2 = bmins[i, 2]
+        cmax0 = bmaxs[i, 0]
+        cmax1 = bmaxs[i, 1]
+        cmax2 = bmaxs[i, 2]
+        csrc = src_ids[i]
+        changed = True
+        while changed:
+            changed = False
+            next_count = 0
+            for j in range(m_count):
+                if (
+                    cmax0 + merge_margin >= m_min[j, 0]
+                    and cmin0 - merge_margin <= m_max[j, 0]
+                    and cmax1 + merge_margin >= m_min[j, 1]
+                    and cmin1 - merge_margin <= m_max[j, 1]
+                    and cmax2 + merge_margin >= m_min[j, 2]
+                    and cmin2 - merge_margin <= m_max[j, 2]
+                ):
+                    if m_min[j, 0] < cmin0:
+                        cmin0 = m_min[j, 0]
+                    if m_min[j, 1] < cmin1:
+                        cmin1 = m_min[j, 1]
+                    if m_min[j, 2] < cmin2:
+                        cmin2 = m_min[j, 2]
+                    if m_max[j, 0] > cmax0:
+                        cmax0 = m_max[j, 0]
+                    if m_max[j, 1] > cmax1:
+                        cmax1 = m_max[j, 1]
+                    if m_max[j, 2] > cmax2:
+                        cmax2 = m_max[j, 2]
+                    if m_src[j] != csrc:
+                        csrc = mixed_id
+                    changed = True
+                else:
+                    n_min[next_count, 0] = m_min[j, 0]
+                    n_min[next_count, 1] = m_min[j, 1]
+                    n_min[next_count, 2] = m_min[j, 2]
+                    n_max[next_count, 0] = m_max[j, 0]
+                    n_max[next_count, 1] = m_max[j, 1]
+                    n_max[next_count, 2] = m_max[j, 2]
+                    n_src[next_count] = m_src[j]
+                    next_count += 1
+            m_min, n_min = n_min, m_min
+            m_max, n_max = n_max, m_max
+            m_src, n_src = n_src, m_src
+            m_count = next_count
+        m_min[m_count, 0] = cmin0
+        m_min[m_count, 1] = cmin1
+        m_min[m_count, 2] = cmin2
+        m_max[m_count, 0] = cmax0
+        m_max[m_count, 1] = cmax1
+        m_max[m_count, 2] = cmax2
+        m_src[m_count] = csrc
+        m_count += 1
+
+    return m_min[:m_count].copy(), m_max[:m_count].copy(), m_src[:m_count].copy()
+
+
 def _merge_boxes(
     boxes: list[tuple[np.ndarray, np.ndarray, str]],
     merge_margin: float,
 ) -> list[tuple[np.ndarray, np.ndarray, str]]:
     """Greedily merge overlapping defect boxes within merge_margin."""
-    merged: list[tuple[np.ndarray, np.ndarray, str]] = []
-    for bmin, bmax, src in boxes:
-        cur_min = bmin.copy()
-        cur_max = bmax.copy()
-        cur_src = src
-        changed = True
-        while changed:
-            changed = False
-            next_merged: list[tuple[np.ndarray, np.ndarray, str]] = []
-            for mmin, mmax, msrc in merged:
-                overlap = np.all(
-                    (cur_max + merge_margin >= mmin) & (cur_min - merge_margin <= mmax)
-                )
-                if overlap:
-                    cur_min = np.minimum(cur_min, mmin)
-                    cur_max = np.maximum(cur_max, mmax)
-                    if msrc != cur_src:
-                        cur_src = "mixed_defects"
-                    changed = True
-                else:
-                    next_merged.append((mmin, mmax, msrc))
-            merged = next_merged
-        merged.append((cur_min, cur_max, cur_src))
-    return merged
+    if not boxes:
+        return []
+    n = len(boxes)
+    bmins = np.empty((n, 3), dtype=np.float64)
+    bmaxs = np.empty((n, 3), dtype=np.float64)
+    src_ids = np.empty(n, dtype=np.int64)
+    id_to_src = ["mixed_defects"]
+    src_to_id = {"mixed_defects": 0}
+    for i, (bmin, bmax, src) in enumerate(boxes):
+        bmins[i] = bmin
+        bmaxs[i] = bmax
+        sid = src_to_id.get(src)
+        if sid is None:
+            sid = len(id_to_src)
+            src_to_id[src] = sid
+            id_to_src.append(src)
+        src_ids[i] = sid
+
+    out_min, out_max, out_src = _merge_boxes_numba(bmins, bmaxs, src_ids, float(merge_margin), 0)
+    return [
+        (out_min[i].copy(), out_max[i].copy(), id_to_src[int(out_src[i])])
+        for i in range(len(out_min))
+    ]
 
 
 def propose_shrinkwrap_candidates(
@@ -300,7 +386,11 @@ def propose_shrinkwrap_candidates(
 
         max_loop_edges = int(cfg["max_candidate_loop_edges"])
         max_loop_diam = float(cfg["max_candidate_loop_diameter"])
-        for loop in _boundary_loops(faces):
+        if topo_report["counts"]["degenerate_faces"] == 0 and "boundary_loops" in details:
+            loops = details["boundary_loops"]
+        else:
+            loops = _boundary_loops(faces)
+        for loop in loops:
             if 3 <= len(loop) <= max_loop_edges:
                 pts = vertices[np.asarray(loop, dtype=np.int64)]
                 bmin = pts.min(axis=0)
@@ -836,14 +926,41 @@ def _clip_and_weld_roi_patch(
         return outer_vertices, outer_faces, 0
     pv, pf = _compact_mesh(patch_vertices, patch_faces[keep_patch])
 
-    # Identify outer boundary edges and vertices near the ROI cut rim.
-    outer_loops = _boundary_loops(outer_faces) if len(outer_faces) else []
+    # Identify outer boundary vertices near the ROI cut rim without scanning the full mesh.
     rim_vert_ids: set[int] = set()
-    for loop in outer_loops:
-        for vid in loop:
-            p = outer_vertices[vid]
-            if np.all((p >= box_min - weld_tol) & (p <= box_max + weld_tol)):
-                rim_vert_ids.add(int(vid))
+    if len(outer_faces):
+        in_rim_box = np.all(
+            (outer_vertices >= box_min - weld_tol) & (outer_vertices <= box_max + weld_tol),
+            axis=1,
+        )
+        if np.any(in_rim_box):
+            touch = (
+                in_rim_box[outer_faces[:, 0]]
+                | in_rim_box[outer_faces[:, 1]]
+                | in_rim_box[outer_faces[:, 2]]
+            )
+            if np.any(touch):
+                local_outer = outer_faces[touch]
+                e0 = np.sort(local_outer[:, [0, 1]], axis=1)
+                e1 = np.sort(local_outer[:, [1, 2]], axis=1)
+                e2 = np.sort(local_outer[:, [2, 0]], axis=1)
+                edges = np.vstack((e0, e1, e2)).astype(np.int64, copy=False)
+                if len(outer_vertices) <= _UINT32_MAX:
+                    keys = (edges[:, 0].astype(np.uint64) << np.uint64(32)) | edges[:, 1].astype(
+                        np.uint64
+                    )
+                    order = np.argsort(keys, kind="quicksort")
+                    keys_s = keys[order]
+                    edges_s = edges[order]
+                    starts = np.flatnonzero(np.r_[True, keys_s[1:] != keys_s[:-1]])
+                    counts = np.diff(np.r_[starts, len(keys_s)])
+                    boundary_edges = edges_s[starts[counts == 1]]
+                else:
+                    unique_edges, counts = np.unique(edges, axis=0, return_counts=True)
+                    boundary_edges = unique_edges[counts == 1]
+                if len(boundary_edges):
+                    b_verts = np.unique(boundary_edges.ravel())
+                    rim_vert_ids = {int(v) for v in b_verts if in_rim_box[v]}
 
     patch_loops = _boundary_loops(pf) if len(pf) else []
     patch_boundary_ids = sorted({int(v) for loop in patch_loops for v in loop})
@@ -887,6 +1004,313 @@ def _clip_and_weld_roi_patch(
     return out_v, out_f, snapped
 
 
+def _boxes_overlap(
+    a_min: np.ndarray, a_max: np.ndarray, b_min: np.ndarray, b_max: np.ndarray
+) -> bool:
+    return bool(np.all((a_max >= b_min) & (a_min <= b_max)))
+
+
+def _evaluate_candidate_on_snapshot(
+    cand: dict[str, Any],
+    work_v: np.ndarray,
+    work_f: np.ndarray,
+    *,
+    orig_comp_labels: np.ndarray | None,
+    cfg: dict[str, Any],
+    voxel_size: float,
+    local_voxel: float,
+    overlap_voxels: int,
+    closing_radius: int,
+    method: str,
+    sign_rule: str,
+    max_displacement: float,
+    max_surface_error: float,
+    weld_tol: float,
+    evidence: dict[str, Any] | None,
+    semantic_data: dict[str, Any] | None,
+    protected_face_mask: np.ndarray | None,
+    free_space_points: np.ndarray | None,
+    free_space_rays: np.ndarray | None,
+    shift_fn,
+) -> dict[str, Any]:
+    """Evaluate a single candidate ROI read-only against the given mesh snapshot."""
+    t0 = time.perf_counter()
+    cid_label = str(cand["id"])
+    box_min = np.asarray(cand["min"], dtype=np.float64)
+    box_max = np.asarray(cand["max"], dtype=np.float64)
+    pad_world = max(2, overlap_voxels + closing_radius) * local_voxel
+
+    if cand.get("missing", False):
+        return {
+            "entry": {
+                "id": cid_label,
+                "kind": cand["kind"],
+                "source": cand["source"],
+                "status": "skipped",
+                "reason": "component_not_found",
+            },
+            "status": "skipped",
+            "box_min": box_min,
+            "box_max": box_max,
+            "pad_world": pad_world,
+            "elapsed": time.perf_counter() - t0,
+        }
+
+    if cand["kind"] == "component":
+        assert orig_comp_labels is not None
+        in_roi_mask = orig_comp_labels == int(cand["component_id"])
+        if not np.any(in_roi_mask):
+            return {
+                "entry": {
+                    "id": cid_label,
+                    "kind": cand["kind"],
+                    "source": cand["source"],
+                    "status": "skipped",
+                    "reason": "empty_component",
+                },
+                "status": "skipped",
+                "box_min": box_min,
+                "box_max": box_max,
+                "pad_world": pad_world,
+                "elapsed": time.perf_counter() - t0,
+            }
+        local_mask = in_roi_mask
+    else:
+        in_roi_mask = _faces_in_aabb(work_v, work_f, box_min, box_max)
+        if not np.any(in_roi_mask):
+            return {
+                "entry": {
+                    "id": cid_label,
+                    "kind": cand["kind"],
+                    "source": cand["source"],
+                    "status": "skipped",
+                    "reason": "empty_region",
+                },
+                "status": "skipped",
+                "box_min": box_min,
+                "box_max": box_max,
+                "pad_world": pad_world,
+                "elapsed": time.perf_counter() - t0,
+            }
+        local_mask = _faces_in_aabb(work_v, work_f, box_min - pad_world, box_max + pad_world)
+
+    local_v, local_f = _compact_mesh(work_v, work_f[local_mask])
+    field = _evaluate_region_field(
+        local_v,
+        local_f,
+        box_min,
+        box_max,
+        local_voxel=local_voxel,
+        overlap_voxels=overlap_voxels,
+        closing_radius_voxels=closing_radius,
+        method=method,
+        sign_rule=sign_rule,
+        min_sign_agreement=float(cfg["min_sign_agreement"]),
+        max_active_voxels=int(cfg["max_active_voxels"]),
+        max_region_extent=float(cfg["max_region_extent"]),
+        remove_internal_faces=bool(cfg["remove_internal_faces"]),
+    )
+    entry: dict[str, Any] = {
+        "id": cid_label,
+        "kind": cand["kind"],
+        "source": cand["source"],
+        "min": shift_fn(box_min),
+        "max": shift_fn(box_max),
+        "status": field["status"],
+    }
+    if "sign_comparison" in field:
+        entry["sign_comparison"] = field["sign_comparison"]
+    if field["status"] != "extracted":
+        entry["reason"] = field.get("reason", "skipped")
+        for extra_k in (
+            "max_side",
+            "max_region_extent",
+            "required_voxels",
+            "max_active_voxels",
+        ):
+            if extra_k in field:
+                entry[extra_k] = field[extra_k]
+        return {
+            "entry": entry,
+            "status": "skipped",
+            "box_min": box_min,
+            "box_max": box_max,
+            "pad_world": pad_world,
+            "elapsed": time.perf_counter() - t0,
+        }
+
+    orig_scene = field["scene"]
+    cand_f = field["faces"]
+    cand_v, shift_max = _project_vertices_bounded(
+        field["vertices"],
+        cand_f,
+        orig_scene,
+        local_voxel=local_voxel,
+        max_displacement=max_displacement,
+    )
+    entry["active_voxels"] = field["active_voxels"]
+    entry["grid_shape"] = field["grid_shape"]
+    entry["internal_faces_removed"] = field["internal_faces_removed"]
+    entry["projection_max_displacement"] = shift_max
+
+    veto_reason = _check_vetos(
+        cand,
+        cand_v,
+        cand_f,
+        orig_scene,
+        local_f,
+        local_v,
+        cfg=cfg,
+        local_voxel=local_voxel,
+        in_roi_mask=in_roi_mask,
+        protected_face_mask=protected_face_mask,
+        semantic_data=semantic_data,
+        evidence=evidence,
+        free_space_points=free_space_points,
+        free_space_rays=free_space_rays,
+    )
+    if veto_reason is not None:
+        entry["status"] = "vetoed"
+        entry["reason"] = veto_reason
+        return {
+            "entry": entry,
+            "status": "vetoed",
+            "box_min": box_min,
+            "box_max": box_max,
+            "pad_world": pad_world,
+            "elapsed": time.perf_counter() - t0,
+        }
+
+    before_sub = trimesh.Trimesh(vertices=local_v, faces=local_f, process=False)
+    if cand["kind"] == "component":
+        after_sub = trimesh.Trimesh(vertices=cand_v, faces=cand_f, process=False)
+        is_wt = bool(after_sub.is_watertight)
+        validation = validate_local_edit(
+            before_sub,
+            after_sub,
+            voxel_size=voxel_size,
+            max_surface_error=max_surface_error,
+            sample_count=5_000,
+        )
+        reasons = list(validation["reasons"])
+        if not is_wt:
+            reasons.append("component_not_watertight")
+        if shift_max > 0.0 and any(r.startswith("self_intersections_increased") for r in reasons):
+            fallback_sub = trimesh.Trimesh(vertices=field["vertices"], faces=cand_f, process=False)
+            fallback_wt = bool(fallback_sub.is_watertight)
+            fallback_val = validate_local_edit(
+                before_sub,
+                fallback_sub,
+                voxel_size=voxel_size,
+                max_surface_error=max_surface_error,
+                sample_count=5_000,
+            )
+            fallback_reasons = list(fallback_val["reasons"])
+            if not fallback_wt:
+                fallback_reasons.append("component_not_watertight")
+            if not fallback_reasons:
+                cand_v = field["vertices"]
+                shift_max = 0.0
+                is_wt = fallback_wt
+                validation = fallback_val
+                reasons = fallback_reasons
+                entry["projection_max_displacement"] = 0.0
+                entry["projection_damped_to_unprojected"] = True
+        entry["watertight"] = is_wt
+        entry["surface_error"] = validation["surface_error"]
+        entry["validation_reasons"] = reasons
+        if reasons:
+            entry["status"] = "rolled_back"
+            entry["reason"] = ";".join(reasons)
+            return {
+                "entry": entry,
+                "status": "rolled_back",
+                "box_min": box_min,
+                "box_max": box_max,
+                "pad_world": pad_world,
+                "elapsed": time.perf_counter() - t0,
+            }
+        entry["status"] = "accepted"
+        return {
+            "entry": entry,
+            "status": "accepted",
+            "cand_v": cand_v,
+            "cand_f": cand_f,
+            "in_roi_mask": in_roi_mask,
+            "box_min": box_min,
+            "box_max": box_max,
+            "pad_world": pad_world,
+            "shift_max": shift_max,
+            "internal_faces_removed": int(field["internal_faces_removed"]),
+            "elapsed": time.perf_counter() - t0,
+        }
+
+    # Local ROI patch validation.
+    local_in_roi = _faces_in_aabb(local_v, local_f, box_min, box_max)
+    local_outer_f = local_f[~local_in_roi]
+    local_after_v, local_after_f, snapped = _clip_and_weld_roi_patch(
+        local_v, local_outer_f, cand_v, cand_f, box_min, box_max, weld_tol
+    )
+    after_sub = trimesh.Trimesh(vertices=local_after_v, faces=local_after_f, process=False)
+    validation = validate_local_edit(
+        before_sub,
+        after_sub,
+        voxel_size=voxel_size,
+        max_surface_error=max_surface_error,
+        sample_count=5_000,
+    )
+    if shift_max > 0.0 and any(
+        r.startswith("self_intersections_increased") for r in validation["reasons"]
+    ):
+        fb_after_v, fb_after_f, fb_snapped = _clip_and_weld_roi_patch(
+            local_v, local_outer_f, field["vertices"], cand_f, box_min, box_max, weld_tol
+        )
+        fb_sub = trimesh.Trimesh(vertices=fb_after_v, faces=fb_after_f, process=False)
+        fb_val = validate_local_edit(
+            before_sub,
+            fb_sub,
+            voxel_size=voxel_size,
+            max_surface_error=max_surface_error,
+            sample_count=5_000,
+        )
+        if fb_val["accepted"]:
+            cand_v = field["vertices"]
+            shift_max = 0.0
+            snapped = fb_snapped
+            validation = fb_val
+            entry["projection_max_displacement"] = 0.0
+            entry["projection_damped_to_unprojected"] = True
+    entry["snapped_boundary_vertices"] = snapped
+    entry["surface_error"] = validation["surface_error"]
+    entry["validation_reasons"] = list(validation["reasons"])
+    entry["after_boundary_edges"] = int(validation["after"]["counts"]["boundary_edges"])
+    if not validation["accepted"]:
+        entry["status"] = "rolled_back"
+        entry["reason"] = ";".join(validation["reasons"])
+        return {
+            "entry": entry,
+            "status": "rolled_back",
+            "box_min": box_min,
+            "box_max": box_max,
+            "pad_world": pad_world,
+            "elapsed": time.perf_counter() - t0,
+        }
+    entry["status"] = "accepted"
+    return {
+        "entry": entry,
+        "status": "accepted",
+        "cand_v": cand_v,
+        "cand_f": cand_f,
+        "in_roi_mask": in_roi_mask,
+        "box_min": box_min,
+        "box_max": box_max,
+        "pad_world": pad_world,
+        "shift_max": shift_max,
+        "internal_faces_removed": int(field["internal_faces_removed"]),
+        "elapsed": time.perf_counter() - t0,
+    }
+
+
 def shrinkwrap_mesh(
     mesh: trimesh.Trimesh,
     settings: dict[str, Any] | None = None,
@@ -898,6 +1322,7 @@ def shrinkwrap_mesh(
     protected_face_mask: np.ndarray | None = None,
     free_space_points: np.ndarray | None = None,
     free_space_rays: np.ndarray | None = None,
+    max_workers: int | None = None,
     log=log_message,
     metrics: dict[str, Any] | None = None,
 ) -> trimesh.Trimesh:
@@ -917,6 +1342,7 @@ def shrinkwrap_mesh(
     overlap_voxels = int(cfg["overlap_voxels"])
     closing_radius = int(cfg["closing_radius_voxels"])
     weld_tol = float(cfg["boundary_weld_tolerance_voxels"]) * local_voxel
+    workers = _default_shrinkwrap_workers() if max_workers is None else max(1, int(max_workers))
 
     work_v = np.asarray(mesh.vertices, dtype=np.float64).copy()
     work_f = np.asarray(mesh.faces, dtype=np.int64).copy()
@@ -927,8 +1353,17 @@ def shrinkwrap_mesh(
             p = p + np.asarray(source_origin, dtype=np.float64).reshape(3)
         return [float(p[0]), float(p[1]), float(p[2])]
 
+    log("[local_shrinkwrap] scanning candidates")
+    scan_started = time.perf_counter()
     proposal = propose_shrinkwrap_candidates(mesh, cfg, voxel_size=voxel_size)
+    scan_elapsed = time.perf_counter() - scan_started
     candidates = proposal["candidates"]
+    log(
+        "[local_shrinkwrap] candidate scan completed: "
+        f"proposed={proposal['proposed_total']} selected={len(candidates)} "
+        f"elapsed={scan_elapsed:.2f}s"
+    )
+
     region_reports: list[dict[str, Any]] = []
     accepted_count = 0
     skipped_count = 0
@@ -944,188 +1379,106 @@ def shrinkwrap_mesh(
     if has_component_candidates and len(work_f):
         orig_comp_labels, _ = _sorted_component_labels(work_f, len(work_v))
 
-    for cand in candidates:
-        cid_label = str(cand["id"])
-        if cand.get("missing", False):
-            skipped_count += 1
-            region_reports.append(
-                {
-                    "id": cid_label,
-                    "kind": cand["kind"],
-                    "source": cand["source"],
-                    "status": "skipped",
-                    "reason": "component_not_found",
-                }
-            )
-            continue
-
-        box_min = np.asarray(cand["min"], dtype=np.float64)
-        box_max = np.asarray(cand["max"], dtype=np.float64)
-
-        if cand["kind"] == "component":
-            assert orig_comp_labels is not None
-            in_roi_mask = orig_comp_labels == int(cand["component_id"])
-            if not np.any(in_roi_mask):
-                skipped_count += 1
-                region_reports.append(
-                    {
-                        "id": cid_label,
-                        "kind": cand["kind"],
-                        "source": cand["source"],
-                        "status": "skipped",
-                        "reason": "empty_component",
-                    }
-                )
-                continue
-            local_mask = in_roi_mask
-        else:
-            pad_world = max(2, overlap_voxels + closing_radius) * local_voxel
-            in_roi_mask = _faces_in_aabb(work_v, work_f, box_min, box_max)
-            local_mask = _faces_in_aabb(work_v, work_f, box_min - pad_world, box_max + pad_world)
-            if not np.any(in_roi_mask):
-                skipped_count += 1
-                region_reports.append(
-                    {
-                        "id": cid_label,
-                        "kind": cand["kind"],
-                        "source": cand["source"],
-                        "status": "skipped",
-                        "reason": "empty_region",
-                    }
-                )
-                continue
-
-        local_v, local_f = _compact_mesh(work_v, work_f[local_mask])
-        field = _evaluate_region_field(
-            local_v,
-            local_f,
-            box_min,
-            box_max,
+    def _eval_one(cand: dict[str, Any], comp_labels: np.ndarray | None) -> dict[str, Any]:
+        return _evaluate_candidate_on_snapshot(
+            cand,
+            work_v,
+            work_f,
+            orig_comp_labels=comp_labels,
+            cfg=cfg,
+            voxel_size=voxel_size,
             local_voxel=local_voxel,
             overlap_voxels=overlap_voxels,
-            closing_radius_voxels=closing_radius,
+            closing_radius=closing_radius,
             method=method,
             sign_rule=sign_rule,
-            min_sign_agreement=float(cfg["min_sign_agreement"]),
-            max_active_voxels=int(cfg["max_active_voxels"]),
-            max_region_extent=float(cfg["max_region_extent"]),
-            remove_internal_faces=bool(cfg["remove_internal_faces"]),
-        )
-        entry: dict[str, Any] = {
-            "id": cid_label,
-            "kind": cand["kind"],
-            "source": cand["source"],
-            "min": _shift(box_min),
-            "max": _shift(box_max),
-            "status": field["status"],
-        }
-        if "sign_comparison" in field:
-            entry["sign_comparison"] = field["sign_comparison"]
-        if field["status"] != "extracted":
-            skipped_count += 1
-            entry["reason"] = field.get("reason", "skipped")
-            for extra_k in (
-                "max_side",
-                "max_region_extent",
-                "required_voxels",
-                "max_active_voxels",
-            ):
-                if extra_k in field:
-                    entry[extra_k] = field[extra_k]
-            region_reports.append(entry)
-            continue
-
-        orig_scene = field["scene"]
-        cand_f = field["faces"]
-        cand_v, shift_max = _project_vertices_bounded(
-            field["vertices"],
-            cand_f,
-            orig_scene,
-            local_voxel=local_voxel,
             max_displacement=max_displacement,
-        )
-        entry["active_voxels"] = field["active_voxels"]
-        entry["grid_shape"] = field["grid_shape"]
-        entry["internal_faces_removed"] = field["internal_faces_removed"]
-        entry["projection_max_displacement"] = shift_max
-
-        veto_reason = _check_vetos(
-            cand,
-            cand_v,
-            cand_f,
-            orig_scene,
-            local_f,
-            local_v,
-            cfg=cfg,
-            local_voxel=local_voxel,
-            in_roi_mask=in_roi_mask,
-            protected_face_mask=protected_face_mask,
-            semantic_data=semantic_data,
+            max_surface_error=max_surface_error,
+            weld_tol=weld_tol,
             evidence=evidence,
+            semantic_data=semantic_data,
+            protected_face_mask=protected_face_mask,
             free_space_points=free_space_points,
             free_space_rays=free_space_rays,
+            shift_fn=_shift,
         )
-        if veto_reason is not None:
+
+    effective_workers = min(workers, len(candidates)) if len(candidates) > 1 else 1
+    eval_started = time.perf_counter()
+    precomputed: list[dict[str, Any]]
+    if effective_workers > 1:
+        log(
+            f"[local_shrinkwrap] evaluating {len(candidates)} regions (workers={effective_workers})"
+        )
+        with ThreadPoolExecutor(max_workers=effective_workers) as executor:
+            futures = [executor.submit(_eval_one, cand, orig_comp_labels) for cand in candidates]
+            precomputed = [fut.result() for fut in futures]
+    else:
+        log(f"[local_shrinkwrap] evaluating {len(candidates)} regions (workers=1)")
+        precomputed = [_eval_one(cand, orig_comp_labels) for cand in candidates]
+    eval_elapsed = time.perf_counter() - eval_started
+
+    commit_started = time.perf_counter()
+    accepted_padded_boxes: list[tuple[np.ndarray, np.ndarray]] = []
+    any_component_accepted = False
+    comp_labels_stale = False
+
+    for idx, cand in enumerate(candidates):
+        res = precomputed[idx]
+        pad_world = float(res["pad_world"])
+        cand_pmin = np.asarray(res["box_min"], dtype=np.float64) - pad_world
+        cand_pmax = np.asarray(res["box_max"], dtype=np.float64) + pad_world
+
+        needs_reeval = False
+        if any_change:
+            if cand["kind"] == "component" or any_component_accepted:
+                needs_reeval = True
+            else:
+                for apmin, apmax in accepted_padded_boxes:
+                    if _boxes_overlap(cand_pmin, cand_pmax, apmin, apmax):
+                        needs_reeval = True
+                        break
+
+        if needs_reeval:
+            if cand["kind"] == "component" and comp_labels_stale and len(work_f):
+                orig_comp_labels, _ = _sorted_component_labels(work_f, len(work_v))
+                comp_labels_stale = False
+            reeval_started = time.perf_counter()
+            res = _eval_one(cand, orig_comp_labels)
+            eval_elapsed += time.perf_counter() - reeval_started
+
+        entry = res["entry"]
+        status = str(res["status"])
+        reason = entry.get("reason", "")
+        log(
+            f"[local_shrinkwrap] region {idx + 1}/{len(candidates)} ({entry['id']}): "
+            f"{status}" + (f" ({reason})" if reason else "") + f" elapsed={res['elapsed']:.2f}s"
+        )
+
+        if status == "skipped":
+            skipped_count += 1
+            region_reports.append(entry)
+            continue
+        if status == "vetoed":
             vetoed_count += 1
-            entry["status"] = "vetoed"
-            entry["reason"] = veto_reason
+            region_reports.append(entry)
+            continue
+        if status == "rolled_back":
+            rolled_back_count += 1
             region_reports.append(entry)
             continue
 
-        # Build candidate local edit & validate with #266 before committing.
-        before_sub = trimesh.Trimesh(vertices=local_v, faces=local_f, process=False)
+        # Accepted: commit deterministically in original candidate order.
+        in_roi_mask = res["in_roi_mask"]
+        if any_change and not needs_reeval and cand["kind"] != "component":
+            in_roi_mask = _faces_in_aabb(work_v, work_f, res["box_min"], res["box_max"])
+        cand_v = res["cand_v"]
+        cand_f = res["cand_f"]
+        box_min = res["box_min"]
+        box_max = res["box_max"]
         if cand["kind"] == "component":
-            after_sub = trimesh.Trimesh(vertices=cand_v, faces=cand_f, process=False)
-            is_wt = bool(after_sub.is_watertight)
-            validation = validate_local_edit(
-                before_sub,
-                after_sub,
-                voxel_size=voxel_size,
-                max_surface_error=max_surface_error,
-                sample_count=5_000,
-            )
-            reasons = list(validation["reasons"])
-            if not is_wt:
-                reasons.append("component_not_watertight")
-            if shift_max > 0.0 and any(
-                r.startswith("self_intersections_increased") for r in reasons
-            ):
-                fallback_sub = trimesh.Trimesh(
-                    vertices=field["vertices"], faces=cand_f, process=False
-                )
-                fallback_wt = bool(fallback_sub.is_watertight)
-                fallback_val = validate_local_edit(
-                    before_sub,
-                    fallback_sub,
-                    voxel_size=voxel_size,
-                    max_surface_error=max_surface_error,
-                    sample_count=5_000,
-                )
-                fallback_reasons = list(fallback_val["reasons"])
-                if not fallback_wt:
-                    fallback_reasons.append("component_not_watertight")
-                if not fallback_reasons:
-                    cand_v = field["vertices"]
-                    shift_max = 0.0
-                    is_wt = fallback_wt
-                    validation = fallback_val
-                    reasons = fallback_reasons
-                    entry["projection_max_displacement"] = 0.0
-                    entry["projection_damped_to_unprojected"] = True
-            entry["watertight"] = is_wt
-            entry["surface_error"] = validation["surface_error"]
-            entry["validation_reasons"] = reasons
-            if reasons:
-                rolled_back_count += 1
-                entry["status"] = "rolled_back"
-                entry["reason"] = ";".join(reasons)
-                region_reports.append(entry)
-                continue
-
-            # Replace only this component's faces; leave all other components unchanged.
             keep_other_mask = ~in_roi_mask
             other_f = work_f[keep_other_mask]
-            # Keep vertices belonging to other components at their exact coordinates.
             other_used = np.zeros(len(work_v), dtype=bool)
             if len(other_f):
                 other_used[other_f.ravel()] = True
@@ -1140,76 +1493,27 @@ def shrinkwrap_mesh(
                 np.vstack((other_f_kept, cand_f + offset)) if len(other_f_kept) else cand_f.copy()
             )
             if orig_comp_labels is not None:
-                # Recompute component labels only if more component candidates follow.
                 orig_comp_labels, _ = _sorted_component_labels(work_f, len(work_v))
-            accepted_count += 1
-            total_internal_removed += int(field["internal_faces_removed"])
-            max_shift_observed = max(max_shift_observed, shift_max)
-            any_change = True
-            entry["status"] = "accepted"
-            region_reports.append(entry)
+                comp_labels_stale = False
+            any_component_accepted = True
         else:
-            # Local ROI patch: keep all faces outside in_roi_mask untouched.
             outer_f_orig = work_f[~in_roi_mask]
-            # For local validation, compare local_mask faces before vs after in the ROI neighborhood.
-            local_in_roi = _faces_in_aabb(local_v, local_f, box_min, box_max)
-            local_outer_f = local_f[~local_in_roi]
-            local_after_v, local_after_f, snapped = _clip_and_weld_roi_patch(
-                local_v, local_outer_f, cand_v, cand_f, box_min, box_max, weld_tol
-            )
-            after_sub = trimesh.Trimesh(vertices=local_after_v, faces=local_after_f, process=False)
-            validation = validate_local_edit(
-                before_sub,
-                after_sub,
-                voxel_size=voxel_size,
-                max_surface_error=max_surface_error,
-                sample_count=5_000,
-            )
-            if shift_max > 0.0 and any(
-                r.startswith("self_intersections_increased") for r in validation["reasons"]
-            ):
-                fb_after_v, fb_after_f, fb_snapped = _clip_and_weld_roi_patch(
-                    local_v, local_outer_f, field["vertices"], cand_f, box_min, box_max, weld_tol
-                )
-                fb_sub = trimesh.Trimesh(vertices=fb_after_v, faces=fb_after_f, process=False)
-                fb_val = validate_local_edit(
-                    before_sub,
-                    fb_sub,
-                    voxel_size=voxel_size,
-                    max_surface_error=max_surface_error,
-                    sample_count=5_000,
-                )
-                if fb_val["accepted"]:
-                    cand_v = field["vertices"]
-                    shift_max = 0.0
-                    snapped = fb_snapped
-                    validation = fb_val
-                    entry["projection_max_displacement"] = 0.0
-                    entry["projection_damped_to_unprojected"] = True
-            entry["snapped_boundary_vertices"] = snapped
-            entry["surface_error"] = validation["surface_error"]
-            entry["validation_reasons"] = list(validation["reasons"])
-            entry["after_boundary_edges"] = int(validation["after"]["counts"]["boundary_edges"])
-            if not validation["accepted"]:
-                rolled_back_count += 1
-                entry["status"] = "rolled_back"
-                entry["reason"] = ";".join(validation["reasons"])
-                region_reports.append(entry)
-                continue
-
-            # Commit onto full mesh preserving all untouched vertices and outside faces exactly.
             new_v, new_f, _ = _clip_and_weld_roi_patch(
                 work_v, outer_f_orig, cand_v, cand_f, box_min, box_max, weld_tol
             )
             work_v = new_v
             work_f = new_f
-            accepted_count += 1
-            total_internal_removed += int(field["internal_faces_removed"])
-            max_shift_observed = max(max_shift_observed, shift_max)
-            any_change = True
-            entry["status"] = "accepted"
-            region_reports.append(entry)
+            if orig_comp_labels is not None:
+                comp_labels_stale = True
 
+        accepted_padded_boxes.append((cand_pmin, cand_pmax))
+        accepted_count += 1
+        total_internal_removed += int(res["internal_faces_removed"])
+        max_shift_observed = max(max_shift_observed, float(res["shift_max"]))
+        any_change = True
+        region_reports.append(entry)
+
+    commit_elapsed = time.perf_counter() - commit_started
     elapsed = time.perf_counter() - started
     peak_rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024)
     summary = {
@@ -1217,6 +1521,7 @@ def shrinkwrap_mesh(
         "sign_rule": sign_rule,
         "voxel_size": float(voxel_size),
         "local_voxel_size": local_voxel,
+        "workers": int(effective_workers),
         "proposed_total": int(proposal["proposed_total"]),
         "evaluated_regions": len(candidates),
         "truncated": bool(proposal["truncated"]),
@@ -1227,6 +1532,11 @@ def shrinkwrap_mesh(
         "internal_faces_removed": total_internal_removed,
         "max_projection_displacement": max_shift_observed,
         "elapsed_seconds": elapsed,
+        "phase_timings": {
+            "candidate_scan_seconds": scan_elapsed,
+            "region_eval_seconds": eval_elapsed,
+            "commit_seconds": commit_elapsed,
+        },
         "peak_rss_bytes": peak_rss,
         "regions": region_reports,
         "input_topology": proposal["topology_report"],
@@ -1238,6 +1548,8 @@ def shrinkwrap_mesh(
         f"method={method} sign={sign_rule} proposed={summary['proposed_total']} "
         f"accepted={accepted_count} skipped={skipped_count} "
         f"vetoed={vetoed_count} rolled_back={rolled_back_count} "
+        f"workers={effective_workers} "
+        f"scan={scan_elapsed:.2f}s eval={eval_elapsed:.2f}s commit={commit_elapsed:.2f}s "
         f"elapsed={elapsed:.2f}s"
     )
     if not any_change:

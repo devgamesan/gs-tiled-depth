@@ -376,3 +376,182 @@ def test_guard_rejects_replacement_of_t_junction_at_reconstruction_tolerance() -
     assert not unchanged_reasons
     reasons, _ = stage._patch_quality_gate(before, after, edited, edited, SETTINGS, voxel)
     assert any("t_junction" in reason for reason in reasons)
+
+
+def test_tolerance_post_plane_flattening_propagates_remesh_protection_mask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    meshops = importlib.import_module("gs_tiled_depth.meshops")
+    remeshing = importlib.import_module("gs_tiled_depth.adaptive_remeshing")
+    config = _pipeline_config()
+    post = config["pipelines"]["mesh_postprocess"]
+    post["plane_flattening"]["floor"] = True
+    post["simplification"].update(enabled=True, mode="tolerance")
+    post["simplification"]["tolerance"]["post_plane_flattening"] = True
+    post["remeshing"].update(SETTINGS)
+
+    mesh = _grid()
+
+    def correct(source, *_args, **_kwargs):
+        # Replace face 0's vertex coordinate so face 0 is flagged protected for remeshing.
+        vertices = source.vertices.copy()
+        vertices[0, 2] = 0.02
+        return trimesh.Trimesh(vertices=vertices, faces=source.faces.copy(), process=False)
+
+    def simplify(source, *_args, **_kwargs):
+        # Keep face 0 (protected) and drop half of the remaining faces (reindexing faces).
+        keep_indices = np.concatenate(([0], np.arange(1, len(source.faces), 2)))
+        return trimesh.Trimesh(
+            vertices=source.vertices.copy(), faces=source.faces[keep_indices], process=False
+        )
+
+    seen_masks: list[np.ndarray | None] = []
+
+    def remesh(source, *_args, protected_face_mask, **_kwargs):
+        seen_masks.append(None if protected_face_mask is None else protected_face_mask.copy())
+        return source
+
+    monkeypatch.setattr(meshops, "flatten_mesh_planes", correct)
+    monkeypatch.setattr(meshops, "simplify_mesh", simplify)
+    monkeypatch.setattr(remeshing, "adaptive_remesh", remesh)
+
+    opts = {"checkpoint_dir": tmp_path, "checkpoint_base_key": "base", "log": lambda _: None}
+    out = apply_pipeline(mesh.copy(), config, **opts)
+
+    expected_face_count = 1 + len(range(1, len(mesh.faces), 2))
+    assert len(out.faces) == expected_face_count
+    assert len(seen_masks) == 1
+    mask = seen_masks[0]
+    assert mask is not None
+    assert len(mask) == expected_face_count
+    expected_mask = np.any(out.faces == 0, axis=1)
+    np.testing.assert_array_equal(mask, expected_mask)
+
+    # Saved simplification checkpoint must also store the propagated mask.
+    saved = np.load(tmp_path / "postprocess-simplification.npz", allow_pickle=False)
+    np.testing.assert_array_equal(saved["extra_remesh_protected_mask"], expected_mask)
+
+    # Resuming after simplification runs remeshing cleanly with the propagated mask.
+    (tmp_path / "postprocess-remeshing.npz").unlink()
+    seen_masks.clear()
+    reused: list[str] = []
+    apply_pipeline(mesh.copy(), config, reused_stages=reused, **opts)
+    assert reused == ["plane_flattening", "simplification"]
+    assert len(seen_masks) == 1
+    np.testing.assert_array_equal(seen_masks[0], expected_mask)
+
+
+def test_tolerance_pre_plane_flattening_propagates_tread_mask_without_inversion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    meshops = importlib.import_module("gs_tiled_depth.meshops")
+    semantic = importlib.import_module("gs_tiled_depth.semantic_inference")
+    stairs = importlib.import_module("gs_tiled_depth.stair_flattening")
+    remeshing = importlib.import_module("gs_tiled_depth.adaptive_remeshing")
+    config = _pipeline_config()
+    post = config["pipelines"]["mesh_postprocess"]
+    post["simplification"].update(enabled=True, mode="tolerance")
+    post["simplification"]["tolerance"]["post_plane_flattening"] = False
+    post["plane_flattening"].update(stairs=True, stairs_mode="flatten")
+    post["plane_flattening"]["semantic"]["enabled"] = True
+    post["remeshing"].update(SETTINGS)
+
+    mesh = _grid()
+
+    def inference(source, *_args, **_kwargs):
+        return {
+            "labels": np.zeros(len(source.faces), dtype=np.uint8),
+            "confidences": np.ones(len(source.faces), dtype=np.float32),
+        }
+
+    def flatten_stairs(source, *_args, **_kwargs):
+        tread_mask = np.zeros(len(source.faces), dtype=bool)
+        tread_mask[0] = True
+        return source, tread_mask
+
+    def simplify(source, *_args, **_kwargs):
+        keep_indices = np.concatenate(([0], np.arange(1, len(source.faces), 2)))
+        return trimesh.Trimesh(
+            vertices=source.vertices.copy(), faces=source.faces[keep_indices], process=False
+        )
+
+    seen_masks: list[np.ndarray | None] = []
+
+    def remesh(source, *_args, protected_face_mask, **_kwargs):
+        seen_masks.append(None if protected_face_mask is None else protected_face_mask.copy())
+        return source
+
+    monkeypatch.setattr(semantic, "run_semantic_inference", inference)
+    monkeypatch.setattr(semantic, "reproject_semantic_labels", lambda _data, m, _v: inference(m))
+    monkeypatch.setattr(stairs, "flatten_stairs", flatten_stairs)
+    monkeypatch.setattr(meshops, "simplify_mesh", simplify)
+    monkeypatch.setattr(remeshing, "adaptive_remesh", remesh)
+
+    out = apply_pipeline(mesh.copy(), config, semantic_context={}, log=lambda _: None)
+    assert len(seen_masks) == 1
+    mask = seen_masks[0]
+    assert mask is not None
+    expected = np.zeros(len(out.faces), dtype=bool)
+    expected[0] = True
+    np.testing.assert_array_equal(mask, expected)
+
+
+def test_stale_remesh_protection_mask_from_checkpoint_drops_and_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    meshops = importlib.import_module("gs_tiled_depth.meshops")
+    remeshing = importlib.import_module("gs_tiled_depth.adaptive_remeshing")
+    config = _pipeline_config()
+    post = config["pipelines"]["mesh_postprocess"]
+    post["plane_flattening"]["floor"] = True
+    post["simplification"].update(enabled=True, mode="tolerance")
+    post["simplification"]["tolerance"]["post_plane_flattening"] = True
+    post["remeshing"].update(SETTINGS)
+
+    mesh = _grid()
+
+    def correct(source, *_args, **_kwargs):
+        vertices = source.vertices.copy()
+        vertices[0, 2] = 0.02
+        return trimesh.Trimesh(vertices=vertices, faces=source.faces.copy(), process=False)
+
+    def simplify(source, *_args, **_kwargs):
+        return trimesh.Trimesh(
+            vertices=source.vertices.copy(), faces=source.faces[::2], process=False
+        )
+
+    seen_masks: list[np.ndarray | None] = []
+
+    def remesh(source, *_args, protected_face_mask, **_kwargs):
+        seen_masks.append(protected_face_mask)
+        return source
+
+    monkeypatch.setattr(meshops, "flatten_mesh_planes", correct)
+    monkeypatch.setattr(meshops, "simplify_mesh", simplify)
+    monkeypatch.setattr(remeshing, "adaptive_remesh", remesh)
+
+    opts = {"checkpoint_dir": tmp_path, "checkpoint_base_key": "base", "log": lambda _: None}
+    apply_pipeline(mesh.copy(), config, **opts)
+
+    # Corrupt the saved simplification checkpoint with a stale pre-decimation mask.
+    simp_ckpt = tmp_path / "postprocess-simplification.npz"
+    with np.load(simp_ckpt, allow_pickle=False) as data:
+        arrays = {k: data[k] for k in data.files}
+    arrays["extra_remesh_protected_mask"] = np.ones(len(mesh.faces) + 5, dtype=bool)
+    np.savez(simp_ckpt, **arrays)
+    (tmp_path / "postprocess-remeshing.npz").unlink()
+
+    logs: list[str] = []
+    seen_masks.clear()
+    reused: list[str] = []
+    apply_pipeline(
+        mesh.copy(),
+        config,
+        checkpoint_dir=tmp_path,
+        checkpoint_base_key="base",
+        reused_stages=reused,
+        log=logs.append,
+    )
+    assert reused == ["plane_flattening", "simplification"]
+    assert seen_masks == [None]
+    assert any("stale" in line and "dropping the mask" in line for line in logs)
