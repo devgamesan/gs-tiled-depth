@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="320" viewBox="0 0 840 320" role="img" aria-labelledby="title desc">
+  <title id="title">Postprocessing: local shrinkwrap</title>
+  <desc id="desc">Optional local shrinkwrap closes a small supported gap by fitting a patch toward nearby source surface evidence while limiting changes to the surrounding mesh.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#64748b"/></marker>
+    <style>
+      text{font-family:Arial,Helvetica,sans-serif;fill:#172b4d}.title{font-size:26px;font-weight:700}.sub{font-size:14px;fill:#52647d}.label{font-size:16px;font-weight:700}.body{font-size:13px;fill:#435570}.small{font-size:12px;fill:#52647d}.card{fill:#fff;stroke:#cbd5e1;stroke-width:1.5}.arrow{stroke:#64748b;stroke-width:2;fill:none;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="840" height="320" rx="22" fill="#f3f6fb"/>
+  <text class="title" x="36" y="44">Local shrinkwrap · optional</text><text class="sub" x="38" y="68">Use nearby source evidence to close a supported local gap.</text>
+  <rect class="card" x="34" y="89" width="330" height="192" rx="15"/><text class="label" x="54" y="117">Open gap</text>
+  <path d="M68 162 112 149 147 190M220 190 255 149 329 163" fill="none" stroke="#2563a8" stroke-width="5" stroke-linecap="round"/>
+  <path d="M74 238Q197 206 324 238" fill="none" stroke="#0f766e" stroke-width="3" stroke-dasharray="7 5"/>
+  <circle cx="140" cy="215" r="4" fill="#0f766e"/><circle cx="190" cy="209" r="4" fill="#0f766e"/><circle cx="240" cy="215" r="4" fill="#0f766e"/>
+  <path d="M140 207v-12m50 8v-13m50 15v-12" stroke="#0f766e" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <text class="small" x="54" y="263">Dashes show nearby observed surface support.</text>
+  <path class="arrow" d="M384 181h68"/>
+  <rect class="card" x="476" y="89" width="330" height="192" rx="15"/><text class="label" x="496" y="117">Bounded local patch</text>
+  <path d="M510 162 554 149 588 186 611 186 645 149 772 163" fill="none" stroke="#2563a8" stroke-width="5" stroke-linecap="round"/>
+  <path d="M586 187Q600 193 613 187L611 212Q599 220 588 212Z" fill="#6ee7b7" stroke="#0f766e" stroke-width="2"/>
+  <path d="M516 238Q635 207 766 238" fill="none" stroke="#0f766e" stroke-width="3" stroke-dasharray="7 5"/>
+  <path d="M596 225v-16m0 16-5-6m5 6 5-6" stroke="#0f766e" stroke-width="1.5"/>
+  <text class="body" x="496" y="263">A small patch follows nearby observations.</text>
+  <text class="small" x="496" y="281">Changes stay local and require surface evidence.</text>
+</svg>

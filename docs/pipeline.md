@@ -1,0 +1,180 @@
+# Reconstruction pipeline
+
+This guide follows the standard `open3d_scalable` path from a Graphdeco 3D
+Gaussian Splatting (3DGS) PLY file to a triangle mesh. The pipeline processes
+large scenes one tile at a time, then joins the tile meshes. The configured
+postprocessing stages may be enabled or disabled; optional behavior is called
+out below.
+
+## 1. Input: load the Gaussian PLY
+
+![A Gaussian PLY file represented by colored 3D splats](images/pipeline-input.svg)
+
+The input is a PLY file containing 3D Gaussian splats. A splat represents a
+small region of the scene as an oriented, soft 3D shape with a position, size,
+rotation, and opacity. The loader reads these values so the scene can be
+rendered from generated camera views. It does not need camera images as input.
+
+## 2. Scene preparation: filter splats and normalize
+
+![Scene preparation removes isolated splats and normalizes the scene](images/pipeline-scene-preparation.svg)
+
+When `floater_removal.enabled` is on, the pipeline can remove isolated,
+low-opacity splats and unsupported splats with unusually large scales. It then
+centers and scales the retained scene for stable processing and uses an
+internal Z-up coordinate frame. The source axes and scale are restored after
+tile meshes are stitched.
+
+## 3. Overlapping tile selection
+
+![A scene divided into overlapping tile regions with separate tile cores](images/pipeline-tile-selection.svg)
+
+The normalized scene is divided into horizontal 2D tiles or XYZ 3D tiles.
+Neighboring tiles overlap so both can reconstruct geometry near their shared
+edge. Each tile has a core, the central region it owns in the final assembly.
+Gaussians whose opacity-aware 3D support intersects a tile's expanded region
+are assigned to that tile.
+
+## 4. Per-tile virtual depth rendering (GPU)
+
+![Several virtual camera views produce depth images for one tile](images/pipeline-virtual-depth.svg)
+
+For each selected tile, the pipeline places virtual cameras and renders the
+splats on the GPU. A virtual depth image records the distance from a camera to
+the visible surface at each pixel; an opacity image helps identify valid
+samples. Camera placement can use adaptive interior NBV or an orbit layout,
+and the depth method can be `median` or `expected` as described in the
+[configuration guide](configuration.md).
+
+## 5. Per-tile TSDF fusion and mesh extraction
+
+![Depth views are fused into a voxel volume and extracted as a triangle mesh](images/pipeline-tsdf-fusion.svg)
+
+The default `open3d_scalable` backend fuses each tile's valid depth samples
+into its own Open3D CPU scalable truncated signed distance field (TSDF). A
+TSDF stores an approximate signed distance to the observed surface in nearby
+voxels and truncates distances outside a set band. The pipeline extracts a
+triangle mesh, a surface represented by triangles with shared corner points
+(vertices). This creates one mesh for each tile.
+
+## 6. Clip tile meshes to their cores
+
+![Overlap geometry is cut at tile-core planes before optional simplification](images/pipeline-tile-core-clipping.svg)
+
+The extracted mesh can extend into the overlap. Clipping cuts it at the tile
+core planes, leaving each tile responsible for its own interior and avoiding
+duplicate surfaces in the assembled result. Optional per-tile simplification
+reduces the number of triangles while keeping the clipped borders fixed by
+default.
+
+## 7. Stitch tiles and weld seam vertices
+
+![Neighboring tile meshes are joined and matching seam vertices are welded](images/pipeline-stitching.svg)
+
+Stitching joins the clipped tile meshes into one mesh. At a seam, vertices from
+neighboring tiles may represent the same location but have slightly different
+coordinates. Welding merges matching seam vertices within the configured
+tolerance so triangles on both sides share one boundary. The pipeline then
+restores the source axes and scale.
+
+## 8. Postprocess the assembled mesh
+
+![Mesh cleanup and optional repair stages improve the assembled surface](images/pipeline-postprocessing.svg)
+
+Postprocessing works on the assembled mesh in source coordinates. In the
+default ratio-simplification path, enabled stages run in this order: cleaning,
+hole filling, smoothing, semantic inference (if enabled), final simplification,
+plane flattening, adaptive remeshing, local shrinkwrap, and topology
+validation. With tolerance simplification and `post_plane_flattening: true`,
+plane flattening moves before final simplification. Local shrinkwrap runs
+before topology validation when both are enabled. Each stage below can be
+enabled or disabled in the configuration.
+
+### Cleaning
+
+![Duplicate and degenerate triangles are removed from a mesh](images/pipeline-cleaning.svg)
+
+Cleaning removes duplicate faces, zero-area triangles, and vertices that no
+triangle uses. Configured thresholds can also remove small connected
+components.
+
+### Hole filling
+
+![A supported open boundary loop is capped with new triangles](images/pipeline-hole-filling.svg)
+
+Hole filling finds loops of open boundary edges and triangulates accepted
+loops. An open boundary edge belongs to only one triangle. Size, shape, and
+surface-evidence checks can leave intentional openings untouched.
+
+### Smoothing
+
+![Neighboring mesh vertices move slightly to reduce surface variation](images/pipeline-smoothing.svg)
+
+Smoothing moves neighboring vertices in small steps to reduce fine surface
+variation. Boundary preservation can keep open edges fixed; Taubin smoothing
+counteracts shrinkage.
+
+### Semantic inference
+
+![Surface regions receive semantic labels such as floor, wall, stair, or obstacle](images/pipeline-semantic-inference.svg)
+
+When enabled, semantic inference assigns labels and confidence values to mesh
+regions from rendered views. These labels can help veto incorrect surface
+corrections and protect stairs or other features during later stages.
+
+### Plane flattening
+
+![Uneven supported floor and stair surfaces are corrected toward flat planes](images/pipeline-plane-flattening.svg)
+
+Plane flattening detects and corrects configured floors, ramps, walls,
+ceilings, and stair treads. Unsupported or unsafe candidate regions keep their
+original geometry.
+
+### Final simplification
+
+![A dense triangle mesh is reduced while keeping its overall surface shape](images/pipeline-final-simplification.svg)
+
+Final simplification collapses selected edges to reduce triangle count while
+approximating the surface. Ratio mode targets a face budget; tolerance mode
+limits measured surface error. Protected borders and features can retain extra
+triangles.
+
+### Adaptive remeshing
+
+![An uneven triangle patch is rebuilt with more regular triangles](images/pipeline-remeshing.svg)
+
+Optional adaptive remeshing rebuilds bounded areas to improve triangle shape
+and edge-length consistency. It checks the result against surface-error,
+displacement, and feature-protection limits and can keep the original patch.
+
+### Local shrinkwrap
+
+![A bounded mesh defect is enclosed by a locally reconstructed surface](images/pipeline-local-shrinkwrap.svg)
+
+Optional local shrinkwrap rebuilds selected bounded regions to repair eligible
+gaps or openings. It checks displacement and surface error and can skip a
+region when its evidence or resource limits are insufficient.
+
+### Topology validation
+
+![A mesh is checked for connectivity defects after postprocessing](images/pipeline-topology-validation.svg)
+
+Optional topology validation checks connectivity defects such as non-manifold
+edges, T-junctions, and self-intersections. Validate mode reports findings;
+repair mode can attempt bounded local fixes. An open edge alone is not
+necessarily a defect.
+
+See the [configuration guide](configuration.md) for stage settings and
+validation details.
+
+## 9. Write output formats and report
+
+![The reconstructed mesh is saved in a selected format with an optional JSON report](images/pipeline-output-reporting.svg)
+
+The output extension selects USD (`.usd`, `.usda`, `.usdc`), PLY, GLB, OBJ, or
+STL. USD records `scene.up_axis` and `scene.meters_per_unit` as stage metadata;
+these values describe the source coordinate frame and unit scale. The mesh
+uses a uniform display color where supported and does not inherit the 3DGS
+colors or textures. Pass `--report run.json` to write a JSON report with tile,
+seam, mesh, and timing information. See [Output formats and reporting](../README.md#output-formats-and-reporting)
+and the [report field reference](configuration.md#json-run-report).

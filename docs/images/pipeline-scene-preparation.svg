@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="360" viewBox="0 0 840 360" role="img" aria-labelledby="title desc">
+  <title id="title">Stage 2: prepare the scene</title>
+  <desc id="desc">Optional floater filtering removes isolated Gaussian splats. The retained scene is centered, scaled to a stable internal size, and converted to internal Z-up axes for processing.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#64748b"/></marker>
+    <style>
+      text { font-family: Arial, Helvetica, sans-serif; fill: #172b4d; }
+      .title { font-size: 27px; font-weight: 700; }
+      .subtitle { font-size: 15px; fill: #52647d; }
+      .label { font-size: 16px; font-weight: 700; }
+      .body { font-size: 13px; fill: #435570; }
+      .small { font-size: 12px; fill: #52647d; }
+      .card { fill: #fff; stroke: #cbd5e1; stroke-width: 1.5; }
+      .line { stroke: #64748b; stroke-width: 2; fill: none; marker-end: url(#arrow); }
+      .axis { stroke-width: 2.5; stroke-linecap: round; }
+    </style>
+  </defs>
+  <rect width="840" height="360" rx="22" fill="#f3f6fb"/>
+  <text class="title" x="36" y="45">2 · Prepare the scene</text>
+  <text class="subtitle" x="38" y="70">Filter isolated splats when enabled, then normalize the working coordinates.</text>
+
+  <rect class="card" x="30" y="96" width="238" height="216" rx="16"/>
+  <text class="label" x="48" y="126">Input scene</text>
+  <g>
+    <ellipse cx="88" cy="185" rx="27" ry="10" transform="rotate(-20 88 185)" fill="#60a5fa"/>
+    <ellipse cx="126" cy="171" rx="25" ry="10" transform="rotate(21 126 171)" fill="#2dd4bf"/>
+    <ellipse cx="162" cy="188" rx="29" ry="11" transform="rotate(-12 162 188)" fill="#93c5fd"/>
+    <ellipse cx="201" cy="174" rx="23" ry="10" transform="rotate(24 201 174)" fill="#34d399"/>
+    <ellipse cx="104" cy="224" rx="23" ry="9" transform="rotate(17 104 224)" fill="#38bdf8"/>
+    <ellipse cx="148" cy="228" rx="26" ry="10" transform="rotate(-25 148 228)" fill="#60a5fa"/>
+    <circle cx="64" cy="151" r="5" fill="#f59e0b"/><circle cx="224" cy="233" r="5" fill="#f59e0b"/>
+    <circle cx="201" cy="145" r="4" fill="#f59e0b"/>
+  </g>
+  <path d="M52 147 69 164M69 147 52 164M214 224l17 17m0-17-17 17M193 136l16 16m0-16-16 16" stroke="#c2410c" stroke-width="2"/>
+  <text class="small" x="48" y="276">Optional floater filtering drops</text>
+  <text class="small" x="48" y="293">isolated or oversized splats.</text>
+
+  <path class="line" d="M282 200h48"/>
+
+  <rect class="card" x="346" y="96" width="226" height="216" rx="16"/>
+  <text class="label" x="364" y="126">Normalize</text>
+  <rect x="380" y="151" width="158" height="118" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6 5"/>
+  <g opacity=".9">
+    <ellipse cx="421" cy="205" rx="24" ry="9" transform="rotate(-18 421 205)" fill="#60a5fa"/>
+    <ellipse cx="457" cy="190" rx="22" ry="8" transform="rotate(20 457 190)" fill="#2dd4bf"/>
+    <ellipse cx="489" cy="211" rx="24" ry="9" transform="rotate(-10 489 211)" fill="#93c5fd"/>
+    <ellipse cx="446" cy="232" rx="20" ry="8" transform="rotate(-25 446 232)" fill="#34d399"/>
+  </g>
+  <circle cx="460" cy="210" r="4" fill="#172b4d"/>
+  <path class="axis" d="M460 210h42" stroke="#dc2626"/><path class="axis" d="M460 210v-39" stroke="#16a34a"/><path class="axis" d="M460 210l-24 23" stroke="#2563eb"/>
+  <text class="small" x="506" y="214" fill="#dc2626">X</text><text class="small" x="464" y="168" fill="#16a34a">Z up</text><text class="small" x="424" y="250" fill="#2563eb">Y</text>
+  <text class="small" x="364" y="288">Center and scale for stable processing.</text>
+
+  <path class="line" d="M586 200h48"/>
+
+  <rect x="650" y="96" width="160" height="216" rx="16" fill="#f0fdf8" stroke="#6dbd9a" stroke-width="1.5"/>
+  <text class="label" x="668" y="126">Ready to tile</text>
+  <path d="M687 158h89v78h-89z" fill="#eff6ff" stroke="#2563a8" stroke-width="1.5"/>
+  <path d="M731.5 158v78M687 197h89" stroke="#93c5fd" stroke-width="1.5"/>
+  <path d="M722 199v-25m0 25 18 14m-18-14-17 13" fill="none" stroke-width="2" stroke-linecap="round"/>
+  <path d="M722 171v28" stroke="#16a34a" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M722 199h22" stroke="#dc2626" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M722 199 706 212" stroke="#2563a8" stroke-width="2" marker-end="url(#arrow)"/>
+  <text class="small" x="668" y="263">Source axes are restored</text>
+  <text class="small" x="668" y="280">after tile stitching.</text>
+</svg>

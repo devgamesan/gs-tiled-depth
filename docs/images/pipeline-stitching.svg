@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="350" viewBox="0 0 840 350" role="img" aria-labelledby="title desc">
+  <title id="title">Stage 7: stitch tiles and weld seam vertices</title>
+  <desc id="desc">Two clipped tile meshes are joined. Before welding, matching positions along the seam are stored as separate vertices. Welding merges each matching pair into a shared vertex so triangles connect across the former tile boundary.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#64748b"/></marker>
+    <style>
+      text { font-family: Arial, Helvetica, sans-serif; fill: #172b4d; }
+      .title { font-size: 27px; font-weight: 700; }
+      .subtitle { font-size: 15px; fill: #52647d; }
+      .label { font-size: 17px; font-weight: 700; }
+      .body { font-size: 14px; fill: #435570; }
+      .small { font-size: 12px; fill: #52647d; }
+      .card { fill: #fff; stroke: #cbd5e1; stroke-width: 1.5; }
+      .line { stroke: #64748b; stroke-width: 2; fill: none; marker-end: url(#arrow); }
+    </style>
+  </defs>
+  <rect width="840" height="350" rx="22" fill="#f3f6fb"/>
+  <text class="title" x="36" y="45">7 · Join tiles and weld matching seam vertices</text>
+  <text class="subtitle" x="38" y="70">Welding makes the triangles on both sides share the same edge points.</text>
+  <rect class="card" x="34" y="92" width="350" height="190" rx="16"/>
+  <text class="label" x="54" y="120">Before · separate tile edges</text>
+  <g transform="translate(63 140)">
+    <path d="M0 68 46 13 86 34 124 4 124 122 82 102 42 124Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="1.4"/>
+    <path d="M124 4 169 34 219 12 224 91 183 124 124 122Z" fill="#a7f3d0" stroke="#0f766e" stroke-width="1.4"/>
+    <path d="M0 68 86 34 42 124M46 13 86 34 124 4 82 102M86 34 124 63 82 102M124 4 124 122M124 4 169 34 183 124 124 63M169 34 219 12 224 91 183 124M124 63 183 124" fill="none" stroke="#2563a8" stroke-width="1.1"/>
+    <path d="M120 4v118" stroke="#f97316" stroke-width="2" stroke-dasharray="6 4"/>
+    <g fill="#f97316" stroke="#fff" stroke-width="1.5"><circle cx="124" cy="4" r="5"/><circle cx="124" cy="63" r="5"/><circle cx="124" cy="122" r="5"/></g>
+    <g fill="#7c3aed" stroke="#fff" stroke-width="1.5"><circle cx="120" cy="4" r="3.5"/><circle cx="120" cy="63" r="3.5"/><circle cx="120" cy="122" r="3.5"/></g>
+  </g>
+  <text class="small" x="54" y="270">Paired dots occupy matching positions.</text>
+  <path class="line" d="M397 188h42"/>
+  <rect class="card" x="452" y="92" width="354" height="190" rx="16"/>
+  <text class="label" x="472" y="120">After · one connected surface</text>
+  <g transform="translate(486 140)">
+    <path d="M0 68 46 13 86 34 124 4 169 34 219 12 224 91 183 124 124 122 82 102 42 124Z" fill="#c7d2fe" stroke="#2563a8" stroke-width="1.4"/>
+    <path d="M0 68 86 34 42 124M46 13 86 34 124 4 82 102M86 34 124 63 82 102M124 4 124 122M124 4 169 34 183 124 124 63M169 34 219 12 224 91 183 124M124 63 183 124" fill="none" stroke="#2563a8" stroke-width="1.1"/>
+    <path d="M124 4v118" stroke="#0f766e" stroke-width="3"/>
+    <g fill="#0f766e" stroke="#fff" stroke-width="1.5"><circle cx="124" cy="4" r="5"/><circle cx="124" cy="63" r="5"/><circle cx="124" cy="122" r="5"/></g>
+  </g>
+  <text class="small" x="472" y="270">A shared vertex joins the triangles across the seam.</text>
+  <rect x="38" y="306" width="768" height="25" rx="12" fill="#ecfdf5" stroke="#6dbd9a"/>
+  <text x="422" y="323" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-size="13" font-weight="700" fill="#08745d">Stitching = join clipped meshes + weld matching seam vertices.</text>
+</svg>

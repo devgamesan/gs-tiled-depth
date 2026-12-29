@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="360" viewBox="0 0 840 360" role="img" aria-labelledby="title desc">
+  <title id="title">Stage 3: select overlapping tiles</title>
+  <desc id="desc">A scene is divided into a grid of tile cores with overlap around each core. A Gaussian whose support reaches neighboring tiles can be assigned to both tiles.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#64748b"/></marker>
+    <style>
+      text { font-family: Arial, Helvetica, sans-serif; fill: #172b4d; }
+      .title { font-size: 27px; font-weight: 700; }
+      .subtitle { font-size: 15px; fill: #52647d; }
+      .label { font-size: 16px; font-weight: 700; }
+      .body { font-size: 13px; fill: #435570; }
+      .small { font-size: 12px; fill: #52647d; }
+      .card { fill: #fff; stroke: #cbd5e1; stroke-width: 1.5; }
+      .line { stroke: #64748b; stroke-width: 2; fill: none; marker-end: url(#arrow); }
+    </style>
+  </defs>
+  <rect width="840" height="360" rx="22" fill="#f3f6fb"/>
+  <text class="title" x="36" y="45">3 · Select overlapping tiles</text>
+  <text class="subtitle" x="38" y="70">Each core is reconstructed with a padded overlap around its edges.</text>
+
+  <rect class="card" x="30" y="92" width="510" height="236" rx="16"/>
+  <text class="label" x="50" y="122">Top view of the scene grid</text>
+  <rect x="58" y="145" width="454" height="144" rx="6" fill="#eff6ff" stroke="#2563a8" stroke-width="1.5"/>
+  <!-- overlap bands -->
+  <path d="M209 145v144M360 145v144M58 217h454" stroke="#60a5fa" stroke-width="15" opacity=".32"/>
+  <!-- tile cores -->
+  <path d="M133.5 145v144M284.5 145v144M435.5 145v144M58 181h454M58 253h454" stroke="#2563a8" stroke-width="2" fill="none"/>
+  <!-- overlap inner core guides -->
+  <path d="M209 145v144M360 145v144M58 217h454" stroke="#0f766e" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <ellipse cx="209" cy="217" rx="31" ry="16" transform="rotate(-12 209 217)" fill="#fbbf24" fill-opacity=".75" stroke="#b45309" stroke-width="2"/>
+  <circle cx="209" cy="217" r="4" fill="#7c2d12"/>
+  <text class="small" x="69" y="169">Tile A core</text>
+  <text class="small" x="217" y="169">Tile B core</text>
+  <path d="M194 243 159 269M224 243l42 26" stroke="#b45309" stroke-width="1.5" fill="none" marker-end="url(#arrow)"/>
+  <text class="small" x="70" y="309">Blue bands overlap; dashed teal lines mark neighboring core edges.</text>
+
+  <path class="line" d="M554 208h42"/>
+
+  <rect class="card" x="610" y="92" width="200" height="236" rx="16"/>
+  <text class="label" x="630" y="122">Candidate tiles</text>
+  <ellipse cx="710" cy="171" rx="32" ry="14" transform="rotate(-12 710 171)" fill="#fbbf24" fill-opacity=".8" stroke="#b45309" stroke-width="2"/>
+  <text class="small" x="630" y="202">Splat support crosses</text>
+  <text class="small" x="630" y="218">the shared boundary.</text>
+  <rect x="630" y="238" width="70" height="42" rx="8" fill="#eff6ff" stroke="#2563a8"/>
+  <rect x="716" y="238" width="70" height="42" rx="8" fill="#eff6ff" stroke="#2563a8"/>
+  <text x="665" y="264" text-anchor="middle" font-size="13" font-weight="700" fill="#2563a8">Tile A</text>
+  <text x="751" y="264" text-anchor="middle" font-size="13" font-weight="700" fill="#2563a8">Tile B</text>
+  <path d="M698 171v54m24-54v54" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 4"/>
+  <text class="small" x="630" y="303">Both tiles include it near the seam.</text>
+</svg>
