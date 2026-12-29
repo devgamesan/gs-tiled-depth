@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="360" viewBox="0 0 840 360" role="img" aria-labelledby="title desc">
+  <title id="title">Stage 4: render virtual depth per tile</title>
+  <desc id="desc">Several virtual cameras view one tile of Gaussian splats. The GPU renders depth maps that record the distance to visible surfaces from each camera, without using the splat colors.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#64748b"/></marker>
+    <linearGradient id="depth" x1="0" x2="1" y1="0" y2="0"><stop stop-color="#e2e8f0"/><stop offset=".45" stop-color="#93c5fd"/><stop offset="1" stop-color="#1d4ed8"/></linearGradient>
+    <style>
+      text { font-family: Arial, Helvetica, sans-serif; fill: #172b4d; }
+      .title { font-size: 27px; font-weight: 700; }
+      .subtitle { font-size: 15px; fill: #52647d; }
+      .label { font-size: 16px; font-weight: 700; }
+      .body { font-size: 13px; fill: #435570; }
+      .small { font-size: 12px; fill: #52647d; }
+      .card { fill: #fff; stroke: #cbd5e1; stroke-width: 1.5; }
+      .line { stroke: #64748b; stroke-width: 2; fill: none; marker-end: url(#arrow); }
+    </style>
+  </defs>
+  <rect width="840" height="360" rx="22" fill="#f3f6fb"/>
+  <text class="title" x="36" y="45">4 · Render virtual depth per tile</text>
+  <text class="subtitle" x="38" y="70">Virtual cameras look at the Gaussian scene from several directions.</text>
+
+  <rect class="card" x="30" y="92" width="326" height="236" rx="16"/>
+  <text class="label" x="50" y="122">One tile · several views</text>
+  <rect x="117" y="166" width="150" height="102" rx="8" fill="#eff6ff" stroke="#2563a8" stroke-width="2"/>
+  <path d="M137 246 168 201l21 24 22-37 35 58Z" fill="#60a5fa" stroke="#1d4ed8" stroke-width="1.5"/>
+  <circle cx="153" cy="221" r="5" fill="#14b8a6"/><circle cx="213" cy="232" r="5" fill="#14b8a6"/>
+  <text x="192" y="287" text-anchor="middle" font-size="12" fill="#52647d">Gaussian splats</text>
+  <!-- cameras and view rays -->
+  <g fill="#2563a8" stroke="#fff" stroke-width="1.5">
+    <circle cx="88" cy="170" r="13"/><circle cx="296" cy="170" r="13"/><circle cx="88" cy="260" r="13"/>
+  </g>
+  <g fill="#fff" stroke="#fff" stroke-width="1">
+    <path d="m84 166 10 4-10 4Z"/><path d="m292 166 10 4-10 4Z"/><path d="m84 256 10 4-10 4Z"/>
+  </g>
+  <path d="M101 170h16M283 170h-16M101 260h16" stroke="#2563a8" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+  <text class="small" x="50" y="313">Camera positions face the same tile from different sides.</text>
+
+  <path class="line" d="M372 208h42"/>
+
+  <rect class="card" x="428" y="92" width="382" height="236" rx="16"/>
+  <text class="label" x="448" y="122">Depth maps · rendered on the GPU</text>
+  <g>
+    <rect x="451" y="145" width="96" height="91" rx="5" fill="#f8fafc" stroke="#94a3b8"/>
+    <rect x="451" y="145" width="96" height="91" rx="5" fill="url(#depth)" opacity=".75"/>
+    <path d="M466 224 481 182l14 20 16-35 24 57Z" fill="#172b4d" opacity=".8"/>
+    <text class="small" x="499" y="255" text-anchor="middle">View A</text>
+
+    <rect x="568" y="145" width="96" height="91" rx="5" fill="#f8fafc" stroke="#94a3b8"/>
+    <rect x="568" y="145" width="96" height="91" rx="5" fill="url(#depth)" opacity=".75"/>
+    <path d="M581 223 602 198l13 8 18-39 20 56Z" fill="#172b4d" opacity=".8"/>
+    <text class="small" x="616" y="255" text-anchor="middle">View B</text>
+
+    <rect x="685" y="145" width="96" height="91" rx="5" fill="#f8fafc" stroke="#94a3b8"/>
+    <rect x="685" y="145" width="96" height="91" rx="5" fill="url(#depth)" opacity=".75"/>
+    <path d="M698 222 713 190l17 14 16-30 21 48Z" fill="#172b4d" opacity=".8"/>
+    <text class="small" x="733" y="255" text-anchor="middle">View C</text>
+  </g>
+  <rect x="449" y="274" width="340" height="34" rx="9" fill="#f0fdf8" stroke="#6dbd9a"/>
+  <text class="body" x="619" y="296" text-anchor="middle">Pixel value = distance to the visible surface</text>
+  <text class="small" x="619" y="320" text-anchor="middle">Depth records geometry, not the scene's color.</text>
+</svg>

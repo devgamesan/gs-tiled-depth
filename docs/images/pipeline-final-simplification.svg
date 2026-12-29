@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="320" viewBox="0 0 840 320" role="img" aria-labelledby="title desc">
+  <title id="title">Postprocessing: simplify the final mesh</title>
+  <desc id="desc">Final simplification reduces the number of triangles while keeping important borders and geometric features in place.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#64748b"/></marker>
+    <style>
+      text{font-family:Arial,Helvetica,sans-serif;fill:#172b4d}.title{font-size:26px;font-weight:700}.sub{font-size:14px;fill:#52647d}.label{font-size:16px;font-weight:700}.body{font-size:13px;fill:#435570}.small{font-size:12px;fill:#52647d}.card{fill:#fff;stroke:#cbd5e1;stroke-width:1.5}.arrow{stroke:#64748b;stroke-width:2;fill:none;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="840" height="320" rx="22" fill="#f3f6fb"/>
+  <text class="title" x="36" y="44">Simplify the final mesh</text><text class="sub" x="38" y="68">Use fewer triangles while keeping borders and useful shape details.</text>
+  <rect class="card" x="34" y="89" width="330" height="192" rx="15"/><text class="label" x="54" y="117">Dense triangles</text>
+  <path d="M68 231 110 154 151 231 192 154 233 231 274 154 330 231Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="2"/>
+  <path d="M68 231h262M110 154l41 77 41-77 41 77 41-77 56 77M110 154l82 0m-41 77 82-77m-41 77 82-77m-41 77 97-77" fill="none" stroke="#2563a8" stroke-width="1.2"/>
+  <path d="M68 231h262" stroke="#d97706" stroke-width="3" stroke-dasharray="7 4"/>
+  <text class="small" x="54" y="265">Many small faces around a protected edge</text>
+  <path class="arrow" d="M384 181h68"/>
+  <rect class="card" x="476" y="89" width="330" height="192" rx="15"/><text class="label" x="496" y="117">Fewer triangles</text>
+  <path d="M510 231 571 154 632 231 693 154 772 231Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="2"/>
+  <path d="M510 231 632 231 571 154ZM632 231 772 231 693 154Z" fill="none" stroke="#2563a8" stroke-width="1.5"/>
+  <path d="M510 231h262" stroke="#d97706" stroke-width="3" stroke-dasharray="7 4"/>
+  <text class="body" x="496" y="265">Larger faces cover the same broad surface.</text>
+  <text class="small" x="496" y="283">Protected borders and sharp features remain fixed.</text>
+</svg>

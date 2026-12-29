@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="320" viewBox="0 0 840 320" role="img" aria-labelledby="title desc">
+  <title id="title">Postprocessing: adaptively remesh</title>
+  <desc id="desc">Optional adaptive remeshing improves uneven triangle shapes and edge lengths inside bounded patches while protecting sharp features and boundaries.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#64748b"/></marker>
+    <style>
+      text{font-family:Arial,Helvetica,sans-serif;fill:#172b4d}.title{font-size:26px;font-weight:700}.sub{font-size:14px;fill:#52647d}.label{font-size:16px;font-weight:700}.body{font-size:13px;fill:#435570}.small{font-size:12px;fill:#52647d}.card{fill:#fff;stroke:#cbd5e1;stroke-width:1.5}.arrow{stroke:#64748b;stroke-width:2;fill:none;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="840" height="320" rx="22" fill="#f3f6fb"/>
+  <text class="title" x="36" y="44">Adaptive remeshing · optional</text><text class="sub" x="38" y="68">Rebuild selected patches with more regular triangles.</text>
+  <rect class="card" x="34" y="89" width="330" height="192" rx="15"/><text class="label" x="54" y="117">Uneven patch</text>
+  <path d="M70 234 95 151 118 234 191 151 207 234 250 151 329 234Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="2"/>
+  <path d="M70 234 191 151 207 234M95 151 207 234 250 151M118 234 250 151 329 234" fill="none" stroke="#2563a8" stroke-width="1.3"/>
+  <rect x="61" y="140" width="277" height="105" rx="8" fill="none" stroke="#d08a45" stroke-width="1.6" stroke-dasharray="7 5"/>
+  <path d="M72 234 330 234" stroke="#d97706" stroke-width="3"/>
+  <text class="small" x="54" y="270">Long, narrow and short edges are mixed.</text>
+  <path class="arrow" d="M384 181h68"/>
+  <rect class="card" x="476" y="89" width="330" height="192" rx="15"/><text class="label" x="496" y="117">Rebuilt patch</text>
+  <path d="M510 234 553 155 596 234 639 155 682 234 725 155 772 234Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="2"/>
+  <path d="M510 234 596 234 553 155M596 234 682 234 639 155M682 234 772 234 725 155" fill="none" stroke="#2563a8" stroke-width="1.3"/>
+  <rect x="501" y="140" width="277" height="105" rx="8" fill="none" stroke="#d08a45" stroke-width="1.6" stroke-dasharray="7 5"/>
+  <path d="M510 234h262" stroke="#d97706" stroke-width="3"/>
+  <text class="body" x="496" y="270">Triangle shapes and edge lengths are more even.</text>
+  <text class="small" x="496" y="288">Sharp features, openings, and tile seams stay protected.</text>
+</svg>

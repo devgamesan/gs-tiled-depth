@@ -193,6 +193,8 @@ The diagram shows the standard `open3d_scalable` reconstruction path. See the
 
 ![Reconstruction pipeline showing tile clipping, optional tile simplification, seam welding, and mesh postprocessing](docs/images/gs-tiled-depth-pipeline-vertical.svg)
 
+For a stage-by-stage explanation with diagrams, see the [pipeline guide](docs/pipeline.md).
+
 ## Output formats and reporting
 
 The output extension selects the format. Supported formats are USD

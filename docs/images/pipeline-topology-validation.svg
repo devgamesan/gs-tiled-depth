@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="320" viewBox="0 0 840 320" role="img" aria-labelledby="title desc">
+  <title id="title">Postprocessing: validate mesh topology</title>
+  <desc id="desc">Optional topology validation counts exposed boundary edges, non-manifold edges, degenerate triangles, and duplicate faces. Repair mode can make selected local fixes before reporting the results.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#64748b"/></marker>
+    <style>
+      text{font-family:Arial,Helvetica,sans-serif;fill:#172b4d}.title{font-size:26px;font-weight:700}.sub{font-size:14px;fill:#52647d}.label{font-size:16px;font-weight:700}.body{font-size:13px;fill:#435570}.small{font-size:12px;fill:#52647d}.card{fill:#fff;stroke:#cbd5e1;stroke-width:1.5}.arrow{stroke:#64748b;stroke-width:2;fill:none;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="840" height="320" rx="22" fill="#f3f6fb"/>
+  <text class="title" x="36" y="44">Validate topology · optional</text><text class="sub" x="38" y="68">Topology describes how triangle edges and faces connect.</text>
+  <rect class="card" x="34" y="89" width="345" height="192" rx="15"/><text class="label" x="54" y="117">Check the mesh</text>
+  <path d="M67 224 119 151 171 224ZM171 224 223 151 275 224Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="2"/>
+  <path d="M119 151 171 224 223 151" stroke="#dc2626" stroke-width="3" fill="none"/>
+  <path d="M276 224 300 220 296 226Z" fill="#f59e0b" stroke="#b45309" stroke-width="1.5"/>
+  <path d="M223 151 275 224 327 151Z" fill="#fbbf24" fill-opacity=".4" stroke="#b45309" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <text class="small" x="54" y="258">Mark open, shared, collapsed and repeated geometry.</text>
+  <path class="arrow" d="M397 181h42"/>
+  <rect class="card" x="464" y="89" width="342" height="192" rx="15"/><text class="label" x="484" y="117">Report or repair locally</text>
+  <g font-size="12" fill="#435570">
+    <rect x="486" y="135" width="296" height="26" rx="7" fill="#f8fafc" stroke="#e2e8f0"/><circle cx="501" cy="148" r="5" fill="#d97706"/><text x="515" y="152">Boundary edges · exposed surface borders</text>
+    <rect x="486" y="166" width="296" height="26" rx="7" fill="#f8fafc" stroke="#e2e8f0"/><circle cx="501" cy="179" r="5" fill="#d97706"/><text x="515" y="183">Non-manifold · edges shared by too many faces</text>
+    <rect x="486" y="197" width="296" height="26" rx="7" fill="#f8fafc" stroke="#e2e8f0"/><circle cx="501" cy="210" r="5" fill="#d97706"/><text x="515" y="214">Degenerate or duplicate faces</text>
+  </g>
+  <rect x="486" y="234" width="296" height="31" rx="8" fill="#f0fdf8" stroke="#6dbd9a"/>
+  <path d="m500 249 5 5 10-12" fill="none" stroke="#0f766e" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text class="small" x="522" y="254">Repair mode attempts selected local fixes.</text>
+  <text class="small" x="484" y="280">Validation records counts even when repair is off.</text>
+</svg>

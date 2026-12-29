@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="320" viewBox="0 0 840 320" role="img" aria-labelledby="title desc">
+  <title id="title">Postprocessing: clean the mesh</title>
+  <desc id="desc">Cleaning removes unused vertices and duplicate or invalid faces from the assembled triangle mesh.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#64748b"/></marker>
+    <style>
+      text{font-family:Arial,Helvetica,sans-serif;fill:#172b4d}.title{font-size:26px;font-weight:700}.sub{font-size:14px;fill:#52647d}.label{font-size:16px;font-weight:700}.body{font-size:13px;fill:#435570}.small{font-size:12px;fill:#52647d}.card{fill:#fff;stroke:#cbd5e1;stroke-width:1.5}.arrow{stroke:#64748b;stroke-width:2;fill:none;marker-end:url(#arrow)}.mesh{fill:#bfdbfe;stroke:#2563a8;stroke-width:2;stroke-linejoin:round}
+    </style>
+  </defs>
+  <rect width="840" height="320" rx="22" fill="#f3f6fb"/>
+  <text class="title" x="36" y="44">Clean the mesh</text><text class="sub" x="38" y="68">Remove geometry that cannot contribute to the surface.</text>
+  <rect class="card" x="34" y="89" width="330" height="205" rx="15"/><text class="label" x="54" y="117">Before</text>
+  <path class="mesh" d="M72 228 115 153 157 228ZM157 228 199 153 242 228ZM199 153 242 228 284 153Z"/>
+  <path d="M199 153 242 228 284 153Z" fill="#fbbf24" fill-opacity=".5" stroke="#b45309" stroke-width="2" stroke-dasharray="5 4"/>
+  <circle cx="310" cy="145" r="6" fill="#f59e0b" stroke="#b45309"/><path d="m302 137 16 16m0-16-16 16" stroke="#b45309" stroke-width="2"/>
+  <text class="small" x="54" y="258">Duplicate face and an unused vertex</text>
+  <path class="arrow" d="M384 181h68"/>
+  <rect class="card" x="476" y="89" width="330" height="205" rx="15"/><text class="label" x="496" y="117">After cleaning</text>
+  <path class="mesh" d="M524 228 577 153 630 228ZM630 228 683 153 758 228Z"/>
+  <path d="m520 240 238 0" stroke="#6dbd9a" stroke-width="2"/>
+  <text class="body" x="496" y="256">Keep connected surface faces.</text>
+  <text class="small" x="496" y="274">Remove unused points and duplicate</text>
+  <text class="small" x="496" y="290">or invalid faces.</text>
+</svg>
