@@ -116,6 +116,7 @@ pipelines:
       # stair-tread flattening run after smoothing (protecting treads during simplification),
       # and floor/ceiling veto is applied when flattening floors and ceilings.
       floor: true
+      floor_mode: planar           # planar (default) or box. box replaces flat floor regions with bounded box/slab geometry.
       stairs: true
       walls: false
       ceiling: false
