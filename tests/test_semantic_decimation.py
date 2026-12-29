@@ -259,6 +259,7 @@ def test_patch_rollback_and_rejection_reason_on_validation_failure():
     mesh = _bumpy_grid(18, 18, spacing=0.05, bump_amplitude=0.002)
     settings = default_tolerance_decimation_settings()
     settings["thin_obstacle_thickness_m"] = 0.0
+    settings["check_self_intersections"] = True
 
     bad_report = {
         "counts": {
@@ -556,3 +557,150 @@ def test_post_plane_flattening_synergy_in_pipeline():
     ratio_order: list[str] = []
     apply_pipeline(mesh.copy(), cfg_ratio, stage_changed=ratio_order.append)
     assert ratio_order == ["simplification", "plane_flattening"]
+
+
+def test_patch_pass_multithreaded_matches_single_threaded():
+    from gs_tiled_depth.mesh_topology import edge_topology_counts
+    from gs_tiled_depth.semantic_decimation import CLASS_NAMES_DECIMATION, _run_patch_pass
+
+    mesh = _bumpy_grid(32, 32, spacing=0.05, bump_amplitude=0.003)
+    vertices = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    class_ids = np.full(len(faces), CLASS_TO_ID["wall"], dtype=np.int8)
+    vertex_tol = np.full(len(vertices), 0.015, dtype=np.float64)
+    hard_base = np.zeros(len(vertices), dtype=bool)
+    class_tols = np.full(len(CLASS_NAMES_DECIMATION), 0.015, dtype=np.float64)
+
+    common = {
+        "class_tols_units": class_tols,
+        "global_tol_units": 0.030,
+        "scale_m": 1.0,
+        "thin_thickness_units": 0.04,
+        "feature_angle": 60.0,
+        "cos_max_dev": float(np.cos(np.deg2rad(30.0))),
+        "preserve_border": True,
+        "patch_target_faces": 400,
+        "validation_samples": 1024,
+        "check_si": False,
+        "voxel_size": 0.03,
+        "global_floor": 0,
+        "partition_shift": 0,
+        "base_vertex_err": None,
+        "enable_intra_pass2": True,
+        "seed_offset": 42,
+    }
+    res_single = _run_patch_pass(
+        vertices, faces, class_ids, vertex_tol, hard_base, max_workers=1, **common
+    )
+    res_multi = _run_patch_pass(
+        vertices, faces, class_ids, vertex_tol, hard_base, max_workers=4, **common
+    )
+
+    assert res_single["patch_count"] > 1
+    assert res_multi["patch_count"] == res_single["patch_count"]
+    assert res_multi["accepted_patches"] == res_single["accepted_patches"]
+    assert res_multi["rolled_back_patches"] == res_single["rolled_back_patches"]
+    assert np.array_equal(res_multi["faces"], res_single["faces"])
+    assert np.array_equal(res_multi["vertices"], res_single["vertices"])
+    assert np.array_equal(res_multi["merged_thin_verts"], res_single["merged_thin_verts"])
+
+    before_topo = edge_topology_counts(faces, len(vertices))
+    after_topo = edge_topology_counts(res_multi["faces"], len(res_multi["vertices"]))
+    assert after_topo["non_manifold_edges"] == before_topo["non_manifold_edges"]
+    assert after_topo["boundary_edges"] <= before_topo["boundary_edges"]
+
+
+def test_pass2_skips_thin_obstacle_raycast_and_preserves_protection(monkeypatch):
+    import gs_tiled_depth.semantic_decimation as sd
+
+    # Multi-patch bumpy grid plus a thin two-sided 2 cm wall plate that triggers thin protection.
+    floor = _bumpy_grid(32, 32, spacing=0.05, bump_amplitude=0.003)
+    front = _bumpy_grid(8, 8, spacing=0.05, bump_amplitude=0.0)
+    front_v = np.column_stack(
+        (
+            front.vertices[:, 0] + 0.5,
+            np.full(len(front.vertices), 0.70),
+            front.vertices[:, 1] + 0.05,
+        )
+    )
+    back_v = front_v.copy()
+    back_v[:, 1] = 0.72
+    front_f = np.asarray(front.faces, dtype=np.int64)
+    back_f = front_f[:, ::-1] + len(front_v)
+    plate_v = np.vstack((front_v, back_v))
+    plate_f = np.vstack((front_f, back_f))
+
+    vertices = np.vstack((np.asarray(floor.vertices, dtype=np.float64), plate_v))
+    faces = np.vstack((np.asarray(floor.faces, dtype=np.int64), plate_f + len(floor.vertices)))
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+
+    orig_detect = sd._detect_thin_obstacle_vertices
+    orig_run_pass = sd._run_patch_pass
+    active_label = {"value": ""}
+    thin_calls_by_label: dict[str, int] = {}
+
+    def spy_run_pass(*args, **kwargs):
+        active_label["value"] = kwargs.get("label", "unknown")
+        thin_calls_by_label.setdefault(active_label["value"], 0)
+        return orig_run_pass(*args, **kwargs)
+
+    def spy_detect(*args, **kwargs):
+        thin_calls_by_label[active_label["value"]] = (
+            thin_calls_by_label.get(active_label["value"], 0) + 1
+        )
+        return orig_detect(*args, **kwargs)
+
+    monkeypatch.setattr(sd, "_run_patch_pass", spy_run_pass)
+    monkeypatch.setattr(sd, "_detect_thin_obstacle_vertices", spy_detect)
+
+    settings = default_tolerance_decimation_settings()
+    settings["patch_target_faces"] = 400
+    settings["thin_obstacle_thickness_m"] = 0.04
+    metrics: dict = {}
+    out = decimate_mesh_tolerance(mesh, settings, meters_per_unit=1.0, metrics=metrics)
+
+    assert metrics["patch_count"] > 1
+    assert metrics["pass2_shifted"] is not None
+    assert thin_calls_by_label.get("pass1", 0) > 0
+    assert thin_calls_by_label.get("pass2_shifted", 0) == 0
+    assert metrics["protection_counts"]["thin_obstacle_vertices"] > 0
+    # Every original thin-plate vertex must remain intact in the output mesh.
+    out_v = np.asarray(out.vertices, dtype=np.float64)
+    from scipy.spatial import cKDTree
+
+    dists, _ = cKDTree(out_v).query(plate_v)
+    assert float(dists.max()) <= 1e-10
+
+
+def test_count_degenerate_faces_numba_matches_validate_mesh_topology():
+    from gs_tiled_depth.mesh_validation import validate_mesh_topology
+    from gs_tiled_depth.semantic_decimation import _count_degenerate_faces_numba
+
+    verts = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [2.0, 0.0, 0.0],  # collinear with 0 and 1
+            [np.nan, 0.0, 0.0],  # non-finite
+            [0.0, 0.0, 1e-13],  # tiny area <= 1e-12
+        ],
+        dtype=np.float64,
+    )
+    faces = np.array(
+        [
+            [0, 1, 2],  # valid
+            [0, 0, 1],  # repeated vertex
+            [0, 1, 3],  # collinear (zero area)
+            [0, 1, 4],  # non-finite vertex
+            [0, 1, 5],  # area = 0.5e-13 <= 1e-12
+        ],
+        dtype=np.int32,
+    )
+    mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+    ref = validate_mesh_topology(
+        mesh,
+        voxel_size=0.05,
+        settings={"check_self_intersections": False, "check_t_junctions": False},
+    )["counts"]["degenerate_faces"]
+    assert _count_degenerate_faces_numba(verts, faces) == ref == 4

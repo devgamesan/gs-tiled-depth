@@ -4,7 +4,7 @@ import numpy as np
 from numba import njit
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _neighbors(faces, head, links, vertex, other, marks, stamp):
     """Mark one vertex link and find the triangles shared by the endpoints."""
     first = second = -1
@@ -26,7 +26,7 @@ def _neighbors(faces, head, links, vertex, other, marks, stamp):
     return first, second
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _safe(faces, head, links, keep, drop, marks, stamp):
     first, second = _neighbors(faces, head, links, keep, drop, marks, stamp)
     if first == -1:
@@ -57,7 +57,7 @@ def _safe(faces, head, links, keep, drop, marks, stamp):
     return True
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _preserves_surface(faces, head, links, positions, vertex, other, point):
     """Reject inverted surviving triangles."""
     slot = head[vertex]
@@ -150,7 +150,7 @@ def _replay(original, positions, collapses, protected, order, points, dtype):
     return faces, restored
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _used_indices(used, dtype):
     # Avoid allocating a full intp flatnonzero result before narrowing.
     order = np.empty(np.count_nonzero(used), dtype)
@@ -168,7 +168,7 @@ def native_roots(faces, vertex_count, triangles, collapses):
     return _native_roots(faces, vertex_count, triangles, collapses, dtype)
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _native_roots(faces, vertex_count, triangles, collapses, dtype):
     roots = np.arange(vertex_count, dtype=dtype)
     for i in range(len(collapses) - 1, -1, -1):
