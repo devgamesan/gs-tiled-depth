@@ -466,10 +466,12 @@ def _validate(config: dict[str, Any]) -> None:
         },
         "simplification": {
             "enabled",
+            "mode",
             "target_face_ratio",
             "target_face_count",
             "preserve_border",
             "partitioned",
+            "tolerance",
         },
         "appearance": {"color_srgb"},
     }.items():
@@ -510,6 +512,9 @@ def _validate(config: dict[str, Any]) -> None:
     _finite_number(smoothing.get("mu"), "smoothing.mu", -1, maximum=-lam, maximum_inclusive=False)
     _boolean(smoothing.get("preserve_boundary"), "smoothing.preserve_boundary")
     simplification = mesh["simplification"]
+    mode = simplification.setdefault("mode", "ratio")
+    if not isinstance(mode, str) or mode not in {"ratio", "tolerance"}:
+        raise ValueError("simplification.mode must be ratio or tolerance")
     _boolean(simplification.setdefault("partitioned", True), "simplification.partitioned")
     if "preserve_border" in simplification:
         _boolean(simplification["preserve_border"], "simplification.preserve_border")
@@ -527,6 +532,75 @@ def _validate(config: dict[str, Any]) -> None:
     target_count = simplification.get("target_face_count")
     if target_count is not None:
         _integer(target_count, "simplification.target_face_count", 1)
+
+    from .semantic_decimation import (
+        DEFAULT_CLASS_TOLERANCES_M,
+        default_tolerance_decimation_settings,
+    )
+
+    tol_defaults = default_tolerance_decimation_settings()
+    tol_cfg = simplification.setdefault("tolerance", {})
+    _expect_mapping(tol_cfg, "mesh_postprocess.simplification.tolerance", set(tol_defaults))
+    for key, default_value in tol_defaults.items():
+        if key == "class_tolerances_m":
+            tol_cfg.setdefault(key, dict(DEFAULT_CLASS_TOLERANCES_M))
+        else:
+            tol_cfg.setdefault(key, default_value)
+    _finite_number(
+        tol_cfg["global_max_error_m"],
+        "simplification.tolerance.global_max_error_m",
+        0.0,
+        minimum_inclusive=False,
+    )
+    class_tols = _expect_mapping(
+        tol_cfg["class_tolerances_m"],
+        "simplification.tolerance.class_tolerances_m",
+        set(DEFAULT_CLASS_TOLERANCES_M),
+    )
+    for cls_name in DEFAULT_CLASS_TOLERANCES_M:
+        if cls_name not in class_tols:
+            raise ValueError(f"simplification.tolerance.class_tolerances_m.{cls_name} is required")
+        _finite_number(
+            class_tols[cls_name],
+            f"simplification.tolerance.class_tolerances_m.{cls_name}",
+            0.0,
+            minimum_inclusive=False,
+        )
+    _finite_number(
+        tol_cfg["feature_angle_degrees"],
+        "simplification.tolerance.feature_angle_degrees",
+        0.0,
+        minimum_inclusive=False,
+        maximum=180.0,
+    )
+    _finite_number(
+        tol_cfg["max_normal_deviation_degrees"],
+        "simplification.tolerance.max_normal_deviation_degrees",
+        0.0,
+        minimum_inclusive=False,
+        maximum=180.0,
+    )
+    _finite_number(
+        tol_cfg["thin_obstacle_thickness_m"],
+        "simplification.tolerance.thin_obstacle_thickness_m",
+        0.0,
+    )
+    _finite_number(
+        tol_cfg["min_confidence"],
+        "simplification.tolerance.min_confidence",
+        0.0,
+        maximum=1.0,
+    )
+    _integer(tol_cfg["min_views"], "simplification.tolerance.min_views", 1)
+    _integer(tol_cfg["patch_target_faces"], "simplification.tolerance.patch_target_faces", 100)
+    _integer(
+        tol_cfg["validation_samples_per_patch"],
+        "simplification.tolerance.validation_samples_per_patch",
+        64,
+    )
+    _boolean(
+        tol_cfg["check_self_intersections"], "simplification.tolerance.check_self_intersections"
+    )
 
     remeshing_defaults = {
         "enabled": False,

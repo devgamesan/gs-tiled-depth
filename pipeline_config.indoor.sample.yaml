@@ -132,10 +132,30 @@ pipelines:
       # Collapse edges with low quadric error to reduce triangle count while approximating the original surface.
       # Use this to reduce file size or rendering cost. The standalone command is simplify.
       enabled: true                # true / false. Include simplification in one-shot reconstruction when true.
+      mode: ratio                  # ratio (default face-budget QEM) or tolerance (opt-in semantic-aware error-limited decimation).
       target_face_ratio: 0.1       # Finite number > 0 and <= 1. Retain about 10% after preceding stages (about 90% reduction); 1.0 leaves the mesh unchanged.
-      target_face_count: null      # null or integer >= 1. An integer target takes precedence over the face ratio; targets at or above the input face count leave it unchanged.
+      target_face_count: null      # null or integer >= 1. In ratio mode this overrides target_face_ratio; in tolerance mode it acts as a minimum face floor.
       preserve_border: true        # true / false. Keep open boundary vertices fixed so seams and openings survive; preserving borders can leave more faces than the target requests.
       partitioned: true            # Simplify in sequential spatial partitions (up to 20M faces each) at 5 million faces or more with preserve_border enabled.
+      tolerance:
+        # Used when mode is tolerance. Metric values are converted using scene.meters_per_unit.
+        global_max_error_m: 0.030  # Global symmetric error cap in meters.
+        class_tolerances_m:
+          floor: 0.005             # Flat walkable floor (meters).
+          stairs: 0.005            # Stair surfaces (meters).
+          ramp: 0.005              # Sloped walkable ramp (meters).
+          wall: 0.010              # Walls and structural verticals (meters).
+          obstacle: 0.010          # Objects and obstacles (meters).
+          unknown: 0.010           # Conservative fallback for missing/uncertain labels (meters).
+          ceiling: 0.030           # Downward-facing horizontal ceiling above scene median height (meters).
+        feature_angle_degrees: 45.0 # Dihedral angle threshold for locking sharp edges.
+        max_normal_deviation_degrees: 25.0 # Maximum cumulative face normal deviation per collapse.
+        thin_obstacle_thickness_m: 0.04 # Protect two-sided barriers thinner than this thickness (meters).
+        min_confidence: 0.5        # Minimum semantic confidence before falling back to unknown.
+        min_views: 2               # Minimum supporting semantic views before falling back to unknown.
+        patch_target_faces: 50000  # Target faces per spatial patch for bounded validation and rollback.
+        validation_samples_per_patch: 4096 # Surface samples per direction for patch validation.
+        check_self_intersections: false # Check self-intersections inside #266 patch validation gate.
 
     remeshing:
       # Experimental adaptive remeshing of the assembled mesh.

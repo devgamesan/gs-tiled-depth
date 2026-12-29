@@ -328,7 +328,15 @@ def _run_stage(args, config: dict) -> None:
         with tempfile.TemporaryDirectory(
             prefix=f".{output.name}.scratch-", dir=output.parent
         ) as scratch_dir:
-            mesh = operation(mesh, settings, scratch_dir=scratch_dir, log=_log)
+            mesh = operation(
+                mesh,
+                settings,
+                scratch_dir=scratch_dir,
+                log=_log,
+                meters_per_unit=scene_meters_per_unit,
+                up_axis=scene_up_axis,
+                voxel_size=float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"]),
+            )
     else:
         mesh = operation(mesh, settings)
     _log(f"[{stage_name}] completed vertices={len(mesh.vertices)} faces={len(mesh.faces)}")

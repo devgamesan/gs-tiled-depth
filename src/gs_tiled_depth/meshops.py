@@ -357,6 +357,11 @@ def apply_pipeline(
     shrinkwrap_enabled = bool(settings.get("local_shrinkwrap", {}).get("enabled", False))
     shrinkwrap_semantic: dict[str, Any] | None = None
     shrinkwrap_protected_mask: np.ndarray | None = None
+    simplification_settings = settings.get("simplification", {})
+    tolerance_simplification = bool(
+        simplification_settings.get("enabled", False)
+        and str(simplification_settings.get("mode", "ratio")) == "tolerance"
+    )
     if mesh_source is None and mesh is None:
         raise ValueError("mesh is required when mesh_source is not provided")
     if mesh_source is not None and mesh is not None:
@@ -413,6 +418,12 @@ def apply_pipeline(
                     "_seam_tolerance": seam_tolerance,
                     "_keep_shrinkwrap_context": shrinkwrap_enabled,
                     "_validation_version": 1,
+                }
+            if name == "simplification" and str(stage.get("mode", "ratio")) == "tolerance":
+                key_settings = {
+                    **key_settings,
+                    "_meters_per_unit": float(config["scene"]["meters_per_unit"]),
+                    "_up_axis": config["scene"]["up_axis"],
                 }
             stage_key = _postprocess_stage_key(
                 previous_key,
@@ -481,6 +492,7 @@ def apply_pipeline(
         and semantic_sidecar_ref is not None
         and any(
             name in {"plane_flattening", "remeshing"}
+            or (tolerance_simplification and name == "simplification")
             or (remeshing_enabled and name == "local_shrinkwrap")
             for name, _, _ in enabled_stages[start_index:]
         )
@@ -492,7 +504,8 @@ def apply_pipeline(
             Path(semantic_sidecar_ref["path"]),
             semantic_sidecar_ref["key"],
             voxel_field_only=(
-                not semantic_face_order_valid or "simplification" in remaining_stages
+                not semantic_face_order_valid
+                or ("simplification" in remaining_stages and not tolerance_simplification)
             ),
         )
         if semantic_sidecar is None:
@@ -579,6 +592,7 @@ def apply_pipeline(
                     stage_metrics[name] = metrics
                 if not (
                     remeshing_enabled
+                    or tolerance_simplification
                     or pf_settings["floor"]
                     or pf_settings["walls"]
                     or pf_settings["ceiling"]
@@ -681,10 +695,12 @@ def apply_pipeline(
                 )
                 del previous_faces, pre_correction_vertices
             elif name == "simplification":
+                is_tolerance = str(stage.get("mode", "ratio")) == "tolerance"
                 # Drop pre-simplification face-level semantic arrays before QEM when
-                # voxel_field is available for reprojection (and cached on disk for fallback).
+                # voxel_field is available for reprojection (ratio mode only).
                 if (
-                    semantic_sidecar is not None
+                    not is_tolerance
+                    and semantic_sidecar is not None
                     and semantic_sidecar_ref is not None
                     and "voxel_field" in semantic_sidecar
                     and any(key in semantic_sidecar for key in ("labels", "confidences", "views"))
@@ -696,7 +712,45 @@ def apply_pipeline(
 
                     _trim_free_heap_pages()
                 metrics = {}
-                if tread_face_mask is not None and np.any(tread_face_mask):
+                if is_tolerance:
+                    simp_semantic = None
+                    if semantic_sidecar is not None:
+                        if (
+                            semantic_face_order_valid
+                            and "labels" not in semantic_sidecar
+                            and semantic_sidecar_ref is not None
+                        ):
+                            from .semantic_inference import _load_sidecar
+
+                            reloaded = _load_sidecar(
+                                Path(semantic_sidecar_ref["path"]), semantic_sidecar_ref["key"]
+                            )
+                            if reloaded is not None:
+                                semantic_sidecar = reloaded
+                        if (
+                            semantic_face_order_valid
+                            and "labels" in semantic_sidecar
+                            and len(result.faces) == len(semantic_sidecar["labels"])
+                        ):
+                            simp_semantic = semantic_sidecar
+                    result = operation(
+                        result,
+                        stage,
+                        scratch_dir=scratch_dir,
+                        log=log,
+                        metrics=metrics,
+                        meters_per_unit=float(config["scene"]["meters_per_unit"]),
+                        up_axis=config["scene"]["up_axis"],
+                        voxel_size=float(
+                            config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"]
+                        ),
+                        semantic_data=simp_semantic,
+                        protected_face_mask=tread_face_mask,
+                        seam_planes=seam_planes,
+                        seam_tolerance=seam_tolerance,
+                    )
+                    simp_semantic = None
+                elif tread_face_mask is not None and np.any(tread_face_mask):
                     result = _simplify_with_protected_faces(
                         result,
                         stage,
@@ -727,8 +781,13 @@ def apply_pipeline(
                 ):
                     shrinkwrap_protected_mask = tread_face_mask
                 if remeshing_enabled and tread_face_mask is not None and np.any(tread_face_mask):
-                    remesh_protected_mask = tread_face_mask
-                    if result is not previous and metrics.get("protected_faces", 0):
+                    if result is previous:
+                        remesh_protected_mask = tread_face_mask
+                    elif is_tolerance:
+                        remesh_protected_mask = ~_unchanged_faces(
+                            previous.vertices, previous.faces, result, ~tread_face_mask
+                        )
+                    elif metrics.get("protected_faces", 0):
                         # _merge appends the held-out part after the simplified part.
                         remesh_protected_mask = np.zeros(len(result.faces), dtype=bool)
                         remesh_protected_mask[-metrics["protected_faces"] :] = True
