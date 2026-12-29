@@ -5,7 +5,8 @@
 # -> render virtual depth (adaptive interior NBV by default, or external Fibonacci orbit)
 # -> fuse each tile into its own TSDF -> clip tile meshes to their cores -> weld seams
 # -> restore the input coordinate frame -> clean -> fill holes
-# -> smooth -> simplify -> correct enabled surfaces -> set appearance and export
+# -> smooth -> simplify -> correct enabled surfaces -> adaptive remeshing (optional)
+# -> local shrinkwrap (optional) -> topology validation (optional) -> set appearance and export
 # All numbers must be finite. Distances use input-coordinate units; areas use squared units.
 # Values measured in voxels are relative to tsdf.voxel_size.
 # Input path, output path, and output format are command-line arguments, not YAML settings.
@@ -135,6 +136,16 @@ pipelines:
       preserve_border: true        # true / false. Keep open boundary vertices fixed so seams and openings survive; preserving borders can leave more faces than the target requests.
       partitioned: true            # Simplify in sequential spatial partitions (up to 20M faces each) at 5 million faces or more with preserve_border enabled.
 
+    remeshing:
+      # Experimental adaptive remeshing of the assembled mesh.
+      enabled: false               # Opt in after structural correction and before local shrinkwrap.
+      min_edge_length: 0.02        # Positive minimum target edge length in input-coordinate units.
+      max_edge_length: 0.10        # Maximum target edge length, at least min_edge_length.
+      feature_angle_degrees: 45.0  # Dihedral angle threshold for protecting sharp edges.
+      max_displacement: 0.01       # Maximum vertex displacement in input-coordinate units.
+      max_surface_error: 0.01      # Maximum bidirectional surface-distance P95 in input-coordinate units.
+      max_triangle_growth_ratio: 1.20  # Maximum output face count divided by input face count (>= 1).
+      iterations: 2                # Positive number of remeshing iterations.
     local_shrinkwrap:
       # Opt-in bounded sparse volumetric shrinkwrap / watertight reconstruction stage.
       enabled: false               # true / false. Keep false for exact baseline parity.

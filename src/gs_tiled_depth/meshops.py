@@ -267,6 +267,33 @@ def _simplify_with_protected_faces(
             temp_ctx.cleanup()
 
 
+def _unchanged_faces(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    current: trimesh.Trimesh,
+    excluded: np.ndarray | None,
+) -> np.ndarray:
+    """Match triangle geometry across index remapping and coordinate roundoff."""
+    from scipy.spatial import cKDTree
+
+    if not len(faces) or not len(current.faces):
+        return np.zeros(len(current.faces), dtype=bool)
+
+    # Both queries use the same representative for coincident vertices.
+    tree = cKDTree(vertices)
+    _, old_ids = tree.query(vertices)
+    distances, new_ids = tree.query(current.vertices)
+    tolerance = 32 * np.finfo(np.float64).eps * max(1.0, float(np.abs(vertices).max()))
+    new_ids[distances > tolerance] = -1
+    old_faces = faces if excluded is None else faces[~excluded]
+
+    def face_rows(ids: np.ndarray) -> np.ndarray:
+        rows = np.sort(np.asarray(ids, dtype=np.int64), axis=1)
+        return rows.view(np.dtype("V24")).ravel()
+
+    return np.isin(face_rows(new_ids[current.faces]), face_rows(old_ids[old_faces]))
+
+
 def _postprocess_stage_key(
     previous_key: str,
     stage_name: str,
@@ -311,6 +338,8 @@ def apply_pipeline(
     evidence: dict | None = None,
     profiler: RunProfiler | None = None,
     semantic_context: dict | None = None,
+    seam_planes: dict[int, np.ndarray] | None = None,
+    seam_tolerance: float = 1e-6,
 ) -> trimesh.Trimesh:
     settings = config["pipelines"]["mesh_postprocess"]
     pf_settings = settings["plane_flattening"]
@@ -323,6 +352,8 @@ def apply_pipeline(
     semantic_sidecar_ref: dict[str, str] | None = None
     semantic_face_order_valid = False
     tread_face_mask: np.ndarray | None = None
+    remeshing_enabled = bool(settings.get("remeshing", {}).get("enabled", False))
+    remesh_protected_mask: np.ndarray | None = None
     shrinkwrap_enabled = bool(settings.get("local_shrinkwrap", {}).get("enabled", False))
     shrinkwrap_semantic: dict[str, Any] | None = None
     shrinkwrap_protected_mask: np.ndarray | None = None
@@ -330,6 +361,8 @@ def apply_pipeline(
         raise ValueError("mesh is required when mesh_source is not provided")
     if mesh_source is not None and mesh is not None:
         raise ValueError("mesh and mesh_source cannot both be provided")
+    from .adaptive_remeshing import adaptive_remesh
+
     # シグネチャはステージごとに異なるため、呼び出し側で選択される。
     stages: list[tuple[str, Callable[..., Any]]] = [
         ("cleaning", clean_mesh),
@@ -337,6 +370,7 @@ def apply_pipeline(
         ("smoothing", smooth_mesh),
         ("simplification", simplify_mesh),
         ("plane_flattening", flatten_mesh_planes),
+        ("remeshing", adaptive_remesh),
         ("local_shrinkwrap", shrinkwrap_mesh),
         ("topology_validation", repair_mesh_topology),
     ]
@@ -352,7 +386,7 @@ def apply_pipeline(
                 or stage["ceiling"]
                 or (stage.get("stairs") and stage.get("stairs_mode", "flatten") == "replace")
             )
-        elif name in {"local_shrinkwrap", "topology_validation"}:
+        elif name in {"remeshing", "local_shrinkwrap", "topology_validation"}:
             enabled = bool(stage.get("enabled", False))
         else:
             enabled = bool(stage["enabled"])
@@ -367,10 +401,23 @@ def apply_pipeline(
     if use_checkpoints and checkpoint_base_key is not None:
         previous_key = checkpoint_base_key
         for name, _, stage in enabled_stages:
+            key_settings = stage
+            if remeshing_enabled and name in {"semantic", "simplification", "plane_flattening"}:
+                key_settings = {**stage, "_remeshing_context": 1}
+            elif name == "remeshing":
+                key_settings = {
+                    **stage,
+                    "_seam_planes": {
+                        axis: planes.tolist() for axis, planes in (seam_planes or {}).items()
+                    },
+                    "_seam_tolerance": seam_tolerance,
+                    "_keep_shrinkwrap_context": shrinkwrap_enabled,
+                    "_validation_version": 1,
+                }
             stage_key = _postprocess_stage_key(
                 previous_key,
                 name,
-                stage,
+                key_settings,
                 config,
                 stairs_enabled=stairs_enabled,
                 stairs_mode=stairs_mode,
@@ -400,6 +447,7 @@ def apply_pipeline(
                 semantic_sidecar_ref = {"path": str(raw_ref["path"]), "key": str(raw_ref["key"])}
             if "tread_face_mask" in extras:
                 tread_face_mask = np.asarray(extras["tread_face_mask"], dtype=bool)
+            remesh_protected_mask = extras.get("remesh_protected_mask")
             if stage_metrics is not None:
                 stage_metrics.update(saved_metrics)
             if stage_topology is not None:
@@ -427,11 +475,15 @@ def apply_pipeline(
         result = mesh_source() if mesh_source is not None else mesh
     assert result is not None
 
-    # Restore the semantic sidecar from cache if resuming after semantic before plane_flattening.
+    # Restore cached semantic evidence for the next geometry stage that needs it.
     if (
         start_index > 0
         and semantic_sidecar_ref is not None
-        and any(name == "plane_flattening" for name, _, _ in enabled_stages[start_index:])
+        and any(
+            name in {"plane_flattening", "remeshing"}
+            or (remeshing_enabled and name == "local_shrinkwrap")
+            for name, _, _ in enabled_stages[start_index:]
+        )
     ):
         from .semantic_inference import _load_sidecar
 
@@ -445,7 +497,7 @@ def apply_pipeline(
         )
         if semantic_sidecar is None:
             raise RuntimeError(
-                "Semantic sidecar cache missing for resumed plane_flattening checkpoint: "
+                "Semantic sidecar cache missing for resumed postprocessing checkpoint: "
                 f"{semantic_sidecar_ref['path']}"
             )
 
@@ -526,7 +578,8 @@ def apply_pipeline(
                 if stage_metrics is not None:
                     stage_metrics[name] = metrics
                 if not (
-                    pf_settings["floor"]
+                    remeshing_enabled
+                    or pf_settings["floor"]
                     or pf_settings["walls"]
                     or pf_settings["ceiling"]
                     or stair_replace_enabled
@@ -553,6 +606,7 @@ def apply_pipeline(
                 metrics = {}
                 previous_faces = result.faces
                 previous_vertex_count = len(result.vertices)
+                pre_correction_vertices = result.vertices if remeshing_enabled else None
                 plane_semantic = None
                 if semantic_sidecar is not None:
                     if (
@@ -581,8 +635,9 @@ def apply_pipeline(
                             result,
                             config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
                         )
-                        semantic_sidecar = None
-                        gc.collect()
+                        if not remeshing_enabled:
+                            semantic_sidecar = None
+                            gc.collect()
                 result = operation(
                     result,
                     stage,
@@ -598,9 +653,22 @@ def apply_pipeline(
                 plane_semantic = None
                 if shrinkwrap_enabled and semantic_sidecar is not None:
                     shrinkwrap_semantic = semantic_sidecar
-                semantic_sidecar = None
-                semantic_sidecar_ref = None
-                semantic_face_order_valid = False
+                if pre_correction_vertices is not None and (
+                    result.vertices is not pre_correction_vertices
+                    or result.faces is not previous_faces
+                ):
+                    old_mask = remesh_protected_mask
+                    if old_mask is None:
+                        old_mask = tread_face_mask
+                    remesh_protected_mask = ~_unchanged_faces(
+                        pre_correction_vertices, previous_faces, result, old_mask
+                    )
+                    tread_face_mask = None
+                    semantic_face_order_valid = False
+                if not remeshing_enabled:
+                    semantic_sidecar = None
+                    semantic_sidecar_ref = None
+                    semantic_face_order_valid = False
                 if source_origin is not None and "floor_replacement" in metrics:
                     for plane in metrics["floor_replacement"]["planes"]:
                         plane["offset"] -= float(np.dot(source_origin, plane["normal"]))
@@ -611,7 +679,7 @@ def apply_pipeline(
                     result.faces is not previous_faces
                     or len(result.vertices) != previous_vertex_count
                 )
-                del previous_faces
+                del previous_faces, pre_correction_vertices
             elif name == "simplification":
                 # Drop pre-simplification face-level semantic arrays before QEM when
                 # voxel_field is available for reprojection (and cached on disk for fallback).
@@ -658,9 +726,61 @@ def apply_pipeline(
                     and len(tread_face_mask) == len(result.faces)
                 ):
                     shrinkwrap_protected_mask = tread_face_mask
+                if remeshing_enabled and tread_face_mask is not None and np.any(tread_face_mask):
+                    remesh_protected_mask = tread_face_mask
+                    if result is not previous and metrics.get("protected_faces", 0):
+                        # _merge appends the held-out part after the simplified part.
+                        remesh_protected_mask = np.zeros(len(result.faces), dtype=bool)
+                        remesh_protected_mask[-metrics["protected_faces"] :] = True
                 tread_face_mask = None
             elif name == "cleaning":
                 result = operation(result, stage, consume_input=mesh_source is not None, log=log)
+            elif name == "remeshing":
+                metrics = {}
+                labels = None
+                if semantic_sidecar is not None:
+                    if semantic_face_order_valid and "labels" in semantic_sidecar:
+                        labels = semantic_sidecar["labels"]
+                    else:
+                        from .semantic_inference import reproject_semantic_labels
+
+                        labels = reproject_semantic_labels(
+                            semantic_sidecar,
+                            result,
+                            config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
+                        )["labels"]
+                if remesh_protected_mask is None:
+                    remesh_protected_mask = tread_face_mask
+                result = operation(
+                    result,
+                    stage,
+                    protected_face_mask=remesh_protected_mask,
+                    semantic_labels=labels,
+                    seam_planes=seam_planes,
+                    seam_tolerance=seam_tolerance,
+                    validation_voxel_size=config["pipelines"]["reconstruction"]["tsdf"][
+                        "voxel_size"
+                    ],
+                    log=log,
+                    metrics=metrics,
+                )
+                connectivity_changed = result is not previous
+                if shrinkwrap_enabled:
+                    if connectivity_changed and remesh_protected_mask is not None:
+                        remesh_protected_mask = _unchanged_faces(
+                            previous.vertices, previous.faces, result, ~remesh_protected_mask
+                        )
+                    if connectivity_changed:
+                        semantic_face_order_valid = False
+                else:
+                    semantic_sidecar = None
+                    semantic_sidecar_ref = None
+                    semantic_face_order_valid = False
+                    remesh_protected_mask = None
+                tread_face_mask = None
+                saved_metrics[name] = metrics
+                if stage_metrics is not None:
+                    stage_metrics[name] = metrics
             elif name == "local_shrinkwrap":
                 metrics = {}
                 sw_semantic = None
@@ -673,6 +793,23 @@ def apply_pipeline(
                     and len(shrinkwrap_protected_mask) == len(result.faces)
                     else None
                 )
+                if remeshing_enabled:
+                    sw_protected = remesh_protected_mask
+                    sw_semantic = semantic_sidecar
+                    if sw_semantic is not None and (
+                        not semantic_face_order_valid or "labels" not in sw_semantic
+                    ):
+                        from .semantic_inference import reproject_semantic_labels
+
+                        sw_semantic = reproject_semantic_labels(
+                            sw_semantic,
+                            result,
+                            config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
+                        )
+                    semantic_sidecar = None
+                    semantic_sidecar_ref = None
+                    semantic_face_order_valid = False
+                    remesh_protected_mask = None
                 result = operation(
                     result,
                     stage,
@@ -752,9 +889,11 @@ def apply_pipeline(
                 )
         if use_checkpoints and checkpoint_root is not None:
             checkpoint_root.mkdir(parents=True, exist_ok=True)
-            extra_arrays = (
-                {"tread_face_mask": tread_face_mask} if tread_face_mask is not None else None
-            )
+            extra_arrays = {}
+            if tread_face_mask is not None:
+                extra_arrays["tread_face_mask"] = tread_face_mask
+            if remesh_protected_mask is not None:
+                extra_arrays["remesh_protected_mask"] = remesh_protected_mask
             checkpoint_meta = {
                 "stage_metrics": saved_metrics,
                 "stage_topology": saved_topology,
@@ -767,7 +906,7 @@ def apply_pipeline(
                 result.vertices,
                 result.faces,
                 checkpoint_meta,
-                extra_arrays=extra_arrays,
+                extra_arrays=extra_arrays or None,
             )
         log(f"[{name}] completed vertices={len(result.vertices)} faces={len(result.faces)}")
     return result
