@@ -8,10 +8,14 @@ Both indoor and outdoor samples use 2D tiling by default.
 Set `tiling.mode: 3d` and `vertical_tile_size` to also divide along the up axis.
 Tile sizes and overlaps use source coordinate units.
 
-- Set `floater_removal.enabled: true` to filter isolated Gaussians before
-  tiling. The filter can remove isolated low-opacity Gaussians and large
-  Gaussians with too few nearby smaller Gaussians. The two checks can be
-  enabled independently. Floater removal is off in the sample.
+- `floater_removal.enabled` is `true` in both samples to filter isolated
+  Gaussians before tiling. The filter can remove isolated low-opacity
+  Gaussians and large Gaussians with too few nearby smaller Gaussians, and the
+  two checks can be enabled independently (`low_opacity_enabled` and
+  `isolated_scale_enabled`). Set `floater_removal.enabled: false` (or disable
+  either sub-check) if sparse structures such as distant details or thin
+  vegetation are removed unintentionally. Changing floater removal settings
+  invalidates tile checkpoints.
 - Use `tsdf.voxel_size` to control the reconstruction detail. Smaller voxels
   preserve finer details and can increase time and memory use. Under
   `pipelines.mesh_postprocess`, you can clean the mesh, fill small holes,
