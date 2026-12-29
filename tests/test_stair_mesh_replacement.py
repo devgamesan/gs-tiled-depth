@@ -10,7 +10,7 @@ import trimesh
 
 from gs_tiled_depth.config import load_config
 from gs_tiled_depth.mesh_plane_flattening import flatten_mesh_planes
-from gs_tiled_depth.mesh_topology import edge_topology_counts
+from gs_tiled_depth.mesh_topology import _FaceProtection, edge_topology_counts
 from gs_tiled_depth.meshio import load_mesh, save_mesh_atomic
 from gs_tiled_depth.stair_mesh_replacement import replace_stairs_with_mesh
 
@@ -184,7 +184,8 @@ def test_replaces_straight_flight_with_clean_geometry() -> None:
     mesh = _make_surface_staircase(steps=6, rise=0.16, run=0.28, width=1.6, noise_amp=0.012)
     before_nm = edge_topology_counts(mesh.faces, len(mesh.vertices))["non_manifold_edges"]
     metrics: dict = {}
-    out = replace_stairs_with_mesh(mesh, "Y", 0.02, metrics=metrics)
+    protection = _FaceProtection(len(mesh.faces), None)
+    out = replace_stairs_with_mesh(mesh, "Y", 0.02, metrics=metrics, face_protection=protection)
 
     assert metrics["detected"] is True
     assert metrics["flight_count"] == 1
@@ -194,6 +195,10 @@ def test_replaces_straight_flight_with_clean_geometry() -> None:
     assert abs(flight["mean_run"] - 0.28) < 0.03
     assert abs(flight["width"] - 1.6) < 0.08
     assert metrics["removed_faces"] > metrics["added_faces"]
+    assert len(protection.mask) == len(out.faces)
+    kept = len(out.faces) - metrics["added_faces"]
+    assert protection.mask[kept:].all()
+    assert not protection.mask[:kept].all()
     after_nm = edge_topology_counts(out.faces, len(out.vertices))["non_manifold_edges"]
     assert after_nm <= before_nm
 

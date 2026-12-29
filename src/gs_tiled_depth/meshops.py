@@ -25,6 +25,7 @@ from .mesh_plane_flattening import replace_floor as replace_floor
 from .mesh_repair import repair_mesh_topology as repair_mesh_topology
 from .mesh_simplification import simplify_mesh as simplify_mesh
 from .mesh_smoothing import smooth_mesh as smooth_mesh
+from .mesh_topology import _FaceProtection
 from .mesh_topology import edge_topology_counts as edge_topology_counts
 from .mesh_validation import validate_local_edit as validate_local_edit
 from .mesh_validation import validate_mesh_topology as validate_mesh_topology
@@ -446,6 +447,8 @@ def apply_pipeline(
                     "_keep_shrinkwrap_context": shrinkwrap_enabled,
                     "_validation_version": 1,
                 }
+            if post_plane_flattening and name == "plane_flattening":
+                key_settings = {**key_settings, "_tolerance_face_protection_version": 1}
             if name == "simplification" and str(stage.get("mode", "ratio")) == "tolerance":
                 key_settings = {
                     **key_settings,
@@ -649,8 +652,12 @@ def apply_pipeline(
                 metrics = {}
                 previous_faces = result.faces
                 previous_vertex_count = len(result.vertices)
-                track_pf_changes = remeshing_enabled or post_plane_flattening
-                pre_correction_vertices = result.vertices if track_pf_changes else None
+                pre_correction_vertices = result.vertices if remeshing_enabled else None
+                face_protection = (
+                    _FaceProtection(len(previous_faces), tread_face_mask)
+                    if post_plane_flattening
+                    else None
+                )
                 plane_semantic = None
                 if semantic_sidecar is not None:
                     if (
@@ -693,18 +700,14 @@ def apply_pipeline(
                     source_origin=source_origin,
                     semantic_data=plane_semantic,
                     semantic_settings=semantic_settings if plane_semantic is not None else None,
+                    face_protection=face_protection,
                 )
                 plane_semantic = None
                 if shrinkwrap_enabled and semantic_sidecar is not None:
                     shrinkwrap_semantic = semantic_sidecar
                 faces_replaced = result.faces is not previous_faces
-                if post_plane_flattening and faces_replaced and pre_correction_vertices is not None:
-                    # Replaced geometry (box floor / replaced stairs) stays locked, while
-                    # planar-projected faces remain free to decimate aggressively.
-                    old_mask = tread_face_mask
-                    simp_protected_mask = ~_unchanged_faces(
-                        pre_correction_vertices, previous_faces, result, old_mask
-                    )
+                if face_protection is not None and faces_replaced:
+                    simp_protected_mask = face_protection.mask
                     tread_face_mask = None
                     semantic_face_order_valid = False
                 if (
@@ -734,7 +737,7 @@ def apply_pipeline(
                 connectivity_changed = (
                     faces_replaced or len(result.vertices) != previous_vertex_count
                 )
-                del previous_faces, pre_correction_vertices
+                del previous_faces, pre_correction_vertices, face_protection
             elif name == "simplification":
                 is_tolerance = str(stage.get("mode", "ratio")) == "tolerance"
                 # Drop pre-simplification face-level semantic arrays before QEM when

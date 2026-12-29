@@ -10,7 +10,7 @@ from scipy.sparse.csgraph import connected_components
 from .console import Progress
 from .console import log as log_message
 from .mesh_geometry import _face_centers_and_geometry, _face_geometry_arrays
-from .mesh_topology import _face_adjacency_pairs
+from .mesh_topology import _face_adjacency_pairs, _FaceProtection
 from .surface_geometry import correct_surface, join_fragments
 
 
@@ -484,6 +484,7 @@ def flatten_mesh_planes(
     source_origin: np.ndarray | None = None,
     semantic_data: dict | None = None,
     semantic_settings: dict | None = None,
+    face_protection: _FaceProtection | None = None,
 ) -> trimesh.Trimesh:
     """Correct surfaces, reconcile their junctions and retriangulate planar interiors."""
     from .intersections import align_intersections
@@ -500,6 +501,11 @@ def flatten_mesh_planes(
         bool(settings.get("stairs", False)) and settings.get("stairs_mode", "flatten") == "replace"
     )
     semantic_src_mesh = mesh if semantic_data is not None else None
+    wall_input = (
+        mesh.vertices
+        if face_protection is not None and (settings["walls"] or settings["ceiling"])
+        else None
+    )
     mesh = _flatten_walls_and_ceilings(
         mesh,
         settings,
@@ -512,11 +518,15 @@ def flatten_mesh_planes(
         semantic_data=semantic_data,
         semantic_settings=semantic_settings,
     )
+    if face_protection is not None and wall_input is not None and mesh.vertices is not wall_input:
+        face_protection.protect_moved_faces(mesh.faces, wall_input, mesh.vertices)
+    del wall_input
     floor_start = len(regions)
     terrain = []
     stage1_floors: list[tuple[np.ndarray, np.ndarray | None, float | None]] = []
     if settings["floor"]:
         floor = {}
+        box_input = mesh.vertices if face_protection is not None and use_floor_box else None
         mesh = _correct_floor(
             mesh,
             up_axis,
@@ -530,6 +540,9 @@ def flatten_mesh_planes(
             semantic_settings=semantic_settings,
             detected_floors=stage1_floors if use_floor_box else None,
         )
+        if face_protection is not None and box_input is not None and mesh.vertices is not box_input:
+            face_protection.protect_moved_faces(mesh.faces, box_input, mesh.vertices)
+        del box_input
         metrics["floor_replacement"] = floor
         log(
             f"[floor_replacement] detected={floor['detected']} replaced_area={floor['replaced_area']:.6g}"
@@ -550,11 +563,15 @@ def flatten_mesh_planes(
         origin = np.asarray(mesh.bounds).mean(axis=0)
         local = [(ids, n, float(d + origin @ n)) for ids, n, d in regions]
         log(f"[plane_flattening] aligning intersections across {len(local):,} planes")
+        local_vertices = vertices - origin
         aligned, metrics["intersections"] = align_intersections(
-            vertices - origin, faces, local, voxel_size, origin=origin + source_origin
+            local_vertices, faces, local, voxel_size, origin=origin + source_origin
         )
         if metrics["intersections"]["moved_vertices"]:
+            if face_protection is not None:
+                face_protection.protect_moved_faces(faces, local_vertices, aligned)
             vertices = aligned + origin
+        del local_vertices
         faces, metrics["gap_filling"] = fill_observed_gaps(
             vertices,
             faces,
@@ -565,6 +582,8 @@ def flatten_mesh_planes(
             bridge_regions=regions[floor_start:] + terrain,
             log=log,
         )
+        if face_protection is not None and len(faces) > len(mesh.faces):
+            face_protection.add_faces(len(faces) - len(mesh.faces))
         if face_cand_ids is not None and len(faces) > len(face_cand_ids):
             face_cand_ids = np.concatenate(
                 [face_cand_ids, np.full(len(faces) - len(face_cand_ids), -1, dtype=np.int32)]
@@ -584,6 +603,7 @@ def flatten_mesh_planes(
                 if face_cand_ids is not None and len(face_cand_ids) == len(faces)
                 else None
             ),
+            face_protection=face_protection,
         )
         remapped_labels = metrics["remesh"].pop("_remapped_face_labels", None)
         if remapped_labels is not None:
@@ -627,6 +647,7 @@ def flatten_mesh_planes(
             predetected_vetoed=predetected_vetoed,
             metrics=floor_box,
             log=log,
+            face_protection=face_protection,
         )
         metrics["floor_box_replacement"] = floor_box
         log(
@@ -653,6 +674,7 @@ def flatten_mesh_planes(
             source_origin=source_origin,
             metrics=stair_replace,
             log=log,
+            face_protection=face_protection,
         )
         metrics["stair_mesh_replacement"] = stair_replace
         log(
