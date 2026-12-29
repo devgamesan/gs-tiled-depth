@@ -9,6 +9,32 @@ _FACE_BATCH_SIZE = 250_000
 _UINT32_MAX = np.iinfo(np.uint32).max
 
 
+class _FaceProtection:
+    """Carry a protection mask in face order through topology edits."""
+
+    def __init__(self, face_count: int, initial_mask: np.ndarray | None):
+        self.mask = (
+            np.asarray(initial_mask, dtype=bool).copy()
+            if initial_mask is not None and len(initial_mask) == face_count
+            else np.zeros(face_count, dtype=bool)
+        )
+
+    def add_faces(self, added_count: int, *, keep: np.ndarray | None = None) -> None:
+        retained = self.mask if keep is None else self.mask[keep]
+        self.mask = np.concatenate((retained, np.ones(added_count, dtype=bool)))
+
+    def protect_moved_faces(self, faces: np.ndarray, before: np.ndarray, after: np.ndarray) -> None:
+        """Protect faces incident to moved vertices, in the same coordinate frame."""
+        scale = max(1.0, float(before.max()), -float(before.min()))
+        tolerance = 32 * np.finfo(np.float64).eps * scale
+        moved = np.zeros(len(before), dtype=bool)
+        for axis in range(3):
+            moved |= np.abs(after[:, axis] - before[:, axis]) > tolerance
+        for start in range(0, len(faces), _FACE_BATCH_SIZE):
+            batch = faces[start : start + _FACE_BATCH_SIZE]
+            self.mask[start : start + len(batch)] |= moved[batch].any(axis=1)
+
+
 def _edge_records(faces: np.ndarray, vertex_count: int) -> np.ndarray:
     """Sort packed undirected edges by key, face, and edge position."""
     face_count = len(faces)

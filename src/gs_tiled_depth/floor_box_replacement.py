@@ -16,7 +16,12 @@ from scipy.spatial import ConvexHull
 
 from .console import log as log_message
 from .floor_detection import _fit, detect_floors
-from .mesh_topology import _FACE_BATCH_SIZE, _face_adjacency_pairs, edge_topology_counts
+from .mesh_topology import (
+    _FACE_BATCH_SIZE,
+    _face_adjacency_pairs,
+    _FaceProtection,
+    edge_topology_counts,
+)
 
 DEFAULT_FLOOR_BOX_SETTINGS: dict[str, float | int] = {
     "max_slope_degrees": 2.0,
@@ -1224,6 +1229,7 @@ def replace_floor_with_boxes(
     predetected_vetoed: bool = False,
     metrics: dict[str, Any] | None = None,
     log: Callable[[str], None] | None = None,
+    face_protection: _FaceProtection | None = None,
 ) -> trimesh.Trimesh:
     """Detect flat floor regions automatically and replace them with box/slab geometry.
 
@@ -1953,6 +1959,10 @@ def replace_floor_with_boxes(
     restored_vertices = all_vertices[:, restore] + origin
     result = trimesh.Trimesh(vertices=restored_vertices, faces=all_faces, process=False)
     result.remove_unreferenced_vertices()
+    if face_protection is not None:
+        face_protection.add_faces(added_count, keep=kept_mask)
+        if blended_vertices is not vertices:
+            face_protection.protect_moved_faces(kept_faces, vertices, blended_vertices)
     emit(
         f"[floor_box] replaced_regions={summary['accepted_regions']} "
         f"slabs={summary['slab_count']} boxes={summary['box_count']} "

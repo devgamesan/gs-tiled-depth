@@ -169,8 +169,10 @@ these reconstructions with camera poses matching the 3DGS captures.
   obstacles are locked, while straight ridge, semantic-boundary, and open
   boundary segments permit 1D collinear collapses. When enabled together with
   `plane_flattening`, `post_plane_flattening: true` (default) runs tolerance
-  decimation after plane flattening so planarized surfaces simplify at near-zero
-  error. Patches that exceed error or topology checks are rolled back. Leave
+  decimation after plane flattening. Retained planar floor faces remain eligible
+  for simplification. Stair treads, rebuilt and filled patches, and replacement
+  meshes with their blended seams stay protected. Patches that exceed error or
+  topology checks are rolled back. Leave
   `mode: ratio` (default) for existing face-budget QEM behavior.
 
 - **Partitioned final simplification.**

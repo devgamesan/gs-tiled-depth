@@ -559,6 +559,115 @@ def test_post_plane_flattening_synergy_in_pipeline():
     assert ratio_order == ["simplification", "plane_flattening"]
 
 
+def test_post_plane_flattening_protects_generated_faces_and_treads_after_resume(
+    tmp_path, monkeypatch
+):
+    from gs_tiled_depth import (
+        mesh_plane_flattening,
+        meshops,
+        semantic_inference,
+        stair_flattening,
+        surface_gaps,
+    )
+
+    config = load_config(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml")
+    post = config["pipelines"]["mesh_postprocess"]
+    for stage in ("cleaning", "hole_filling", "smoothing"):
+        post[stage]["enabled"] = False
+    post["plane_flattening"].update(
+        floor=True, floor_mode="planar", stairs=True, walls=False, ceiling=False
+    )
+    post["plane_flattening"]["semantic"]["enabled"] = True
+    post["simplification"].update(enabled=True, mode="tolerance")
+    post["simplification"]["tolerance"]["post_plane_flattening"] = True
+
+    # A coplanar fan rebuilds to two triangles. A neighboring projected triangle,
+    # a stair tread, and an appended gap patch survive vertex index compaction.
+    vertices = np.array(
+        [
+            [0, 0, 0],
+            [1, 0, 0],
+            [1, 1, 0],
+            [0, 1, 0],
+            [0.5, 0.5, 0],
+            [2, 0, 0.02],
+            [3, 0, 0],
+            [2, 1, 0],
+            [4, 0, 0],
+            [5, 0, 0],
+            [4, 1, 0],
+            [6, 0, 0],
+            [7, 0, 0],
+            [6, 1, 0],
+        ],
+        dtype=float,
+    )
+    faces = np.array(
+        [[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4], [5, 6, 7], [8, 9, 10]],
+    )
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    monkeypatch.setattr(
+        semantic_inference,
+        "run_semantic_inference",
+        lambda *_args, **_kwargs: _uniform_semantic(6, FLOOR_ID),
+    )
+    monkeypatch.setattr(
+        stair_flattening,
+        "flatten_stairs",
+        lambda mesh, *_args, **_kwargs: (mesh, np.array([False] * 5 + [True])),
+    )
+
+    def project_floor(mesh, _up_axis, _voxel_size, metrics, regions, *_args, **_kwargs):
+        projected = mesh.vertices.copy()
+        projected[5, 2] = 0.0
+        regions.append((np.arange(5), np.array([0.0, 0.0, 1.0]), 0.0))
+        metrics.update(detected=True, replaced_area=1.0, vetoed_candidates=0, vetoed_faces=0)
+        return trimesh.Trimesh(vertices=projected, faces=mesh.faces, process=False)
+
+    def append_gap(_vertices, faces, *_args, **_kwargs):
+        return np.vstack((faces, [11, 12, 13])), dict(bridge_faces=0, filled_loops=1)
+
+    protections = []
+
+    def capture_protection(mesh, *_args, protected_face_mask, **_kwargs):
+        protections.append(protected_face_mask.copy())
+        return mesh
+
+    monkeypatch.setattr(mesh_plane_flattening, "_correct_floor", project_floor)
+    monkeypatch.setattr(surface_gaps, "fill_observed_gaps", append_gap)
+    monkeypatch.setattr(meshops, "simplify_mesh", capture_protection)
+    pipeline_args = dict(
+        checkpoint_dir=tmp_path,
+        checkpoint_base_key="input",
+        semantic_context={},
+        log=lambda _: None,
+    )
+
+    def old_stage_key(previous_key, name, settings, *args, **kwargs):
+        settings = settings.copy()
+        settings.pop("_tolerance_face_protection_version", None)
+        return _postprocess_stage_key(previous_key, name, settings, *args, **kwargs)
+
+    with monkeypatch.context() as old_version:
+        old_version.setattr(meshops, "_postprocess_stage_key", old_stage_key)
+        apply_pipeline(mesh.copy(), config, **pipeline_args)
+
+    stage_order = []
+    reused_stages = []
+    result = apply_pipeline(
+        mesh.copy(),
+        config,
+        stage_changed=stage_order.append,
+        reused_stages=reused_stages,
+        **pipeline_args,
+    )
+    assert reused_stages == ["semantic"]
+    assert stage_order == ["plane_flattening", "simplification"]
+    np.testing.assert_array_equal(protections[-1], [False, True, True, True, True])
+    np.testing.assert_allclose(result.triangles[0, :, 2], 0)
+    assert len(result.vertices) == len(mesh.vertices) - 1
+
+
 def test_patch_pass_multithreaded_matches_single_threaded():
     from gs_tiled_depth.mesh_topology import edge_topology_counts
     from gs_tiled_depth.semantic_decimation import CLASS_NAMES_DECIMATION, _run_patch_pass
