@@ -82,7 +82,7 @@ Reconstruction and standalone mesh postprocessing write timestamped, single-line
 progress and summaries to stdout. Use `--report run.json` with `reconstruct` to
 save the full JSON report.
 
-Both samples enable floor and ramp correction, stair-tread flattening, and
+Both samples enable floor correction, stair-tread flattening, and
 semantic veto under `pipelines.mesh_postprocess.plane_flattening`. Wall and
 ceiling correction are optional and disabled in both samples. The indoor sample
 defaults to `tue-mps/ade20k_semantic_eomt_large_512` and the outdoor sample
@@ -91,6 +91,17 @@ from Hugging Face on first run. Set `semantic.enabled` and `stairs` to `false`
 to run geometry-only plane flattening, or set `floor` to `false` to disable
 floor correction. See the [configuration guide](docs/configuration.md) for
 depth methods and postprocessing settings.
+
+Set `pipelines.mesh_postprocess.remeshing.enabled` to `true` to try
+experimental adaptive remeshing of the assembled mesh. It runs after structural
+correction and before local shrinkwrap. It targets poor triangle shapes and
+uneven edge lengths while protecting openings, sharp edges, tile seams,
+corrected structures, and semantic boundaries when labels are available.
+Edge lengths, displacement, and surface error use input-coordinate units.
+The stage works on bounded patches and keeps the original faces when a
+patch exceeds the geometry or topology limits. Dense regions can be skipped.
+Use `--report` to review triangle quality and accepted, skipped, or rolled-back
+patches.
 
 ## Examples and performance measurements
 
@@ -146,6 +157,24 @@ these reconstructions with camera poses matching the 3DGS captures.
       preserve_border: true
   ```
 
+- **Semantic-aware tolerance-based simplification (opt-in).**
+  Set `pipelines.mesh_postprocess.simplification.mode` to `tolerance` to
+  control decimation by physical surface-error tolerances (in meters,
+  converted via `scene.meters_per_unit`) instead of a fixed face ratio.
+  Default per-class budgets are 5 mm (`floor`, `stairs`, `ramp`), 10 mm
+  (`obstacle`), 15 mm (`wall`, `unknown`), and 30 mm (`ceiling`, applied only to
+  downward-facing horizontal surfaces above the scene median height). Missing
+  or low-confidence labels fall back conservatively to `unknown`. Shared patch
+  boundaries, tile seams, corrected surfaces, curve corners, and thin two-sided
+  obstacles are locked, while straight ridge, semantic-boundary, and open
+  boundary segments permit 1D collinear collapses. When enabled together with
+  `plane_flattening`, `post_plane_flattening: true` (default) runs tolerance
+  decimation after plane flattening. Retained planar floor faces remain eligible
+  for simplification. Stair treads, rebuilt and filled patches, and replacement
+  meshes with their blended seams stay protected. Patches that exceed error or
+  topology checks are rolled back. Leave
+  `mode: ratio` (default) for existing face-budget QEM behavior.
+
 - **Partitioned final simplification.**
   `pipelines.mesh_postprocess.simplification.partitioned` defaults to
   `true`. When `preserve_border` is enabled and the mesh has at least
@@ -163,6 +192,8 @@ The diagram shows the standard `open3d_scalable` reconstruction path. See the
 [configuration guide](docs/configuration.md#tsdf-backends) for other TSDF backends.
 
 ![Reconstruction pipeline showing tile clipping, optional tile simplification, seam welding, and mesh postprocessing](docs/images/gs-tiled-depth-pipeline-vertical.svg)
+
+For a stage-by-stage explanation with diagrams, see the [pipeline guide](docs/pipeline.md).
 
 ## Output formats and reporting
 
@@ -191,10 +222,19 @@ and benchmark usage, see the [tool documentation](tools/README.md).
 ## Run one mesh postprocessing stage
 
 Use `clean`, `fill-holes`, `smooth`, `flatten-planes`, or `simplify` on an
-existing mesh.
+existing mesh. Use `shrinkwrap` for opt-in bounded sparse volumetric closure
+(`pipelines.mesh_postprocess.local_shrinkwrap`, disabled by default). Use
+`validate-topology` to inspect mesh topology defects or run opt-in bounded
+local repairs (`pipelines.mesh_postprocess.topology_validation`, disabled by
+default). Repair reports include the edits applied to the output mesh and the
+locations of rejected edits. With coincident-vertex merging enabled, repair
+also limits pinch-vertex splits to keep the coincident duplicate count from
+increasing.
 
 ```bash
 uv run gs-tiled-depth simplify mesh.usdc --config pipeline_config.outdoor.sample.yaml --output light.glb
+uv run gs-tiled-depth shrinkwrap mesh.usdc --config pipeline_config.outdoor.sample.yaml --output wrapped.usdc --report shrinkwrap.json
+uv run gs-tiled-depth validate-topology mesh.usdc --config pipeline_config.outdoor.sample.yaml --mode validate --report topology.json
 ```
 
 For `flatten-planes`, select surfaces under

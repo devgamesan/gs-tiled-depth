@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="320" viewBox="0 0 840 320" role="img" aria-labelledby="title desc">
+  <title id="title">Postprocessing: flatten supported planes</title>
+  <desc id="desc">Supported floor, wall, or ceiling regions are aligned to a fitted plane. The diagram shows a slightly uneven floor becoming level while its outer boundary remains anchored.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#64748b"/></marker>
+    <style>
+      text{font-family:Arial,Helvetica,sans-serif;fill:#172b4d}.title{font-size:26px;font-weight:700}.sub{font-size:14px;fill:#52647d}.label{font-size:16px;font-weight:700}.body{font-size:13px;fill:#435570}.small{font-size:12px;fill:#52647d}.card{fill:#fff;stroke:#cbd5e1;stroke-width:1.5}.arrow{stroke:#64748b;stroke-width:2;fill:none;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="840" height="320" rx="22" fill="#f3f6fb"/>
+  <text class="title" x="36" y="44">Flatten supported planes</text><text class="sub" x="38" y="68">Align reliable floor, wall, or ceiling regions while keeping transitions safe.</text>
+  <rect class="card" x="34" y="89" width="330" height="192" rx="15"/><text class="label" x="54" y="117">Measured floor</text>
+  <path d="M70 222 105 214 137 218 171 205 204 212 237 203 270 208 329 191V249H70Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M70 201H329" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="6 5"/>
+  <path d="M90 198v13m0-13-5 6m5-6 5 6M310 198v-11m0 11-5-6m5 6 5-6" stroke="#d97706" stroke-width="1.5" fill="none"/>
+  <text class="small" x="54" y="270">Supported vertices sit near a fitted plane.</text>
+  <path class="arrow" d="M384 181h68"/>
+  <rect class="card" x="476" y="89" width="330" height="192" rx="15"/><text class="label" x="496" y="117">Corrected floor</text>
+  <path d="M510 218H772V249H510Z" fill="#86efac" stroke="#2563a8" stroke-width="2"/>
+  <path d="M510 202H772" stroke="#0f766e" stroke-width="2" stroke-dasharray="6 4"/>
+  <path d="M526 205v10m0-10-5 6m5-6 5 6M756 205v10m0-10-5 6m5-6 5 6" stroke="#0f766e" stroke-width="1.5" fill="none"/>
+  <text class="body" x="496" y="270">A supported patch becomes level.</text><text class="small" x="496" y="288">Unsupported areas and open transitions stay guarded.</text>
+</svg>

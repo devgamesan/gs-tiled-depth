@@ -1463,6 +1463,7 @@ def test_environment_sample_configs(filename, mode, semantic_model):
     config = load_config(PROJECT_ROOT / filename)
     reconstruction = config["pipelines"]["reconstruction"]
     assert config["scene"]["up_axis"] == "Y"
+    assert reconstruction["floater_removal"]["enabled"] is True
     assert reconstruction["tiling"]["mode"] == mode
     assert reconstruction["virtual_depth"]["camera_layout"] == "nbv"
     assert reconstruction["virtual_depth"]["method"] == "median"
@@ -1476,7 +1477,9 @@ def test_environment_sample_configs(filename, mode, semantic_model):
     assert config["pipelines"]["mesh_postprocess"]["smoothing"]["iterations"] == 15
     assert config["pipelines"]["mesh_postprocess"]["plane_flattening"] == {
         "floor": True,
+        "floor_mode": "planar",
         "stairs": True,
+        "stairs_mode": "flatten",
         "walls": False,
         "ceiling": False,
         "semantic": {
@@ -2498,6 +2501,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     config = sample_config()
     config["scene"].update({"up_axis": up_axis, "meters_per_unit": 0.01})
     reconstruction = config["pipelines"]["reconstruction"]
+    reconstruction["floater_removal"]["enabled"] = False
     reconstruction["tiling"].update({"tile_size": 100.0, "overlap": 0.0})
     reconstruction["tiling"]["mode"] = tiling_mode
     if tiling_mode == "3d":

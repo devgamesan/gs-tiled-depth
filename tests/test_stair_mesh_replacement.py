@@ -10,7 +10,7 @@ import trimesh
 
 from gs_tiled_depth.config import load_config
 from gs_tiled_depth.mesh_plane_flattening import flatten_mesh_planes
-from gs_tiled_depth.mesh_topology import edge_topology_counts
+from gs_tiled_depth.mesh_topology import _FaceProtection, edge_topology_counts
 from gs_tiled_depth.meshio import load_mesh, save_mesh_atomic
 from gs_tiled_depth.stair_mesh_replacement import replace_stairs_with_mesh
 
@@ -153,7 +153,7 @@ def test_config_stairs_mode_validation_and_default(tmp_path: Path) -> None:
     text = sample_path.read_text(encoding="utf-8")
     valid_path = tmp_path / "stairs_replace.yaml"
     valid_path.write_text(
-        text.replace("stairs: true", "stairs: true\n      stairs_mode: replace"), encoding="utf-8"
+        text.replace("stairs_mode: flatten", "stairs_mode: replace"), encoding="utf-8"
     )
     loaded = load_config(valid_path)
     assert loaded["pipelines"]["mesh_postprocess"]["plane_flattening"]["stairs_mode"] == "replace"
@@ -161,7 +161,7 @@ def test_config_stairs_mode_validation_and_default(tmp_path: Path) -> None:
     # stairs_mode: replace works even when semantic.enabled is false.
     no_sem_path = tmp_path / "stairs_replace_no_sem.yaml"
     no_sem_path.write_text(
-        text.replace("stairs: true", "stairs: true\n      stairs_mode: replace").replace(
+        text.replace("stairs_mode: flatten", "stairs_mode: replace").replace(
             "semantic:\n        enabled: true", "semantic:\n        enabled: false"
         ),
         encoding="utf-8",
@@ -174,7 +174,7 @@ def test_config_stairs_mode_validation_and_default(tmp_path: Path) -> None:
 
     bad_path = tmp_path / "stairs_bad.yaml"
     bad_path.write_text(
-        text.replace("stairs: true", "stairs: true\n      stairs_mode: spiral"), encoding="utf-8"
+        text.replace("stairs_mode: flatten", "stairs_mode: spiral"), encoding="utf-8"
     )
     with pytest.raises(ValueError, match="stairs_mode"):
         load_config(bad_path)
@@ -184,7 +184,8 @@ def test_replaces_straight_flight_with_clean_geometry() -> None:
     mesh = _make_surface_staircase(steps=6, rise=0.16, run=0.28, width=1.6, noise_amp=0.012)
     before_nm = edge_topology_counts(mesh.faces, len(mesh.vertices))["non_manifold_edges"]
     metrics: dict = {}
-    out = replace_stairs_with_mesh(mesh, "Y", 0.02, metrics=metrics)
+    protection = _FaceProtection(len(mesh.faces), None)
+    out = replace_stairs_with_mesh(mesh, "Y", 0.02, metrics=metrics, face_protection=protection)
 
     assert metrics["detected"] is True
     assert metrics["flight_count"] == 1
@@ -194,6 +195,10 @@ def test_replaces_straight_flight_with_clean_geometry() -> None:
     assert abs(flight["mean_run"] - 0.28) < 0.03
     assert abs(flight["width"] - 1.6) < 0.08
     assert metrics["removed_faces"] > metrics["added_faces"]
+    assert len(protection.mask) == len(out.faces)
+    kept = len(out.faces) - metrics["added_faces"]
+    assert protection.mask[kept:].all()
+    assert not protection.mask[:kept].all()
     after_nm = edge_topology_counts(out.faces, len(out.vertices))["non_manifold_edges"]
     assert after_nm <= before_nm
 

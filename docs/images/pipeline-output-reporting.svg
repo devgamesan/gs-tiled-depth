@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="360" viewBox="0 0 840 360" role="img" aria-labelledby="title desc">
+  <title id="title">Stage 9: write mesh formats and the JSON run report</title>
+  <desc id="desc">The finished mesh can be written as USD, PLY, GLB, OBJ, or STL. USD records the configured up axis and unit scale. An optional JSON report summarizes tile counts and status, seam measurements, mesh topology, stage timings, and output size.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#64748b"/></marker>
+    <style>
+      text { font-family: Arial, Helvetica, sans-serif; fill: #172b4d; }
+      .title { font-size: 27px; font-weight: 700; }
+      .subtitle { font-size: 15px; fill: #52647d; }
+      .label { font-size: 17px; font-weight: 700; }
+      .body { font-size: 14px; fill: #435570; }
+      .small { font-size: 12px; fill: #52647d; }
+      .card { fill: #fff; stroke: #cbd5e1; stroke-width: 1.5; }
+      .output { fill: #f0fdf8; stroke: #6dbd9a; stroke-width: 1.5; }
+      .line { stroke: #64748b; stroke-width: 2; fill: none; marker-end: url(#arrow); }
+    </style>
+  </defs>
+  <rect width="840" height="360" rx="22" fill="#f3f6fb"/>
+  <text class="title" x="36" y="45">9 · Save the mesh and run summary</text>
+  <text class="subtitle" x="38" y="70">Choose a file extension; the optional report records how the run completed.</text>
+  <rect class="card" x="34" y="92" width="214" height="174" rx="16"/>
+  <text class="label" x="54" y="120">Finished mesh</text>
+  <path d="M57 218 85 158 112 180 145 140 175 169 216 150 220 226 179 244 136 223 99 247Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="1.5"/>
+  <path d="M57 218 112 180 99 247M85 158 112 180 145 140 136 223M112 180 175 169 179 244M145 140 216 150 220 226 175 169M136 223 179 244" fill="none" stroke="#2563a8" stroke-width="1"/>
+  <text class="small" x="54" y="257">Source frame geometry</text>
+  <path class="line" d="M258 179h38"/>
+  <rect class="card" x="306" y="92" width="265" height="174" rx="16"/>
+  <text class="label" x="326" y="120">Mesh file formats</text>
+  <g fill="#eff6ff" stroke="#60a5fa" stroke-width="1.4">
+    <path d="M331 145h49l14 14v52h-63z M380 145v15h14"/>
+    <path d="M410 145h49l14 14v52h-63z M459 145v15h14"/>
+    <path d="M489 145h49l14 14v52h-63z M538 145v15h14"/>
+  </g>
+  <text x="362" y="189" text-anchor="middle" font-size="15" font-weight="700">USD</text>
+  <text x="441" y="189" text-anchor="middle" font-size="15" font-weight="700">PLY</text>
+  <text x="520" y="189" text-anchor="middle" font-size="15" font-weight="700">GLB</text>
+  <text class="body" x="326" y="236">Also supported: OBJ and STL.</text>
+  <rect class="output" x="587" y="92" width="219" height="174" rx="16"/>
+  <text class="label" x="607" y="120">USD metadata</text>
+  <g transform="translate(625 140)" stroke="#0f766e" stroke-width="2.3" fill="none" stroke-linecap="round">
+    <path d="M0 54V3M0 54H53M0 54 32 30"/>
+    <path d="M0 3l-4 8m4-8 4 8m49 43-9 4m9-4-9-4m-17-16 9-1m-9 1 4 8"/>
+  </g>
+  <text class="small" x="696" y="161">upAxis</text>
+  <text class="small" x="696" y="183">metersPerUnit</text>
+  <text class="small" x="696" y="205">from scene settings</text>
+  <path class="line" d="M140 282v22"/>
+  <rect class="card" x="34" y="310" width="772" height="36" rx="12"/>
+  <rect x="48" y="317" width="35" height="22" rx="4" fill="#fef3c7" stroke="#d97706"/>
+  <text x="65" y="333" text-anchor="middle" font-size="12" font-weight="700" fill="#92400e">{ }</text>
+  <text class="body" x="96" y="333">Optional JSON report: tile status · seams · topology · timings · output vertex/triangle counts</text>
+  <text class="small" x="690" y="300">Use --report run.json</text>
+</svg>

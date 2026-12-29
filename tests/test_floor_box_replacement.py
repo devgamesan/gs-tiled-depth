@@ -6,6 +6,7 @@ import trimesh
 
 from gs_tiled_depth.config import load_config
 from gs_tiled_depth.floor_box_replacement import replace_floor_with_boxes
+from gs_tiled_depth.mesh_topology import _FaceProtection
 from gs_tiled_depth.meshio import load_mesh, save_mesh_atomic, usd_scene_settings
 from gs_tiled_depth.meshops import edge_topology_counts, flatten_mesh_planes
 
@@ -140,9 +141,14 @@ def test_floor_preserves_threshold_and_obstacle() -> None:
     mesh = trimesh.util.concatenate([floor, box])
 
     metrics: dict = {}
-    result = replace_floor_with_boxes(mesh, "Y", VOXEL, metrics=metrics)
+    protection = _FaceProtection(len(mesh.faces), None)
+    result = replace_floor_with_boxes(mesh, "Y", VOXEL, metrics=metrics, face_protection=protection)
 
     assert metrics["accepted_regions"] >= 1
+    assert len(protection.mask) == len(result.faces)
+    kept = len(result.faces) - metrics["added_faces"]
+    assert protection.mask[kept:].all()
+    assert not protection.mask[:kept].all()
     thresh, obs, left_floor = _ray_heights(
         result, np.array([[0.0, 0.0], [1.1, 0.0], [-1.1, 0.0]]), "Y"
     )
@@ -205,14 +211,14 @@ def test_config_floor_mode_validation_and_default(tmp_path: Path) -> None:
 
     text = sample.read_text(encoding="utf-8")
     valid_path = tmp_path / "box.yaml"
-    valid_path.write_text(text.replace("floor: true", "floor: true\n      floor_mode: box"))
+    valid_path.write_text(text.replace("floor_mode: planar", "floor_mode: box"))
     assert (
         load_config(valid_path)["pipelines"]["mesh_postprocess"]["plane_flattening"]["floor_mode"]
         == "box"
     )
 
     bad_path = tmp_path / "bad.yaml"
-    bad_path.write_text(text.replace("floor: true", "floor: true\n      floor_mode: sphere"))
+    bad_path.write_text(text.replace("floor_mode: planar", "floor_mode: sphere"))
     with pytest.raises(ValueError, match="floor_mode"):
         load_config(bad_path)
 
@@ -413,6 +419,10 @@ def test_perimeter_blending_smooths_floor_skirt_and_protects_wall_and_threshold(
         max_delta=0.03,
     )
     assert moved_count > 0
+    protection = _FaceProtection(len(faces), None)
+    protection.protect_moved_faces(faces, verts, blended)
+    moved = np.any(blended != verts, axis=1)
+    np.testing.assert_array_equal(protection.mask, moved[faces].any(axis=1))
 
     # Inner vertices of straddling skirt strictly inside slab (x = 0.96, |z| < 0.98)
     # must tuck 2 mm beneath LEVEL.

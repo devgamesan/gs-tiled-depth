@@ -1258,6 +1258,18 @@ def _reconstruct_stitched(
         mesh = None
         if profiler is not None:
             profiler.set_stage("postprocessing")
+        seam_planes = None
+        if config["pipelines"]["mesh_postprocess"].get("remeshing", {}).get("enabled"):
+            seam_planes = {}
+            for axis in range(3 if use_3d_tiling else 2):
+                column = coordinate_transform[axis]
+                output_axis = int(np.argmax(np.abs(column)))
+                cuts = {float(clip_high[axis]) for _, _, _, clip_high in tiles.values()}
+                seam_planes[output_axis] = np.sort(
+                    np.asarray([cut for cut in cuts if np.isfinite(cut)])
+                    * column[output_axis]
+                    / normalization_scale
+                )
         mesh = apply_pipeline(
             None,
             config,
@@ -1276,6 +1288,8 @@ def _reconstruct_stitched(
             evidence=hole_evidence,
             stage_completed=capture_mesh if capture is not None else None,
             semantic_context=semantic_context,
+            seam_planes=seam_planes,
+            seam_tolerance=voxel_size * seam_plane_tolerance_voxels,
         )
         report["postprocess_checkpoint_reused_stages"] = postprocess_reused_stages
         if profiler is not None:
@@ -1286,6 +1300,9 @@ def _reconstruct_stitched(
             (
                 name
                 for name in (
+                    "topology_validation",
+                    "local_shrinkwrap",
+                    "remeshing",
                     "plane_flattening",
                     "simplification",
                     "semantic",
@@ -1314,6 +1331,21 @@ def _reconstruct_stitched(
         save_mesh_atomic(mesh, output, config, overwrite=overwrite)
         if profiler is not None:
             profiler.record("output", time.perf_counter() - output_started)
+        tv_settings = config["pipelines"]["mesh_postprocess"].get("topology_validation", {})
+        if (
+            tv_settings.get("enabled")
+            and tv_settings.get("validate_usd_readback")
+            and output.suffix.lower() in {".usd", ".usda", ".usdc"}
+        ):
+            from .mesh_validation import validate_usd_readback
+
+            log_message(f"[topology_validation] validating USD readback {output}")
+            report["usd_readback_validation"] = validate_usd_readback(
+                output,
+                mesh,
+                voxel_size=voxel_size,
+                settings=tv_settings,
+            )
         report.update(
             {
                 "status": "completed",

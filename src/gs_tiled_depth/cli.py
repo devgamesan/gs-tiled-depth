@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import sys
 import tempfile
 from collections.abc import Callable
@@ -129,6 +130,76 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("Y", "Z"),
         default="Z",
         help="up-axis of the merged stage (default: Z, the Isaac Sim convention)",
+    )
+
+    shrinkwrap_parser = commands.add_parser(
+        "shrinkwrap",
+        help="run opt-in bounded local shrinkwrap / watertight reconstruction",
+    )
+    shrinkwrap_parser.add_argument("input", type=Path, help="input mesh file")
+    _common_options(shrinkwrap_parser)
+    shrinkwrap_parser.add_argument(
+        "--source",
+        type=Path,
+        help="optional Gaussian PLY providing surface evidence",
+    )
+    shrinkwrap_parser.add_argument(
+        "--region",
+        action="append",
+        help="explicit ROI box as minx,miny,minz,maxx,maxy,maxz (repeatable)",
+    )
+    shrinkwrap_parser.add_argument(
+        "--component-id",
+        type=int,
+        action="append",
+        help="explicit component ID ordered by descending face count (repeatable)",
+    )
+    shrinkwrap_parser.add_argument(
+        "--method",
+        choices=("occupancy_closing", "local_sdf"),
+        help="override local_shrinkwrap.method from config",
+    )
+    shrinkwrap_parser.add_argument(
+        "--sign-rule",
+        choices=("consensus", "flood_fill", "normal", "raycast"),
+        help="override local_shrinkwrap.sign_rule from config",
+    )
+    shrinkwrap_parser.add_argument(
+        "--report",
+        type=Path,
+        help="write JSON shrinkwrap report",
+    )
+
+    validate_parser = commands.add_parser(
+        "validate-topology",
+        help="validate mesh topology and optionally apply bounded local repairs",
+    )
+    validate_parser.add_argument("input", type=Path, help="input mesh file")
+    validate_parser.add_argument(
+        "--config",
+        required=True,
+        type=Path,
+        help="pipeline YAML configuration",
+    )
+    validate_parser.add_argument(
+        "--mode",
+        choices=("validate", "repair"),
+        help="override topology_validation.mode from config",
+    )
+    validate_parser.add_argument(
+        "--output",
+        type=_output_path,
+        help="output mesh path (required for repair mode unless only validating)",
+    )
+    validate_parser.add_argument(
+        "--report",
+        type=Path,
+        help="write JSON topology validation report",
+    )
+    validate_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="replace an existing output file",
     )
     return parser
 
@@ -257,7 +328,15 @@ def _run_stage(args, config: dict) -> None:
         with tempfile.TemporaryDirectory(
             prefix=f".{output.name}.scratch-", dir=output.parent
         ) as scratch_dir:
-            mesh = operation(mesh, settings, scratch_dir=scratch_dir, log=_log)
+            mesh = operation(
+                mesh,
+                settings,
+                scratch_dir=scratch_dir,
+                log=_log,
+                meters_per_unit=scene_meters_per_unit,
+                up_axis=scene_up_axis,
+                voxel_size=float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"]),
+            )
     else:
         mesh = operation(mesh, settings)
     _log(f"[{stage_name}] completed vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
@@ -268,6 +347,153 @@ def _run_stage(args, config: dict) -> None:
     _log(f"[output] writing {output}")
     save_mesh_atomic(mesh, output, save_config, overwrite=args.overwrite)
     _log(f"[done] {output}")
+
+
+def _parse_region_arg(spec: str) -> dict[str, list[float]]:
+    parts = [p.strip() for p in spec.split(",")]
+    if len(parts) != 6:
+        raise ValueError(f"--region must be minx,miny,minz,maxx,maxy,maxz (got {spec!r})")
+    vals = [float(p) for p in parts]
+    lo, hi = vals[:3], vals[3:]
+    for axis in range(3):
+        if lo[axis] >= hi[axis]:
+            raise ValueError(f"--region min[{axis}] must be < max[{axis}] (got {spec!r})")
+    return {"min": lo, "max": hi}
+
+
+def _run_shrinkwrap(args, config: dict) -> None:
+    from .local_shrinkwrap import shrinkwrap_mesh
+
+    source = args.input.resolve()
+    output = args.output.resolve()
+    if source == output:
+        raise ValueError("input and output paths must differ")
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    if output.exists() and not args.overwrite:
+        raise FileExistsError(f"output exists (pass --overwrite): {output}")
+    if output.suffix.lower() not in MESH_EXTENSIONS:
+        raise ValueError(f"unsupported output format: {output.suffix}")
+
+    settings = copy.deepcopy(config["pipelines"]["mesh_postprocess"]["local_shrinkwrap"])
+    settings["enabled"] = True
+    if args.method is not None:
+        settings["method"] = args.method
+    if args.sign_rule is not None:
+        settings["sign_rule"] = args.sign_rule
+    if args.region:
+        settings["regions"] = [_parse_region_arg(r) for r in args.region]
+        settings["auto_propose_candidates"] = False
+    if args.component_id:
+        settings["component_ids"] = [int(c) for c in args.component_id]
+        if not args.region:
+            settings["auto_propose_candidates"] = False
+
+    usd_metadata = (
+        usd_scene_settings(source) if source.suffix.lower() in {".usd", ".usda", ".usdc"} else {}
+    )
+    voxel_size = float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"])
+    evidence = None
+    if getattr(args, "source", None) is not None:
+        source_path = args.source.resolve()
+        if not source_path.is_file():
+            raise FileNotFoundError(source_path)
+        _log(f"[local_shrinkwrap] loading Gaussian evidence from {source_path}")
+        source_ply = read_gaussian_ply(source_path)
+        evidence = {
+            "positions": np.asarray(source_ply.positions, dtype=np.float32),
+            "tolerance": HOLE_EVIDENCE_TOLERANCE_VOXELS * voxel_size,
+        }
+
+    _log(f"[input] loading {source}")
+    mesh = load_mesh(source)
+    metrics: dict[str, Any] = {}
+    result = shrinkwrap_mesh(
+        mesh,
+        settings,
+        voxel_size=voxel_size,
+        evidence=evidence,
+        log=_log,
+        metrics=metrics,
+    )
+    save_config = config
+    if usd_metadata and output.suffix.lower() in {".usd", ".usda", ".usdc"}:
+        save_config = copy.deepcopy(config)
+        save_config["scene"].update(usd_metadata)
+    _log(f"[output] writing {output}")
+    save_mesh_atomic(result, output, save_config, overwrite=args.overwrite)
+    if args.report is not None:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(
+            json.dumps(metrics, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        _log(f"[report] wrote {args.report}")
+    else:
+        print(json.dumps(metrics, indent=2, ensure_ascii=False))
+    _log("[done] shrinkwrap")
+
+
+def _run_validate_topology(args, config: dict) -> None:
+    from .mesh_repair import repair_mesh_topology
+
+    source = args.input.resolve()
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    settings = copy.deepcopy(config["pipelines"]["mesh_postprocess"]["topology_validation"])
+    if args.mode is not None:
+        settings["mode"] = args.mode
+    mode = str(settings["mode"])
+    output = args.output.resolve() if args.output is not None else None
+    if mode == "repair" and output is None:
+        raise ValueError("validate-topology requires --output when mode is repair")
+    if output is not None:
+        if source == output:
+            raise ValueError("input and output paths must differ")
+        if output.exists() and not args.overwrite:
+            raise FileExistsError(f"output exists (pass --overwrite): {output}")
+        if output.suffix.lower() not in MESH_EXTENSIONS:
+            raise ValueError(f"unsupported output format: {output.suffix}")
+
+    usd_metadata = (
+        usd_scene_settings(source) if source.suffix.lower() in {".usd", ".usda", ".usdc"} else {}
+    )
+    voxel_size = float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"])
+    _log(f"[input] loading {source}")
+    mesh = load_mesh(source)
+    metrics: dict[str, Any] = {}
+    result = repair_mesh_topology(
+        mesh,
+        settings,
+        voxel_size=voxel_size,
+        log=_log,
+        metrics=metrics,
+    )
+    if output is not None:
+        save_config = config
+        if usd_metadata and output.suffix.lower() in {".usd", ".usda", ".usdc"}:
+            save_config = copy.deepcopy(config)
+            save_config["scene"].update(usd_metadata)
+        _log(f"[output] writing {output}")
+        save_mesh_atomic(result, output, save_config, overwrite=args.overwrite)
+        if settings.get("validate_usd_readback") and output.suffix.lower() in {
+            ".usd",
+            ".usda",
+            ".usdc",
+        }:
+            from .mesh_validation import validate_usd_readback
+
+            metrics["usd_readback_validation"] = validate_usd_readback(
+                output, result, voxel_size=voxel_size, settings=settings
+            )
+    if args.report is not None:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(
+            json.dumps(metrics, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        _log(f"[report] wrote {args.report}")
+    else:
+        print(json.dumps(metrics, indent=2, ensure_ascii=False))
+    _log("[done] validate-topology")
 
 
 def _log(message: str) -> None:
@@ -301,6 +527,10 @@ def main(argv: list[str] | None = None) -> int:
                 overwrite=args.overwrite,
                 profile=args.profile,
             )
+        elif args.command == "shrinkwrap":
+            _run_shrinkwrap(args, config)
+        elif args.command == "validate-topology":
+            _run_validate_topology(args, config)
         else:
             _run_stage(args, config)
     except (ValueError, FileNotFoundError, FileExistsError, OSError, RuntimeError) as exc:

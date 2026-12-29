@@ -7,7 +7,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
-from .mesh_topology import _face_adjacency_pairs
+from .mesh_topology import _face_adjacency_pairs, _FaceProtection
 
 
 def _cross(a, b):
@@ -96,6 +96,7 @@ def rebuild_planes(
     *,
     bridge_faces=0,
     face_labels: np.ndarray | None = None,
+    face_protection: _FaceProtection | None = None,
 ):
     """Combine adjacent coplanar faces, then rebuild each safe component separately."""
     metrics: dict[str, Any] = dict(rebuilt=0, skipped=0, removed_faces=0)
@@ -172,4 +173,6 @@ def rebuild_planes(
     )
     if face_labels is not None:
         metrics["_remapped_face_labels"] = np.concatenate([face_labels[keep], *addition_labels])
+    if face_protection is not None:
+        face_protection.add_faces(sum(map(len, additions)), keep=keep)
     return rebuilt, metrics

@@ -119,6 +119,9 @@ def _validate(config: dict[str, Any]) -> None:
             "smoothing",
             "plane_flattening",
             "simplification",
+            "remeshing",
+            "local_shrinkwrap",
+            "topology_validation",
             "appearance",
         },
     )
@@ -463,10 +466,12 @@ def _validate(config: dict[str, Any]) -> None:
         },
         "simplification": {
             "enabled",
+            "mode",
             "target_face_ratio",
             "target_face_count",
             "preserve_border",
             "partitioned",
+            "tolerance",
         },
         "appearance": {"color_srgb"},
     }.items():
@@ -507,6 +512,9 @@ def _validate(config: dict[str, Any]) -> None:
     _finite_number(smoothing.get("mu"), "smoothing.mu", -1, maximum=-lam, maximum_inclusive=False)
     _boolean(smoothing.get("preserve_boundary"), "smoothing.preserve_boundary")
     simplification = mesh["simplification"]
+    mode = simplification.setdefault("mode", "ratio")
+    if not isinstance(mode, str) or mode not in {"ratio", "tolerance"}:
+        raise ValueError("simplification.mode must be ratio or tolerance")
     _boolean(simplification.setdefault("partitioned", True), "simplification.partitioned")
     if "preserve_border" in simplification:
         _boolean(simplification["preserve_border"], "simplification.preserve_border")
@@ -524,6 +532,263 @@ def _validate(config: dict[str, Any]) -> None:
     target_count = simplification.get("target_face_count")
     if target_count is not None:
         _integer(target_count, "simplification.target_face_count", 1)
+
+    from .semantic_decimation import (
+        DEFAULT_CLASS_TOLERANCES_M,
+        default_tolerance_decimation_settings,
+    )
+
+    tol_defaults = default_tolerance_decimation_settings()
+    tol_cfg = simplification.setdefault("tolerance", {})
+    _expect_mapping(tol_cfg, "mesh_postprocess.simplification.tolerance", set(tol_defaults))
+    for key, default_value in tol_defaults.items():
+        if key == "class_tolerances_m":
+            tol_cfg.setdefault(key, dict(DEFAULT_CLASS_TOLERANCES_M))
+        else:
+            tol_cfg.setdefault(key, default_value)
+    _finite_number(
+        tol_cfg["global_max_error_m"],
+        "simplification.tolerance.global_max_error_m",
+        0.0,
+        minimum_inclusive=False,
+    )
+    class_tols = _expect_mapping(
+        tol_cfg["class_tolerances_m"],
+        "simplification.tolerance.class_tolerances_m",
+        set(DEFAULT_CLASS_TOLERANCES_M),
+    )
+    for cls_name in DEFAULT_CLASS_TOLERANCES_M:
+        if cls_name not in class_tols:
+            raise ValueError(f"simplification.tolerance.class_tolerances_m.{cls_name} is required")
+        _finite_number(
+            class_tols[cls_name],
+            f"simplification.tolerance.class_tolerances_m.{cls_name}",
+            0.0,
+            minimum_inclusive=False,
+        )
+    _finite_number(
+        tol_cfg["feature_angle_degrees"],
+        "simplification.tolerance.feature_angle_degrees",
+        0.0,
+        minimum_inclusive=False,
+        maximum=180.0,
+    )
+    _finite_number(
+        tol_cfg["max_normal_deviation_degrees"],
+        "simplification.tolerance.max_normal_deviation_degrees",
+        0.0,
+        minimum_inclusive=False,
+        maximum=180.0,
+    )
+    _finite_number(
+        tol_cfg["thin_obstacle_thickness_m"],
+        "simplification.tolerance.thin_obstacle_thickness_m",
+        0.0,
+    )
+    _finite_number(
+        tol_cfg["min_confidence"],
+        "simplification.tolerance.min_confidence",
+        0.0,
+        maximum=1.0,
+    )
+    _integer(tol_cfg["min_views"], "simplification.tolerance.min_views", 1)
+    _integer(tol_cfg["patch_target_faces"], "simplification.tolerance.patch_target_faces", 100)
+    _integer(
+        tol_cfg["validation_samples_per_patch"],
+        "simplification.tolerance.validation_samples_per_patch",
+        64,
+    )
+    _boolean(
+        tol_cfg["check_self_intersections"], "simplification.tolerance.check_self_intersections"
+    )
+    _boolean(tol_cfg["post_plane_flattening"], "simplification.tolerance.post_plane_flattening")
+
+    remeshing_defaults = {
+        "enabled": False,
+        "min_edge_length": 0.02,
+        "max_edge_length": 0.10,
+        "feature_angle_degrees": 45.0,
+        "max_displacement": 0.01,
+        "max_surface_error": 0.01,
+        "max_triangle_growth_ratio": 1.20,
+        "iterations": 2,
+    }
+    remeshing = mesh.setdefault("remeshing", {})
+    _expect_mapping(remeshing, "mesh_postprocess.remeshing", set(remeshing_defaults))
+    for key, default_value in remeshing_defaults.items():
+        remeshing.setdefault(key, default_value)
+    _boolean(remeshing["enabled"], "remeshing.enabled")
+    min_edge_length = _finite_number(
+        remeshing["min_edge_length"], "remeshing.min_edge_length", 0, minimum_inclusive=False
+    )
+    _finite_number(remeshing["max_edge_length"], "remeshing.max_edge_length", min_edge_length)
+    _finite_number(
+        remeshing["feature_angle_degrees"],
+        "remeshing.feature_angle_degrees",
+        0,
+        minimum_inclusive=False,
+        maximum=180,
+    )
+    _finite_number(remeshing["max_displacement"], "remeshing.max_displacement", 0)
+    _finite_number(remeshing["max_surface_error"], "remeshing.max_surface_error", 0)
+    _finite_number(remeshing["max_triangle_growth_ratio"], "remeshing.max_triangle_growth_ratio", 1)
+    _integer(remeshing["iterations"], "remeshing.iterations", 1)
+
+    from .local_shrinkwrap import default_local_shrinkwrap_settings
+
+    shrinkwrap_defaults = default_local_shrinkwrap_settings()
+    local_shrinkwrap = mesh.setdefault("local_shrinkwrap", {})
+    _expect_mapping(
+        local_shrinkwrap,
+        "mesh_postprocess.local_shrinkwrap",
+        set(shrinkwrap_defaults),
+    )
+    for key, default_value in shrinkwrap_defaults.items():
+        if isinstance(default_value, list):
+            local_shrinkwrap.setdefault(key, list(default_value))
+        else:
+            local_shrinkwrap.setdefault(key, default_value)
+    for key in (
+        "enabled",
+        "auto_propose_candidates",
+        "remove_internal_faces",
+        "protect_structural",
+        "conservative_without_evidence",
+    ):
+        _boolean(local_shrinkwrap[key], f"local_shrinkwrap.{key}")
+    if local_shrinkwrap["method"] not in {"occupancy_closing", "local_sdf"}:
+        raise ValueError("local_shrinkwrap.method must be occupancy_closing or local_sdf")
+    if local_shrinkwrap["sign_rule"] not in {"consensus", "flood_fill", "normal", "raycast"}:
+        raise ValueError(
+            "local_shrinkwrap.sign_rule must be consensus, flood_fill, normal, or raycast"
+        )
+    _finite_number(
+        local_shrinkwrap["min_sign_agreement"],
+        "local_shrinkwrap.min_sign_agreement",
+        0.0,
+        maximum=1.0,
+    )
+    if not isinstance(local_shrinkwrap["regions"], list):
+        raise ValueError("local_shrinkwrap.regions must be a list")
+    for idx, region in enumerate(local_shrinkwrap["regions"]):
+        _expect_mapping(region, f"local_shrinkwrap.regions[{idx}]", {"min", "max"})
+        rmin = region.get("min")
+        rmax = region.get("max")
+        if not isinstance(rmin, list) or len(rmin) != 3:
+            raise ValueError(f"local_shrinkwrap.regions[{idx}].min must contain [x, y, z]")
+        if not isinstance(rmax, list) or len(rmax) != 3:
+            raise ValueError(f"local_shrinkwrap.regions[{idx}].max must contain [x, y, z]")
+        for axis in range(3):
+            lo = _finite_number(
+                rmin[axis],
+                f"local_shrinkwrap.regions[{idx}].min[{axis}]",
+                float("-inf"),
+            )
+            hi = _finite_number(
+                rmax[axis],
+                f"local_shrinkwrap.regions[{idx}].max[{axis}]",
+                float("-inf"),
+            )
+            if lo >= hi:
+                raise ValueError(
+                    f"local_shrinkwrap.regions[{idx}].min[{axis}] must be < max[{axis}]"
+                )
+    if not isinstance(local_shrinkwrap["component_ids"], list):
+        raise ValueError("local_shrinkwrap.component_ids must be a list")
+    for idx, cid in enumerate(local_shrinkwrap["component_ids"]):
+        _integer(cid, f"local_shrinkwrap.component_ids[{idx}]", 0)
+    for key in (
+        "voxel_size_scale",
+        "max_region_extent",
+        "max_displacement",
+        "max_surface_error",
+        "boundary_weld_tolerance_voxels",
+        "max_unverified_opening_diameter",
+        "max_candidate_loop_diameter",
+    ):
+        _finite_number(
+            local_shrinkwrap[key],
+            f"local_shrinkwrap.{key}",
+            0.0,
+            minimum_inclusive=False,
+        )
+    _finite_number(
+        local_shrinkwrap["free_space_clearance"],
+        "local_shrinkwrap.free_space_clearance",
+        0.0,
+    )
+    _integer(local_shrinkwrap["closing_radius_voxels"], "local_shrinkwrap.closing_radius_voxels", 0)
+    _integer(local_shrinkwrap["overlap_voxels"], "local_shrinkwrap.overlap_voxels", 1)
+    _integer(local_shrinkwrap["max_active_voxels"], "local_shrinkwrap.max_active_voxels", 64)
+    _integer(local_shrinkwrap["max_regions"], "local_shrinkwrap.max_regions", 1)
+    _integer(
+        local_shrinkwrap["max_candidate_loop_edges"],
+        "local_shrinkwrap.max_candidate_loop_edges",
+        3,
+    )
+
+    from .mesh_validation import default_topology_validation_settings
+
+    topology_defaults = default_topology_validation_settings()
+    topology_validation = mesh.setdefault("topology_validation", {})
+    _expect_mapping(
+        topology_validation,
+        "mesh_postprocess.topology_validation",
+        set(topology_defaults),
+    )
+    for key, default_value in topology_defaults.items():
+        topology_validation.setdefault(key, default_value)
+    for key in (
+        "enabled",
+        "check_self_intersections",
+        "check_t_junctions",
+        "repair_non_manifold",
+        "repair_t_junctions",
+        "repair_self_intersections",
+        "repair_winding",
+        "merge_coincident_vertices",
+        "validate_usd_readback",
+    ):
+        _boolean(topology_validation[key], f"topology_validation.{key}")
+    if topology_validation["mode"] not in {"validate", "repair"}:
+        raise ValueError("topology_validation.mode must be validate or repair")
+    for key in (
+        "vertex_merge_tolerance_voxels",
+        "t_junction_tolerance_voxels",
+        "small_loop_max_diameter",
+    ):
+        _finite_number(
+            topology_validation[key],
+            f"topology_validation.{key}",
+            0.0,
+            minimum_inclusive=False,
+        )
+    _finite_number(
+        topology_validation["max_t_junction_face_growth_ratio"],
+        "topology_validation.max_t_junction_face_growth_ratio",
+        0.0,
+    )
+    _finite_number(
+        topology_validation["small_component_max_area"],
+        "topology_validation.small_component_max_area",
+        0.0,
+    )
+    _integer(
+        topology_validation["small_loop_max_edges"],
+        "topology_validation.small_loop_max_edges",
+        3,
+    )
+    _integer(
+        topology_validation["chunk_face_budget"],
+        "topology_validation.chunk_face_budget",
+        1,
+    )
+    _integer(
+        topology_validation["max_reported_locations"],
+        "topology_validation.max_reported_locations",
+        1,
+    )
+
     color = mesh["appearance"].get("color_srgb")
     if not isinstance(color, list) or len(color) != 3:
         raise ValueError("appearance.color_srgb must contain [red, green, blue]")
