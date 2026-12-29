@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,11 @@ _TRACKED_DEFECT_KEYS = (
     "duplicate_faces",
     "winding_inconsistencies",
 )
+
+
+def _default_validation_workers() -> int:
+    """Return bounded worker count for concurrent topology validation scans."""
+    return min(6, max(1, os.cpu_count() or 1))
 
 
 def default_topology_validation_settings() -> dict[str, Any]:
@@ -185,6 +192,118 @@ def _edge_incidence_analysis(
     return non_manifold_edges, winding_inconsistencies
 
 
+@njit(cache=True, nogil=True)
+def _build_vertex_face_csr(
+    faces: np.ndarray,
+    valid_ids: np.ndarray,
+    vertex_count: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build CSR vertex -> incident valid face IDs arrays."""
+    counts = np.zeros(vertex_count, dtype=np.int64)
+    n_valid = len(valid_ids)
+    for i in range(n_valid):
+        fid = valid_ids[i]
+        counts[faces[fid, 0]] += 1
+        counts[faces[fid, 1]] += 1
+        counts[faces[fid, 2]] += 1
+
+    indptr = np.empty(vertex_count + 1, dtype=np.int64)
+    indptr[0] = 0
+    for v in range(vertex_count):
+        indptr[v + 1] = indptr[v] + counts[v]
+
+    cursor = indptr[:-1].copy()
+    indices = np.empty(indptr[vertex_count], dtype=np.int64)
+    for i in range(n_valid):
+        fid = valid_ids[i]
+        a = faces[fid, 0]
+        b = faces[fid, 1]
+        c = faces[fid, 2]
+        indices[cursor[a]] = fid
+        cursor[a] += 1
+        indices[cursor[b]] = fid
+        cursor[b] += 1
+        indices[cursor[c]] = fid
+        cursor[c] += 1
+    return indptr, indices
+
+
+@njit(cache=True, nogil=True)
+def _flag_non_manifold_vertices(
+    faces: np.ndarray,
+    indptr: np.ndarray,
+    incident_faces: np.ndarray,
+    vertex_count: int,
+) -> np.ndarray:
+    """Flag vertices with >1 edge-connected incident fan or a branching spoke (>=3 faces)."""
+    flagged = np.zeros(vertex_count, dtype=np.bool_)
+    for vid in range(vertex_count):
+        start = indptr[vid]
+        end = indptr[vid + 1]
+        deg = end - start
+        if deg <= 1:
+            continue
+
+        nb0 = np.empty(deg, dtype=np.int64)
+        nb1 = np.empty(deg, dtype=np.int64)
+        for i in range(deg):
+            fid = incident_faces[start + i]
+            a = faces[fid, 0]
+            b = faces[fid, 1]
+            c = faces[fid, 2]
+            if a == vid:
+                nb0[i] = b
+                nb1[i] = c
+            elif b == vid:
+                nb0[i] = a
+                nb1[i] = c
+            else:
+                nb0[i] = a
+                nb1[i] = b
+
+        has_branch = False
+        for i in range(deg):
+            u = nb0[i]
+            v = nb1[i]
+            cu = 0
+            cv = 0
+            for j in range(deg):
+                if nb0[j] == u or nb1[j] == u:
+                    cu += 1
+                if nb0[j] == v or nb1[j] == v:
+                    cv += 1
+            if cu >= 3 or cv >= 3:
+                has_branch = True
+                break
+        if has_branch:
+            flagged[vid] = True
+            continue
+
+        # Check whether all incident faces form a single edge-connected fan via DFS.
+        visited = np.zeros(deg, dtype=np.bool_)
+        stack = np.empty(deg, dtype=np.int64)
+        visited[0] = True
+        stack[0] = 0
+        sp = 1
+        reached = 1
+        while sp > 0:
+            sp -= 1
+            cur = stack[sp]
+            u = nb0[cur]
+            v = nb1[cur]
+            for j in range(deg):
+                if not visited[j]:
+                    if nb0[j] == u or nb1[j] == u or nb0[j] == v or nb1[j] == v:
+                        visited[j] = True
+                        stack[sp] = j
+                        sp += 1
+                        reached += 1
+        if reached < deg:
+            flagged[vid] = True
+
+    return flagged
+
+
 def _non_manifold_vertex_fans(
     faces: np.ndarray,
     valid_face_mask: np.ndarray,
@@ -196,29 +315,19 @@ def _non_manifold_vertex_fans(
     if not len(valid_ids):
         return [], {}
 
-    nm_verts: set[int] = set()
-    for u, v, _ in non_manifold_edges:
-        nm_verts.add(u)
-        nm_verts.add(v)
-
-    # Build vertex -> incident faces list only for non-degenerate faces.
-    incident: list[list[int]] = [[] for _ in range(vertex_count)]
-    for fid in valid_ids:
-        a = int(faces[fid, 0])
-        b = int(faces[fid, 1])
-        c = int(faces[fid, 2])
-        incident[a].append(int(fid))
-        incident[b].append(int(fid))
-        incident[c].append(int(fid))
+    indptr, incident_faces = _build_vertex_face_csr(faces, valid_ids, vertex_count)
+    flagged = _flag_non_manifold_vertices(faces, indptr, incident_faces, vertex_count)
+    candidate_vids = np.flatnonzero(flagged)
+    if not len(candidate_vids):
+        return [], {}
 
     pinch_vertices: list[int] = []
     vertex_fans: dict[int, list[list[int]]] = {}
-    for vid in range(vertex_count):
-        fids = incident[vid]
+    for vid_raw in candidate_vids:
+        vid = int(vid_raw)
+        fids = [int(x) for x in incident_faces[indptr[vid] : indptr[vid + 1]]]
         if len(fids) <= 1:
             continue
-        # Partition incident faces by sharing an opposite spoke edge incident to vid.
-        # Two faces sharing an edge incident to vid share one of the other two vertices.
         neighbor_to_faces: dict[int, list[int]] = {}
         for fid in fids:
             tri = faces[fid]
@@ -227,7 +336,6 @@ def _non_manifold_vertex_fans(
                 if nb != vid:
                     neighbor_to_faces.setdefault(nb, []).append(fid)
 
-        # Build local adjacency around vid.
         local_adj: dict[int, list[int]] = {fid: [] for fid in fids}
         has_branch = False
         for spoke_faces in neighbor_to_faces.values():
@@ -256,14 +364,9 @@ def _non_manifold_vertex_fans(
                         stack.append(nxt)
             fans.append(fan)
 
-        if len(fans) > 1:
+        if len(fans) > 1 or has_branch:
             pinch_vertices.append(vid)
             vertex_fans[vid] = fans
-        elif has_branch or vid in nm_verts:
-            # Vertex touches a non-manifold edge; count only if it creates a non-manifold fan.
-            if has_branch:
-                pinch_vertices.append(vid)
-                vertex_fans[vid] = fans
 
     return pinch_vertices, vertex_fans
 
@@ -294,9 +397,10 @@ def _detect_duplicate_vertices(
     duplicate_pairs: list[tuple[int, int]] = []
     thin_sheet_pairs = 0
 
+    workers = _default_validation_workers()
     for start in range(0, len(ref_ids), chunk_size):
         stop = min(start + chunk_size, len(ref_ids))
-        neighbors_list = tree.query_ball_point(points[start:stop], r=tolerance)
+        neighbors_list = tree.query_ball_point(points[start:stop], r=tolerance, workers=workers)
         for offset, nbs in enumerate(neighbors_list):
             local_i = start + offset
             vi = int(ref_ids[local_i])
@@ -314,12 +418,12 @@ def _detect_duplicate_vertices(
     return duplicate_pairs, thin_sheet_pairs
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _cross3(a0: float, a1: float, a2: float, b0: float, b1: float, b2: float):
     return (a1 * b2 - a2 * b1, a2 * b0 - a0 * b2, a0 * b1 - a1 * b0)
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _segment_intersects_triangle(
     p0x: float,
     p0y: float,
@@ -359,7 +463,7 @@ def _segment_intersects_triangle(
     return t > 1e-7 and t < 1.0 - 1e-7
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _point_in_triangle_2d(
     px: float,
     py: float,
@@ -378,7 +482,7 @@ def _point_in_triangle_2d(
     return not (has_neg and has_pos)
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _segments_intersect_2d(
     ax: float,
     ay: float,
@@ -401,7 +505,7 @@ def _segments_intersect_2d(
     )
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _triangles_intersect(t1: np.ndarray, t2: np.ndarray) -> bool:
     """Return True if two non-vertex-sharing 3D triangles properly intersect."""
     # Quick AABB reject.
@@ -571,7 +675,7 @@ def _pack_cell_entries(
     return keys, lids
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _scan_sorted_cell_pairs(
     cell_keys: np.ndarray,
     local_ids: np.ndarray,
@@ -652,18 +756,47 @@ def _scan_sorted_cell_pairs(
     return out_a[:count], out_b[:count]
 
 
-@njit(cache=True)
-def _scan_large_face_pairs(
+@njit(cache=True, nogil=True)
+def _lower_bound(arr: np.ndarray, target: float) -> int:
+    lo = 0
+    hi = len(arr)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if arr[mid] < target:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+@njit(cache=True, nogil=True)
+def _upper_bound(arr: np.ndarray, target: float) -> int:
+    lo = 0
+    hi = len(arr)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if arr[mid] <= target:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+@njit(cache=True, nogil=True)
+def _scan_large_vs_normal_pairs(
     large_local: np.ndarray,
+    normal_sorted: np.ndarray,
+    normal_bmin_axis: np.ndarray,
+    axis: int,
+    large_threshold: float,
     valid_ids: np.ndarray,
     faces: np.ndarray,
     tris: np.ndarray,
     bmin: np.ndarray,
     bmax: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Test oversized faces against all valid faces in compiled code."""
+    """Test oversized faces against normal-sized faces via exact axis sweep-and-prune."""
     eps = 1e-12
-    n_valid = len(valid_ids)
     cap = 256
     out_a = np.empty(cap, dtype=np.int64)
     out_b = np.empty(cap, dtype=np.int64)
@@ -676,9 +809,90 @@ def _scan_large_face_pairs(
         max_a0, max_a1, max_a2 = bmax[la, 0], bmax[la, 1], bmax[la, 2]
         f0, f1, f2 = faces[fa, 0], faces[fa, 1], faces[fa, 2]
         ta = tris[la]
-        for lb in range(n_valid):
-            if lb == la:
+
+        # Every normal face has extent <= large_threshold along all axes, so any
+        # overlapping face has bmin[axis] in [bmin[la, axis] - large_threshold - eps,
+        # bmax[la, axis] + eps].
+        lo = _lower_bound(normal_bmin_axis, bmin[la, axis] - large_threshold - eps)
+        hi = _upper_bound(normal_bmin_axis, bmax[la, axis] + eps)
+        for k in range(lo, hi):
+            lb = normal_sorted[k]
+            if (
+                max_a0 < bmin[lb, 0] - eps
+                or bmax[lb, 0] < min_a0 - eps
+                or max_a1 < bmin[lb, 1] - eps
+                or bmax[lb, 1] < min_a1 - eps
+                or max_a2 < bmin[lb, 2] - eps
+                or bmax[lb, 2] < min_a2 - eps
+            ):
                 continue
+            fb = valid_ids[lb]
+            g0, g1, g2 = faces[fb, 0], faces[fb, 1], faces[fb, 2]
+            if (
+                g0 == f0
+                or g0 == f1
+                or g0 == f2
+                or g1 == f0
+                or g1 == f1
+                or g1 == f2
+                or g2 == f0
+                or g2 == f1
+                or g2 == f2
+            ):
+                continue
+            if _triangles_intersect(ta, tris[lb]):
+                if count == cap:
+                    new_cap = cap * 2
+                    new_a = np.empty(new_cap, dtype=np.int64)
+                    new_b = np.empty(new_cap, dtype=np.int64)
+                    new_a[:count] = out_a
+                    new_b[:count] = out_b
+                    out_a = new_a
+                    out_b = new_b
+                    cap = new_cap
+                if fa < fb:
+                    out_a[count] = fa
+                    out_b[count] = fb
+                else:
+                    out_a[count] = fb
+                    out_b[count] = fa
+                count += 1
+    return out_a[:count], out_b[:count]
+
+
+@njit(cache=True, nogil=True)
+def _scan_large_vs_large_pairs(
+    large_sorted: np.ndarray,
+    large_bmin_axis: np.ndarray,
+    axis: int,
+    valid_ids: np.ndarray,
+    faces: np.ndarray,
+    tris: np.ndarray,
+    bmin: np.ndarray,
+    bmax: np.ndarray,
+    start_idx: int,
+    stop_idx: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Test oversized face pairs via exact sorted-axis sweep-and-prune."""
+    eps = 1e-12
+    n_large = len(large_sorted)
+    cap = 256
+    out_a = np.empty(cap, dtype=np.int64)
+    out_b = np.empty(cap, dtype=np.int64)
+    count = 0
+
+    for i in range(start_idx, stop_idx):
+        la = large_sorted[i]
+        fa = valid_ids[la]
+        min_a0, min_a1, min_a2 = bmin[la, 0], bmin[la, 1], bmin[la, 2]
+        max_a0, max_a1, max_a2 = bmax[la, 0], bmax[la, 1], bmax[la, 2]
+        limit = bmax[la, axis] + eps
+        f0, f1, f2 = faces[fa, 0], faces[fa, 1], faces[fa, 2]
+        ta = tris[la]
+        for j in range(i + 1, n_large):
+            if large_bmin_axis[j] > limit:
+                break
+            lb = large_sorted[j]
             if (
                 max_a0 < bmin[lb, 0] - eps
                 or bmax[lb, 0] < min_a0 - eps
@@ -752,6 +966,7 @@ def _detect_self_intersections_chunked(
     found: set[tuple[int, int]] = set()
     budget = max(1, int(chunk_face_budget))
     eps = 1e-12
+    workers = _default_validation_workers()
 
     # 1. Normal faces via Numba-packed sorted spatial cell-key table in bounded chunks.
     if len(normal_local) >= 2:
@@ -771,6 +986,7 @@ def _detect_self_intersections_chunked(
         del order, lo_cells, hi_cells
 
         total_entries = len(cell_keys)
+        chunks: list[tuple[int, int]] = []
         start = 0
         while start < total_entries:
             stop = min(start + budget, total_entries)
@@ -780,22 +996,139 @@ def _detect_self_intersections_chunked(
                 last_key = cell_keys[stop - 1]
                 while stop < total_entries and cell_keys[stop] == last_key:
                     stop += 1
-            pa, pb = _scan_sorted_cell_pairs(
-                cell_keys, local_ids, valid_ids, faces, tris, bmin, bmax, start, stop
-            )
-            for fa, fb in zip(pa.tolist(), pb.tolist(), strict=True):
-                found.add((fa, fb))
+            chunks.append((start, stop))
             start = stop
 
-    # 2. Oversized faces against all valid faces in chunked compiled loops.
+        if workers > 1 and len(chunks) > 1:
+            with ThreadPoolExecutor(max_workers=min(workers, len(chunks))) as executor:
+                futures = [
+                    executor.submit(
+                        _scan_sorted_cell_pairs,
+                        cell_keys,
+                        local_ids,
+                        valid_ids,
+                        faces,
+                        tris,
+                        bmin,
+                        bmax,
+                        s,
+                        e,
+                    )
+                    for s, e in chunks
+                ]
+                for fut in futures:
+                    pa, pb = fut.result()
+                    for fa, fb in zip(pa.tolist(), pb.tolist(), strict=True):
+                        found.add((fa, fb))
+        else:
+            for s, e in chunks:
+                pa, pb = _scan_sorted_cell_pairs(
+                    cell_keys, local_ids, valid_ids, faces, tris, bmin, bmax, s, e
+                )
+                for fa, fb in zip(pa.tolist(), pb.tolist(), strict=True):
+                    found.add((fa, fb))
+
+    # 2. Oversized faces via exact sorted-axis sweep-and-prune across balanced workers.
     if len(large_local):
-        for start in range(0, len(large_local), budget):
-            stop = min(start + budget, len(large_local))
-            pa, pb = _scan_large_face_pairs(
-                large_local[start:stop], valid_ids, faces, tris, bmin, bmax
-            )
-            for fa, fb in zip(pa.tolist(), pb.tolist(), strict=True):
-                found.add((fa, fb))
+        scene_span = bmax.max(axis=0) - bmin.min(axis=0)
+        axis = int(np.argmax(scene_span))
+        chunk_size = max(1, min(budget, (len(large_local) + workers - 1) // workers))
+
+        if len(normal_local):
+            norm_order = np.argsort(bmin[normal_local, axis], kind="quicksort")
+            normal_sorted = np.ascontiguousarray(normal_local[norm_order], dtype=np.int64)
+            normal_bmin_axis = np.ascontiguousarray(bmin[normal_sorted, axis], dtype=np.float64)
+            del norm_order
+            large_chunks = [
+                (s, min(s + chunk_size, len(large_local)))
+                for s in range(0, len(large_local), chunk_size)
+            ]
+            if workers > 1 and len(large_chunks) > 1:
+                with ThreadPoolExecutor(max_workers=min(workers, len(large_chunks))) as executor:
+                    futures = [
+                        executor.submit(
+                            _scan_large_vs_normal_pairs,
+                            large_local[s:e],
+                            normal_sorted,
+                            normal_bmin_axis,
+                            axis,
+                            large_threshold,
+                            valid_ids,
+                            faces,
+                            tris,
+                            bmin,
+                            bmax,
+                        )
+                        for s, e in large_chunks
+                    ]
+                    for fut in futures:
+                        pa, pb = fut.result()
+                        for fa, fb in zip(pa.tolist(), pb.tolist(), strict=True):
+                            found.add((fa, fb))
+            else:
+                for s, e in large_chunks:
+                    pa, pb = _scan_large_vs_normal_pairs(
+                        large_local[s:e],
+                        normal_sorted,
+                        normal_bmin_axis,
+                        axis,
+                        large_threshold,
+                        valid_ids,
+                        faces,
+                        tris,
+                        bmin,
+                        bmax,
+                    )
+                    for fa, fb in zip(pa.tolist(), pb.tolist(), strict=True):
+                        found.add((fa, fb))
+
+        if len(large_local) >= 2:
+            large_order = np.argsort(bmin[large_local, axis], kind="quicksort")
+            large_sorted = np.ascontiguousarray(large_local[large_order], dtype=np.int64)
+            large_bmin_axis = np.ascontiguousarray(bmin[large_sorted, axis], dtype=np.float64)
+            del large_order
+            pair_chunks = [
+                (s, min(s + chunk_size, len(large_sorted)))
+                for s in range(0, len(large_sorted), chunk_size)
+            ]
+            if workers > 1 and len(pair_chunks) > 1:
+                with ThreadPoolExecutor(max_workers=min(workers, len(pair_chunks))) as executor:
+                    futures = [
+                        executor.submit(
+                            _scan_large_vs_large_pairs,
+                            large_sorted,
+                            large_bmin_axis,
+                            axis,
+                            valid_ids,
+                            faces,
+                            tris,
+                            bmin,
+                            bmax,
+                            s,
+                            e,
+                        )
+                        for s, e in pair_chunks
+                    ]
+                    for fut in futures:
+                        pa, pb = fut.result()
+                        for fa, fb in zip(pa.tolist(), pb.tolist(), strict=True):
+                            found.add((fa, fb))
+            else:
+                for s, e in pair_chunks:
+                    pa, pb = _scan_large_vs_large_pairs(
+                        large_sorted,
+                        large_bmin_axis,
+                        axis,
+                        valid_ids,
+                        faces,
+                        tris,
+                        bmin,
+                        bmax,
+                        s,
+                        e,
+                    )
+                    for fa, fb in zip(pa.tolist(), pb.tolist(), strict=True):
+                        found.add((fa, fb))
 
     return sorted(found)
 
@@ -864,6 +1197,7 @@ def _detect_t_junctions_chunked(
 
     budget = max(1, int(chunk_face_budget))
     found: dict[tuple[int, int, int], dict[str, Any]] = {}
+    workers = _default_validation_workers()
 
     for start in range(0, len(edges_u), budget):
         stop = min(start + budget, len(edges_u))
@@ -873,7 +1207,7 @@ def _detect_t_junctions_chunked(
             continue
         sub_mid = edge_mid[start:stop][eligible]
         sub_radii = 0.5 * sub_len[eligible] + tolerance
-        hits_list = vertex_tree.query_ball_point(sub_mid, r=sub_radii)
+        hits_list = vertex_tree.query_ball_point(sub_mid, r=sub_radii, workers=workers)
         for rel_i, hits in enumerate(hits_list):
             if not hits:
                 continue
@@ -995,6 +1329,7 @@ def validate_mesh_topology(
                 "winding_inconsistencies": [],
                 "self_intersection_pairs": [],
                 "t_junctions": [],
+                "boundary_loops": [],
             }
         return report
 
@@ -1233,6 +1568,7 @@ def validate_mesh_topology(
             "face_areas": areas,
             "face_normals": normals,
             "face_centers": centers,
+            "boundary_loops": loops,
         }
     return report
 

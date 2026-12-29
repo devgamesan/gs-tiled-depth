@@ -859,17 +859,45 @@ def apply_pipeline(
                     and len(tread_face_mask) == len(result.faces)
                 ):
                     shrinkwrap_protected_mask = tread_face_mask
-                if remeshing_enabled and tread_face_mask is not None and np.any(tread_face_mask):
-                    if result is previous:
-                        remesh_protected_mask = tread_face_mask
+                source_remesh_mask = (
+                    remesh_protected_mask
+                    if remesh_protected_mask is not None
+                    and len(remesh_protected_mask) == len(previous.faces)
+                    else None
+                )
+                if tread_face_mask is not None and len(tread_face_mask) == len(previous.faces):
+                    source_remesh_mask = (
+                        tread_face_mask
+                        if source_remesh_mask is None
+                        else (source_remesh_mask | tread_face_mask)
+                    )
+                if remeshing_enabled and source_remesh_mask is not None:
+                    if not np.any(source_remesh_mask):
+                        remesh_protected_mask = np.zeros(len(result.faces), dtype=bool)
+                    elif result is previous:
+                        remesh_protected_mask = source_remesh_mask
                     elif is_tolerance:
-                        remesh_protected_mask = ~_unchanged_faces(
-                            previous.vertices, previous.faces, result, ~tread_face_mask
+                        remesh_protected_mask = _unchanged_faces(
+                            previous.vertices, previous.faces, result, ~source_remesh_mask
                         )
-                    elif metrics.get("protected_faces", 0):
+                    elif metrics.get("protected_faces", 0) and remesh_protected_mask is None:
                         # _merge appends the held-out part after the simplified part.
                         remesh_protected_mask = np.zeros(len(result.faces), dtype=bool)
                         remesh_protected_mask[-metrics["protected_faces"] :] = True
+                    else:
+                        remesh_protected_mask = _unchanged_faces(
+                            previous.vertices, previous.faces, result, ~source_remesh_mask
+                        )
+                elif (
+                    remeshing_enabled
+                    and remesh_protected_mask is not None
+                    and len(remesh_protected_mask) != len(result.faces)
+                ):
+                    log(
+                        "remeshing protection mask face count is stale after simplification; "
+                        f"dropping the mask ({len(remesh_protected_mask)} != {len(result.faces)})"
+                    )
+                    remesh_protected_mask = None
                 tread_face_mask = None
             elif name == "cleaning":
                 result = operation(result, stage, consume_input=mesh_source is not None, log=log)
@@ -889,6 +917,14 @@ def apply_pipeline(
                         )["labels"]
                 if remesh_protected_mask is None:
                     remesh_protected_mask = tread_face_mask
+                if remesh_protected_mask is not None and len(remesh_protected_mask) != len(
+                    result.faces
+                ):
+                    log(
+                        "remeshing protection mask face count is stale; dropping the mask "
+                        f"({len(remesh_protected_mask)} != {len(result.faces)})"
+                    )
+                    remesh_protected_mask = None
                 result = operation(
                     result,
                     stage,
@@ -933,6 +969,12 @@ def apply_pipeline(
                 )
                 if remeshing_enabled:
                     sw_protected = remesh_protected_mask
+                    if sw_protected is not None and len(sw_protected) != len(result.faces):
+                        log(
+                            "local shrinkwrap protection mask face count is stale; dropping the mask "
+                            f"({len(sw_protected)} != {len(result.faces)})"
+                        )
+                        sw_protected = None
                     sw_semantic = semantic_sidecar
                     if sw_semantic is not None and (
                         not semantic_face_order_valid or "labels" not in sw_semantic
