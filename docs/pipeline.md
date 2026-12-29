@@ -126,9 +126,10 @@ corrections and protect stairs or other features during later stages.
 
 ![Uneven supported floor and stair surfaces are corrected toward flat planes](images/pipeline-plane-flattening.svg)
 
-Plane flattening detects and corrects configured floors, ramps, walls,
-ceilings, and stair treads. Unsupported or unsafe candidate regions keep their
-original geometry.
+Plane flattening detects and corrects configured floors, walls, ceilings, and
+stair treads. Unsupported or unsafe candidate regions keep their original
+geometry. Ramp surfaces have a class-specific tolerance in tolerance-based
+simplification, but are not a plane-flattening target.
 
 ### Final simplification
 

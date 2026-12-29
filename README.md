@@ -82,7 +82,7 @@ Reconstruction and standalone mesh postprocessing write timestamped, single-line
 progress and summaries to stdout. Use `--report run.json` with `reconstruct` to
 save the full JSON report.
 
-Both samples enable floor and ramp correction, stair-tread flattening, and
+Both samples enable floor correction, stair-tread flattening, and
 semantic veto under `pipelines.mesh_postprocess.plane_flattening`. Wall and
 ceiling correction are optional and disabled in both samples. The indoor sample
 defaults to `tue-mps/ade20k_semantic_eomt_large_512` and the outdoor sample
