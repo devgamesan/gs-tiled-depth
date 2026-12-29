@@ -162,7 +162,7 @@ these reconstructions with camera poses matching the 3DGS captures.
   control decimation by physical surface-error tolerances (in meters,
   converted via `scene.meters_per_unit`) instead of a fixed face ratio.
   Default per-class budgets are 5 mm (`floor`, `stairs`, `ramp`), 10 mm
-  (`wall`, `obstacle`, `unknown`), and 30 mm (`ceiling`, applied only to
+  (`obstacle`), 15 mm (`wall`, `unknown`), and 30 mm (`ceiling`, applied only to
   downward-facing horizontal surfaces above the scene median height). Missing
   or low-confidence labels fall back conservatively to `unknown`. Open
   boundaries, sharp features, semantic class boundaries, corrected surfaces,

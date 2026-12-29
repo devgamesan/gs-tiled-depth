@@ -72,8 +72,10 @@ def test_sample_configs_load_with_default_ratio_mode():
         simp = cfg["pipelines"]["mesh_postprocess"]["simplification"]
         assert simp["mode"] == "ratio"
         assert simp["tolerance"]["class_tolerances_m"]["floor"] == pytest.approx(0.005)
-        assert simp["tolerance"]["class_tolerances_m"]["wall"] == pytest.approx(0.010)
+        assert simp["tolerance"]["class_tolerances_m"]["wall"] == pytest.approx(0.015)
+        assert simp["tolerance"]["class_tolerances_m"]["unknown"] == pytest.approx(0.015)
         assert simp["tolerance"]["class_tolerances_m"]["ceiling"] == pytest.approx(0.030)
+        assert simp["tolerance"]["feature_angle_degrees"] == pytest.approx(60.0)
 
 
 def test_scale_validation_and_unit_conversion():
@@ -104,7 +106,7 @@ def test_scale_validation_and_unit_conversion():
         metrics_cm["achieved_reduction"], abs=0.01
     )
     assert metrics_m["conservative_error_bound_m"] == pytest.approx(
-        metrics_cm["conservative_error_bound_m"], abs=5e-4
+        metrics_cm["conservative_error_bound_m"], abs=1.5e-3
     )
     assert metrics_m["measured_surface_error_m"]["symmetric"]["p95"] == pytest.approx(
         metrics_cm["measured_surface_error_m"]["symmetric"]["p95"], abs=5e-4

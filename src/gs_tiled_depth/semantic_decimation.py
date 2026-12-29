@@ -34,13 +34,14 @@ DEFAULT_CLASS_TOLERANCES_M: dict[str, float] = {
     "floor": 0.005,
     "stairs": 0.005,
     "ramp": 0.005,
-    "wall": 0.010,
+    "wall": 0.015,
     "obstacle": 0.010,
-    "unknown": 0.010,
+    "unknown": 0.015,
     "ceiling": 0.030,
 }
 
 _MAX_EXACT_MERGED_VERTICES = 64
+_FACE_CLASS_BATCH = 500_000
 _THIN_RAY_BATCH = 100_000
 _QUERY_BATCH = 20_000
 _FLOAT32_QUANT_EPS = 1e-6
@@ -51,8 +52,8 @@ def default_tolerance_decimation_settings() -> dict[str, Any]:
     return {
         "global_max_error_m": 0.030,
         "class_tolerances_m": dict(DEFAULT_CLASS_TOLERANCES_M),
-        "feature_angle_degrees": 45.0,
-        "max_normal_deviation_degrees": 25.0,
+        "feature_angle_degrees": 60.0,
+        "max_normal_deviation_degrees": 30.0,
         "thin_obstacle_thickness_m": 0.04,
         "min_confidence": 0.5,
         "min_views": 2,
@@ -162,16 +163,27 @@ def resolve_face_classes(
     certain = (confidences >= float(min_confidence)) & (views >= int(min_views))
     uncertain_count = int(np.count_nonzero(~certain))
 
-    normals, _, centers = _face_normals_and_centers(vertices, faces)
-    up = (
-        np.array([0.0, 1.0, 0.0], dtype=np.float64)
-        if up_axis == "Y"
-        else np.array([0.0, 0.0, 1.0], dtype=np.float64)
-    )
-    dot_up = normals @ up
+    up_axis_idx = 1 if up_axis == "Y" else 2
+    dot_up = np.empty(n_faces, dtype=np.float32)
+    heights = np.empty(n_faces, dtype=np.float32)
+    for start in range(0, n_faces, _FACE_CLASS_BATCH):
+        stop = min(start + _FACE_CLASS_BATCH, n_faces)
+        f_b = faces[start:stop]
+        v0 = vertices[f_b[:, 0]]
+        v1 = vertices[f_b[:, 1]]
+        v2 = vertices[f_b[:, 2]]
+        cross = np.cross(v1 - v0, v2 - v0)
+        dbl_area = np.linalg.norm(cross, axis=1)
+        safe = np.where(dbl_area > 1e-30, dbl_area, 1.0)
+        dot_up[start:stop] = np.where(dbl_area > 1e-30, cross[:, up_axis_idx] / safe, 0.0).astype(
+            np.float32
+        )
+        heights[start:stop] = (
+            (v0[:, up_axis_idx] + v1[:, up_axis_idx] + v2[:, up_axis_idx]) / 3.0
+        ).astype(np.float32)
+
     abs_dot_up = np.clip(np.abs(dot_up), 0.0, 1.0)
     slope_deg = np.degrees(np.arccos(abs_dot_up))
-    heights = centers @ up
     median_height = float(np.median(heights))
 
     # Floor vs ramp
@@ -1276,52 +1288,37 @@ def decimate_mesh_tolerance(
         min_confidence=float(cfg["min_confidence"]),
         min_views=int(cfg["min_views"]),
     )
-    face_normals, _, face_centers = _face_normals_and_centers(vertices, faces)
 
     # Vertex tolerance uses strictest (minimum) incident face tolerance.
-    face_tol_units = class_tols_units[class_ids]
     vertex_tol = np.full(n_verts, global_tol_units, dtype=np.float64)
-    for corner in range(3):
-        np.minimum.at(vertex_tol, faces[:, corner], face_tol_units)
+    for start in range(0, n_faces, _FACE_CLASS_BATCH):
+        stop = min(start + _FACE_CLASS_BATCH, n_faces)
+        tol_b = class_tols_units[class_ids[start:stop]]
+        f_b = faces[start:stop]
+        for corner in range(3):
+            np.minimum.at(vertex_tol, f_b[:, corner], tol_b)
 
-    # Build protection mask with explicit boundary precedence.
+    # Build global protection mask only for corrected faces and seam planes;
+    # boundary, feature, semantic-boundary, and thin-obstacle checks run per patch
+    # to avoid multi-gigabyte full-mesh edge sorts and raycast BVHs.
     protected = np.zeros(n_verts, dtype=bool)
-    boundary_verts = np.zeros(n_verts, dtype=bool)
-    if preserve_border:
-        boundary_verts, _, _, _ = topology_with_boundary(faces, n_verts)
-        protected |= boundary_verts
-    feature_verts, semantic_boundary_verts = _detect_feature_and_class_boundary_vertices(
-        faces, face_normals, class_ids, n_verts, feature_angle
-    )
-    protected |= feature_verts | semantic_boundary_verts
-
     protected_face_count = 0
     if protected_face_mask is not None and np.any(protected_face_mask):
         mask = np.asarray(protected_face_mask, dtype=bool)
         protected_face_count = int(np.count_nonzero(mask))
         protected[faces[mask].ravel()] = True
 
-    thin_verts = np.zeros(n_verts, dtype=bool)
-    thin_face_count = 0
-    thin_per_patch = n_faces > 2_000_000 and thin_thickness_units > 0.0
-    if not thin_per_patch and thin_thickness_units > 0.0:
-        thin_verts, thin_face_count = _detect_thin_obstacle_vertices(
-            vertices, faces, face_normals, face_centers, thin_thickness_units
-        )
-        protected |= thin_verts
-
     seam_verts = _seam_locked_vertices(vertices, seam_planes, seam_tolerance)
     protected |= seam_verts
 
-    del face_normals, face_centers, face_tol_units
-    gc.collect()
+    boundary_verts = np.zeros(n_verts, dtype=bool)
+    feature_verts = np.zeros(n_verts, dtype=bool)
+    semantic_boundary_verts = np.zeros(n_verts, dtype=bool)
+    thin_verts = np.zeros(n_verts, dtype=bool)
+    all_protected_verts = protected.copy()
+    thin_face_count = 0
 
-    log(
-        f"[simplification] tolerance mode: faces={n_faces:,}, scale={scale_m} m/unit, "
-        f"semantics={class_info['semantics_available']}, "
-        f"unknown={class_info['unknown_face_ratio']:.1%}, "
-        f"protected_verts={int(np.count_nonzero(protected)):,}/{n_verts:,}"
-    )
+    from .mesh_simplification import _trim_free_heap_pages
 
     # Determine spatial patch count.
     if n_faces <= patch_target_faces:
@@ -1344,6 +1341,13 @@ def decimate_mesh_tolerance(
     part_order = np.argsort(part_id, kind="stable")
     del part_id
     gc.collect()
+    _trim_free_heap_pages()
+
+    log(
+        f"[simplification] tolerance mode: faces={n_faces:,}, scale={scale_m} m/unit, "
+        f"patches={len(unique_parts)}, semantics={class_info['semantics_available']}, "
+        f"unknown={class_info['unknown_face_ratio']:.1%}"
+    )
 
     # Direct O(V) shared-vertex merge: locked shared vertices keep fixed global IDs [0, n_shared).
     use_direct_merge = len(unique_parts) > 1
@@ -1352,7 +1356,7 @@ def decimate_mesh_tolerance(
         n_shared = len(shared_global_ids)
         shared_remap = np.full(n_verts, -1, dtype=np.int64)
         shared_remap[shared_global_ids] = np.arange(n_shared, dtype=np.int64)
-        part_vertices_list: list[np.ndarray] = [vertices[shared_global_ids]]
+        part_vertices_list: list[np.ndarray | None] = [vertices[shared_global_ids]]
         global_vertex_offset = n_shared
         del shared_global_ids
     else:
@@ -1360,7 +1364,7 @@ def decimate_mesh_tolerance(
         part_vertices_list = []
         global_vertex_offset = 0
 
-    part_faces_list: list[np.ndarray] = []
+    part_faces_list: list[np.ndarray | None] = []
     accepted_patches = 0
     rolled_back_patches = 0
     rollback_reasons: Counter[str] = Counter()
@@ -1387,9 +1391,27 @@ def decimate_mesh_tolerance(
         local_f = inverse.reshape(-1, 3)
         local_v = vertices[orig_v_ids]
         local_vtol = vertex_tol[orig_v_ids]
-        local_prot = protected[orig_v_ids] | shared_mask[orig_v_ids]
-        if thin_per_patch:
-            p_normals, _, p_centers = _face_normals_and_centers(local_v, local_f)
+        local_shared = shared_mask[orig_v_ids]
+        local_prot = protected[orig_v_ids] | local_shared
+
+        p_normals, _, p_centers = _face_normals_and_centers(local_v, local_f)
+        if preserve_border:
+            p_bound, _, _, _ = topology_with_boundary(local_f, len(local_v))
+            local_prot |= p_bound
+            real_bound = p_bound & ~local_shared if use_direct_merge else p_bound
+            if np.any(real_bound):
+                boundary_verts[orig_v_ids[real_bound]] = True
+
+        p_feat, p_sem_bound = _detect_feature_and_class_boundary_vertices(
+            local_f, p_normals, p_classes, len(local_v), feature_angle
+        )
+        local_prot |= p_feat | p_sem_bound
+        if np.any(p_feat):
+            feature_verts[orig_v_ids[p_feat]] = True
+        if np.any(p_sem_bound):
+            semantic_boundary_verts[orig_v_ids[p_sem_bound]] = True
+
+        if thin_thickness_units > 0.0:
             p_thin_v, p_thin_f = _detect_thin_obstacle_vertices(
                 local_v, local_f, p_normals, p_centers, thin_thickness_units
             )
@@ -1397,7 +1419,12 @@ def decimate_mesh_tolerance(
                 local_prot |= p_thin_v
                 thin_face_count += p_thin_f
                 thin_verts[orig_v_ids[p_thin_v]] = True
-            del p_normals, p_centers, p_thin_v
+            del p_thin_v
+        del p_normals, p_centers, p_feat, p_sem_bound
+
+        if np.any(local_prot):
+            all_protected_verts[orig_v_ids[local_prot]] = True
+
         patch_floor = (
             max(4, int(round(global_floor * len(f_idx) / n_faces))) if global_floor > 0 else 4
         )
@@ -1470,15 +1497,38 @@ def decimate_mesh_tolerance(
             part_faces_list.append(out_f + global_vertex_offset)
             global_vertex_offset += len(out_v)
 
-    del part_order, shared_remap
+    del part_order, shared_remap, shared_mask, protected, vertex_tol, class_ids
+    gc.collect()
+    _trim_free_heap_pages()
+
     if accepted_patches == 0:
+        part_vertices_list.clear()
+        part_faces_list.clear()
         result_mesh = mesh
     else:
-        merged_v = np.vstack(part_vertices_list)
+        total_v = sum(len(a) for a in part_vertices_list if a is not None)
+        merged_v = np.empty((total_v, 3), dtype=np.float64)
+        cursor_v = 0
+        for i in range(len(part_vertices_list)):
+            chunk = part_vertices_list[i]
+            if chunk is not None:
+                merged_v[cursor_v : cursor_v + len(chunk)] = chunk
+                cursor_v += len(chunk)
+                part_vertices_list[i] = None
         del part_vertices_list
-        merged_f = np.vstack(part_faces_list)
+
+        total_f = sum(len(a) for a in part_faces_list if a is not None)
+        merged_f = np.empty((total_f, 3), dtype=np.int64)
+        cursor_f = 0
+        for i in range(len(part_faces_list)):
+            chunk = part_faces_list[i]
+            if chunk is not None:
+                merged_f[cursor_f : cursor_f + len(chunk)] = chunk
+                cursor_f += len(chunk)
+                part_faces_list[i] = None
         del part_faces_list
         gc.collect()
+        _trim_free_heap_pages()
         result_mesh = trimesh.Trimesh(vertices=merged_v, faces=merged_f, process=False)
 
     out_faces = len(result_mesh.faces)
@@ -1554,7 +1604,7 @@ def decimate_mesh_tolerance(
                 "thin_obstacle_vertices": int(np.count_nonzero(thin_verts)),
                 "protected_corrected_faces": int(protected_face_count),
                 "seam_vertices": int(np.count_nonzero(seam_verts)),
-                "total_protected_vertices": int(np.count_nonzero(protected)),
+                "total_protected_vertices": int(np.count_nonzero(all_protected_verts)),
             },
             conservative_error_bound_m=float(overall_bound_units * scale_m),
             measured_surface_error_m=measured_surface_error_m,
