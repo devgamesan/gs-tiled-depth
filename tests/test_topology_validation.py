@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
+from gs_tiled_depth import meshops
 from gs_tiled_depth.cli import main
 from gs_tiled_depth.config import load_config
 from gs_tiled_depth.mesh_repair import repair_mesh_topology
@@ -207,6 +208,36 @@ def test_detect_and_split_non_manifold_pinch_vertex():
     assert metrics["repairs_applied"]["pinch_vertices_split"] == 1
 
 
+def test_pinch_split_preserves_safe_fans_when_another_exposes_a_t_junction():
+    vertices = np.array([[1, 0.001, 0], [0, 0, 0], [2, 0, 0], [1, 1, 0], [1, 0, 1]], dtype=float)
+    safe = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0]])
+    faces = np.array([[0, 1, 2], [0, 3, 4], [5, 6, 7], [5, 8, 9]])
+    mesh = trimesh.Trimesh(
+        vertices=np.vstack([vertices, safe + [10, 0, 0]]), faces=faces, process=False
+    )
+    metrics: dict = {}
+    result = repair_mesh_topology(
+        mesh,
+        {"mode": "repair", "repair_t_junctions": False, "merge_coincident_vertices": False},
+        metrics=metrics,
+    )
+
+    assert metrics["before"]["counts"]["non_manifold_vertices"] == 2
+    assert metrics["after"]["counts"]["non_manifold_vertices"] == 1
+    assert (
+        metrics["before"]["counts"]["t_junctions"] == metrics["after"]["counts"]["t_junctions"] == 0
+    )
+    assert metrics["repairs_applied"]["pinch_vertices_split"] == 1
+    assert metrics["rejected_regions"] == [
+        {
+            "defect": "non_manifold_vertices",
+            "reason": "t_junction_proximity_exposed",
+            "point": [1.0, 0.001, 0.0],
+        }
+    ]
+    np.testing.assert_array_equal(result.vertices[result.faces], mesh.vertices[mesh.faces])
+
+
 def test_detect_and_repair_winding_inconsistency():
     verts = np.array(
         [
@@ -229,6 +260,44 @@ def test_detect_and_repair_winding_inconsistency():
     repaired = repair_mesh_topology(mesh, settings, voxel_size=0.03, metrics=metrics)
     assert metrics["after"]["counts"]["winding_inconsistencies"] == 0
     assert len(repaired.faces) == 2
+
+
+def test_winding_retains_conflicted_component_and_repairs_orientable_patch():
+    count = 8
+    angles = np.linspace(0.0, 2.0 * np.pi, count, endpoint=False)
+    strip_vertices = np.array(
+        [
+            [
+                (2.0 + width * np.cos(angle / 2)) * np.cos(angle),
+                (2.0 + width * np.cos(angle / 2)) * np.sin(angle),
+                width * np.sin(angle / 2),
+            ]
+            for angle in angles
+            for width in (-0.25, 0.25)
+        ]
+    )
+    strip_faces = []
+    for i in range(count):
+        a, b = 2 * i, 2 * i + 1
+        c, d = (b + 1, b + 2) if i < count - 1 else (1, 0)
+        strip_faces.extend([[a, c, d], [a, d, b]])
+    quad = _open_quad_mesh()
+    faces = np.vstack([strip_faces, np.array([[0, 1, 2], [2, 0, 3]]) + len(strip_vertices)])
+    mesh = trimesh.Trimesh(
+        vertices=np.vstack([strip_vertices, quad.vertices + [10.0, 0.0, 0.0]]),
+        faces=faces,
+        process=False,
+    )
+    metrics: dict = {}
+    repaired = repair_mesh_topology(mesh, {"mode": "repair"}, metrics=metrics)
+
+    np.testing.assert_array_equal(repaired.faces[: len(strip_faces)], strip_faces)
+    assert metrics["repairs_applied"]["faces_reoriented"] == 1
+    assert metrics["after"]["counts"]["winding_inconsistencies"] == 1
+    assert any(
+        item["reason"] == "non_orientable_conflict_preserved"
+        for item in metrics["rejected_regions"]
+    )
 
 
 def test_duplicate_vertices_vs_opposite_facing_thin_sheets():
@@ -506,6 +575,33 @@ def test_pipeline_off_mode_and_checkpoint_parity(tmp_path):
     np.testing.assert_array_equal(r1.faces, r2.faces)
     assert mr1 == mr2
     assert len(r1.faces) == 1
+
+
+def test_repair_ignores_the_pre_localized_checkpoint(tmp_path, monkeypatch):
+    mesh = _open_quad_mesh()
+    config = _base_config()
+    settings = config["pipelines"]["mesh_postprocess"]["topology_validation"]
+    settings.update(enabled=True, mode="repair")
+    stage_key = meshops._postprocess_stage_key
+
+    def old_stage_key(previous_key, name, key_settings, *args, **kwargs):
+        return stage_key(
+            previous_key,
+            name,
+            {key: value for key, value in key_settings.items() if key != "_repair_version"},
+            *args,
+            **kwargs,
+        )
+
+    with monkeypatch.context() as old_version:
+        old_version.setattr(meshops, "_postprocess_stage_key", old_stage_key)
+        apply_pipeline(mesh, config, checkpoint_dir=tmp_path, checkpoint_base_key="test")
+
+    reused: list[str] = []
+    apply_pipeline(
+        mesh, config, checkpoint_dir=tmp_path, checkpoint_base_key="test", reused_stages=reused
+    )
+    assert reused == []
 
 
 def test_cli_validate_topology_and_usd_readback(tmp_path):

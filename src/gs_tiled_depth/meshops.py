@@ -449,6 +449,8 @@ def apply_pipeline(
                 }
             if post_plane_flattening and name == "plane_flattening":
                 key_settings = {**key_settings, "_tolerance_face_protection_version": 1}
+            if name == "topology_validation" and stage.get("mode") == "repair":
+                key_settings = {**key_settings, "_repair_version": 1}
             if name == "simplification" and str(stage.get("mode", "ratio")) == "tolerance":
                 key_settings = {
                     **key_settings,

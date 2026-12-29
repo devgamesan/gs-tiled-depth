@@ -224,7 +224,10 @@ existing mesh. Use `shrinkwrap` for opt-in bounded sparse volumetric closure
 (`pipelines.mesh_postprocess.local_shrinkwrap`, disabled by default). Use
 `validate-topology` to inspect mesh topology defects or run opt-in bounded
 local repairs (`pipelines.mesh_postprocess.topology_validation`, disabled by
-default).
+default). Repair reports include the edits applied to the output mesh and the
+locations of rejected edits. With coincident-vertex merging enabled, repair
+also limits pinch-vertex splits to keep the coincident duplicate count from
+increasing.
 
 ```bash
 uv run gs-tiled-depth simplify mesh.usdc --config pipeline_config.outdoor.sample.yaml --output light.glb
