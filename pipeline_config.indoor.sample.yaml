@@ -18,7 +18,7 @@ scene:
 pipelines:
   reconstruction:
     floater_removal:
-      enabled: false               # Master switch for the two independent removal checks.
+      enabled: true                # Master switch for the two independent removal checks.
       low_opacity_enabled: true    # Remove low-opacity isolated points.
       isolated_scale_enabled: true # Remove unsupported large-scale points regardless of opacity.
       opacity_max: 0.1             # 0 to 1. Points at or below this activated opacity are checked for isolation.
