@@ -53,10 +53,8 @@ def test_config_defaults_and_nbv_validation(tmp_path: Path):
     vd = cfg["pipelines"]["reconstruction"]["virtual_depth"]
     assert vd["camera_layout"] == "nbv"
     assert vd["method"] == "median"
-    assert vd["nbv"]["orbit_views"] == 24
-    assert vd["nbv"]["patience"] == 3
-    assert vd["nbv"]["preview_shortlist_size"] == 6
-    assert vd["nbv"]["preview_resolution"] == 96
+    assert "nbv" not in vd
+    assert virtual_depth.DEFAULT_NBV_SETTINGS["orbit_views"] == 24
     assert virtual_depth.DEFAULT_NBV_SETTINGS["patience"] == 3
     assert virtual_depth.DEFAULT_NBV_SETTINGS["preview_shortlist_size"] == 6
     assert virtual_depth.DEFAULT_NBV_SETTINGS["preview_resolution"] == 96
@@ -66,7 +64,6 @@ def test_config_defaults_and_nbv_validation(tmp_path: Path):
     omitted = _base_config()
     omitted["pipelines"]["reconstruction"]["virtual_depth"].pop("camera_layout")
     omitted["pipelines"]["reconstruction"]["virtual_depth"].pop("method")
-    omitted["pipelines"]["reconstruction"]["virtual_depth"].pop("nbv")
     loaded = load_config(_write_yaml(tmp_path, omitted))
     assert loaded["pipelines"]["reconstruction"]["virtual_depth"]["camera_layout"] == "nbv"
     assert loaded["pipelines"]["reconstruction"]["virtual_depth"]["method"] == "median"
@@ -86,7 +83,7 @@ def test_config_defaults_and_nbv_validation(tmp_path: Path):
 
     # Unknown nbv key rejected.
     bad_key = _base_config()
-    bad_key["pipelines"]["reconstruction"]["virtual_depth"]["nbv"]["extra"] = 1
+    bad_key["pipelines"]["reconstruction"]["virtual_depth"]["nbv"] = {"extra": 1}
     with pytest.raises(ValueError, match="unknown setting virtual_depth.nbv.extra"):
         load_config(_write_yaml(tmp_path, bad_key))
 
@@ -111,7 +108,7 @@ def test_config_defaults_and_nbv_validation(tmp_path: Path):
         ),
     ]:
         invalid = _base_config()
-        invalid["pipelines"]["reconstruction"]["virtual_depth"]["nbv"][key] = value
+        invalid["pipelines"]["reconstruction"]["virtual_depth"]["nbv"] = {key: value}
         with pytest.raises(ValueError, match=pattern):
             load_config(_write_yaml(tmp_path, invalid))
 
@@ -310,20 +307,28 @@ def test_nbv_checkpoint_keys_invalidate_and_preserve_orbit(tmp_path: Path):
     assert gen_nbv6["virtual_depth_nbv_settings"]["preview_shortlist_size"] == 6
     assert gen_nbv6["virtual_depth_nbv_settings"]["preview_resolution"] == 96
 
+    full_config = load_config(PROJECT_ROOT / "docs/templates/pipeline_config.full.yaml")
+    gen_full = run_hash_for(full_config)
+    assert json.dumps(gen_nbv6, sort_keys=True) == json.dumps(gen_full, sort_keys=True)
+
     cfg_nbv_p2 = _base_config()
-    cfg_nbv_p2["pipelines"]["reconstruction"]["virtual_depth"]["nbv"]["patience"] = 2
+    cfg_nbv_p2["pipelines"]["reconstruction"]["virtual_depth"]["nbv"] = {"patience": 2}
     gen_nbv_p2 = run_hash_for(cfg_nbv_p2)
 
     cfg_nbv12 = _base_config()
-    cfg_nbv12["pipelines"]["reconstruction"]["virtual_depth"]["nbv"]["orbit_views"] = 12
+    cfg_nbv12["pipelines"]["reconstruction"]["virtual_depth"]["nbv"] = {"orbit_views": 12}
     gen_nbv12 = run_hash_for(cfg_nbv12)
 
     cfg_nbv_k4 = _base_config()
-    cfg_nbv_k4["pipelines"]["reconstruction"]["virtual_depth"]["nbv"]["preview_shortlist_size"] = 4
+    cfg_nbv_k4["pipelines"]["reconstruction"]["virtual_depth"]["nbv"] = {
+        "preview_shortlist_size": 4
+    }
     gen_nbv_k4 = run_hash_for(cfg_nbv_k4)
 
     cfg_nbv_r128 = _base_config()
-    cfg_nbv_r128["pipelines"]["reconstruction"]["virtual_depth"]["nbv"]["preview_resolution"] = 128
+    cfg_nbv_r128["pipelines"]["reconstruction"]["virtual_depth"]["nbv"] = {
+        "preview_resolution": 128
+    }
     gen_nbv_r128 = run_hash_for(cfg_nbv_r128)
 
     hashes = {

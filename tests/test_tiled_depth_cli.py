@@ -1467,7 +1467,6 @@ def test_environment_sample_configs(filename, mode, semantic_model):
     assert reconstruction["tiling"]["mode"] == mode
     assert reconstruction["virtual_depth"]["camera_layout"] == "nbv"
     assert reconstruction["virtual_depth"]["method"] == "median"
-    assert reconstruction["virtual_depth"]["nbv"]["orbit_views"] == 24
     assert reconstruction["virtual_depth"]["views"] == 24
     assert reconstruction["tsdf"]["voxel_size"] == 0.03
     assert (
@@ -1493,6 +1492,20 @@ def test_environment_sample_configs(filename, mode, semantic_model):
         },
     }
     assert not reconstruction.get("tile_simplification", {}).get("enabled", False)
+
+
+def test_indoor_sample_matches_full_template_postprocess_settings():
+    sample = load_config(PROJECT_ROOT / "pipeline_config.indoor.sample.yaml")
+    full = load_config(PROJECT_ROOT / "docs/templates/pipeline_config.full.yaml")
+
+    assert sample["scene"] == full["scene"]
+    assert (
+        sample["pipelines"]["reconstruction"].keys() == full["pipelines"]["reconstruction"].keys()
+    )
+    # Checkpoint keys include serialized stage settings, which distinguish ints from floats.
+    assert json.dumps(sample["pipelines"]["mesh_postprocess"], sort_keys=True) == json.dumps(
+        full["pipelines"]["mesh_postprocess"], sort_keys=True
+    )
 
 
 @pytest.mark.parametrize("binary", [True, False])
