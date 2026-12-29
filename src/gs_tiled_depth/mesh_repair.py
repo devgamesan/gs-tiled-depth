@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from typing import Any
 
 import numpy as np
 import trimesh
+from scipy.spatial import cKDTree
 
+from ._topology_edits import LocalTopologyEdits, edge_key, preserves_normal
 from .console import log as log_message
 from .mesh_geometry import _face_geometry_arrays
 from .mesh_topology import _unique_face_keep_mask
@@ -16,7 +18,6 @@ from .mesh_validation import (
     _OPPOSITE_NORMAL_DOT,
     _TRACKED_DEFECT_KEYS,
     _edge_incidence_analysis,
-    _non_manifold_vertex_fans,
     _resolve_settings,
     _vertex_normals_safe,
     validate_mesh_topology,
@@ -92,6 +93,8 @@ def _edge_counts_for_faces(faces: np.ndarray) -> dict[tuple[int, int], int]:
 def _cleanup_degenerate_and_duplicate(
     vertices: np.ndarray,
     faces: np.ndarray,
+    *,
+    remove_duplicates: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, int, int, int]:
     if not len(faces):
         removed_v = len(vertices)
@@ -100,7 +103,7 @@ def _cleanup_degenerate_and_duplicate(
     degenerate_removed = int(np.count_nonzero(~valid_mask))
     kept_faces = faces[valid_mask]
     duplicate_removed = 0
-    if len(kept_faces):
+    if remove_duplicates and len(kept_faces):
         unique_mask = _unique_face_keep_mask(kept_faces, len(vertices))
         duplicate_removed = int(np.count_nonzero(~unique_mask))
         kept_faces = kept_faces[unique_mask]
@@ -121,159 +124,126 @@ def _merge_coincident_vertices_conservative(
     rejected: list[dict[str, Any]],
     rejected_total: list[int],
     max_items: int,
+    merge_tolerance: float,
+    check_self_intersections: bool,
+    t_junction_tolerance: float,
 ) -> tuple[np.ndarray, np.ndarray, int]:
-    """Merge coincident vertices only when normals match and no new topology defect arises."""
+    """Weld compatible duplicates, pairing endpoints of a matching seam as needed."""
     if not duplicate_pairs or not len(faces):
         return vertices, faces, 0
 
-    valid_mask = _build_face_valid_mask(vertices, faces)
     areas, normals = _face_geometry_arrays(vertices, faces)
+    valid_mask = _build_face_valid_mask(vertices, faces)
     vnormals, has_normal = _vertex_normals_safe(vertices, faces, normals, areas, valid_mask)
-
+    edits = LocalTopologyEdits(
+        vertices,
+        faces,
+        displacement=merge_tolerance,
+        check_intersections=check_self_intersections,
+        junction_tolerance=t_junction_tolerance,
+    )
     parent = np.arange(len(vertices), dtype=np.int64)
+    partners: dict[int, set[int]] = {}
+    for a, b in duplicate_pairs:
+        partners.setdefault(a, set()).add(b)
+        partners.setdefault(b, set()).add(a)
 
-    def _find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = int(parent[x])
-        return x
+    def root(vertex: int) -> int:
+        while parent[vertex] != vertex:
+            parent[vertex] = parent[parent[vertex]]
+            vertex = int(parent[vertex])
+        return vertex
 
-    # Map vertex -> incident faces for fast local invariant checks.
-    v_faces: list[list[int]] = [[] for _ in range(len(vertices))]
-    for fi in range(len(faces)):
-        for c in range(3):
-            v_faces[int(faces[fi, c])].append(fi)
+    def attempt(pairs: list[tuple[int, int]]) -> str | None:
+        keep_for = {b: a for a, b in pairs}
+        changed: dict[int, tuple[int, int, int]] = {}
+        for a, b in pairs:
+            if np.linalg.norm(vertices[a] - vertices[b]) > merge_tolerance:
+                return "merge_exceeds_tolerance"
+            if has_normal[a] and has_normal[b]:
+                if float(np.dot(vnormals[a], vnormals[b])) < _OPPOSITE_NORMAL_DOT:
+                    return "opposite_facing_thin_sheet_preserved"
+            for face_id in edits.incident(b):
+                old = edits.face(face_id)
+                x, y, z = old
+                new = (keep_for.get(x, x), keep_for.get(y, y), keep_for.get(z, z))
+                if not preserves_normal(vertices, old, new):
+                    return "merge_would_create_degenerate_or_flipped_face"
+                changed[face_id] = new
+        reason = edits.rejection(changed, {})
+        if reason is not None:
+            return f"merge_{reason}"
+        edits.commit(changed, {})
+        return None
 
-    edge_counts = _edge_counts_for_faces(faces)
-    work_faces = faces.copy()
+    def adjacent_vertices(vertex: int) -> set[int]:
+        return {
+            other
+            for face_id in edits.incident(vertex)
+            for other in edits.face(face_id)
+            if other != vertex
+        }
+
     merged = 0
-
     for a_raw, b_raw in duplicate_pairs:
-        a = _find(a_raw)
-        b = _find(b_raw)
+        a, b = edge_key(root(a_raw), root(b_raw))
         if a == b:
             continue
-        if a > b:
-            a, b = b, a
-        midpoint = 0.5 * (vertices[a] + vertices[b])
-
-        # Re-check normal compatibility (protect opposite-facing thin sheets).
-        if has_normal[a] and has_normal[b]:
-            if float(np.dot(vnormals[a], vnormals[b])) < _OPPOSITE_NORMAL_DOT:
-                _record_region(
-                    rejected,
-                    rejected_total,
-                    max_items,
-                    defect="duplicate_vertices",
-                    reason="opposite_facing_thin_sheet_preserved",
-                    point=midpoint,
-                    origin=origin,
-                )
-                continue
-
-        # Tentatively remap faces incident to b from b -> a and validate locally.
-        affected_b = v_faces[b]
-        if not affected_b:
-            parent[b] = a
-            continue
-
-        # Check for newly degenerate or duplicate triangles and non-manifold edges.
-        local_ok = True
-        affected_set = set(v_faces[a]) | set(affected_b)
-        before_local_edges: dict[tuple[int, int], int] = {}
-        after_local_edges: dict[tuple[int, int], int] = {}
-        seen_tris: set[tuple[int, int, int]] = set()
-
-        for fi in affected_set:
-            orig_tri = (
-                int(work_faces[fi, 0]),
-                int(work_faces[fi, 1]),
-                int(work_faces[fi, 2]),
-            )
-            for u, v in (
-                (orig_tri[0], orig_tri[1]),
-                (orig_tri[1], orig_tri[2]),
-                (orig_tri[2], orig_tri[0]),
-            ):
-                key = (u, v) if u < v else (v, u)
-                before_local_edges[key] = before_local_edges.get(key, 0) + 1
-
-            new_tri = tuple(a if vid == b else vid for vid in orig_tri)
-            if new_tri[0] == new_tri[1] or new_tri[1] == new_tri[2] or new_tri[2] == new_tri[0]:
-                local_ok = False
-                break
-            s0, s1, s2 = sorted(new_tri)
-            canon = (s0, s1, s2)
-            if canon in seen_tris:
-                local_ok = False
-                break
-            seen_tris.add(canon)
-            for u, v in (
-                (new_tri[0], new_tri[1]),
-                (new_tri[1], new_tri[2]),
-                (new_tri[2], new_tri[0]),
-            ):
-                key = (u, v) if u < v else (v, u)
-                after_local_edges[key] = after_local_edges.get(key, 0) + 1
-
-        if local_ok:
-            for key, new_count in after_local_edges.items():
-                old_count = edge_counts.get(key, 0) - before_local_edges.get(key, 0)
-                if old_count + new_count >= 3:
-                    local_ok = False
+        pairs = [(a, b)]
+        reason = attempt(pairs)
+        if reason == "merge_would_create_non_manifold_vertex":
+            # A seam with distinct IDs at both endpoints pinches if just one is welded.
+            near_b = adjacent_vertices(b)
+            other_pairs = {
+                edge_key(c, d)
+                for c in adjacent_vertices(a)
+                for partner in partners.get(c, ())
+                if (d := root(partner)) in near_b and len({a, b, c, d}) == 4
+            }
+            for pair in sorted(other_pairs):
+                candidate = [(a, b), pair]
+                if attempt(candidate) is None:
+                    pairs = candidate
+                    reason = None
                     break
-
-        if not local_ok:
+        if reason is not None:
             _record_region(
                 rejected,
                 rejected_total,
                 max_items,
                 defect="duplicate_vertices",
-                reason="merge_would_introduce_topology_defect",
-                point=midpoint,
+                reason=reason,
+                point=0.5 * (vertices[a] + vertices[b]),
                 origin=origin,
             )
             continue
 
-        # Commit merge.
-        for key, cnt in before_local_edges.items():
-            rem = edge_counts.get(key, 0) - cnt
-            if rem <= 0:
-                edge_counts.pop(key, None)
-            else:
-                edge_counts[key] = rem
-        for key, cnt in after_local_edges.items():
-            edge_counts[key] = edge_counts.get(key, 0) + cnt
-        for fi in affected_b:
-            for c in range(3):
-                if work_faces[fi, c] == b:
-                    work_faces[fi, c] = a
-            v_faces[a].append(fi)
-        v_faces[b] = []
-        parent[b] = a
-        if has_normal[b]:
-            if has_normal[a]:
-                combined = vnormals[a] + vnormals[b]
-                nlen = float(np.linalg.norm(combined))
-                if nlen > 1e-30:
-                    vnormals[a] = combined / nlen
-            else:
-                vnormals[a] = vnormals[b]
-                has_normal[a] = True
-        merged += 1
-        _record_region(
-            accepted,
-            accepted_total,
-            max_items,
-            defect="duplicate_vertices",
-            reason="merged_coincident_compatible_vertices",
-            point=midpoint,
-            origin=origin,
-        )
+        for keep, drop in pairs:
+            parent[drop] = keep
+            if has_normal[drop]:
+                if has_normal[keep]:
+                    combined = vnormals[keep] + vnormals[drop]
+                    length = float(np.linalg.norm(combined))
+                    if length > 1e-30:
+                        vnormals[keep] = combined / length
+                else:
+                    vnormals[keep] = vnormals[drop]
+                    has_normal[keep] = True
+            merged += 1
+            _record_region(
+                accepted,
+                accepted_total,
+                max_items,
+                defect="duplicate_vertices",
+                reason="merged_coincident_compatible_vertices",
+                point=0.5 * (vertices[keep] + vertices[drop]),
+                origin=origin,
+            )
 
-    if merged > 0:
-        vertices, work_faces = _compact_mesh_arrays(vertices, work_faces)
-    return vertices, work_faces, merged
+    if not merged:
+        return vertices, faces, 0
+    work_v, work_f = _compact_mesh_arrays(vertices, edits.result())
+    return work_v, work_f, merged
 
 
 def _repair_winding_consistency(
@@ -303,39 +273,39 @@ def _repair_winding_consistency(
     # Build 2-manifold adjacency graph with relative flip sign:
     # same direction (+1) means one face must be flipped relative to the other.
     adj: list[list[tuple[int, int, tuple[int, int]]]] = [[] for _ in range(len(faces))]
-    for edge_key, inc in edge_to_directed.items():
+    for edge, inc in edge_to_directed.items():
         if len(inc) != 2:
             continue
         (f0, d0), (f1, d1) = inc
         if f0 == f1:
             continue
         needs_flip = 1 if d0 == d1 else 0
-        adj[f0].append((f1, needs_flip, edge_key))
-        adj[f1].append((f0, needs_flip, edge_key))
+        adj[f0].append((f1, needs_flip, edge))
+        adj[f1].append((f0, needs_flip, edge))
 
     sign = np.full(len(faces), -1, dtype=np.int8)
     out_faces = faces.copy()
     flipped_total = 0
-    conflicts_seen: set[tuple[int, int]] = set()
 
     for start in range(len(faces)):
         if sign[start] != -1 or not adj[start]:
             continue
         sign[start] = 0
         comp_nodes = [start]
+        conflicts: set[tuple[int, int]] = set()
         queue: deque[int] = deque([start])
         while queue:
             cur = queue.popleft()
             cur_s = int(sign[cur])
-            for nxt, needs_flip, edge_key in adj[cur]:
+            for nxt, needs_flip, edge in adj[cur]:
                 expected = cur_s ^ needs_flip
                 if sign[nxt] == -1:
                     sign[nxt] = expected
                     comp_nodes.append(nxt)
                     queue.append(nxt)
-                elif int(sign[nxt]) != expected and edge_key not in conflicts_seen:
-                    conflicts_seen.add(edge_key)
-                    mid = 0.5 * (vertices[edge_key[0]] + vertices[edge_key[1]])
+                elif int(sign[nxt]) != expected and edge not in conflicts:
+                    conflicts.add(edge)
+                    mid = 0.5 * (vertices[edge[0]] + vertices[edge[1]])
                     _record_region(
                         rejected,
                         rejected_total,
@@ -345,6 +315,9 @@ def _repair_winding_consistency(
                         point=mid,
                         origin=origin,
                     )
+
+        if conflicts:
+            continue
 
         comp_arr = np.asarray(comp_nodes, dtype=np.int64)
         flip_mask = sign[comp_arr] == 1
@@ -369,7 +342,7 @@ def _repair_winding_consistency(
     return out_faces, flipped_total
 
 
-def _repair_non_manifold(
+def _remove_non_manifold_fins(
     vertices: np.ndarray,
     faces: np.ndarray,
     *,
@@ -379,17 +352,15 @@ def _repair_non_manifold(
     rejected: list[dict[str, Any]],
     rejected_total: list[int],
     max_items: int,
-) -> tuple[np.ndarray, np.ndarray, int, int]:
-    """Conservatively remove clearly redundant non-manifold fins and split pinch vertices."""
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Remove clearly redundant non-manifold fins."""
     if not len(faces):
-        return vertices, faces, 0, 0
+        return vertices, faces, 0
 
-    work_v = vertices.copy()
-    work_f = faces.copy()
+    work_v = vertices
+    work_f = faces
     removed_fins = 0
-    split_vertices = 0
 
-    # Pass A: non-manifold edges — only drop clearly redundant tiny/hanging fin faces.
     valid_mask = _build_face_valid_mask(work_v, work_f)
     areas, _ = _face_geometry_arrays(work_v, work_f)
     nm_edges, _ = _edge_incidence_analysis(work_f, valid_mask, len(work_v))
@@ -461,43 +432,96 @@ def _repair_non_manifold(
             work_f = work_f[keep]
             work_v, work_f = _compact_mesh_arrays(work_v, work_f)
 
-    # Pass B: non-manifold pinch vertices (multiple disconnected fans around one vertex).
-    # Splitting fans preserves all surfaces with zero shape loss.
-    if len(work_f):
-        valid_mask = _build_face_valid_mask(work_v, work_f)
-        nm_edges_after, _ = _edge_incidence_analysis(work_f, valid_mask, len(work_v))
-        pinch_ids, vertex_fans = _non_manifold_vertex_fans(
-            work_f, valid_mask, nm_edges_after, len(work_v)
-        )
-        new_vertices: list[np.ndarray] = []
-        next_vid = len(work_v)
-        for vid in pinch_ids:
-            fans = vertex_fans.get(vid, [])
-            if len(fans) <= 1:
-                continue
-            # Keep the largest fan on the original vertex ID; duplicate for each extra fan.
-            fans_sorted = sorted(fans, key=len, reverse=True)
-            for extra_fan in fans_sorted[1:]:
-                new_vertices.append(work_v[vid].copy())
-                for fi in extra_fan:
-                    for c in range(3):
-                        if work_f[fi, c] == vid:
-                            work_f[fi, c] = next_vid
-                next_vid += 1
-            split_vertices += 1
-            _record_region(
-                accepted,
-                accepted_total,
-                max_items,
-                defect="non_manifold_vertices",
-                reason=f"split_pinch_vertex_into_{len(fans_sorted)}_fans",
-                point=work_v[vid],
-                origin=origin,
-            )
-        if new_vertices:
-            work_v = np.vstack((work_v, np.asarray(new_vertices, dtype=np.float64)))
+    return work_v, work_f, removed_fins
 
-    return work_v, work_f, removed_fins, split_vertices
+
+def _split_pinch_vertices(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    vertex_fans: dict[int, list[list[int]]],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Split disconnected fans and retain the original ID for each clone."""
+    output = faces.copy()
+    clone_origins: list[int] = []
+    for vid, fans in vertex_fans.items():
+        # Keep the largest fan on the original vertex.
+        for fan in sorted(fans, key=len, reverse=True)[1:]:
+            new_id = len(vertices) + len(clone_origins)
+            face_ids = np.asarray(fan, dtype=np.int64)
+            output[face_ids] = np.where(output[face_ids] == vid, new_id, output[face_ids])
+            clone_origins.append(vid)
+
+    originals = np.r_[
+        np.arange(len(vertices), dtype=np.int64), np.asarray(clone_origins, dtype=np.int64)
+    ]
+    return vertices[originals], output, originals
+
+
+def _pinch_split_exposures(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    faces: np.ndarray,
+    originals: np.ndarray,
+    split_vertices: set[int],
+) -> dict[int, set[str]]:
+    """Find splits that expose pre-existing proximity by removing ID-based exclusions."""
+    conflicts: dict[int, set[str]] = {}
+
+    def junction_key(item: dict[str, Any], *, remap: bool) -> tuple[int, int, int]:
+        vid = item["vertex"]
+        a, b = item["edge"]
+        if remap:
+            vid, a, b = (int(originals[index]) for index in (vid, a, b))
+        return vid, min(a, b), max(a, b)
+
+    previous = Counter(junction_key(item, remap=False) for item in before["t_junctions"])
+    proposed = Counter(junction_key(item, remap=True) for item in after["t_junctions"])
+    for vid, _, _ in proposed - previous:
+        # Each edge stays in a single fan. Only splitting the candidate vertex
+        # can add another record for the same geometric vertex and edge.
+        if vid in split_vertices:
+            conflicts.setdefault(vid, set()).add("t_junction_proximity_exposed")
+
+    for a, b in set(after["self_intersection_pairs"]) - set(before["self_intersection_pairs"]):
+        for vid in set(faces[a]).intersection(faces[b], split_vertices):
+            conflicts.setdefault(vid, set()).add("self_intersection_proximity_exposed")
+
+    return conflicts
+
+
+def _pinch_duplicate_budget(
+    vertices: np.ndarray,
+    fans: dict[int, list[list[int]]],
+    duplicate_pairs: list[tuple[int, int]],
+    *,
+    tolerance: float,
+    budget: int,
+) -> set[int]:
+    """Choose splits that fit the remaining coincident-vertex budget."""
+    duplicates = set(duplicate_pairs)
+    clone_counts = {vid: len(fan) - 1 for vid, fan in fans.items()}
+    ids = list(clone_counts)
+    nearby = cKDTree(vertices).query_ball_point(vertices[ids], tolerance)
+    costs: dict[int, int] = {}
+    for vid, neighbors in zip(ids, nearby, strict=True):
+        clones = clone_counts[vid]
+        # Count possible new pairs at this coordinate, even if fan normals would
+        # classify some pairs as opposite-facing. Charge cross-split pairs to both
+        # endpoints so the bound also holds when only one split is kept.
+        cost = clones * (clones + 1) // 2
+        for other in neighbors:
+            if other != vid:
+                cost += clones * (1 + clone_counts.get(other, 0))
+                cost += edge_key(vid, other) not in duplicates
+        costs[vid] = cost
+
+    rejected: set[int] = set()
+    for vid in sorted(costs, key=lambda vid: (costs[vid], vid)):
+        if costs[vid] <= budget:
+            budget -= costs[vid]
+        else:
+            rejected.add(vid)
+    return rejected
 
 
 def _repair_t_junctions(
@@ -512,13 +536,17 @@ def _repair_t_junctions(
     rejected: list[dict[str, Any]],
     rejected_total: list[int],
     max_items: int,
+    check_self_intersections: bool,
+    t_junction_tolerance: float,
 ) -> tuple[np.ndarray, int]:
-    """Split host triangles at T-junction vertices with growth cap and local guards."""
+    """Split host faces only if the local topology and surface checks pass."""
     if not t_junctions or not len(faces):
         return faces, 0
 
-    max_added_faces = max(1, int(len(faces) * max(0.0, float(max_growth_ratio))))
-    if max_growth_ratio <= 0.0:
+    max_added_faces = (
+        max(1, int(len(faces) * float(max_growth_ratio))) if max_growth_ratio > 0 else 0
+    )
+    if not max_added_faces:
         for item in t_junctions:
             _record_region(
                 rejected,
@@ -531,104 +559,63 @@ def _repair_t_junctions(
             )
         return faces, 0
 
-    face_list: list[list[int]] = faces.tolist()
-    removed_host: set[int] = set()
-    edge_to_hosts: dict[tuple[int, int], list[int]] = {}
-    for fi, tri in enumerate(face_list):
-        a, b, c = tri
-        for u, v in ((a, b), (b, c), (c, a)):
-            key = (u, v) if u < v else (v, u)
-            edge_to_hosts.setdefault(key, []).append(fi)
-
-    added_faces = 0
+    edits = LocalTopologyEdits(
+        vertices,
+        faces,
+        displacement=t_junction_tolerance,
+        check_intersections=check_self_intersections,
+        junction_tolerance=t_junction_tolerance,
+    )
     splits_applied = 0
-
     for item in t_junctions:
-        vid = int(item["vertex"])
-        ea, eb = int(item["edge"][0]), int(item["edge"][1])
-        key = (ea, eb) if ea < eb else (eb, ea)
-        hosts = [fi for fi in edge_to_hosts.get(key, []) if fi not in removed_host]
+        vertex = int(item["vertex"])
+        a, b = item["edge"]
+        hosts = edits.host_edges(a, b)
         if not hosts:
             continue
-        if added_faces + len(hosts) > max_added_faces:
-            _record_region(
-                rejected,
-                rejected_total,
-                max_items,
-                defect="t_junctions",
-                reason="face_growth_budget_exhausted",
-                point=item["point"],
-                origin=origin,
-            )
-            continue
-
-        # Validate every host triangle split before committing this T-junction.
-        new_tris: list[list[int]] = []
-        ok = True
-        for fi in hosts:
-            tri = face_list[fi]
-            if vid in tri:
-                ok = False
-                break
-            # Find directed edge matching (ea, eb) inside tri to preserve winding.
-            found_edge = False
-            for idx in range(3):
-                u = tri[idx]
-                v = tri[(idx + 1) % 3]
-                w = tri[(idx + 2) % 3]
-                if (u == ea and v == eb) or (u == eb and v == ea):
-                    t1 = [u, vid, w]
-                    t2 = [vid, v, w]
-                    orig_cross = np.cross(vertices[v] - vertices[u], vertices[w] - vertices[u])
-                    orig_norm = float(np.linalg.norm(orig_cross))
-                    if orig_norm <= 2.0 * _DEGENERATE_AREA_EPS:
-                        ok = False
-                        break
-                    orig_n = orig_cross / orig_norm
-                    for cand in (t1, t2):
-                        c_cross = np.cross(
-                            vertices[cand[1]] - vertices[cand[0]],
-                            vertices[cand[2]] - vertices[cand[0]],
-                        )
-                        c_norm = float(np.linalg.norm(c_cross))
-                        if c_norm <= 2.0 * _DEGENERATE_AREA_EPS:
-                            ok = False
-                            break
-                        if float(np.dot(c_cross / c_norm, orig_n)) < 0.5:
-                            ok = False
-                            break
-                    if ok:
-                        new_tris.append(t1)
-                        new_tris.append(t2)
-                    found_edge = True
+        reason = None
+        replacements: dict[int, tuple[int, int, int]] = {}
+        parents: dict[int, int] = {}
+        if edits.next_face + len(hosts) - len(faces) > max_added_faces:
+            reason = "face_growth_budget_exhausted"
+        else:
+            for face_id in hosts:
+                face = edits.face(face_id)
+                if vertex in face:
+                    reason = "host_already_contains_t_junction_vertex"
                     break
-            if not found_edge or not ok:
-                ok = False
-                break
-
-        if not ok:
+                other_index = next(index for index, vid in enumerate(face) if vid not in (a, b))
+                u = face[(other_index + 1) % 3]
+                v = face[(other_index + 2) % 3]
+                w = face[other_index]
+                left = (u, vertex, w)
+                right = (vertex, v, w)
+                if not preserves_normal(vertices, face, left) or not preserves_normal(
+                    vertices, face, right
+                ):
+                    reason = "split_would_create_degenerate_or_flipped_face"
+                    break
+                child_id = edits.next_face + len(parents)
+                replacements[face_id] = left
+                replacements[child_id] = right
+                parents[child_id] = face_id
+            if reason is None:
+                defect_reason = edits.rejection(replacements, parents, split=(a, vertex, b))
+                if defect_reason is not None:
+                    reason = f"split_{defect_reason}"
+        if reason is not None:
             _record_region(
                 rejected,
                 rejected_total,
                 max_items,
                 defect="t_junctions",
-                reason="split_would_create_degenerate_or_flipped_face",
+                reason=reason,
                 point=item["point"],
                 origin=origin,
             )
             continue
 
-        # Commit split: replace each host with two children.
-        for fi in hosts:
-            removed_host.add(fi)
-        for cand in new_tris:
-            new_fi = len(face_list)
-            face_list.append(cand)
-            a, b, c = cand
-            for u, v in ((a, b), (b, c), (c, a)):
-                ekey = (u, v) if u < v else (v, u)
-                edge_to_hosts.setdefault(ekey, []).append(new_fi)
-        added_faces += len(hosts)
+        edits.commit(replacements, parents)
         splits_applied += 1
         _record_region(
             accepted,
@@ -640,10 +627,7 @@ def _repair_t_junctions(
             origin=origin,
         )
 
-    if not splits_applied:
-        return faces, 0
-    kept = [tri for idx, tri in enumerate(face_list) if idx not in removed_host]
-    return np.asarray(kept, dtype=np.int64), splits_applied
+    return (edits.result(), splits_applied) if splits_applied else (faces, 0)
 
 
 def _repair_self_intersections(
@@ -763,14 +747,14 @@ def repair_mesh_topology(
     max_items = int(cfg["max_reported_locations"])
     origin = np.asarray(source_origin, dtype=np.float64) if source_origin is not None else None
 
-    before_full = validate_mesh_topology(
+    current_report = validate_mesh_topology(
         mesh,
         voxel_size=voxel_size,
         settings=cfg,
         source_origin=origin,
-        return_details=True,
+        return_details=mode == "repair",
     )
-    before_report = _strip_internal_details(before_full)
+    before_report = _strip_internal_details(current_report)
     before_geom = _geometry_summary(mesh, origin)
     log(
         "[topology_validation] "
@@ -821,13 +805,79 @@ def repair_mesh_topology(
 
     work_v = np.asarray(mesh.vertices, dtype=np.float64).copy()
     work_f = np.asarray(mesh.faces, dtype=np.int64).copy()
+    merge_tolerance = float(cfg["vertex_merge_tolerance_voxels"]) * voxel_size
+    duplicate_limit = (
+        before_report["counts"]["duplicate_vertices"] if cfg["merge_coincident_vertices"] else None
+    )
 
-    # Pass 1: Conservative cleanup of degenerate/duplicate faces and unused vertices.
-    work_v, work_f, deg_rem, dup_rem, unused_rem = _cleanup_degenerate_and_duplicate(work_v, work_f)
-    repairs_applied["degenerate_faces_removed"] = deg_rem
-    repairs_applied["duplicate_faces_removed"] = dup_rem
-    repairs_applied["unused_vertices_removed"] = unused_rem
+    def _validate_candidate(vertices: np.ndarray, faces: np.ndarray) -> dict[str, Any]:
+        return validate_mesh_topology(
+            trimesh.Trimesh(vertices=vertices, faces=faces, process=False),
+            voxel_size=voxel_size,
+            settings=cfg,
+            source_origin=origin,
+            return_details=True,
+        )
+
+    def _commit_pass(
+        name: str,
+        vertices: np.ndarray,
+        faces: np.ndarray,
+        accepted_before: int,
+        *,
+        candidate_report: dict[str, Any] | None = None,
+    ) -> bool:
+        nonlocal current_report, work_v, work_f
+        if candidate_report is None:
+            candidate_report = _validate_candidate(vertices, faces)
+        counts = current_report["counts"]
+        candidate_counts = candidate_report["counts"]
+        reasons = [
+            f"{key}_increased:{counts[key]}->{candidate_counts[key]}"
+            for key in _TRACKED_DEFECT_KEYS
+            if candidate_counts[key] > counts[key]
+        ]
+        if duplicate_limit is not None and candidate_counts["duplicate_vertices"] > duplicate_limit:
+            reasons.append(
+                f"duplicate_vertices_increased:{duplicate_limit}->{candidate_counts['duplicate_vertices']}"
+            )
+        if reasons:
+            reason = ",".join(reasons)
+            rolled_back.append(f"{name}:{reason}")
+            # Accepted entries must describe edits that survived the full-mesh audit.
+            del accepted[accepted_before:]
+            accepted_total[0] = accepted_before
+            _record_region(
+                rejected,
+                rejected_total,
+                max_items,
+                defect=name,
+                reason=f"rolled_back:{reason}",
+                point=work_v.mean(axis=0) if len(work_v) else [0.0, 0.0, 0.0],
+                origin=origin,
+            )
+            return False
+        work_v, work_f = vertices, faces
+        current_report = candidate_report
+        return True
+
+    # Share the last committed validation with the next pass, including its defect IDs.
+    cand_v, cand_f, deg_rem, dup_rem, unused_rem = _cleanup_degenerate_and_duplicate(work_v, work_f)
+    cleaned = False
     if deg_rem or dup_rem or unused_rem:
+        cleaned = _commit_pass("cleanup", cand_v, cand_f, 0)
+    if not cleaned and dup_rem:
+        # Dropping duplicate faces can expose a winding defect on an edge they
+        # shared. Keep the independent removal of invalid and unused geometry.
+        cand_v, cand_f, deg_rem, dup_rem, unused_rem = _cleanup_degenerate_and_duplicate(
+            work_v, work_f, remove_duplicates=False
+        )
+        if deg_rem or unused_rem:
+            cleaned = _commit_pass("invalid_geometry_cleanup", cand_v, cand_f, 0)
+    if cleaned:
+        repairs_applied["degenerate_faces_removed"] = deg_rem
+        repairs_applied["duplicate_faces_removed"] = dup_rem
+        repairs_applied["unused_vertices_removed"] = unused_rem
         _record_region(
             accepted,
             accepted_total,
@@ -838,82 +888,30 @@ def repair_mesh_topology(
             origin=origin,
         )
 
-    current_counts = dict(before_report["counts"])
-
-    def _run_guarded_pass(
-        pass_name: str,
-        prev_v: np.ndarray,
-        prev_f: np.ndarray,
-        cand_v: np.ndarray,
-        cand_f: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, bool]:
-        nonlocal current_counts
-        if np.array_equal(prev_v, cand_v) and np.array_equal(prev_f, cand_f):
-            return prev_v, prev_f, True
-        check_si = bool(
-            cfg["check_self_intersections"]
-            and pass_name in {"vertex_merge", "t_junctions", "self_intersections"}
-        )
-        check_tj = bool(cfg["check_t_junctions"] and pass_name in {"vertex_merge", "t_junctions"})
-        pass_cfg = {
-            **cfg,
-            "check_self_intersections": check_si,
-            "check_t_junctions": check_tj,
-        }
-        cand_mesh = trimesh.Trimesh(vertices=cand_v, faces=cand_f, process=False)
-        after_pass = validate_mesh_topology(cand_mesh, voxel_size=voxel_size, settings=pass_cfg)
-        keys_to_check = [
-            key
-            for key in _TRACKED_DEFECT_KEYS
-            if (key != "self_intersections" or check_si) and (key != "t_junctions" or check_tj)
-        ]
-        reasons = [
-            f"{key}_increased:{current_counts[key]}->{after_pass['counts'][key]}"
-            for key in keys_to_check
-            if after_pass["counts"][key] > current_counts[key]
-        ]
-        if reasons:
-            rolled_back.append(f"{pass_name}:{','.join(reasons)}")
-            _record_region(
-                rejected,
-                rejected_total,
-                max_items,
-                defect=pass_name,
-                reason=f"rolled_back:{','.join(reasons)}",
-                point=prev_v.mean(axis=0) if len(prev_v) else [0.0, 0.0, 0.0],
-                origin=origin,
-            )
-            return prev_v, prev_f, False
-        for key in keys_to_check:
-            current_counts[key] = after_pass["counts"][key]
-        return cand_v, cand_f, True
-
-    # Pass 2: Conservative coincident vertex merge (preserves opposite-facing thin sheets).
-    if cfg["merge_coincident_vertices"] and len(work_f):
-        cur_details = validate_mesh_topology(
-            trimesh.Trimesh(vertices=work_v, faces=work_f, process=False),
-            voxel_size=voxel_size,
-            settings={**cfg, "check_self_intersections": False, "check_t_junctions": False},
-            return_details=True,
-        )["_details"]
+    t_junction_tolerance = (
+        float(cfg["t_junction_tolerance_voxels"]) * voxel_size if cfg["check_t_junctions"] else 0.0
+    )
+    if cfg["merge_coincident_vertices"] and current_report["_details"]["duplicate_vertex_pairs"]:
+        accepted_before = accepted_total[0]
         cand_v, cand_f, merged = _merge_coincident_vertices_conservative(
             work_v,
             work_f,
-            cur_details["duplicate_vertex_pairs"],
+            current_report["_details"]["duplicate_vertex_pairs"],
             origin=origin,
             accepted=accepted,
             accepted_total=accepted_total,
             rejected=rejected,
             rejected_total=rejected_total,
             max_items=max_items,
+            check_self_intersections=bool(cfg["check_self_intersections"]),
+            t_junction_tolerance=t_junction_tolerance,
+            merge_tolerance=merge_tolerance,
         )
-        if merged:
-            work_v, work_f, ok = _run_guarded_pass("vertex_merge", work_v, work_f, cand_v, cand_f)
-            if ok:
-                repairs_applied["duplicate_vertices_merged"] = merged
+        if merged and _commit_pass("vertex_merge", cand_v, cand_f, accepted_before):
+            repairs_applied["duplicate_vertices_merged"] = merged
 
-    # Pass 3: Winding / normal orientation consistency.
-    if cfg["repair_winding"] and len(work_f):
+    if cfg["repair_winding"] and current_report["_details"]["winding_inconsistencies"]:
+        accepted_before = accepted_total[0]
         cand_f, flipped = _repair_winding_consistency(
             work_v,
             work_f,
@@ -924,43 +922,32 @@ def repair_mesh_topology(
             rejected_total=rejected_total,
             max_items=max_items,
         )
-        if flipped:
-            work_v, work_f, ok = _run_guarded_pass("winding", work_v, work_f, work_v, cand_f)
-            if ok:
-                repairs_applied["faces_reoriented"] = flipped
+        if flipped and _commit_pass("winding", work_v, cand_f, accepted_before):
+            repairs_applied["faces_reoriented"] = flipped
 
-    # Pass 4: T-junction splitting (must run BEFORE pinch-vertex splitting because
-    # T-junction endpoint vertices temporarily look like two disconnected fans).
-    if cfg["repair_t_junctions"] and cfg["check_t_junctions"] and len(work_f):
-        tj_details = validate_mesh_topology(
-            trimesh.Trimesh(vertices=work_v, faces=work_f, process=False),
-            voxel_size=voxel_size,
-            settings={**cfg, "check_self_intersections": False, "check_t_junctions": True},
-            return_details=True,
-        )["_details"]["t_junctions"]
-        if tj_details:
-            cand_f, splits = _repair_t_junctions(
-                work_v,
-                work_f,
-                tj_details,
-                max_growth_ratio=float(cfg["max_t_junction_face_growth_ratio"]),
-                origin=origin,
-                accepted=accepted,
-                accepted_total=accepted_total,
-                rejected=rejected,
-                rejected_total=rejected_total,
-                max_items=max_items,
-            )
-            if splits:
-                work_v, work_f, ok = _run_guarded_pass(
-                    "t_junctions", work_v, work_f, work_v, cand_f
-                )
-                if ok:
-                    repairs_applied["t_junctions_split"] = splits
+    # Split T-junctions before pinch vertices. A junction can join two disconnected fans.
+    if cfg["repair_t_junctions"] and current_report["_details"]["t_junctions"]:
+        accepted_before = accepted_total[0]
+        cand_f, splits = _repair_t_junctions(
+            work_v,
+            work_f,
+            current_report["_details"]["t_junctions"],
+            max_growth_ratio=float(cfg["max_t_junction_face_growth_ratio"]),
+            origin=origin,
+            accepted=accepted,
+            accepted_total=accepted_total,
+            rejected=rejected,
+            rejected_total=rejected_total,
+            max_items=max_items,
+            check_self_intersections=bool(cfg["check_self_intersections"]),
+            t_junction_tolerance=t_junction_tolerance,
+        )
+        if splits and _commit_pass("t_junctions", work_v, cand_f, accepted_before):
+            repairs_applied["t_junctions_split"] = splits
 
-    # Pass 5: Non-manifold edges (tiny hanging fins only) and pinch vertex splitting.
-    if cfg["repair_non_manifold"] and len(work_f):
-        cand_v, cand_f, fins_removed, verts_split = _repair_non_manifold(
+    if cfg["repair_non_manifold"] and current_report["_details"]["non_manifold_edges"]:
+        accepted_before = accepted_total[0]
+        cand_v, cand_f, fins_removed = _remove_non_manifold_fins(
             work_v,
             work_f,
             origin=origin,
@@ -970,64 +957,92 @@ def repair_mesh_topology(
             rejected_total=rejected_total,
             max_items=max_items,
         )
-        if fins_removed or verts_split:
-            work_v, work_f, ok = _run_guarded_pass("non_manifold", work_v, work_f, cand_v, cand_f)
-            if ok:
-                repairs_applied["non_manifold_fins_removed"] = fins_removed
-                repairs_applied["pinch_vertices_split"] = verts_split
+        if fins_removed and _commit_pass("non_manifold_fins", cand_v, cand_f, accepted_before):
+            repairs_applied["non_manifold_fins_removed"] = fins_removed
 
-    # Pass 6: Self-intersection repair (tiny hanging sliver fins only; retain ambiguous pairs).
-    if cfg["repair_self_intersections"] and cfg["check_self_intersections"] and len(work_f):
-        si_details = validate_mesh_topology(
-            trimesh.Trimesh(vertices=work_v, faces=work_f, process=False),
-            voxel_size=voxel_size,
-            settings={**cfg, "check_self_intersections": True, "check_t_junctions": False},
-            return_details=True,
-        )["_details"]["self_intersection_pairs"]
-        if si_details:
-            cand_v, cand_f, slivers_removed = _repair_self_intersections(
+    fans = {
+        vid: vertex_fans
+        for vid, vertex_fans in current_report["_details"]["non_manifold_vertex_fans"].items()
+        if len(vertex_fans) > 1
+    }
+    if cfg["repair_non_manifold"] and fans:
+        cand_v, cand_f, originals = _split_pinch_vertices(work_v, work_f, fans)
+        candidate_report = _validate_candidate(cand_v, cand_f)
+        exposures = _pinch_split_exposures(
+            current_report["_details"], candidate_report["_details"], work_f, originals, set(fans)
+        )
+        if (
+            duplicate_limit is not None
+            and candidate_report["counts"]["duplicate_vertices"] > duplicate_limit
+        ):
+            available = duplicate_limit - current_report["counts"]["duplicate_vertices"]
+            over_budget = _pinch_duplicate_budget(
                 work_v,
-                work_f,
-                si_details,
-                origin=origin,
-                accepted=accepted,
-                accepted_total=accepted_total,
-                rejected=rejected,
-                rejected_total=rejected_total,
-                max_items=max_items,
+                {vid: fan for vid, fan in fans.items() if vid not in exposures},
+                current_report["_details"]["duplicate_vertex_pairs"],
+                tolerance=merge_tolerance,
+                budget=available,
             )
-            if slivers_removed:
-                work_v, work_f, ok = _run_guarded_pass(
-                    "self_intersections", work_v, work_f, cand_v, cand_f
-                )
-                if ok:
-                    repairs_applied["self_intersection_slivers_removed"] = slivers_removed
+            for vid in over_budget:
+                exposures[vid] = {"coincident_duplicate_budget_exceeded"}
+        for vid, reasons in sorted(exposures.items()):
+            del fans[vid]
+            _record_region(
+                rejected,
+                rejected_total,
+                max_items,
+                defect="non_manifold_vertices",
+                reason=",".join(sorted(reasons)),
+                point=work_v[vid],
+                origin=origin,
+            )
+        if fans:
+            if exposures:
+                cand_v, cand_f, _ = _split_pinch_vertices(work_v, work_f, fans)
+                candidate_report = _validate_candidate(cand_v, cand_f)
+            if _commit_pass(
+                "pinch_vertices",
+                cand_v,
+                cand_f,
+                accepted_total[0],
+                candidate_report=candidate_report,
+            ):
+                repairs_applied["pinch_vertices_split"] = len(fans)
+                for vid, vertex_fans in fans.items():
+                    _record_region(
+                        accepted,
+                        accepted_total,
+                        max_items,
+                        defect="non_manifold_vertices",
+                        reason=f"split_pinch_vertex_into_{len(vertex_fans)}_fans",
+                        point=work_v[vid],
+                        origin=origin,
+                    )
 
-    # Final compaction and validation.
-    work_v, work_f = _compact_mesh_arrays(work_v, work_f)
-    any_change = any(value > 0 for value in repairs_applied.values())
-    if not any_change:
+    if cfg["repair_self_intersections"] and current_report["_details"]["self_intersection_pairs"]:
+        accepted_before = accepted_total[0]
+        cand_v, cand_f, slivers_removed = _repair_self_intersections(
+            work_v,
+            work_f,
+            current_report["_details"]["self_intersection_pairs"],
+            origin=origin,
+            accepted=accepted,
+            accepted_total=accepted_total,
+            rejected=rejected,
+            rejected_total=rejected_total,
+            max_items=max_items,
+        )
+        if slivers_removed and _commit_pass("self_intersections", cand_v, cand_f, accepted_before):
+            repairs_applied["self_intersection_slivers_removed"] = slivers_removed
+
+    if any(repairs_applied.values()):
+        result = trimesh.Trimesh(vertices=work_v, faces=work_f, process=False)
+        after_report = _strip_internal_details(current_report)
+        after_geom = _geometry_summary(result, origin)
+    else:
         result = mesh
         after_report = before_report
         after_geom = before_geom
-    else:
-        result = trimesh.Trimesh(vertices=work_v, faces=work_f, process=False)
-        after_report = validate_mesh_topology(
-            result, voxel_size=voxel_size, settings=cfg, source_origin=origin
-        )
-        # Global safety guard: never return a mesh with strictly worse tracked defects.
-        regressed = [
-            key
-            for key in _TRACKED_DEFECT_KEYS
-            if after_report["counts"][key] > before_report["counts"][key]
-        ]
-        if regressed:
-            rolled_back.append(f"global:{','.join(regressed)}")
-            result = mesh
-            after_report = before_report
-            after_geom = before_geom
-        else:
-            after_geom = _geometry_summary(result, origin)
 
     if metrics is not None:
         metrics.update(
