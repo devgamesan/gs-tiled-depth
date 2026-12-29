@@ -469,3 +469,88 @@ def test_continuous_undulating_terrain_does_not_create_artificial_terraces() -> 
     )
     topo = edge_topology_counts(np.asarray(result.faces), len(result.vertices))
     assert topo["non_manifold_edges"] == 0
+
+
+def test_rasterize_and_trace_loops_helpers() -> None:
+    from gs_tiled_depth.floor_box_replacement import (
+        _loop_signed_area,
+        _rasterize_triangles_uv,
+        _trace_grid_loops,
+    )
+
+    tri_u = np.array([[0.05, 0.95, 0.05]], dtype=np.float64)
+    tri_v = np.array([[0.05, 0.05, 0.95]], dtype=np.float64)
+    bary = np.zeros((10, 10), dtype=bool)
+    _rasterize_triangles_uv(tri_u, tri_v, 0.0, 0.0, 0.1, 10, 10, bary, mark_all_overlap=False)
+    assert bary[0, 0] and bary[8, 0] and bary[0, 8]
+    assert not bary[9, 9]
+
+    overlap = np.zeros((10, 10), dtype=bool)
+    _rasterize_triangles_uv(tri_u, tri_v, 0.0, 0.0, 0.1, 10, 10, overlap, mark_all_overlap=True)
+    assert overlap[:10, :10].sum() == 100
+    assert overlap[9, 9]
+
+    # 5x5 square with a 1x1 hole in the center -> 1 CCW outer loop + 1 CW hole loop.
+    mask = np.ones((5, 5), dtype=bool)
+    mask[2, 2] = False
+    loops = _trace_grid_loops(mask)
+    areas = sorted(_loop_signed_area(lp) for lp in loops)
+    assert len(loops) == 2
+    assert areas == pytest.approx([-1.0, 25.0])
+
+
+def test_blend_box_perimeters_in_place_matches_copy() -> None:
+    from gs_tiled_depth.floor_box_replacement import _blend_box_perimeters
+
+    skirt = _make_grid_floor(
+        size_x=0.28,
+        size_y=1.6,
+        step=0.04,
+        up_axis="Y",
+        height_fn=lambda x, y: np.full_like(x, LEVEL + 0.015),
+    )
+    skirt.apply_translation((1.10, 0.0, 0.0))
+    verts = np.asarray(skirt.vertices, dtype=np.float64)
+    faces = np.asarray(skirt.faces, dtype=np.int64)
+    tris = verts[faces]
+    cross = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    up_areas = (cross[:, 1] * 0.5).astype(np.float32)
+    tot_areas = (np.linalg.norm(cross, axis=1) * 0.5).astype(np.float32)
+    record = {
+        "rect_mask": np.ones((25, 25), dtype=bool),
+        "cell_size": 0.08,
+        "u_min": -1.0,
+        "v_min": -1.0,
+        "origin_xz": np.zeros(2, dtype=np.float64),
+        "cos_a": 1.0,
+        "sin_a": 0.0,
+        "normal_vec": np.array([0.0, 1.0, 0.0], dtype=np.float64),
+        "offset_val": -LEVEL,
+        "world_x_min": -1.0,
+        "world_x_max": 1.0,
+        "world_z_min": -1.0,
+        "world_z_max": 1.0,
+    }
+    copied, count_copy, rb_copy = _blend_box_perimeters(
+        verts, faces, up_areas, tot_areas, None, [record], 0.12, 0.03, in_place=False
+    )
+    inplace_verts = verts.copy()
+    moved_out: list[np.ndarray] = []
+    inplace, count_ip, rb_ip = _blend_box_perimeters(
+        inplace_verts,
+        faces,
+        up_areas,
+        tot_areas,
+        None,
+        [record],
+        0.12,
+        0.03,
+        in_place=True,
+        moved_vertices_out=moved_out,
+    )
+    assert inplace is inplace_verts
+    assert count_ip == count_copy > 0
+    assert rb_ip == rb_copy
+    np.testing.assert_array_equal(inplace, copied)
+    expected_moved = np.flatnonzero(np.any(copied != verts, axis=1))
+    np.testing.assert_array_equal(np.sort(np.concatenate(moved_out)), expected_moved)

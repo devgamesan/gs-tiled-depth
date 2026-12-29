@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import gc
 from collections.abc import Callable
 from typing import Any
 
 import mapbox_earcut
 import numpy as np
 import trimesh
+from numba import njit
 from scipy.ndimage import binary_closing, binary_fill_holes, distance_transform_edt, gaussian_filter
 from scipy.ndimage import label as nd_label
 from scipy.sparse import csr_matrix
@@ -88,9 +90,9 @@ def _face_areas_and_normals_y_up(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute upward projected areas, total areas, and centers in batches."""
     n_faces = len(faces)
-    upward_areas = np.empty(n_faces, dtype=np.float64)
-    total_areas = np.empty(n_faces, dtype=np.float64)
-    centers = np.empty((n_faces, 3), dtype=np.float64)
+    upward_areas = np.empty(n_faces, dtype=np.float32)
+    total_areas = np.empty(n_faces, dtype=np.float32)
+    centers = np.empty((n_faces, 3), dtype=np.float32)
     for start in range(0, n_faces, _FACE_BATCH_SIZE):
         stop = min(start + _FACE_BATCH_SIZE, n_faces)
         tris = vertices[faces[start:stop]]
@@ -149,6 +151,68 @@ def _unproject_xz(
     return np.column_stack((x, z))
 
 
+@njit(cache=True)
+def _rasterize_overlap_numba(
+    u0: np.ndarray,
+    u1: np.ndarray,
+    v0: np.ndarray,
+    v1: np.ndarray,
+    multi: np.ndarray,
+    target: np.ndarray,
+) -> None:
+    for idx in range(len(multi)):
+        i = multi[idx]
+        for iu in range(u0[i], u1[i] + 1):
+            for iv in range(v0[i], v1[i] + 1):
+                target[iu, iv] = True
+
+
+@njit(cache=True)
+def _rasterize_barycentric_numba(
+    tri_u: np.ndarray,
+    tri_v: np.ndarray,
+    u0: np.ndarray,
+    u1: np.ndarray,
+    v0: np.ndarray,
+    v1: np.ndarray,
+    multi: np.ndarray,
+    u_min: float,
+    v_min: float,
+    cell_size: float,
+    target: np.ndarray,
+) -> None:
+    for idx in range(len(multi)):
+        i = multi[idx]
+        ax = tri_u[i, 0]
+        bx = tri_u[i, 1]
+        cx = tri_u[i, 2]
+        ay = tri_v[i, 0]
+        by = tri_v[i, 1]
+        cy = tri_v[i, 2]
+        denom = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+        if abs(denom) <= 1e-18:
+            continue
+        inv_denom = 1.0 / denom
+        c_bc = by - cy
+        c_cb = cx - bx
+        c_ca = cy - ay
+        c_ac = ax - cx
+        for iu in range(u0[i], u1[i] + 1):
+            pu = u_min + (iu + 0.5) * cell_size - cx
+            w1_u = c_bc * pu
+            w2_u = c_ca * pu
+            for iv in range(v0[i], v1[i] + 1):
+                pv = v_min + (iv + 0.5) * cell_size - cy
+                w1 = (w1_u + c_cb * pv) * inv_denom
+                if w1 < -1e-6:
+                    continue
+                w2 = (w2_u + c_ac * pv) * inv_denom
+                if w2 < -1e-6:
+                    continue
+                if 1.0 - w1 - w2 >= -1e-6:
+                    target[iu, iv] = True
+
+
 def _rasterize_triangles_uv(
     tri_u: np.ndarray,
     tri_v: np.ndarray,
@@ -197,29 +261,22 @@ def _rasterize_triangles_uv(
         return
 
     if mark_all_overlap:
-        for i in multi:
-            target[u0[i] : u1[i] + 1, v0[i] : v1[i] + 1] = True
+        _rasterize_overlap_numba(u0, u1, v0, v1, multi, target)
         return
 
-    # For multi-cell triangles, test cell centers with exact barycentric sign test.
-    # For small triangles (common in 2 cm meshes), loop is fast and exact.
-    for i in multi:
-        iu0, iu1, iv0, iv1 = int(u0[i]), int(u1[i]), int(v0[i]), int(v1[i])
-        ax, bx, cx = float(tri_u[i, 0]), float(tri_u[i, 1]), float(tri_u[i, 2])
-        ay, by, cy = float(tri_v[i, 0]), float(tri_v[i, 1]), float(tri_v[i, 2])
-        denom = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
-        if abs(denom) <= 1e-18:
-            continue
-        inv_denom = 1.0 / denom
-        pu = u_min + (np.arange(iu0, iu1 + 1, dtype=np.float64) + 0.5) * cell_size
-        pv = v_min + (np.arange(iv0, iv1 + 1, dtype=np.float64) + 0.5) * cell_size
-        gu = pu[:, None]
-        gv = pv[None, :]
-        w1 = ((by - cy) * (gu - cx) + (cx - bx) * (gv - cy)) * inv_denom
-        w2 = ((cy - ay) * (gu - cx) + (ax - cx) * (gv - cy)) * inv_denom
-        w3 = 1.0 - w1 - w2
-        inside = (w1 >= -1e-6) & (w2 >= -1e-6) & (w3 >= -1e-6)
-        target[iu0 : iu1 + 1, iv0 : iv1 + 1] |= inside
+    _rasterize_barycentric_numba(
+        np.ascontiguousarray(tri_u, dtype=np.float64),
+        np.ascontiguousarray(tri_v, dtype=np.float64),
+        u0,
+        u1,
+        v0,
+        v1,
+        multi,
+        float(u_min),
+        float(v_min),
+        float(cell_size),
+        target,
+    )
 
 
 def _largest_rectangle(
@@ -335,22 +392,29 @@ def _merge_adjacent_rectangles(
 
 def _trace_grid_loops(comp_mask: np.ndarray) -> list[list[tuple[int, int]]]:
     """Trace simple directed boundary loops around a 4-connected boolean mask."""
-    rows, cols = comp_mask.shape
+    mask = np.asarray(comp_mask, dtype=bool)
+    if not mask.size or not np.any(mask):
+        return []
+    padded = np.pad(mask, 1, mode="constant", constant_values=False)
     outgoing: dict[tuple[int, int], list[tuple[int, int]]] = {}
 
-    def _add_edge(a: tuple[int, int], b: tuple[int, int]) -> None:
-        outgoing.setdefault(a, []).append(b)
+    def _add_edges(rs: np.ndarray, cs: np.ndarray, dr0: int, dc0: int, dr1: int, dc1: int) -> None:
+        if not len(rs):
+            return
+        for r_val, c_val in zip(rs.tolist(), cs.tolist(), strict=True):
+            a = (r_val + dr0, c_val + dc0)
+            b = (r_val + dr1, c_val + dc1)
+            outgoing.setdefault(a, []).append(b)
 
-    rs, cs = np.nonzero(comp_mask)
-    for r_val, c_val in zip(rs.tolist(), cs.tolist(), strict=True):
-        if c_val == 0 or not comp_mask[r_val, c_val - 1]:
-            _add_edge((r_val, c_val), (r_val + 1, c_val))
-        if r_val == rows - 1 or not comp_mask[r_val + 1, c_val]:
-            _add_edge((r_val + 1, c_val), (r_val + 1, c_val + 1))
-        if c_val == cols - 1 or not comp_mask[r_val, c_val + 1]:
-            _add_edge((r_val + 1, c_val + 1), (r_val, c_val + 1))
-        if r_val == 0 or not comp_mask[r_val - 1, c_val]:
-            _add_edge((r_val, c_val + 1), (r_val, c_val))
+    # Vectorized boundary-edge extraction (only O(perimeter) entries touch Python).
+    lr, lc = np.nonzero(mask & ~padded[1:-1, :-2])
+    _add_edges(lr, lc, 0, 0, 1, 0)
+    br, bc = np.nonzero(mask & ~padded[2:, 1:-1])
+    _add_edges(br, bc, 1, 0, 1, 1)
+    rr, rc = np.nonzero(mask & ~padded[1:-1, 2:])
+    _add_edges(rr, rc, 1, 1, 0, 1)
+    tr, tc = np.nonzero(mask & ~padded[:-2, 1:-1])
+    _add_edges(tr, tc, 0, 1, 0, 0)
 
     loops: list[list[tuple[int, int]]] = []
     while outgoing:
@@ -674,31 +738,88 @@ def _blend_box_perimeters(
     region_records: list[dict[str, Any]],
     blend_width: float,
     max_delta: float,
+    *,
+    in_place: bool = False,
+    moved_vertices_out: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, int, int]:
     """Smoothly blend unanchored retained floor vertices near slab perimeters."""
     if not len(kept_faces) or not region_records or blend_width <= 0 or max_delta <= 0:
         return vertices, 0, 0
 
     n_verts = len(vertices)
-    referenced = np.zeros(n_verts, dtype=bool)
-    referenced[kept_faces.ravel()] = True
+    union_wx0 = min(float(rec["world_x_min"]) for rec in region_records) - blend_width
+    union_wx1 = max(float(rec["world_x_max"]) for rec in region_records) + blend_width
+    union_wz0 = min(float(rec["world_z_min"]) for rec in region_records) - blend_width
+    union_wz1 = max(float(rec["world_z_max"]) for rec in region_records) + blend_width
 
-    # Anchor vertices touching steep/vertical/downward faces or semantic non-floor faces.
-    cos_limit = float(np.cos(np.deg2rad(45.0)))
-    steep_or_down = (kept_upward_areas / np.maximum(kept_total_areas, 1e-18)) < cos_limit
-    anchor_faces = steep_or_down
-    if non_floor_kept_mask is not None:
-        anchor_faces = anchor_faces | non_floor_kept_mask
-    anchored = np.zeros(n_verts, dtype=bool)
-    if np.any(anchor_faces):
-        anchored[kept_faces[anchor_faces].ravel()] = True
-    movable_mask = referenced & ~anchored
-    if not np.any(movable_mask):
+    # Restrict all blend state to vertices inside the union XZ AABB of accepted regions.
+    cand_mask = np.zeros(n_verts, dtype=bool)
+    any_cand = False
+    for start in range(0, n_verts, _FACE_BATCH_SIZE):
+        stop = min(start + _FACE_BATCH_SIZE, n_verts)
+        vx = vertices[start:stop, 0]
+        vz = vertices[start:stop, 2]
+        m = (vx >= union_wx0) & (vx <= union_wx1) & (vz >= union_wz0) & (vz <= union_wz1)
+        if np.any(m):
+            cand_mask[start:stop] = m
+            any_cand = True
+    if not any_cand:
         return vertices, 0, 0
 
-    best_weight = np.zeros(n_verts, dtype=np.float64)
-    best_delta = np.zeros(n_verts, dtype=np.float64)
-    movable_ids = np.flatnonzero(movable_mask)
+    cand_vids = np.flatnonzero(cand_mask)
+    n_cand = len(cand_vids)
+    # Collect kept faces touching any candidate vertex (chunked to avoid (F, 3) bool spike).
+    cand_face_chunks: list[np.ndarray] = []
+    for start in range(0, len(kept_faces), _FACE_BATCH_SIZE):
+        stop = min(start + _FACE_BATCH_SIZE, len(kept_faces))
+        hit = np.flatnonzero(cand_mask[kept_faces[start:stop]].any(axis=1))
+        if len(hit):
+            cand_face_chunks.append(hit + start)
+    del cand_mask
+    if not cand_face_chunks:
+        return vertices, 0, 0
+    cand_face_ids = np.concatenate(cand_face_chunks)
+    del cand_face_chunks
+    cand_faces = kept_faces[cand_face_ids]
+
+    # Anchor candidate vertices touching steep/vertical/downward or semantic non-floor faces.
+    cos_limit = float(np.cos(np.deg2rad(45.0)))
+    c_up = kept_upward_areas[cand_face_ids]
+    c_tot = kept_total_areas[cand_face_ids]
+    steep_or_down = (c_up / np.maximum(c_tot, 1e-18)) < cos_limit
+    anchor_faces = steep_or_down
+    if non_floor_kept_mask is not None:
+        anchor_faces = anchor_faces | non_floor_kept_mask[cand_face_ids]
+    del cand_face_ids, c_up, c_tot
+
+    referenced_local = np.zeros(n_cand, dtype=bool)
+    flat_cf = cand_faces.ravel()
+    pos_all = np.searchsorted(cand_vids, flat_cf)
+    in_cand = pos_all < n_cand
+    in_cand[in_cand] &= cand_vids[pos_all[in_cand]] == flat_cf[in_cand]
+    referenced_local[pos_all[in_cand]] = True
+    del flat_cf, pos_all, in_cand
+
+    anchored_local = np.zeros(n_cand, dtype=bool)
+    if np.any(anchor_faces):
+        flat_af = cand_faces[anchor_faces].ravel()
+        pos_af = np.searchsorted(cand_vids, flat_af)
+        in_af = pos_af < n_cand
+        in_af[in_af] &= cand_vids[pos_af[in_af]] == flat_af[in_af]
+        anchored_local[pos_af[in_af]] = True
+        del flat_af, pos_af, in_af
+    del anchor_faces, steep_or_down
+
+    movable_local_mask = referenced_local & ~anchored_local
+    del referenced_local, anchored_local
+    if not np.any(movable_local_mask):
+        return vertices, 0, 0
+
+    movable_ids = cand_vids[movable_local_mask]
+    del cand_vids, movable_local_mask
+    n_mov = len(movable_ids)
+    best_weight = np.zeros(n_mov, dtype=np.float64)
+    best_delta = np.zeros(n_mov, dtype=np.float64)
     mv_x = vertices[movable_ids, 0]
     mv_y = vertices[movable_ids, 1]
     mv_z = vertices[movable_ids, 2]
@@ -723,7 +844,6 @@ def _blend_box_perimeters(
         if not np.any(in_aabb):
             continue
         cand_pos = np.flatnonzero(in_aabb)
-        cand_vids = movable_ids[cand_pos]
         pts_xz = np.column_stack((mv_x[cand_pos], mv_z[cand_pos]))
         cu, cv = _project_xz(pts_xz, origin_xz, cos_a, sin_a)
 
@@ -738,7 +858,6 @@ def _blend_box_perimeters(
         if not np.any(in_grid):
             continue
         cand_pos = cand_pos[in_grid]
-        cand_vids = cand_vids[in_grid]
         cu_in = cu[in_grid]
         cv_in = cv[in_grid]
         iu = iu[in_grid]
@@ -753,7 +872,6 @@ def _blend_box_perimeters(
         if not np.any(in_band):
             continue
         cand_pos = cand_pos[in_band]
-        cand_vids = cand_vids[in_band]
         dist_m = dist_m[in_band]
         is_inside = is_inside[in_band]
 
@@ -770,7 +888,7 @@ def _blend_box_perimeters(
         safe_delta = np.abs(delta) <= rec_max_delta
         if not np.any(safe_delta):
             continue
-        cand_vids = cand_vids[safe_delta]
+        cand_pos = cand_pos[safe_delta]
         dist_m = dist_m[safe_delta]
         delta = delta[safe_delta]
         is_inside = is_inside[safe_delta]
@@ -780,43 +898,65 @@ def _blend_box_perimeters(
             1.0,
             0.5 * (1.0 + np.cos(np.pi * np.clip(dist_m / blend_width, 0.0, 1.0))),
         )
-        better = weight > best_weight[cand_vids]
+        better = weight > best_weight[cand_pos]
         if np.any(better):
-            upd_ids = cand_vids[better]
-            best_weight[upd_ids] = weight[better]
-            best_delta[upd_ids] = delta[better]
+            upd_pos = cand_pos[better]
+            best_weight[upd_pos] = weight[better]
+            best_delta[upd_pos] = delta[better]
 
-    proposed = best_weight > 0.0
-    if not np.any(proposed):
+    del mv_x, mv_y, mv_z
+    proposed_local = best_weight > 0.0
+    if not np.any(proposed_local):
         return vertices, 0, 0
 
-    blended_verts = vertices.copy()
-    blended_verts[proposed, 1] += best_weight[proposed] * best_delta[proposed]
+    prop_ids = movable_ids[proposed_local]
+    prop_orig_y = vertices[prop_ids, 1].copy()
+    prop_shift = best_weight[proposed_local] * best_delta[proposed_local]
+    del movable_ids, best_weight, best_delta, proposed_local
 
-    # Check kept faces touching any moved vertex for flipped normals or degeneracies.
-    touches_moved = proposed[kept_faces].any(axis=1)
-    affected_faces = kept_faces[touches_moved]
+    # Find only candidate faces touching any proposed vertex.
+    prop_len = len(prop_ids)
+    flat_cf = cand_faces.ravel()
+    cf_pos = np.searchsorted(prop_ids, flat_cf)
+    cf_hit = cf_pos < prop_len
+    cf_hit[cf_hit] &= prop_ids[cf_pos[cf_hit]] == flat_cf[cf_hit]
+    touches_moved = cf_hit.reshape(cand_faces.shape).any(axis=1)
+    affected_faces = cand_faces[touches_moved]
+    del cand_faces, flat_cf, cf_pos, cf_hit, touches_moved
+
+    b_tris = vertices[affected_faces].copy() if len(affected_faces) else None
+    blended_verts = vertices if in_place else vertices.copy()
+    blended_verts[prop_ids, 1] += prop_shift
+    prop_active = np.ones(prop_len, dtype=bool)
+
     rolled_back = 0
-    if len(affected_faces):
+    if len(affected_faces) and b_tris is not None:
+        b_n = np.cross(b_tris[:, 1] - b_tris[:, 0], b_tris[:, 2] - b_tris[:, 0])
+        b_area = np.linalg.norm(b_n, axis=1) * 0.5
+        del b_tris
         for _ in range(3):
-            b_tris = vertices[affected_faces]
             a_tris = blended_verts[affected_faces]
-            b_n = np.cross(b_tris[:, 1] - b_tris[:, 0], b_tris[:, 2] - b_tris[:, 0])
             a_n = np.cross(a_tris[:, 1] - a_tris[:, 0], a_tris[:, 2] - a_tris[:, 0])
-            b_area = np.linalg.norm(b_n, axis=1) * 0.5
             a_area = np.linalg.norm(a_n, axis=1) * 0.5
             bad = ((b_area > 1e-12) & (a_area <= 1e-12)) | (np.sum(b_n * a_n, axis=1) <= 0.0)
             if not np.any(bad):
                 break
             bad_verts = np.unique(affected_faces[bad].ravel())
-            bad_moved = bad_verts[proposed[bad_verts]]
-            if not len(bad_moved):
+            bpos = np.searchsorted(prop_ids, bad_verts)
+            in_p = bpos < prop_len
+            in_p[in_p] &= prop_ids[bpos[in_p]] == bad_verts[in_p]
+            valid_pos = bpos[in_p]
+            valid_pos = valid_pos[prop_active[valid_pos]]
+            if not len(valid_pos):
                 break
-            blended_verts[bad_moved, 1] = vertices[bad_moved, 1]
-            proposed[bad_moved] = False
-            rolled_back += int(len(bad_moved))
+            blended_verts[prop_ids[valid_pos], 1] = prop_orig_y[valid_pos]
+            prop_active[valid_pos] = False
+            rolled_back += int(len(valid_pos))
 
-    return blended_verts, int(proposed.sum()), rolled_back
+    final_moved_ids = prop_ids[prop_active]
+    if moved_vertices_out is not None and len(final_moved_ids):
+        moved_vertices_out.append(final_moved_ids)
+    return blended_verts, int(len(final_moved_ids)), rolled_back
 
 
 def _build_box_mesh(
@@ -945,8 +1085,8 @@ def _build_smooth_terrain_slab(
     max_slope_deg: float = 8.0,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Build a watertight smooth heightfield slab for a gentle non-planar terrain component."""
-    comp_centers = centers[comp_ids]
-    comp_w = np.maximum(upward_areas[comp_ids], 0.0)
+    comp_centers = centers[comp_ids].astype(np.float64)
+    comp_w = np.maximum(upward_areas[comp_ids].astype(np.float64), 0.0)
     w_sum = float(comp_w.sum())
     if w_sum <= 1e-12:
         return None, "insufficient_area"
@@ -1142,29 +1282,47 @@ def _build_smooth_terrain_slab(
     world_x_max = float(comp_tris[:, :, 0].max())
     world_z_min = float(comp_tris[:, :, 2].min())
     world_z_max = float(comp_tris[:, :, 2].max())
-    in_xz = (
-        (centers[:, 0] >= world_x_min)
-        & (centers[:, 0] <= world_x_max)
-        & (centers[:, 2] >= world_z_min)
-        & (centers[:, 2] <= world_z_max)
-    )
-    if non_floor_face_mask is not None:
-        in_xz &= ~non_floor_face_mask
-    xz_ids = np.flatnonzero(in_xz)
+    del comp_tris, tri_u, tri_v
+    xz_chunks: list[np.ndarray] = []
+    for start in range(0, len(centers), _FACE_BATCH_SIZE):
+        stop = min(start + _FACE_BATCH_SIZE, len(centers))
+        c_b = centers[start:stop]
+        m_b = (
+            (c_b[:, 0] >= world_x_min)
+            & (c_b[:, 0] <= world_x_max)
+            & (c_b[:, 2] >= world_z_min)
+            & (c_b[:, 2] <= world_z_max)
+        )
+        if non_floor_face_mask is not None:
+            m_b &= ~non_floor_face_mask[start:stop]
+        if np.any(m_b):
+            xz_chunks.append(np.flatnonzero(m_b) + start)
+    xz_ids = np.concatenate(xz_chunks) if xz_chunks else np.empty(0, dtype=np.int64)
     slab_removable_ids = np.empty(0, dtype=np.int64)
     if len(xz_ids):
-        xz_u, xz_v = _project_xz(centers[xz_ids][:, [0, 2]], origin_xz, cos_a, sin_a)
-        y_smooth_xz = _eval_y_grid(xz_u, xz_v, y_top_grid, u_min, v_min, cell_size)
-        ys_xz = vertices[faces[xz_ids], 1]
-        in_band = (ys_xz.min(axis=1) >= y_smooth_xz - removal_tol) & (
-            ys_xz.max(axis=1) <= y_smooth_xz + bump_clear_above
-        )
-        band_ids = xz_ids[in_band]
-        if len(band_ids):
-            band_tris = vertices[faces[band_ids]]
-            bu, bv = _project_xz(band_tris[:, :, [0, 2]], origin_xz, cos_a, sin_a)
-            b_hit = _triangles_fully_inside_mask(bu, bv, occupied, u_min, v_min, cell_size, nu, nv)
-            slab_removable_ids = band_ids[b_hit]
+        band_chunks: list[np.ndarray] = []
+        for start in range(0, len(xz_ids), _FACE_BATCH_SIZE):
+            stop = min(start + _FACE_BATCH_SIZE, len(xz_ids))
+            ids_b = xz_ids[start:stop]
+            c_b = centers[ids_b].astype(np.float64)
+            xz_u, xz_v = _project_xz(c_b[:, [0, 2]], origin_xz, cos_a, sin_a)
+            y_smooth_xz = _eval_y_grid(xz_u, xz_v, y_top_grid, u_min, v_min, cell_size)
+            ys_xz = vertices[faces[ids_b], 1]
+            in_band = (ys_xz.min(axis=1) >= y_smooth_xz - removal_tol) & (
+                ys_xz.max(axis=1) <= y_smooth_xz + bump_clear_above
+            )
+            if np.any(in_band):
+                band_ids = ids_b[in_band]
+                band_tris = vertices[faces[band_ids]]
+                bu, bv = _project_xz(band_tris[:, :, [0, 2]], origin_xz, cos_a, sin_a)
+                b_hit = _triangles_fully_inside_mask(
+                    bu, bv, occupied, u_min, v_min, cell_size, nu, nv
+                )
+                if np.any(b_hit):
+                    band_chunks.append(band_ids[b_hit])
+        if band_chunks:
+            slab_removable_ids = np.concatenate(band_chunks)
+    del xz_ids
 
     covered_area = float(occupied.sum() * cell_size * cell_size)
     return (
@@ -1226,6 +1384,8 @@ def replace_floor_with_boxes(
     semantic_settings: dict[str, Any] | None = None,
     source_origin: np.ndarray | None = None,
     predetected_floors: list[tuple[np.ndarray, np.ndarray | None, float | None]] | None = None,
+    predetected_face_cand_ids: np.ndarray | None = None,
+    predetected_planes: list[tuple[np.ndarray | None, float | None]] | None = None,
     predetected_vetoed: bool = False,
     metrics: dict[str, Any] | None = None,
     log: Callable[[str], None] | None = None,
@@ -1327,15 +1487,37 @@ def replace_floor_with_boxes(
     accepted_region_records: list[dict[str, Any]] = []
     next_vertex_offset = len(vertices)
 
-    # Precompute per-face vertical bounds lazily only when a flat candidate is accepted.
-    face_y_min: np.ndarray | None = None
-    face_y_max: np.ndarray | None = None
-
-    used_predetected = predetected_floors is not None and all(
-        len(mask) == len(faces) for mask, _, _ in predetected_floors
+    use_compact_predetected = (
+        predetected_face_cand_ids is not None
+        and predetected_planes is not None
+        and len(predetected_face_cand_ids) == len(faces)
+    )
+    used_predetected = use_compact_predetected or (
+        predetected_floors is not None
+        and all(len(mask) == len(faces) for mask, _, _ in predetected_floors)
     )
     summary["reused_stage1_detection"] = used_predetected
-    if used_predetected and predetected_floors is not None:
+    if (
+        use_compact_predetected
+        and predetected_face_cand_ids is not None
+        and predetected_planes is not None
+    ):
+        emit(
+            f"[floor_box] reusing {len(predetected_planes)} predetected floor candidates "
+            f"across {len(faces):,} faces"
+        )
+        raw_iter = []
+        for idx, (n_world, d_world) in enumerate(predetected_planes):
+            mask = predetected_face_cand_ids == idx
+            if not np.any(mask):
+                del mask
+                continue
+            if n_world is None or d_world is None:
+                raw_iter.append((mask, None, None))
+            else:
+                nw = np.asarray(n_world, dtype=np.float64)
+                raw_iter.append((mask, nw[order], float(d_world + origin @ nw)))
+    elif used_predetected and predetected_floors is not None:
         emit(
             f"[floor_box] reusing {len(predetected_floors)} predetected floor candidates "
             f"across {len(faces):,} faces"
@@ -1416,14 +1598,15 @@ def replace_floor_with_boxes(
                         )
                         emit(f"[floor_box] candidate {raw_idx}.{t_idx} rejected: semantic_veto")
                         continue
-                weights = np.sqrt(np.maximum(upward_areas[t_comp_ids], 0.0))
-                fitted = _fit(centers[t_comp_ids], weights)
+                weights = np.sqrt(np.maximum(upward_areas[t_comp_ids].astype(np.float64), 0.0))
+                t_centers = centers[t_comp_ids].astype(np.float64)
+                fitted = _fit(t_centers, weights)
                 if fitted is not None:
                     fn, fd = fitted
                     if fn[1] < 0:
                         fn, fd = -fn, -fd
                     f_slope = float(np.degrees(np.arccos(np.clip(fn[1], -1.0, 1.0))))
-                    f_res_p95 = float(np.percentile(np.abs(centers[t_comp_ids] @ fn + fd), 95))
+                    f_res_p95 = float(np.percentile(np.abs(t_centers @ fn + fd), 95))
                     if f_slope <= max_slope_deg and f_res_p95 <= max_res_p95:
                         raw_candidates.append(
                             (raw_idx, f"{raw_idx}.t{t_idx}", t_mask, fn, float(fd))
@@ -1507,17 +1690,9 @@ def replace_floor_with_boxes(
 
         cand_ids = np.flatnonzero(use_mask)
         components = _region_connected_components(vertices, faces, cand_ids)
-        if face_y_min is None or face_y_max is None:
-            face_y_min = np.empty(len(faces), dtype=np.float64)
-            face_y_max = np.empty(len(faces), dtype=np.float64)
-            for start in range(0, len(faces), _FACE_BATCH_SIZE):
-                stop = min(start + _FACE_BATCH_SIZE, len(faces))
-                ys = vertices[faces[start:stop], 1]
-                face_y_min[start:stop] = ys.min(axis=1)
-                face_y_max[start:stop] = ys.max(axis=1)
 
         for comp_idx, comp_ids in enumerate(components, start=1):
-            comp_area = float(np.maximum(upward_areas[comp_ids], 0.0).sum())
+            comp_area = float(np.maximum(upward_areas[comp_ids].astype(np.float64), 0.0).sum())
             if comp_area < min_region_area:
                 _record_rejection(
                     summary,
@@ -1531,9 +1706,10 @@ def replace_floor_with_boxes(
                 )
                 continue
 
-            comp_centers = centers[comp_ids]
+            comp_centers = centers[comp_ids].astype(np.float64)
             residuals = np.abs(comp_centers @ normal_vec + offset_val)
             res_p95 = float(np.percentile(residuals, 95))
+            del residuals
             if res_p95 > max_res_p95:
                 _record_rejection(
                     summary,
@@ -1594,18 +1770,11 @@ def replace_floor_with_boxes(
                 closed = binary_closing(padded, iterations=closing_iterations)
                 supported = closed[pad:-pad, pad:-pad]
 
-            comp_mask_local = np.zeros(len(faces), dtype=bool)
-            comp_mask_local[comp_ids] = True
             world_x_min = float(comp_tris[:, :, 0].min())
             world_x_max = float(comp_tris[:, :, 0].max())
             world_z_min = float(comp_tris[:, :, 2].min())
             world_z_max = float(comp_tris[:, :, 2].max())
-            in_xz = (
-                (centers[:, 0] >= world_x_min)
-                & (centers[:, 0] <= world_x_max)
-                & (centers[:, 2] >= world_z_min)
-                & (centers[:, 2] <= world_z_max)
-            )
+            del comp_tris
 
             # Floor boxes sit at the floor plane and extend downward; overhead
             # furniture, walls, pillars, thresholds, and stairs are preserved
@@ -1617,6 +1786,7 @@ def replace_floor_with_boxes(
                 max_boxes,
                 min_box_width=min_box_width,
             )
+            del supported
             if not rects:
                 _record_rejection(
                     summary,
@@ -1626,17 +1796,42 @@ def replace_floor_with_boxes(
                 emit(f"[floor_box] candidate {cand_label}.{comp_idx} rejected: no_valid_boxes")
                 continue
 
+            # Collect face IDs inside the component XZ bounds in chunks (no full-mesh mask).
+            xz_chunks: list[np.ndarray] = []
+            for start in range(0, len(centers), _FACE_BATCH_SIZE):
+                stop = min(start + _FACE_BATCH_SIZE, len(centers))
+                cb = centers[start:stop]
+                mb = (
+                    (cb[:, 0] >= world_x_min)
+                    & (cb[:, 0] <= world_x_max)
+                    & (cb[:, 2] >= world_z_min)
+                    & (cb[:, 2] <= world_z_max)
+                )
+                if np.any(mb):
+                    xz_chunks.append(np.flatnonzero(mb) + start)
+            xz_ids = np.concatenate(xz_chunks) if xz_chunks else np.empty(0, dtype=np.int64)
+            del xz_chunks
+
             # Under-floor clearance check per box against substantial non-component
             # geometry strictly inside the box body (below removal_tol).
-            cand_clearance_mask = in_xz & ~comp_mask_local
-            cand_clearance_ids = np.flatnonzero(cand_clearance_mask)
+            sorted_comp_ids = np.sort(comp_ids)
+            if len(xz_ids):
+                pos_c = np.searchsorted(sorted_comp_ids, xz_ids)
+                in_comp = pos_c < len(sorted_comp_ids)
+                in_comp[in_comp] &= sorted_comp_ids[pos_c[in_comp]] == xz_ids[in_comp]
+                cand_clearance_ids = xz_ids[~in_comp]
+                del pos_c, in_comp
+            else:
+                cand_clearance_ids = np.empty(0, dtype=np.int64)
+            del sorted_comp_ids
             if len(cand_clearance_ids):
-                clr_u, clr_v = _project_xz(
-                    centers[cand_clearance_ids][:, [0, 2]], origin_xz, cos_a, sin_a
-                )
-                clr_signed = centers[cand_clearance_ids] @ normal_vec + offset_val
+                clr_c = centers[cand_clearance_ids].astype(np.float64)
+                clr_u, clr_v = _project_xz(clr_c[:, [0, 2]], origin_xz, cos_a, sin_a)
+                clr_signed = clr_c @ normal_vec + offset_val
+                del clr_c
             else:
                 clr_u = clr_v = clr_signed = np.empty(0, dtype=np.float64)
+            del cand_clearance_ids
 
             accepted_rects: list[tuple[int, int, int, int]] = []
             for r0, c0, r1, c1 in rects:
@@ -1666,8 +1861,10 @@ def replace_floor_with_boxes(
                         )
                         continue
                 accepted_rects.append((r0, c0, r1, c1))
+            del clr_u, clr_v, clr_signed
 
             if not accepted_rects:
+                del xz_ids
                 emit(
                     f"[floor_box] candidate {cand_label}.{comp_idx} rejected: "
                     "clearance_violation (all boxes)"
@@ -1679,6 +1876,7 @@ def replace_floor_with_boxes(
             covered_cells = sum((r1 - r0) * (c1 - c0) for r0, c0, r1, c1 in accepted_rects)
             covered_area = float(covered_cells * cell_size * cell_size)
             if covered_area / max(comp_area, 1e-12) < min_coverage_ratio:
+                del xz_ids
                 _record_rejection(
                     summary,
                     "footprint_unreliable",
@@ -1731,27 +1929,39 @@ def replace_floor_with_boxes(
             # floors (small res_p95), bump_clear_above stays at 1.5*voxel (3 cm) so
             # real 4 cm thresholds survive; on undulating real TSDF floors it expands
             # up to removal_tol (7 cm) to remove bumps poking above the box top.
+            # Compute y bounds and plane_y only on faces inside xz_ids in chunks.
             bump_clear_above = min(removal_tol, max(2.0 * voxel_size, 2.5 * res_p95))
-            plane_y_all = (
-                -(centers[:, 0] * normal_vec[0] + centers[:, 2] * normal_vec[2] + offset_val)
-                / normal_vec[1]
-            )
-            slab_mask = (
-                in_xz
-                & (face_y_min >= plane_y_all - removal_tol)
-                & (face_y_max <= plane_y_all + bump_clear_above)
-            )
-            if use_floor_veto and non_floor_face_mask is not None:
-                slab_mask &= ~non_floor_face_mask
-            slab_ids = np.flatnonzero(slab_mask)
-            slab_removable_ids = np.empty(0, dtype=np.int64)
-            if len(slab_ids):
-                slab_tris = vertices[faces[slab_ids]]
-                su, sv = _project_xz(slab_tris[:, :, [0, 2]], origin_xz, cos_a, sin_a)
-                s_hit = _triangles_fully_inside_mask(
-                    su, sv, rect_mask, u_min, v_min, cell_size, nu, nv
+            slab_chunks: list[np.ndarray] = []
+            for start in range(0, len(xz_ids), _FACE_BATCH_SIZE):
+                stop = min(start + _FACE_BATCH_SIZE, len(xz_ids))
+                ids_b = xz_ids[start:stop]
+                if use_floor_veto and non_floor_face_mask is not None:
+                    ids_b = ids_b[~non_floor_face_mask[ids_b]]
+                    if not len(ids_b):
+                        continue
+                cb = centers[ids_b].astype(np.float64)
+                plane_y_b = (
+                    -(cb[:, 0] * normal_vec[0] + cb[:, 2] * normal_vec[2] + offset_val)
+                    / normal_vec[1]
                 )
-                slab_removable_ids = slab_ids[s_hit]
+                ys_b = vertices[faces[ids_b], 1]
+                in_slab = (ys_b.min(axis=1) >= plane_y_b - removal_tol) & (
+                    ys_b.max(axis=1) <= plane_y_b + bump_clear_above
+                )
+                if np.any(in_slab):
+                    s_ids = ids_b[in_slab]
+                    slab_tris = vertices[faces[s_ids]]
+                    su, sv = _project_xz(slab_tris[:, :, [0, 2]], origin_xz, cos_a, sin_a)
+                    s_hit = _triangles_fully_inside_mask(
+                        su, sv, rect_mask, u_min, v_min, cell_size, nu, nv
+                    )
+                    if np.any(s_hit):
+                        slab_chunks.append(s_ids[s_hit])
+            del xz_ids
+            slab_removable_ids = (
+                np.concatenate(slab_chunks) if slab_chunks else np.empty(0, dtype=np.int64)
+            )
+            del slab_chunks, tri_u, tri_v, comp_centers
 
             # Generate watertight slab meshes (4-connected orthogonal components via
             # earcut, with single-rectangle fast path and per-box fallback).
@@ -1931,42 +2141,77 @@ def replace_floor_with_boxes(
         emit(f"[floor_box] no regions replaced (rejected={len(summary['rejected_regions'])})")
         return mesh
 
+    del centers, raw_candidates, smooth_terrain_comps
     kept_mask = ~remove_mask
+    removed_count = int(remove_mask.sum())
+    del remove_mask
     kept_faces = faces[kept_mask]
+    del faces
+    kept_upward = upward_areas[kept_mask]
+    del upward_areas
+    kept_total = total_areas[kept_mask]
+    del total_areas
     kept_non_floor = non_floor_face_mask[kept_mask] if non_floor_face_mask is not None else None
+    del non_floor_face_mask
+    moved_vertices_out: list[np.ndarray] = []
     blended_vertices, blended_count, blend_rollbacks = _blend_box_perimeters(
         vertices,
         kept_faces,
-        upward_areas[kept_mask],
-        total_areas[kept_mask],
+        kept_upward,
+        kept_total,
         kept_non_floor,
         accepted_region_records,
         blend_width,
         blend_max_delta,
+        in_place=True,
+        moved_vertices_out=moved_vertices_out,
     )
+    del kept_upward, kept_total, kept_non_floor, accepted_region_records
     summary["blended_vertices"] = blended_count
     summary["blend_rollbacks"] = blend_rollbacks
 
     all_vertices = np.vstack([blended_vertices, *box_vertices_list])
+    del blended_vertices, vertices, box_vertices_list
     all_faces = np.vstack([kept_faces, *box_faces_list])
-    removed_count = int(remove_mask.sum())
     added_count = int(sum(len(bf) for bf in box_faces_list))
+    del box_faces_list
     summary["box_count"] = len(summary["boxes"])
     summary["removed_faces"] = removed_count
     summary["added_faces"] = added_count
     summary["net_face_delta"] = added_count - removed_count
 
-    restored_vertices = all_vertices[:, restore] + origin
-    result = trimesh.Trimesh(vertices=restored_vertices, faces=all_faces, process=False)
+    # Restore coordinate order and add origin in-place to avoid doubling the vertex array.
+    if not np.array_equal(restore, np.arange(3)):
+        for start in range(0, len(all_vertices), _FACE_BATCH_SIZE):
+            stop = min(start + _FACE_BATCH_SIZE, len(all_vertices))
+            all_vertices[start:stop] = all_vertices[start:stop, restore] + origin
+    else:
+        all_vertices += origin
+    result = trimesh.Trimesh(vertices=all_vertices, faces=all_faces, process=False)
+    del all_vertices, all_faces
     result.remove_unreferenced_vertices()
     if face_protection is not None:
         face_protection.add_faces(added_count, keep=kept_mask)
-        if blended_vertices is not vertices:
-            face_protection.protect_moved_faces(kept_faces, vertices, blended_vertices)
+        if moved_vertices_out:
+            moved_ids = np.concatenate(moved_vertices_out)
+            moved_mask = np.zeros(int(moved_ids.max()) + 1, dtype=bool)
+            moved_mask[moved_ids] = True
+            for start in range(0, len(kept_faces), _FACE_BATCH_SIZE):
+                stop = min(start + _FACE_BATCH_SIZE, len(kept_faces))
+                batch = kept_faces[start:stop]
+                in_rng = batch < len(moved_mask)
+                hit = np.zeros(batch.shape, dtype=bool)
+                hit[in_rng] = moved_mask[batch[in_rng]]
+                face_protection.mask[start:stop] |= hit.any(axis=1)
+    del kept_faces, kept_mask
+    from .mesh_simplification import _trim_free_heap_pages
+
+    gc.collect()
+    _trim_free_heap_pages()
     emit(
         f"[floor_box] replaced_regions={summary['accepted_regions']} "
         f"slabs={summary['slab_count']} boxes={summary['box_count']} "
         f"area={summary['replaced_area']:.3f} blended_vertices={blended_count:,} "
-        f"faces={len(faces):,}->{len(result.faces):,}"
+        f"faces={len(mesh.faces):,}->{len(result.faces):,}"
     )
     return result

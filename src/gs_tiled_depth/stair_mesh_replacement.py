@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from collections.abc import Callable
 from typing import Any
 
@@ -584,15 +585,75 @@ def _blend_seam_vertices(
     flight_records: list[dict[str, Any]],
     blend_width: float,
     blend_max_delta: float,
+    *,
+    in_place: bool = False,
+    moved_vertices_out: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, int, int]:
     """Tuck retained boundary vertices slightly below stair entry/exit planes."""
     if not len(kept_faces) or not flight_records:
         return vertices, 0, 0
-    out = vertices.copy()
-    n_verts = len(out)
+    n_verts = len(vertices)
 
-    # Identify open boundary vertices of the kept mesh.
-    edge_pairs = np.vstack([kept_faces[:, [0, 1]], kept_faces[:, [1, 2]], kept_faces[:, [2, 0]]])
+    # Exact per-flight rotated corner bounds avoid any sign mistake on negative u_hat/v_hat.
+    xs_lo: list[float] = []
+    xs_hi: list[float] = []
+    zs_lo: list[float] = []
+    zs_hi: list[float] = []
+    ys_lo: list[float] = []
+    ys_hi: list[float] = []
+    for rec in flight_records:
+        u_hat = rec["u_hat"]
+        v_hat = rec["v_hat"]
+        for u_val in (rec["u_edges"][0], rec["u_edges"][-1]):
+            for v_val in (rec["v_min"] - blend_width, rec["v_max"] + blend_width):
+                px = float(u_val * u_hat[0] + v_val * v_hat[0])
+                pz = float(u_val * u_hat[1] + v_val * v_hat[1])
+                xs_lo.append(px - blend_width)
+                xs_hi.append(px + blend_width)
+                zs_lo.append(pz - blend_width)
+                zs_hi.append(pz + blend_width)
+        ys_lo.append(float(rec["y_base"]) - blend_max_delta)
+        ys_hi.append(float(rec["tread_y"][-1]) + blend_max_delta)
+        ys_lo.append(float(rec["tread_y"][-1]) - blend_max_delta)
+        ys_hi.append(float(rec["y_base"]) + blend_max_delta)
+    seam_x0, seam_x1 = min(xs_lo), max(xs_hi)
+    seam_z0, seam_z1 = min(zs_lo), max(zs_hi)
+    seam_y0, seam_y1 = min(ys_lo), max(ys_hi)
+
+    seam_cand_mask = np.zeros(n_verts, dtype=bool)
+    any_cand = False
+    for start in range(0, n_verts, _FACE_BATCH_SIZE):
+        stop = min(start + _FACE_BATCH_SIZE, n_verts)
+        chunk = vertices[start:stop]
+        m = (
+            (chunk[:, 0] >= seam_x0)
+            & (chunk[:, 0] <= seam_x1)
+            & (chunk[:, 1] >= seam_y0)
+            & (chunk[:, 1] <= seam_y1)
+            & (chunk[:, 2] >= seam_z0)
+            & (chunk[:, 2] <= seam_z1)
+        )
+        if np.any(m):
+            seam_cand_mask[start:stop] = m
+            any_cand = True
+    if not any_cand:
+        return vertices, 0, 0
+
+    # Collect faces incident to candidate vertices; every edge touching a
+    # candidate vertex appears in this subset, so boundary classification on
+    # candidate vertices is exact.
+    cand_face_chunks: list[np.ndarray] = []
+    for start in range(0, len(kept_faces), _FACE_BATCH_SIZE):
+        stop = min(start + _FACE_BATCH_SIZE, len(kept_faces))
+        hit = np.flatnonzero(seam_cand_mask[kept_faces[start:stop]].any(axis=1))
+        if len(hit):
+            cand_face_chunks.append(hit + start)
+    if not cand_face_chunks:
+        return vertices, 0, 0
+    cand_face_ids = np.concatenate(cand_face_chunks)
+    cand_faces = kept_faces[cand_face_ids]
+
+    edge_pairs = np.vstack([cand_faces[:, [0, 1]], cand_faces[:, [1, 2]], cand_faces[:, [2, 0]]])
     edge_pairs.sort(axis=1)
     order = np.lexsort((edge_pairs[:, 1], edge_pairs[:, 0]))
     sorted_e = edge_pairs[order]
@@ -602,13 +663,14 @@ def _blend_seam_vertices(
     same_next[:-1] = np.all(sorted_e[:-1] == sorted_e[1:], axis=1)
     boundary_edges = sorted_e[~same_prev & ~same_next]
     if len(boundary_edges) == 0:
-        return out, 0, 0
-    is_boundary = np.zeros(n_verts, dtype=bool)
-    is_boundary[boundary_edges.ravel()] = True
-    b_ids = np.flatnonzero(is_boundary)
-    b_pts = out[b_ids]
+        return vertices, 0, 0
+    b_verts = np.unique(boundary_edges.ravel())
+    b_ids = b_verts[seam_cand_mask[b_verts]]
+    del seam_cand_mask, edge_pairs, order, sorted_e, same_prev, same_next, boundary_edges
+    if len(b_ids) == 0:
+        return vertices, 0, 0
 
-    proposed_y = out[b_ids, 1].copy()
+    b_pts = vertices[b_ids]
     proposed_w = np.zeros(len(b_ids), dtype=np.float64)
     target_sum = np.zeros(len(b_ids), dtype=np.float64)
 
@@ -647,45 +709,50 @@ def _blend_seam_vertices(
 
     active = proposed_w > 0.0
     if not np.any(active):
-        return out, 0, 0
+        return vertices, 0, 0
     active_ids = b_ids[active]
+    orig_active_y = b_pts[active, 1].copy()
     blend_alpha = np.clip(proposed_w[active], 0.0, 1.0)
-    desired_y = (1.0 - blend_alpha) * out[active_ids, 1] + blend_alpha * (
+    desired_y = (1.0 - blend_alpha) * orig_active_y + blend_alpha * (
         target_sum[active] / proposed_w[active]
     )
-    delta_y = np.clip(desired_y - out[active_ids, 1], -blend_max_delta, blend_max_delta)
-    proposed_y[active] = out[active_ids, 1] + delta_y
+    delta_y = np.clip(desired_y - orig_active_y, -blend_max_delta, blend_max_delta)
+    moved_local = np.abs(delta_y) > 1e-6
+    if not np.any(moved_local):
+        return vertices, 0, 0
+    moved_vids = active_ids[moved_local]
 
-    # Safety rollback per vertex if any incident face flips or degenerates.
-    orig_tris = out[kept_faces]
-    moved_mask = np.zeros(n_verts, dtype=bool)
-    moved_mask[active_ids] = np.abs(delta_y) > 1e-6
-    touch_mask = moved_mask[kept_faces].any(axis=1)
-    touch_indices = np.flatnonzero(touch_mask)
-    if len(touch_indices) == 0:
-        return out, 0, 0
+    # Map candidate face vertices against moved_vids without allocating full-mesh arrays.
+    touch_local = np.isin(cand_faces, moved_vids).any(axis=1)
+    if not np.any(touch_local):
+        return vertices, 0, 0
+    touch_faces = cand_faces[touch_local]
+    orig_tris = vertices[touch_faces].copy()
 
-    out[active_ids, 1] = proposed_y[active]
-    n_orig = np.cross(
-        orig_tris[touch_indices, 1] - orig_tris[touch_indices, 0],
-        orig_tris[touch_indices, 2] - orig_tris[touch_indices, 0],
-    )
+    out = vertices if in_place else vertices.copy()
+    out[active_ids, 1] = orig_active_y + delta_y
+
+    n_orig = np.cross(orig_tris[:, 1] - orig_tris[:, 0], orig_tris[:, 2] - orig_tris[:, 0])
     a_orig = np.linalg.norm(n_orig, axis=1)
-    new_tris = out[kept_faces[touch_indices]]
+    new_tris = out[touch_faces]
     n_new = np.cross(new_tris[:, 1] - new_tris[:, 0], new_tris[:, 2] - new_tris[:, 0])
     a_new = np.linalg.norm(n_new, axis=1)
     dots = np.sum(n_orig * n_new, axis=1)
     bad = (a_orig > 1e-12) & ((a_new <= 1e-12) | (dots <= 0.05 * a_orig * a_new))
     rollbacks = 0
     if np.any(bad):
-        bad_verts = np.unique(kept_faces[touch_indices[bad]].ravel())
-        for vi in bad_verts:
-            if moved_mask[vi]:
-                out[vi, 1] = vertices[vi, 1]
-                moved_mask[vi] = False
+        bad_verts = np.unique(touch_faces[bad].ravel())
+        moved_pos = {int(v): i for i, v in enumerate(active_ids.tolist())}
+        for vi in bad_verts.tolist():
+            pos = moved_pos.get(vi)
+            if pos is not None and moved_local[pos]:
+                out[vi, 1] = orig_active_y[pos]
+                moved_local[pos] = False
                 rollbacks += 1
-    blended_count = int(moved_mask.sum())
-    return out, blended_count, rollbacks
+    final_moved_ids = active_ids[moved_local]
+    if moved_vertices_out is not None and len(final_moved_ids):
+        moved_vertices_out.append(final_moved_ids)
+    return out, int(len(final_moved_ids)), rollbacks
 
 
 def replace_stairs_with_mesh(
@@ -1089,22 +1156,32 @@ def replace_stairs_with_mesh(
 
         # Cutout mask: only faces strictly on the stair top surface or inside the stair waist,
         # never faces below the soffit (preserves under-stair clearance!).
-        c_u = centers[:, [0, 2]] @ u_hat
-        c_v = centers[:, [0, 2]] @ v_hat
         side_pad = 0.5 * voxel_size
         end_pad = 0.5 * voxel_size
-        in_env = (
-            (c_u >= u_edges[0] - end_pad)
-            & (c_u <= u_edges[-1] + end_pad)
-            & (c_v >= v_min - side_pad)
-            & (c_v <= v_max + side_pad)
-            & ~remove_mask
-        )
-        env_ids = np.flatnonzero(in_env)
-        if len(env_ids) == 0:
+        u_lo = float(u_edges[0]) - end_pad
+        u_hi = float(u_edges[-1]) + end_pad
+        v_lo = float(v_min) - side_pad
+        v_hi = float(v_max) + side_pad
+        env_chunks: list[np.ndarray] = []
+        for start in range(0, len(centers), _FACE_BATCH_SIZE):
+            stop = min(start + _FACE_BATCH_SIZE, len(centers))
+            c_xz = centers[start:stop, [0, 2]]
+            cu_b = c_xz @ u_hat
+            cv_b = c_xz @ v_hat
+            m_b = (
+                (cu_b >= u_lo)
+                & (cu_b <= u_hi)
+                & (cv_b >= v_lo)
+                & (cv_b <= v_hi)
+                & ~remove_mask[start:stop]
+            )
+            if np.any(m_b):
+                env_chunks.append(np.flatnonzero(m_b) + start)
+        if not env_chunks:
             _record_rejection(summary, "empty_cutout", {"chain": chain_idx})
             continue
-        eu = c_u[env_ids]
+        env_ids = np.concatenate(env_chunks)
+        eu = centers[env_ids][:, [0, 2]] @ u_hat
         ey = centers[env_ids, 1]
         y_top_at = _step_profile_height_at(eu, u_edges, tread_y)
         y_sof_at = _soffit_height_at(
@@ -1143,7 +1220,9 @@ def replace_stairs_with_mesh(
         trial_remove[cand_remove] = True
         trial_kept = faces[~trial_remove]
         trial_nm = edge_topology_counts(trial_kept, len(vertices))["non_manifold_edges"]
+        del trial_kept
         if trial_nm > before_nm:
+            del trial_remove
             _record_rejection(
                 summary,
                 "topology_degraded",
@@ -1209,23 +1288,44 @@ def replace_stairs_with_mesh(
             metrics.update(summary)
         return mesh
 
-    kept_faces = faces[~remove_mask]
+    del (
+        centers,
+        normals,
+        areas,
+        vert_centers,
+        vert_normals,
+        vert_areas,
+        horiz_centers,
+        horiz_areas,
+        obstacle_mask,
+    )
+    gc.collect()
+
+    kept_mask = ~remove_mask
+    removed_total = int(remove_mask.sum())
+    del remove_mask
+    kept_faces = faces[kept_mask]
+    del faces
+    moved_vertices_out: list[np.ndarray] = []
     blended_verts, blended_count, blend_rollbacks = _blend_seam_vertices(
         vertices,
         kept_faces,
         accepted_records,
         float(cfg["blend_width_voxels"]) * voxel_size,
         float(cfg["blend_max_delta_voxels"]) * voxel_size,
+        in_place=True,
+        moved_vertices_out=moved_vertices_out,
     )
 
     all_vertices = np.vstack([blended_verts, *patch_verts_list])
+    del blended_verts, vertices, patch_verts_list
     all_faces = np.vstack([kept_faces, *patch_faces_list])
-    removed_total = int(remove_mask.sum())
     added_total = int(sum(len(pf) for pf in patch_faces_list))
+    del patch_faces_list
 
     summary.update(
         detected=True,
-        flight_count=len(patch_faces_list),
+        flight_count=len(accepted_records),
         total_steps=int(sum(f["step_count"] for f in summary["flights"])),
         removed_faces=removed_total,
         added_faces=added_total,
@@ -1237,16 +1337,40 @@ def replace_stairs_with_mesh(
         metrics.clear()
         metrics.update(summary)
 
-    restored = all_vertices[:, restore] + origin
-    result = trimesh.Trimesh(vertices=restored, faces=all_faces, process=False)
+    # Restore coordinate order and add origin in-place to avoid doubling the vertex array.
+    if not np.array_equal(restore, np.arange(3)):
+        for start in range(0, len(all_vertices), _FACE_BATCH_SIZE):
+            stop = min(start + _FACE_BATCH_SIZE, len(all_vertices))
+            all_vertices[start:stop] = all_vertices[start:stop, restore] + origin
+    else:
+        all_vertices += origin
+    result = trimesh.Trimesh(vertices=all_vertices, faces=all_faces, process=False)
+    del all_vertices, all_faces
     result.remove_unreferenced_vertices()
     if face_protection is not None:
-        face_protection.add_faces(added_total, keep=~remove_mask)
-        if blended_verts is not vertices:
-            face_protection.protect_moved_faces(kept_faces, vertices, blended_verts)
+        face_protection.add_faces(added_total, keep=kept_mask)
+        if moved_vertices_out:
+            moved_mask = np.zeros(len(kept_mask) + 1, dtype=bool)
+            moved_ids = np.concatenate(moved_vertices_out)
+            n_mv = int(moved_ids.max()) + 1
+            if n_mv > len(moved_mask):
+                moved_mask = np.zeros(n_mv, dtype=bool)
+            moved_mask[moved_ids] = True
+            for start in range(0, len(kept_faces), _FACE_BATCH_SIZE):
+                stop = min(start + _FACE_BATCH_SIZE, len(kept_faces))
+                batch = kept_faces[start:stop]
+                in_rng = batch < len(moved_mask)
+                hit = np.zeros(batch.shape, dtype=bool)
+                hit[in_rng] = moved_mask[batch[in_rng]]
+                face_protection.mask[start:stop] |= hit.any(axis=1)
+    del kept_faces, kept_mask
+    from .mesh_simplification import _trim_free_heap_pages
+
+    gc.collect()
+    _trim_free_heap_pages()
     log(
         f"[stair_replace] replaced_flights={summary['flight_count']} "
         f"total_steps={summary['total_steps']} blended_vertices={blended_count:,} "
-        f"faces={len(faces):,}->{len(result.faces):,}"
+        f"faces={len(mesh.faces):,}->{len(result.faces):,}"
     )
     return result

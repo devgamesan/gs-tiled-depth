@@ -187,7 +187,7 @@ def test_rejected_partition_reuses_full_input_topology(monkeypatch, tmp_path):
     monkeypatch.setattr(mesh_simplification, "_PARTITION_MIN_FACES", count)
     calls = []
 
-    def reject(vertices, faces, requested, metrics, log, before):
+    def reject(vertices, faces, requested, metrics, log, before, **_kwargs):
         assert len(before[1]) == border_count
         return None
 
@@ -247,4 +247,27 @@ def test_recursive_partitioning_preserves_boundary_and_topology(monkeypatch, tmp
     assert _border(result) == border
     assert topology(np.asarray(result.faces), len(result.vertices))[1:] == (len(border), 0, False)
     assert result.area == pytest.approx(32**2)
+    assert not list(tmp_path.iterdir())
+
+
+def test_simplify_partitioned_scratch_spill_matches_in_memory(tmp_path):
+    from gs_tiled_depth import _partition
+    from gs_tiled_depth._simplification import topology_with_boundary
+
+    mesh = _grid()
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int32)
+    requested = len(faces) // 4
+    before = topology_with_boundary(faces, len(verts))
+    m_mem: dict = {}
+    pts_mem, tris_mem = _partition.simplify_partitioned(
+        verts, faces, requested, m_mem, lambda _msg: None, before
+    )
+    m_disk: dict = {}
+    pts_disk, tris_disk = _partition.simplify_partitioned(
+        verts, faces, requested, m_disk, lambda _msg: None, before, scratch_dir=tmp_path
+    )
+    np.testing.assert_array_equal(pts_disk, pts_mem)
+    np.testing.assert_array_equal(tris_disk, tris_mem)
+    assert m_disk["output_faces"] == m_mem["output_faces"]
     assert not list(tmp_path.iterdir())
