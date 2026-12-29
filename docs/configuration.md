@@ -2,6 +2,264 @@
 
 Use the [README](../README.md#reconstruct-a-mesh) to run your first reconstruction.
 
+## Configuration reference
+
+Each table is scoped to the full path in its heading; nested names in the
+**Setting** column are relative to that path. Numeric values must be finite.
+Distances use input-coordinate units unless marked in voxels or meters; area
+values use squared input-coordinate units. Voxel values are relative to
+tsdf.voxel_size. “Required” means the loader needs the value when its
+containing mapping is present. Sample values are shared by the indoor and
+outdoor samples unless both are shown. A dash means the setting is absent from
+both samples. A single value in the Default / sample column is both the
+implementation default and the value in both samples. When supplying
+class_tolerances_m explicitly, include all seven listed classes.
+
+### scene
+
+| Setting | Purpose and accepted value | Default / sample |
+| --- | --- | --- |
+| **up_axis** | Input scene up direction: Y or Z. Output stays in the input coordinate frame. | Required; sample Y |
+| **meters_per_unit** | Meters represented by one input-coordinate unit; finite number > 0. | Required; sample 1.0 |
+
+### pipelines.reconstruction.floater_removal
+
+| Setting | Purpose and accepted value | Default / sample |
+| --- | --- | --- |
+| **enabled** | Master switch for floater filtering; boolean. | Required; sample false |
+| **low_opacity_enabled** | Check isolated low-opacity Gaussians; boolean. | Default true; sample true |
+| **isolated_scale_enabled** | Check unsupported large Gaussians regardless of opacity; boolean. | Default true; sample true |
+| **opacity_max** | Activated-opacity cutoff in [0, 1]. | Required; sample 0.1 |
+| **neighbor_radius_voxels** | Neighborhood radius in voxels; finite number > 0. | Required; sample 3 |
+| **min_neighbors** | Minimum nearby Gaussians; integer >= 1. | Required; sample 3 |
+| **isolated_scale_threshold_voxels** | Largest-scale threshold in voxels; finite number > 0. | Default 4.0; sample 4 |
+| **isolated_scale_neighbor_radius_voxels** | Search radius for smaller supporting Gaussians; finite number > 0 voxels. | Default 12.0; sample 12 |
+| **isolated_scale_min_neighbors** | Minimum supporting Gaussians; integer >= 1. | Default 1; sample 1 |
+
+### pipelines.reconstruction.tiling
+
+| Setting | Purpose and accepted value | Default / sample |
+| --- | --- | --- |
+| **mode** | Tile in the horizontal plane (2d) or also along the up axis (3d). | Default 2d; sample 2d |
+| **tile_size** | Horizontal tile width; finite number > 0. | Required; sample 10.0 |
+| **overlap** | Horizontal overlap; finite number >= 0. | Required; sample 1.0 |
+| **vertical_tile_size** | Vertical tile height; finite number > 0, required when mode is 3d. | Optional in 2d; sample 5.0 |
+| **vertical_overlap** | Vertical overlap; finite number >= 0. | Default 0.0; sample 1.0 |
+| **vertical_grid_origin** | Height offset for vertical grid planes; any finite number. | Default 0.0; sample 0.0 |
+| **grid_anchor_center** | Optional finite [x, y, z] grid anchor center; set together with grid_anchor_size. | Default null; sample null |
+| **grid_anchor_size** | Optional [x, y, z] grid anchor size with each component > 0; set together with grid_anchor_center. | Default null; sample null |
+| **weld_match_tolerance_voxels** | Seam vertex matching tolerance; finite number > 0 voxels. | Default 0.25; sample 0.25 |
+| **seam_plane_tolerance_voxels** | Tolerance for identifying vertices on tile planes; finite number > 0 voxels. | Default 0.0001; sample 0.0001 |
+
+### pipelines.reconstruction.tile_simplification
+
+This mapping is optional. Omitting it disables tile simplification.
+
+| Setting | Purpose and accepted value | Default / sample |
+| --- | --- | --- |
+| **enabled** | Enable simplification of clipped tile meshes; boolean. | Required when configured; sample — |
+| **target_face_ratio** | Target fraction of each clipped tile's faces; finite number in (0, 1]. | Required when configured; sample — |
+| **preserve_border** | Keep tile-core border vertices fixed; boolean. | Default true; sample — |
+
+### pipelines.reconstruction.virtual_depth
+
+| Setting | Purpose and accepted value | Default / sample |
+| --- | --- | --- |
+| **method** | Depth estimator: expected or median. Default is median for nbv and expected for orbit. | Layout-dependent; sample median |
+| **camera_layout** | Adaptive enclosed-view layout (nbv) or fixed external Fibonacci orbit (orbit). | Default nbv; sample nbv |
+| **save_maps** | Save per-tile depth, opacity, and validity arrays; boolean. | Default false; sample false |
+| **views** | Number of external orbit views; integer >= 4. Used with camera_layout orbit. | Required; sample 24 |
+| **resolution** | [width, height] in pixels; each dimension is an integer >= 32. | Required; sample [768, 768] |
+| **vertical_fov_degrees** | Vertical field of view; finite number in (0, 179). | Required; sample 60 |
+| **camera_margin** | Camera distance multiplier; finite number >= 1. | Required; sample 1.35 |
+| **clip_radius_factor** | Factor used for camera clipping planes; finite number > 0. | Default 1.15; sample 1.15 |
+| **min_alpha** | Minimum rendered opacity for a depth observation; finite number in [0, 1]. | Required; sample 0.5 |
+
+### pipelines.reconstruction.virtual_depth.nbv
+
+All fields in this optional mapping have defaults.
+
+| Setting | Purpose and accepted value | Default / sample |
+| --- | --- | --- |
+| **orbit_views** | Initial external Fibonacci views; integer >= 0. | 24 |
+| **max_positions** | Maximum adaptive interior camera positions per tile; integer >= 1. | 12 |
+| **interior_fov_degrees** | Interior-view field of view; finite number in (0, 179). | 90 |
+| **interior_near_units** | Interior-view near plane in input-coordinate units; finite number > 0. | 0.05 |
+| **target_coverage** | Stop when this fraction of tile probes has coverage from at least two views; finite number in (0, 1]. | 0.88 |
+| **min_gain** | Minimum combined coverage gain per interior position; finite number in [0, 1]. | 0.008 |
+| **patience** | Consecutive low-gain positions before stopping; integer >= 1. | 3 |
+| **preview_shortlist_size** | Number of coarse candidates reranked with previews; integer >= 0. Values 0 and 1 disable reranking. | 6 |
+| **preview_resolution** | Target preview height in pixels; integer >= 32. | 96 |
+
+### pipelines.reconstruction.tsdf
+
+| Setting | Purpose and accepted value | Default / sample |
+| --- | --- | --- |
+| **backend** | TSDF path: open3d_scalable, open3d_tensor, or shared_grid. | Default open3d_scalable; sample open3d_scalable |
+| **voxel_size** | TSDF voxel size; finite number > 0 in input-coordinate units. | Required; sample 0.03 |
+| **truncation_voxels** | TSDF half-band in voxels; finite number >= 2, and <= 24 with open3d_tensor. | Required; sample 4.0 |
+
+### pipelines.reconstruction.tsdf.open3d_tensor
+
+These options apply to the open3d_tensor backend.
+
+| Setting | Purpose and accepted value | Default / sample |
+| --- | --- | --- |
+| **block_count** | Maximum 16³-voxel blocks per tile; integer >= 1. | Default 16384; sample 16384 |
+| **weight_threshold** | Minimum TSDF weight for mesh extraction; finite number >= 0. | Default 0.0; sample 0.0 |
+| **vram_budget_mib** | Estimated TSDF allocation limit in MiB; integer >= 1. | Default 4096; sample 4096 |
+
+### pipelines.mesh_postprocess.cleaning
+
+| Setting | Purpose and accepted value | Default / sample |
+| --- | --- | --- |
+| **enabled** | Run mesh cleaning; boolean. | Required; sample true |
+| **min_component_area** | Remove smaller edge-connected components; finite number >= 0 in squared input-coordinate units. | Required; sample 0.5 |
+| **min_triangle_area** | Remove triangles below this area; finite number >= 0 in squared input-coordinate units. | Required; sample 0.0 |
+
+### pipelines.mesh_postprocess.hole_filling
+
+| Setting | Purpose and accepted value | Default / sample |
+| --- | --- | --- |
+| **enabled** | Fill eligible boundary loops; boolean. | Required; sample true |
+| **max_boundary_edges** | Largest loop edge count considered; integer >= 3. | Required; sample 32 |
+| **max_diameter** | Largest loop diameter considered; finite number > 0 in input-coordinate units. | Required; sample 0.1 |
+| **geometric_fill_max_diameter** | Diameter cap for geometry-supported fallback; finite number >= 0 in input-coordinate units. 0 disables it. | Default 0; sample 0.04 |
+
+### pipelines.mesh_postprocess.smoothing
+
+| Setting | Purpose and accepted value | Default / sample |
+| --- | --- | --- |
+| **enabled** | Run Taubin smoothing; boolean. | Required; sample true |
+| **iterations** | Maximum pass pairs; integer >= 1. | Required; sample 15 |
+| **lambda** | Forward smoothing step; finite number in (0, 1). | Required; sample 0.5 |
+| **mu** | Shrinkage correction; finite number >= -1 and < -lambda. | Required; sample -0.53 |
+| **preserve_boundary** | Keep open boundary vertices fixed; boolean. | Required; sample true |
+
+### pipelines.mesh_postprocess.plane_flattening
+
+| Setting | Purpose and accepted value | Default / sample |
+| --- | --- | --- |
+| **floor** | Correct floor surfaces; boolean. | Default true; sample true |
+| **floor_mode** | Floor correction mode: planar or bounded box/slab replacement with box. | Default planar; sample planar |
+| **stairs** | Process stairs; boolean. | Default false; sample true |
+| **stairs_mode** | Stair handling: semantic-seeded flatten or geometry-based replace. | Default flatten; sample flatten |
+| **walls** | Correct wall surfaces; boolean. | Default false; sample false |
+| **ceiling** | Correct ceiling surfaces; boolean. | Default false; sample false |
+| **semantic.enabled** | Enable semantic inference and semantic stair flattening; boolean. Flatten-mode stairs require this. | Default false; sample true |
+| **semantic.model** | Non-empty model ID string used for semantic inference. | Default tue-mps/coco_panoptic_eomt_small_640_2x; indoor sample tue-mps/ade20k_semantic_eomt_large_512; outdoor sample tue-mps/coco_panoptic_eomt_small_640_2x |
+| **semantic.camera_mode** | Semantic camera selection: combined, auto_surface, or indoor_freespace. | Default combined; sample combined |
+| **semantic.floor_veto** | Reject semantic obstacles, walls, ceilings, and stairs during floor replacement; boolean. | Default true; sample true |
+| **semantic.ceiling_veto** | Prevent floor-dominated planes from being accepted as ceilings; boolean. | Default true; sample true |
+| **semantic.min_confidence** | Minimum semantic confidence; finite number in [0, 1]. | Default 0.5; sample 0.5 |
+| **semantic.min_views** | Minimum supporting semantic views; integer >= 1. | Default 2; sample 2 |
+
+### pipelines.mesh_postprocess.simplification
+
+| Setting | Purpose and accepted value | Default / sample |
+| --- | --- | --- |
+| **enabled** | Run final simplification; boolean. | Required; sample true |
+| **mode** | Face-budget simplification (ratio) or error-limited semantic decimation (tolerance). | Default ratio; sample ratio |
+| **target_face_ratio** | Target fraction of faces in ratio mode; finite number in (0, 1]. | Required; sample 0.1 |
+| **target_face_count** | Optional face target; null or integer >= 1. Overrides ratio target or sets the tolerance-mode face floor. | Default null; sample null |
+| **preserve_border** | Keep open boundary vertices fixed; boolean. | Default true; sample true |
+| **partitioned** | Process qualifying large meshes in spatial partitions; boolean. | Default true; sample true |
+
+### pipelines.mesh_postprocess.simplification.tolerance
+
+Error and thickness values below are in meters; confidence values and counts
+are unitless. This mapping is used with simplification.mode tolerance.
+
+| Setting | Purpose and accepted value | Default / sample |
+| --- | --- | --- |
+| **global_max_error_m** | Global symmetric surface-error cap; finite number > 0. | 0.030 |
+| **class_tolerances_m.floor** | Error cap for floors; finite number > 0. | 0.005 |
+| **class_tolerances_m.stairs** | Error cap for stairs; finite number > 0. | 0.005 |
+| **class_tolerances_m.ramp** | Error cap for ramps; finite number > 0. | 0.005 |
+| **class_tolerances_m.wall** | Error cap for walls; finite number > 0. | 0.015 |
+| **class_tolerances_m.obstacle** | Error cap for obstacles; finite number > 0. | 0.010 |
+| **class_tolerances_m.unknown** | Fallback error cap for unknown classes; finite number > 0. | 0.015 |
+| **class_tolerances_m.ceiling** | Error cap for ceilings; finite number > 0. | 0.030 |
+| **feature_angle_degrees** | Dihedral-angle threshold for protecting sharp edges; finite number in (0, 180]. | 60.0 |
+| **max_normal_deviation_degrees** | Maximum cumulative face-normal deviation per collapse; finite number in (0, 180]. | 30.0 |
+| **thin_obstacle_thickness_m** | Thickness below which two-sided barriers are protected; finite number >= 0. | 0.04 |
+| **min_confidence** | Minimum semantic confidence before using the unknown class; finite number in [0, 1]. | 0.5 |
+| **min_views** | Minimum supporting semantic views; integer >= 1. | 2 |
+| **patch_target_faces** | Target faces per validation and rollback patch; integer >= 100. | 150000 |
+| **validation_samples_per_patch** | Surface samples per direction for patch validation; integer >= 64. | 4096 |
+| **check_self_intersections** | Check self-intersections in patch validation; boolean. | false |
+| **post_plane_flattening** | Run tolerance decimation after plane flattening when both stages are enabled; boolean. | true |
+
+### pipelines.mesh_postprocess.remeshing
+
+| Setting | Purpose and accepted value | Default / sample |
+| --- | --- | --- |
+| **enabled** | Enable adaptive remeshing; boolean. | false |
+| **min_edge_length** | Minimum target edge length; finite number > 0 in input-coordinate units. | 0.02 |
+| **max_edge_length** | Maximum target edge length; finite number >= min_edge_length. | 0.10 |
+| **feature_angle_degrees** | Dihedral-angle threshold for protecting sharp edges; finite number in (0, 180]. | 45.0 |
+| **max_displacement** | Maximum vertex displacement; finite number >= 0 in input-coordinate units. | 0.01 |
+| **max_surface_error** | Maximum bidirectional surface-distance P95; finite number >= 0 in input-coordinate units. | 0.01 |
+| **max_triangle_growth_ratio** | Maximum output-to-input face-count ratio; finite number >= 1. | 1.20 |
+| **iterations** | Number of remeshing iterations; integer >= 1. | 2 |
+
+### pipelines.mesh_postprocess.local_shrinkwrap
+
+| Setting | Purpose and accepted value | Default / sample |
+| --- | --- | --- |
+| **enabled** | Enable bounded local shrinkwrap; boolean. | false |
+| **method** | Reconstruction method: occupancy_closing or local_sdf. | occupancy_closing |
+| **sign_rule** | Inside/outside rule: consensus, flood_fill, normal, or raycast. | consensus |
+| **min_sign_agreement** | Minimum sign agreement in consensus mode; finite number in [0, 1]. | 0.7 |
+| **auto_propose_candidates** | Propose regions from topology defects and small loops; boolean. | true |
+| **regions** | Explicit region list with finite 3-vectors min and max, where each min component is less than its matching max; list. | [] |
+| **component_ids** | Explicit component IDs; list of integers >= 0 (0 is the largest component). | [] |
+| **voxel_size_scale** | Multiplier on tsdf.voxel_size; finite number > 0. | 1.0 |
+| **closing_radius_voxels** | Morphological closing radius; integer >= 0. | 1 |
+| **overlap_voxels** | Region overlap padding; integer >= 1. | 3 |
+| **max_active_voxels** | Per-region voxel budget; integer >= 64. | 2000000 |
+| **max_region_extent** | Maximum region side length; finite number > 0 in input-coordinate units. | 2.0 |
+| **max_regions** | Maximum regions processed per run; integer >= 1. | 16 |
+| **max_displacement** | Maximum surface projection shift; finite number > 0 in input-coordinate units. | 0.06 |
+| **max_surface_error** | Maximum accepted symmetric P95 surface error; finite number > 0 in input-coordinate units. | 0.06 |
+| **boundary_weld_tolerance_voxels** | Weld tolerance across neighboring region boundaries; finite number > 0 voxels. | 0.75 |
+| **remove_internal_faces** | Remove internal faces from reconstructed regions; boolean. | true |
+| **protect_structural** | Reject regions touching protected structural or stair labels; boolean. | true |
+| **free_space_clearance** | Required clearance from independent free-space observations; finite number >= 0 in input-coordinate units. | 0.05 |
+| **conservative_without_evidence** | Apply conservative checks when independent evidence is unavailable; boolean. | true |
+| **max_unverified_opening_diameter** | Reject larger openings without independent evidence; finite number > 0 in input-coordinate units. | 0.35 |
+| **max_candidate_loop_edges** | Maximum boundary-loop edge count proposed as a candidate; integer >= 3. | 64 |
+| **max_candidate_loop_diameter** | Maximum boundary-loop diameter proposed as a candidate; finite number > 0 in input-coordinate units. | 0.5 |
+
+### pipelines.mesh_postprocess.topology_validation
+
+| Setting | Purpose and accepted value | Default / sample |
+| --- | --- | --- |
+| **enabled** | Enable topology validation; boolean. | false |
+| **mode** | Read-only validation (validate) or bounded repair (repair). | validate |
+| **check_self_intersections** | Check self-intersections; boolean. | true |
+| **check_t_junctions** | Check T-junctions; boolean. | true |
+| **repair_non_manifold** | Allow local non-manifold repair in repair mode; boolean. | true |
+| **repair_t_junctions** | Allow local T-junction repair in repair mode; boolean. | true |
+| **repair_self_intersections** | Allow local self-intersection repair in repair mode; boolean. | true |
+| **repair_winding** | Allow local winding repair in repair mode; boolean. | true |
+| **merge_coincident_vertices** | Merge coincident vertices; boolean. | true |
+| **vertex_merge_tolerance_voxels** | Maximum merge distance; finite number > 0 voxels. | 0.05 |
+| **t_junction_tolerance_voxels** | Maximum T-junction gap; finite number > 0 voxels. | 0.1 |
+| **max_t_junction_face_growth_ratio** | Maximum face-count growth for T-junction repair; finite number >= 0. | 0.05 |
+| **small_loop_max_edges** | Maximum edge count for small-loop repair candidates; integer >= 3. | 32 |
+| **small_loop_max_diameter** | Diameter cap for small-loop repair candidates; finite number > 0 in input-coordinate units. | 0.1 |
+| **small_component_max_area** | Area cap for small-component repair candidates; finite number >= 0 in squared input-coordinate units. | 0.5 |
+| **chunk_face_budget** | Faces processed per validation chunk; integer >= 1. | 250000 |
+| **max_reported_locations** | Maximum issue locations included in the report; integer >= 1. | 256 |
+| **validate_usd_readback** | Reopen and validate exported USD; boolean. | false |
+
+### pipelines.mesh_postprocess.appearance
+
+| Setting | Purpose and accepted value | Default / sample |
+| --- | --- | --- |
+| **color_srgb** | RGB display color for the whole output mesh; three finite components in [0, 1]. | Required; sample [0.72, 0.72, 0.72] |
+
 ## Adjust reconstruction and postprocessing
 
 Both indoor and outdoor samples use 2D tiling by default.
@@ -176,12 +434,6 @@ pipelines:
         vram_budget_mib: 4096
 ```
 
-| Tensor option | Purpose | Default |
-| --- | --- | ---: |
-| `block_count` | Maximum number of 16³-voxel blocks per tile | 16,384 |
-| `weight_threshold` | Minimum TSDF weight for mesh extraction | 0.0 |
-| `vram_budget_mib` | Estimated TSDF volume allocation limit in MiB | 4,096 |
-
 Other GPU allocations require additional VRAM. Reconstruction stops if a tile
 exceeds the block capacity or available GPU memory. Tensor checkpoints are
 tied to their settings and Open3D version.
@@ -200,7 +452,7 @@ voxel size, or a smaller tile size in that case.
 
 `tsdf.truncation_voxels` sets the TSDF half-band distance in voxels
 (`truncation_voxels * voxel_size` in input-coordinate units; the full band
-spans `2 * truncation_voxels * voxel_size`). The reference default is `4.0`
+spans `2 * truncation_voxels * voxel_size`). Both samples use `4.0`
 (0.12 m half-band at 0.03 m voxels, 0.08 m at 0.02 m voxels, 0.20 m at 0.05 m voxels).
 
 - **Minimum (`2.0` voxels, all backends):** Bands at or below `1.0` voxel can
