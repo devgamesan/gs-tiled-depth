@@ -555,3 +555,45 @@ def test_stale_remesh_protection_mask_from_checkpoint_drops_and_continues(
     assert reused == ["plane_flattening", "simplification"]
     assert seen_masks == [None]
     assert any("stale" in line and "dropping the mask" in line for line in logs)
+
+
+def test_unchanged_faces_matches_remapped_and_perturbed_vertices() -> None:
+    from gs_tiled_depth.meshops import _unchanged_faces
+
+    verts = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],  # exact duplicate of vertex 0
+        ],
+        dtype=np.float64,
+    )
+    faces = np.array([[0, 1, 2], [4, 2, 1], [1, 3, 2]], dtype=np.int64)
+    perm = np.array([3, 2, 1, 0], dtype=np.int64)
+    inv = np.argsort(perm)
+    cur_verts = verts[perm].copy()
+    # Perturb vertex 3 within tolerance (32 * eps) and move vertex 2 outside tolerance.
+    cur_verts[inv[3], 0] += 1e-15
+    cur_faces = np.array([[inv[0], inv[1], inv[2]], [inv[1], inv[3], inv[2]]], dtype=np.int64)
+    moved_verts = cur_verts.copy()
+    moved_verts[inv[3], 0] += 1e-6
+
+    unchanged = _unchanged_faces(
+        verts, faces, trimesh.Trimesh(cur_verts, cur_faces, process=False), None
+    )
+    np.testing.assert_array_equal(unchanged, [True, True])
+
+    with_excl = _unchanged_faces(
+        verts,
+        faces,
+        trimesh.Trimesh(cur_verts, cur_faces, process=False),
+        np.array([False, False, True], dtype=bool),
+    )
+    np.testing.assert_array_equal(with_excl, [True, False])
+
+    after_move = _unchanged_faces(
+        verts, faces, trimesh.Trimesh(moved_verts, cur_faces, process=False), None
+    )
+    np.testing.assert_array_equal(after_move, [True, False])

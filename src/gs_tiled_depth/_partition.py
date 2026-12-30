@@ -1,6 +1,8 @@
 """Reduce peak QEM memory by simplifying flat spatial partitions sequentially."""
 
 import gc
+import tempfile
+from pathlib import Path
 
 import numpy as np
 from numba import njit
@@ -313,7 +315,57 @@ def _merge(vertices, left, right):
     return _merge_many(vertices, (left, right))
 
 
-def simplify_partitioned(vertices, faces, requested, metrics, log, before, depth=0):
+def _merge_many_spilled(vertices, total_len, part_specs):
+    """Merge spilled (path, shape, dtype) partitions while keeping only one loaded at a time."""
+    used = np.zeros(total_len, dtype=bool)
+    total_faces = 0
+    for spec in part_specs:
+        faces = np.load(spec["faces_path"], mmap_mode="r")
+        used[faces] = True
+        total_faces += len(faces)
+        del faces
+    count = np.count_nonzero(used)
+    if count > np.iinfo(np.int32).max:
+        return None
+    result_dtype = np.result_type(vertices.dtype, *(spec["inner_dtype"] for spec in part_specs))
+    points = np.empty((count, 3), dtype=result_dtype)
+    start = cursor = 0
+    for i in range(0, len(vertices), _BATCH_SIZE):
+        batch = vertices[i : i + _BATCH_SIZE]
+        mask = used[start : start + len(batch)]
+        stop = cursor + np.count_nonzero(mask)
+        points[cursor:stop] = batch[mask]
+        start += len(batch)
+        cursor = stop
+    for spec in part_specs:
+        source = np.load(spec["inner_path"], mmap_mode="r")
+        for i in range(0, len(source), _BATCH_SIZE):
+            batch = source[i : i + _BATCH_SIZE]
+            mask = used[start : start + len(batch)]
+            stop = cursor + np.count_nonzero(mask)
+            points[cursor:stop] = batch[mask]
+            start += len(batch)
+            cursor = stop
+        del source
+    dtype = np.int32 if len(used) <= np.iinfo(np.int32).max else np.int64
+    retained = _used_indices(used, dtype)
+    del used
+    triangles = np.empty((total_faces, 3), dtype=np.int32)
+    cursor = 0
+    for spec in part_specs:
+        faces = np.load(spec["faces_path"], mmap_mode="r")
+        for i in range(0, len(faces), _BATCH_SIZE):
+            batch = faces[i : i + _BATCH_SIZE]
+            triangles[cursor : cursor + len(batch)] = np.searchsorted(retained, batch)
+            cursor += len(batch)
+        del faces
+    del retained
+    return points, triangles
+
+
+def simplify_partitioned(
+    vertices, faces, requested, metrics, log, before, depth=0, *, scratch_dir=None
+):
     """Try flat boundary-preserving QEM partitions, returning None for a full-mesh retry."""
     from .mesh_simplification import _trim_free_heap_pages
 
@@ -336,36 +388,73 @@ def simplify_partitioned(vertices, faces, requested, metrics, log, before, depth
         f"(max_part_faces={int(np.bincount(part_id).max()):,})"
     )
     parts = []
+    part_specs = []
+    total_out_faces = 0
+    target = 0
+    restored = 0
     offset = len(vertices)
-    for index, pid in enumerate(active_ids, start=1):
-        label = f"[simplification] partition {index}/{len(active_ids)}"
-        log(f"{label} extracting faces")
-        progress = Progress(f"{label} scanning faces", emit=log)
-        ids, local_faces = _extract_part(faces, part_id, int(pid), len(vertices), progress)
-        if ids is None or local_faces is None:
-            continue
-        log(f"{label} simplifying {len(local_faces):,} faces")
-        part = _simplify_local_part(
-            vertices, ids, local_faces, ratio, conservative, offset, shared, log
-        )
-        del ids, local_faces
-        gc.collect()
-        _trim_free_heap_pages()
-        if part is None:
+    spill_ctx = (
+        tempfile.TemporaryDirectory(prefix=".partition-spill-", dir=scratch_dir)
+        if scratch_dir is not None
+        else None
+    )
+    try:
+        spill_root = Path(spill_ctx.name) if spill_ctx is not None else None
+        for index, pid in enumerate(active_ids, start=1):
+            label = f"[simplification] partition {index}/{len(active_ids)}"
+            log(f"{label} extracting faces")
+            progress = Progress(f"{label} scanning faces", emit=log)
+            ids, local_faces = _extract_part(faces, part_id, int(pid), len(vertices), progress)
+            if ids is None or local_faces is None:
+                continue
+            log(f"{label} simplifying {len(local_faces):,} faces")
+            part = _simplify_local_part(
+                vertices, ids, local_faces, ratio, conservative, offset, shared, log
+            )
+            del ids, local_faces
+            if part is None:
+                gc.collect()
+                _trim_free_heap_pages()
+                return None
+            inner, remapped, p_target, p_restored = part
+            target += p_target
+            restored += p_restored
+            total_out_faces += len(remapped)
+            offset += len(inner)
+            if spill_root is not None:
+                inner_path = spill_root / f"inner_{index}.npy"
+                faces_path = spill_root / f"faces_{index}.npy"
+                np.save(inner_path, inner)
+                np.save(faces_path, remapped)
+                part_specs.append(
+                    {
+                        "inner_path": inner_path,
+                        "faces_path": faces_path,
+                        "inner_dtype": inner.dtype,
+                    }
+                )
+                del inner, remapped, part
+            else:
+                parts.append(part)
+            gc.collect()
+            _trim_free_heap_pages()
+        del part_id, shared
+        if total_out_faces >= len(faces):
             return None
-        parts.append(part)
-        offset += len(part[0])
-    del part_id, shared
-    if sum(len(part[1]) for part in parts) >= len(faces):
-        return None
-    target = sum(part[2] for part in parts)
-    restored = sum(part[3] for part in parts)
-    log("[simplification] merging partitions")
-    merged = _merge_many(vertices, parts)
+        log("[simplification] merging partitions")
+        if spill_root is not None:
+            merged = _merge_many_spilled(vertices, offset, part_specs)
+            part_specs.clear()
+        else:
+            merged = _merge_many(vertices, parts)
+            parts.clear()
+    finally:
+        if spill_ctx is not None:
+            spill_ctx.cleanup()
     if merged is None:
         return None
     points, triangles = merged
-    del parts
+    del merged
     if _validate(vertices, before, points, triangles) is None:
         return None
     if metrics is not None:

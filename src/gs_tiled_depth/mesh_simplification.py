@@ -149,6 +149,7 @@ def _guarded_simplify(
     log=log_message,
     *,
     partitioned: bool = False,
+    scratch_dir: str | Path | None = None,
 ):
     """Try each candidate target; returns (points, triangles) or None to keep the input."""
     from ._simplification import topology
@@ -159,7 +160,9 @@ def _guarded_simplify(
 
         log("[simplification] simplifying spatial partitions")
         original = topology_with_boundary(faces, len(vertices))
-        outcome = simplify_partitioned(vertices, faces, requested, metrics, log, original)
+        outcome = simplify_partitioned(
+            vertices, faces, requested, metrics, log, original, scratch_dir=scratch_dir
+        )
         if outcome is not None:
             return outcome
         # Reuse the full input analysis on fallback, discarding the edge keys.
@@ -265,6 +268,7 @@ def simplify_arrays(
     settings: dict,
     *,
     partitioned: bool = False,
+    scratch_dir: str | Path | None = None,
     log=log_message,
     metrics: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | None:
@@ -285,6 +289,7 @@ def simplify_arrays(
         metrics,
         log=log,
         partitioned=partitioned,
+        scratch_dir=scratch_dir,
     )
 
 
@@ -402,6 +407,7 @@ def simplify_mesh(
                 and preserve_border
                 and face_count >= _PARTITION_MIN_FACES
             ),
+            scratch_dir=scratch,
         )
         if outcome is None:
             # The input was consumed, so rebuild it from the temporary files
