@@ -435,3 +435,25 @@ Each scene is evaluated using cutoffs fitted on the other scenes. The tool
 prints distribution percentiles, precision, recall, F1 and false positives on
 supported thin features, and writes matched overlays to each capture directory.
 Spread is (D75 − D25) in normalized voxel units. No diagnostic changes fusion.
+
+## Benchmark opacity-median implementations
+
+On a supported NVIDIA CUDA device, install the Warp extra and capture views
+from a real PLY using a median-depth configuration with `open3d_scalable` TSDF.
+The capture directory must be new. Pass the matching reconstruction report to
+limit the scan to its densest tile.
+
+```bash
+uv sync --locked --extra warp
+uv run --extra warp python tools/benchmark_opacity_median.py capture \
+  scene.ply config.yaml captures/median --reference-report report.json
+uv run --extra warp python tools/benchmark_opacity_median.py replay \
+  captures/median --repeats 5
+```
+
+Replay uses the same gsplat metadata and final opacity for both implementations.
+It records selected-depth and mask comparisons, synchronized warm and first-call
+timings, and PyTorch peak allocations in `replay.json`. The optional
+`--budget-mib`, `--resident-mib`, and `--headroom-mib` flags constrain the
+PyTorch allocator during replay. Observe total VRAM separately to include
+allocations outside that allocator.

@@ -51,6 +51,7 @@ pipelines:
 
     virtual_depth:
       method: median              # median (default with nbv) or expected.
+      median_backend: torch       # torch or experimental warp. Warp requires the optional warp extra and CUDA.
       camera_layout: nbv          # nbv (default: orbit pass + adaptive enclosed interior views) or orbit.
       nbv:
         orbit_views: 24           # Integer >= 0. Initial external Fibonacci orbit views at vertical_fov_degrees.

@@ -5,10 +5,12 @@ from __future__ import annotations
 import math
 import sys
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
+from importlib.util import find_spec
 
 import numpy as np
 import torch
+import torch.version
 from scipy.spatial import cKDTree
 
 from .console import Progress, log
@@ -171,6 +173,19 @@ def _render_opacity_median(meta, final_alpha, *, quartiles=None):
     return median
 
 
+def _resolve_median_backend(requested: str, device: torch.device) -> str:
+    if requested == "warp":
+        if device.type != "cuda" or torch.version.hip is not None:
+            log("[depth] Warp requires NVIDIA CUDA. Using the PyTorch median backend.")
+        elif torch.cuda.get_device_capability(device) != (8, 6):
+            log("[depth] Warp median requires CUDA compute capability 8.6. Using PyTorch.")
+        elif find_spec("warp") is None:
+            log("[depth] Warp is not installed. Using the PyTorch median backend.")
+        else:
+            return "warp"
+    return "torch"
+
+
 def _render_depth_view(
     rasterization,
     points,
@@ -187,8 +202,11 @@ def _render_depth_view(
     method,
     *,
     diagnostics=None,
+    median_backend="torch",
+    profile_stage=None,
 ):
-    with _gsplat_first_use(view_matrix.device):
+    stage = profile_stage if profile_stage is not None else nullcontext
+    with stage("gsplat_output"), _gsplat_first_use(view_matrix.device):
         rendered, alpha, meta = rasterization(
             means=points,
             quats=quaternions,
@@ -208,7 +226,13 @@ def _render_depth_view(
     if method == "median":
         if diagnostics is not None:
             diagnostics["expected"] = depth
-        depth = _render_opacity_median(meta, alpha, quartiles=diagnostics)
+        with stage("opacity_median"):
+            if median_backend == "warp" and diagnostics is None and alpha.is_cuda:
+                from ._opacity_median_warp import render_opacity_median_warp
+
+                depth = render_opacity_median_warp(meta, alpha)
+            else:
+                depth = _render_opacity_median(meta, alpha, quartiles=diagnostics)
     return depth, alpha[0, ..., 0]
 
 

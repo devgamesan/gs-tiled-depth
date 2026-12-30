@@ -66,6 +66,7 @@ This mapping is optional. Omitting it disables tile simplification.
 | Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
 | **method** | Depth estimator: expected or median. Default is median for nbv and expected for orbit. | Layout-dependent; template median |
+| **median_backend** | Median implementation. Use `warp` to opt in to the experimental CUDA implementation. | `torch` |
 | **camera_layout** | Adaptive enclosed-view layout (nbv) or fixed external Fibonacci orbit (orbit). | Default nbv; template nbv |
 | **save_maps** | Save per-tile depth, opacity, and validity arrays; boolean. | Default false; template false |
 | **views** | Number of external orbit views; integer >= 4. Used with camera_layout orbit. | Required; template 24 |
@@ -315,6 +316,13 @@ separate checkpoints from Expected Depth. Set
 `pipelines.reconstruction.virtual_depth.save_maps: true` to save per-tile
 depth, opacity, and validity arrays as compressed NPZ files beside the output.
 For scalable TSDF, see [tile replay](../tools/README.md#replay-a-scalable-tsdf-tile) for camera metadata and offline fusion.
+
+To try the experimental fused median on a CUDA device with compute capability
+8.6, run `uv sync --locked --extra warp`, then set
+`pipelines.reconstruction.virtual_depth.median_backend: warp`. The Warp wheel
+uses CUDA 12.9 and requires a compatible NVIDIA driver. The first launch may
+compile the kernel. Unsupported devices and quartile diagnostics use Torch.
+The effective median backend distinguishes tile checkpoints.
 
 ## Simplify tiles before stitching
 

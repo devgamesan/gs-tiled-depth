@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -119,6 +120,91 @@ def test_invalid_virtual_depth_method_is_rejected(tmp_path, method):
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
     with pytest.raises(ValueError, match="virtual_depth.method must be expected or median"):
         load_config(path)
+
+
+@pytest.mark.parametrize("backend", ["torch", "warp", "unknown", ["warp"]])
+def test_virtual_depth_median_backend_validation(tmp_path, backend):
+    config = sample_config()
+    config["pipelines"]["reconstruction"]["virtual_depth"]["median_backend"] = backend
+    path = tmp_path / "median-backend.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    if backend in ("torch", "warp"):
+        loaded = load_config(path)
+        assert loaded["pipelines"]["reconstruction"]["virtual_depth"]["median_backend"] == backend
+    else:
+        with pytest.raises(
+            ValueError, match=r"virtual_depth\.median_backend must be torch or warp"
+        ):
+            load_config(path)
+
+
+@pytest.mark.parametrize(
+    ("device", "capability", "installed", "effective"),
+    [
+        ("cpu", (8, 6), True, "torch"),
+        ("cuda:0", (9, 0), True, "torch"),
+        ("cuda:0", (8, 6), False, "torch"),
+        ("cuda:0", (8, 6), True, "warp"),
+    ],
+)
+def test_virtual_depth_median_backend_falls_back(
+    monkeypatch, device, capability, installed, effective
+):
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: capability)
+    monkeypatch.setattr(virtual_depth, "find_spec", lambda _: object() if installed else None)
+    assert virtual_depth._resolve_median_backend("warp", torch.device(device)) == effective
+
+
+@pytest.mark.parametrize("quartiles", [False, True])
+def test_warp_median_routes_quartile_diagnostics_to_torch(monkeypatch, quartiles):
+    class FakeCudaAlpha:
+        is_cuda = True
+
+        def __getitem__(self, _index):
+            return torch.ones((1, 1))
+
+    def rasterization(**_kwargs):
+        return torch.full((1, 1, 1, 1), 5.0), FakeCudaAlpha(), {}
+
+    def reference(_meta, _alpha, *, quartiles):
+        assert quartiles is not None
+        quartiles["d25"] = torch.full((1, 1), 2.0)
+        quartiles["d75"] = torch.full((1, 1), 4.0)
+        return torch.full((1, 1), 3.0)
+
+    def warp(_meta, _alpha):
+        return torch.full((1, 1), 7.0)
+
+    monkeypatch.setattr(virtual_depth, "_render_opacity_median", reference)
+    monkeypatch.setitem(
+        sys.modules,
+        "gs_tiled_depth._opacity_median_warp",
+        SimpleNamespace(render_opacity_median_warp=warp),
+    )
+    diagnostics = {} if quartiles else None
+    depth, _ = virtual_depth._render_depth_view(
+        rasterization,
+        None,
+        None,
+        None,
+        None,
+        None,
+        torch.eye(4),
+        None,
+        1,
+        1,
+        0.1,
+        10.0,
+        "median",
+        diagnostics=diagnostics,
+        median_backend="warp",
+    )
+    assert depth.item() == (3.0 if quartiles else 7.0)
+    if diagnostics is not None:
+        assert diagnostics["expected"].item() == 5.0
+        assert diagnostics["d25"].item() == 2.0
+        assert diagnostics["d75"].item() == 4.0
 
 
 def test_removed_multiview_settings_are_rejected(tmp_path):
