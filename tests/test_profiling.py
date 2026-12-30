@@ -100,6 +100,25 @@ def test_gpu_query_spanning_stages_is_counted_at_run_level(tmp_path, monkeypatch
     assert summary["process_vram_peak_bytes"] == 1024
 
 
+def test_device_snapshot_records_tile_counts_without_changing_process_peak(tmp_path, monkeypatch):
+    monkeypatch.setattr(profiling.RunProfiler, "_sample", lambda self: None)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda device: {})
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (800, 1000))
+    with profiling.RunProfiler(tmp_path / "mesh.usdc") as profiler:
+        profiler.device = torch.device("cuda:0")
+        profiler.set_tile((2, 0), "mesh_extraction")
+        profiler.device_memory_snapshot("before_tsdf_extraction", active_blocks=3, block_capacity=4)
+        summary = profiler.finish()
+
+    snapshot = next(e for e in _events(profiler) if e["event"] == "device_memory_snapshot")
+    assert snapshot["tile"] == [2, 0]
+    assert snapshot["point"] == "before_tsdf_extraction"
+    assert (snapshot["active_blocks"], snapshot["block_capacity"]) == (3, 4)
+    assert (snapshot["device_free_bytes"], snapshot["device_total_bytes"]) == (800, 1000)
+    assert summary["process_vram_peak_bytes"] is None
+
+
 def test_failure_keeps_timeline_and_next_run_uses_new_file(tmp_path, monkeypatch):
     monkeypatch.setattr(profiling.RunProfiler, "_sample", lambda self: None)
     output = tmp_path / "mesh.usdc"

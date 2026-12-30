@@ -69,6 +69,47 @@ def _check_tensor_vram_budget(estimated_bytes: int, budget_bytes: int, free_byte
         )
 
 
+def _check_tensor_block_capacity(block_map, block_coordinates, block_count: int) -> None:
+    import open3d as o3d
+
+    active_blocks = block_map.size()
+    _, existing_mask = block_map.find(block_coordinates)
+    new_blocks = int(existing_mask.logical_not().to(o3d.core.int32).sum().item())
+    if active_blocks + new_blocks > block_count:
+        raise RuntimeError(
+            "Open3D Tensor TSDF exceeded configured block capacity "
+            f"({active_blocks}+{new_blocks} > {block_count})"
+        )
+
+
+def _new_tensor_volume(device: torch.device, voxel_size: float, settings: dict, profiler=None):
+    import open3d as o3d
+
+    backend_device = _open3d_cuda_device(o3d, device.index or 0)
+    block_count = int(settings.get("block_count", 16384))
+    block_resolution = 16
+    bytes_per_block = block_resolution**3 * 2 * np.dtype(np.float32).itemsize + 64
+    estimated_volume_bytes = block_count * bytes_per_block
+    if profiler is not None:
+        profiler.buffers(tsdf_tensor_capacity_estimate=estimated_volume_bytes)
+    budget_bytes = int(settings.get("vram_budget_mib", 4096)) * 1024**2
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    _check_tensor_vram_budget(estimated_volume_bytes, budget_bytes, free_bytes)
+    try:
+        volume = o3d.t.geometry.VoxelBlockGrid(
+            attr_names=("tsdf", "weight"),
+            attr_dtypes=(o3d.core.float32, o3d.core.float32),
+            attr_channels=((1,), (1,)),
+            voxel_size=voxel_size,
+            block_resolution=block_resolution,
+            block_count=block_count,
+            device=backend_device,
+        )
+    except RuntimeError as exc:
+        raise RuntimeError(f"Open3D Tensor TSDF allocation failed: {exc}") from exc
+    return volume, block_count
+
+
 @torch.inference_mode()
 def _render_tile_mesh(
     data,
@@ -162,33 +203,15 @@ def _render_tile_mesh(
             opacity=opacity.nbytes,
         )
         profiler.set_stage("tsdf_volume_setup")
+    setup_started = time.perf_counter()
     settings = tsdf_settings or {}
     tensor_backend = settings.get("backend", "open3d_scalable") == "open3d_tensor"
     shared_grid_backend = settings.get("backend") == "shared_grid"
     if tensor_backend:
         tensor_settings = settings.get("open3d_tensor", {})
-        backend_device = _open3d_cuda_device(o3d, torch.device(device).index or 0)
-        block_count = int(tensor_settings.get("block_count", 16384))
-        block_resolution = 16
-        bytes_per_block = block_resolution**3 * 2 * np.dtype(np.float32).itemsize + 64
-        estimated_volume_bytes = block_count * bytes_per_block
-        if profiler is not None:
-            profiler.buffers(tsdf_tensor_capacity_estimate=estimated_volume_bytes)
-        budget_bytes = int(tensor_settings.get("vram_budget_mib", 4096)) * 1024**2
-        free_bytes, _ = torch.cuda.mem_get_info(torch.device(device))
-        _check_tensor_vram_budget(estimated_volume_bytes, budget_bytes, free_bytes)
-        try:
-            volume = o3d.t.geometry.VoxelBlockGrid(
-                attr_names=("tsdf", "weight"),
-                attr_dtypes=(o3d.core.float32, o3d.core.float32),
-                attr_channels=((1,), (1,)),
-                voxel_size=voxel_size,
-                block_resolution=block_resolution,
-                block_count=block_count,
-                device=backend_device,
-            )
-        except RuntimeError as exc:
-            raise RuntimeError(f"Open3D Tensor TSDF allocation failed: {exc}") from exc
+        volume, block_count = _new_tensor_volume(
+            torch.device(device), voxel_size, tensor_settings, profiler
+        )
         weight_threshold = float(tensor_settings.get("weight_threshold", 0.0))
     elif shared_grid_backend:
         volume = shared_volume
@@ -198,6 +221,10 @@ def _render_tile_mesh(
             sdf_trunc=voxel_size * truncation_voxels,
             color_type=o3d.pipelines.integration.TSDFVolumeColorType.NoColor,
         )
+    if profiler is not None and not shared_grid_backend:
+        if tensor_backend:
+            o3d.core.cuda.synchronize()
+        profiler.record("tsdf_volume_setup", time.perf_counter() - setup_started)
     core_mask_lower = None
     core_mask_upper = None
     core_mask_dims = 0
@@ -340,11 +367,10 @@ def _render_tile_mesh(
                 voxel_size,
                 target_device,
             )
-        if profiler is not None:
-            profiler.set_stage("device_to_host_transfer_and_wait")
-        transfer_started = time.perf_counter()
         masked_depth = torch.where(valid, depth, 0.0).to(torch.float32)
         if tile_artifact_dir is not None:
+            if profiler is not None:
+                profiler.set_stage("depth_artifact_capture")
             if view_index == 0:
                 first_view.update(intrinsic_matrix=intrinsic_matrix, far=view_far, near=view_near)
             artifact_path = tile_artifact_dir / f"view_{view_index:03d}.npz"
@@ -360,12 +386,16 @@ def _render_tile_mesh(
             )
         if tensor_backend:
             if profiler is not None:
-                profiler.set_stage("tsdf_integration")
-            integration_started = time.perf_counter()
+                profiler.set_stage("tsdf_depth_handoff")
+            transfer_started = time.perf_counter()
             integration_volume = gpu_state["volume"]
             depth_image = _open3d_depth_image(_pad_tensor_depth(masked_depth), target_device)
             depth_max = float(view_far)
             cam_o3d = o3d.core.Tensor(world_to_camera, o3d.core.float64)
+            if profiler is not None:
+                profiler.record("tsdf_depth_handoff", time.perf_counter() - transfer_started)
+                profiler.set_stage("tsdf_block_discovery")
+            discovery_started = time.perf_counter()
             try:
                 block_coordinates = integration_volume.compute_unique_block_coordinates(  # ty: ignore[missing-union-attribute]
                     depth_image,
@@ -376,14 +406,15 @@ def _render_tile_mesh(
                     truncation_voxels,
                 )
                 if block_coordinates.shape[0] > 0:
-                    active_blocks = integration_volume.hashmap().size()  # ty: ignore[missing-union-attribute]
-                    _, existing_mask = integration_volume.hashmap().find(block_coordinates)  # ty: ignore[missing-union-attribute]
-                    new_blocks = int(existing_mask.logical_not().to(o3d.core.int32).sum().item())
-                    if active_blocks + new_blocks > block_count:
-                        raise RuntimeError(
-                            "Open3D Tensor TSDF exceeded configured block capacity "
-                            f"({active_blocks}+{new_blocks} > {block_count})"
-                        )
+                    block_map = integration_volume.hashmap()  # ty: ignore[missing-union-attribute]
+                    _check_tensor_block_capacity(block_map, block_coordinates, block_count)
+                if profiler is not None:
+                    o3d.core.cuda.synchronize()
+                    profiler.record("tsdf_block_discovery", time.perf_counter() - discovery_started)
+                if block_coordinates.shape[0] > 0:
+                    if profiler is not None:
+                        profiler.set_stage("tsdf_integration")
+                    integration_started = time.perf_counter()
                     integration_volume.integrate(  # ty: ignore[missing-union-attribute]
                         block_coordinates,
                         depth_image,
@@ -401,6 +432,9 @@ def _render_tile_mesh(
             valid_count = int(torch.count_nonzero(masked_depth).item())
             del depth_image
         else:
+            if profiler is not None:
+                profiler.set_stage("device_to_host_transfer_and_wait")
+            transfer_started = time.perf_counter()
             depth_array = masked_depth.cpu().numpy()
             if shared_grid_backend:
                 depth_array = _mask_depth_to_tile_core(
@@ -692,6 +726,13 @@ def _render_tile_mesh(
             )
     if profiler is not None:
         profiler.set_stage("mesh_extraction")
+        if tensor_backend and volume is not None:
+            # Save counts as scalars so the snapshot does not keep the CUDA volume alive.
+            profiler.device_memory_snapshot(
+                "before_tsdf_extraction",
+                active_blocks=volume.hashmap().size(),
+                block_capacity=volume.hashmap().capacity(),
+            )
     backend_name = settings.get("backend", "open3d_scalable")
 
     def _warn_empty_extraction() -> None:
@@ -710,31 +751,36 @@ def _render_tile_mesh(
             if tensor_backend
             else volume.extract_triangle_mesh()  # ty: ignore[missing-union-attribute]
         )
+        if tensor_backend:
+            o3d.core.cuda.synchronize()
     except RuntimeError as exc:
         if tensor_backend and "Tensor has shape {0}" in str(exc):
-            if profiler is not None:
-                profiler.record("mesh_extraction", time.perf_counter() - extraction_started)
             _warn_empty_extraction()
             return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
         raise
+    finally:
+        if profiler is not None:
+            profiler.record("mesh_extraction", time.perf_counter() - extraction_started)
     if tensor_backend:
-        o3d.core.cuda.synchronize()
+        if profiler is not None:
+            profiler.device_memory_snapshot("after_tsdf_extraction")
+            profiler.set_stage("tsdf_mesh_download")
+        download_started = time.perf_counter()
         vertices_tensor = mesh.vertex.positions.to(o3d.core.Device("CPU:0"))
         triangles_tensor = mesh.triangle.indices.to(o3d.core.Device("CPU:0"))
         vertices = np.asarray(vertices_tensor.numpy(), dtype=np.float64)
         triangles = np.asarray(triangles_tensor.numpy(), dtype=np.int64)
         del volume, mesh, vertices_tensor, triangles_tensor
-        _trim_free_heap_pages()
         if profiler is not None:
-            profiler.record("mesh_extraction", time.perf_counter() - extraction_started)
+            profiler.record("tsdf_mesh_download", time.perf_counter() - download_started)
+            profiler.device_memory_snapshot("after_tsdf_release")
+        _trim_free_heap_pages()
         if not len(triangles):
             _warn_empty_extraction()
             return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
         return vertices, triangles, valid_depth_pixels
     del volume
     _trim_free_heap_pages()
-    if profiler is not None:
-        profiler.record("mesh_extraction", time.perf_counter() - extraction_started)
     if not mesh.has_triangles():
         del mesh
         _trim_free_heap_pages()

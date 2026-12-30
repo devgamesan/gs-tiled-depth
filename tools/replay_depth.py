@@ -1,4 +1,4 @@
-"""Fuse saved optical-Z maps without loading Gaussians or CUDA."""
+"""Fuse saved optical-Z maps without rerendering Gaussians."""
 
 import argparse
 from pathlib import Path
@@ -7,7 +7,11 @@ from zipfile import BadZipFile
 import numpy as np
 import open3d as o3d
 
-from gs_tiled_depth.config import load_config
+from gs_tiled_depth.config import (
+    MAX_TENSOR_TSDF_TRUNCATION_VOXELS,
+    MIN_TSDF_TRUNCATION_VOXELS,
+    load_config,
+)
 from gs_tiled_depth.meshio import mesh_from_arrays, save_mesh
 
 
@@ -178,9 +182,83 @@ def fuse_frames(params, frames, keep_masks=None, *, truncation=None):
     return np.asarray(mesh.vertices, dtype=np.float64), np.asarray(mesh.triangles, dtype=np.int64)
 
 
-def replay(folder, truncation=None):
+def _fuse_tensor_frames(params, frames, truncation, device_name, settings):
+    """Replay the same optical-Z maps using the live CUDA fusion convention."""
+    import torch
+
+    from gs_tiled_depth.tile_render import (
+        _check_tensor_block_capacity,
+        _new_tensor_volume,
+        _open3d_depth_image,
+        _pad_tensor_depth,
+    )
+
+    if truncation is None:
+        truncation = float(params["truncation_voxels"])
+    if not MIN_TSDF_TRUNCATION_VOXELS <= truncation <= MAX_TENSOR_TSDF_TRUNCATION_VOXELS:
+        raise ValueError(
+            "Tensor replay truncation must be between "
+            f"{MIN_TSDF_TRUNCATION_VOXELS:g} and {MAX_TENSOR_TSDF_TRUNCATION_VOXELS:g} voxels"
+        )
+
+    device = torch.device(device_name)
+    device_index = 0 if device.index is None else device.index
+    if device.type != "cuda" or device_index >= torch.cuda.device_count():
+        raise ValueError(f"CUDA device is unavailable: {device_name}")
+    with torch.cuda.device(device_index):
+        volume, block_count = _new_tensor_volume(device, float(params["voxel_size"]), settings)
+        block_map = volume.hashmap()
+        for frame in frames:
+            depth = torch.as_tensor(frame["depth"], device=device)
+            view = (
+                _open3d_depth_image(_pad_tensor_depth(depth), device),
+                o3d.core.Tensor(frame["intrinsic_matrix"], o3d.core.float64),
+                o3d.core.Tensor(frame["pose"], o3d.core.float64),
+                1.0,
+                float(frame["far"]),
+                truncation,
+            )
+            try:
+                blocks = volume.compute_unique_block_coordinates(*view)
+                if blocks.shape[0]:
+                    _check_tensor_block_capacity(block_map, blocks, block_count)
+                    volume.integrate(blocks, *view)
+                    o3d.core.cuda.synchronize()
+            except RuntimeError as exc:
+                if "No block is touched in TSDF volume" not in str(exc):
+                    raise
+
+        if not block_map.size():
+            return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
+        try:
+            mesh = volume.extract_triangle_mesh(
+                weight_threshold=float(settings.get("weight_threshold", 0))
+            )
+        except RuntimeError as exc:
+            if "Tensor has shape {0}" in str(exc):
+                return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
+            raise
+        o3d.core.cuda.synchronize()
+        cpu = o3d.core.Device("CPU:0")
+        faces = np.asarray(mesh.triangle.indices.to(cpu).numpy(), dtype=np.int64)
+        if not len(faces):
+            return np.empty((0, 3), dtype=np.float64), faces
+        return np.asarray(mesh.vertex.positions.to(cpu).numpy(), dtype=np.float64), faces
+
+
+def replay(
+    folder, truncation=None, *, backend="open3d_scalable", device="cuda:0", tensor_settings=None
+):
+    """Replay identical captured inputs with the selected fusion backend."""
     params, frames = load_tile_artifacts(folder)
-    vertices, faces = fuse_frames(params, frames, truncation=truncation)
+    if backend == "open3d_scalable":
+        vertices, faces = fuse_frames(params, frames, truncation=truncation)
+    elif backend == "open3d_tensor":
+        vertices, faces = _fuse_tensor_frames(
+            params, frames, truncation, device, tensor_settings or {}
+        )
+    else:
+        raise ValueError(f"Unsupported replay fusion backend: {backend}")
     vertices = (vertices / params["normalization_scale"] + params["normalization_center"]) @ params[
         "coordinate_transform"
     ]
@@ -193,8 +271,16 @@ if __name__ == "__main__":
     parser.add_argument("config", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--truncation", type=float)
+    parser.add_argument(
+        "--backend", choices=("open3d_scalable", "open3d_tensor"), default="open3d_scalable"
+    )
+    parser.add_argument("--device", default="cuda:0", help="CUDA device for Open3D Tensor replay")
     a = parser.parse_args()
-    mesh = replay(a.folder, a.truncation)
+    config = load_config(a.config)
+    tensor_settings = config["pipelines"]["reconstruction"]["tsdf"].get("open3d_tensor")
+    mesh = replay(
+        a.folder, a.truncation, backend=a.backend, device=a.device, tensor_settings=tensor_settings
+    )
     if not len(mesh.faces):
         parser.error("Depth replay produced no mesh faces")
-    save_mesh(mesh, a.output, load_config(a.config))
+    save_mesh(mesh, a.output, config)

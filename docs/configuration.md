@@ -314,7 +314,8 @@ the pixel's final opacity, excluding background transmittance. Median uses
 separate checkpoints from Expected Depth. Set
 `pipelines.reconstruction.virtual_depth.save_maps: true` to save per-tile
 depth, opacity, and validity arrays as compressed NPZ files beside the output.
-For scalable TSDF, see [tile replay](../tools/README.md#replay-a-scalable-tsdf-tile) for camera metadata and offline fusion.
+See [tile replay](../tools/README.md#replay-a-tsdf-tile) for camera metadata and
+offline fusion with either Open3D backend.
 
 ## Simplify tiles before stitching
 
@@ -661,6 +662,13 @@ occurred. An externally killed process may leave a partial timeline.
   each stage interval. The top-level legacy GPU peak still summarizes
   newly computed tiles. Sampled process VRAM includes CUDA memory outside
   the PyTorch allocator and is matched by GPU UUID and process ID.
+- For tiled CUDA TSDF, timings distinguish volume setup, depth handoff,
+  block discovery, integration, extraction, and mesh download. A
+  `device_memory_snapshot` records device-wide free and total memory at
+  extraction and semantic model boundaries. The pre-extraction snapshot
+  also records the hash map's active block count and capacity. These
+  snapshots show memory at specific points. Transient workspaces are
+  visible only if sampled while allocated.
 - Periodic sampling targets a 0.5-second interval. Native calls that hold
   Python's interpreter lock can delay sampling. Use the observation counts
   to check coverage and the RSS high-water mark to detect missed host-memory

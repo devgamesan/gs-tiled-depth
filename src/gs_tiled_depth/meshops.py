@@ -705,7 +705,7 @@ def apply_pipeline(
                     else None
                 )
                 semantic_sidecar = run_semantic_inference(
-                    result, semantic_settings, semantic_context, log=log
+                    result, semantic_settings, semantic_context, log=log, profiler=profiler
                 )
                 if sidecar_work_dir is not None and sidecar_key is not None:
                     semantic_sidecar_ref = {

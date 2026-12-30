@@ -10,7 +10,7 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import open3d as o3d
@@ -23,6 +23,9 @@ from .console import log as log_message
 from .gaussian_geometry import _activated_opacity, _transformed_quaternions
 from .plyio import read_gaussian_ply
 from .virtual_depth import _camera_matrices, _gsplat_first_use, _valid_depth
+
+if TYPE_CHECKING:
+    from .profiling import RunProfiler
 
 CLASS_NAMES = ("unknown", "floor_ground", "wall_ceiling", "stairs", "obstacle")
 UNKNOWN_ID = 0
@@ -1332,6 +1335,7 @@ def run_semantic_inference(
     context: dict[str, Any],
     *,
     log=log_message,
+    profiler: RunProfiler | None = None,
 ) -> dict[str, Any]:
     """Run opt-in post-TSDF semantic segmentation and return a face-aligned sidecar."""
     if "precomputed_sidecar" in context and context["precomputed_sidecar"] is not None:
@@ -1358,6 +1362,8 @@ def run_semantic_inference(
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     elif isinstance(device, str):
         device = torch.device(device)
+    if profiler is not None:
+        profiler.device_memory_snapshot("semantic_start")
 
     model_id = semantic_settings["model"]
     camera_mode = semantic_settings["camera_mode"]
@@ -1392,8 +1398,16 @@ def run_semantic_inference(
         _trim_free_heap_pages()
 
     log(f"[semantic] loading model={model_id} on {device} (first use may download model files)")
+    if profiler is not None:
+        profiler.set_stage("semantic_model_load")
+        profiler.device_memory_snapshot("before_semantic_model_load")
+    model_load_started = time.perf_counter()
     with Progress("[semantic]", emit=log).waiting("loading model files"):
         processor, model, image_cls, dtype, commit, id2label = _load_eomt(model_id, device)
+    if profiler is not None:
+        profiler.record("semantic_model_load", time.perf_counter() - model_load_started)
+        profiler.device_memory_snapshot("after_semantic_model_load")
+        profiler.set_stage("postprocess_semantic")
     coarse_lut, _ = build_coarse_mapping(id2label)
 
     log("[semantic] loading source Gaussians for color rendering")
@@ -1423,6 +1437,8 @@ def run_semantic_inference(
     scales_gpu = torch.as_tensor(scales, device=device)
     opacities_gpu = torch.as_tensor(opacity, device=device)
     colors_gpu = torch.as_tensor(sh_dc, device=device)
+    if profiler is not None:
+        profiler.device_memory_snapshot("after_semantic_gaussian_upload")
 
     core_lower = pts_norm.min(axis=0)
     core_upper = pts_norm.max(axis=0)

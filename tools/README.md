@@ -177,7 +177,7 @@ OPENBLAS_NUM_THREADS=1 uv run python tools/check_gaussians.py \
   Check retained bounds before attributing changes to individual splats,
   since filtering can shift the grid.
 
-## Replay a scalable TSDF tile
+## Replay a TSDF tile
 
 Set `pipelines.reconstruction.virtual_depth.save_maps` to `true` and use a
 fresh work directory and output name with `open3d_scalable`. Capture rejects
@@ -203,7 +203,12 @@ camera-Z depths in view order, using each frame's saved pose, intrinsics and
 clip range, and the normalized voxel length. Mixed orbit/interior fields of
 view are supported. Omit `--truncation` to reuse the captured band in voxels.
 Output is the extracted mesh in input coordinates before clipping or
-simplification. Neighboring tiles overlap. No PLY or GPU is needed for replay.
+simplification. Neighboring tiles overlap. The default scalable replay runs
+on the CPU and uses the masked depth as captured, before live per-tile core
+masking. To compare CUDA fusion on the same frames, pass
+`--backend open3d_tensor --device cuda:0`. CUDA replay requires a CUDA build
+of Open3D and uses the block capacity, allocation budget, and extraction
+weight threshold from `pipelines.reconstruction.tsdf.open3d_tensor`.
 
 ## Inspect frozen reference regions
 

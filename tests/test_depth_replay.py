@@ -154,6 +154,34 @@ def test_replay_plane_in_source_units(tmp_path):
         replay(tmp_path, 0)
 
 
+def test_tensor_replay_plane_in_source_units(tmp_path):
+    import open3d as o3d
+
+    if not torch.cuda.is_available() or o3d.core.cuda.device_count() == 0:
+        pytest.skip("CUDA Open3D is unavailable")
+    _write_params(tmp_path, actual_views=2, normalization_center=[0, 0, 3], normalization_scale=2.0)
+    pose = np.eye(4)
+    pose[2, 3] = 0.5
+    depth = np.full((64, 64), 2, np.float32)
+    depth[:, :24] = 0
+    _write_frame(tmp_path, 0, np.zeros_like(depth))
+    _write_frame(tmp_path, 1, depth, pose=pose)
+    options = {"backend": "open3d_tensor", "tensor_settings": {"block_count": 256}}
+    mesh = replay(tmp_path, **options)
+    assert len(mesh.faces) > 0
+    assert mesh.vertices[:, 0].min() > -0.15
+    np.testing.assert_allclose(mesh.vertices[:, 2], 3.75, atol=0.001)
+
+    _write_frame(tmp_path, 1, np.zeros_like(depth))
+    assert replay(tmp_path, **options).faces.shape == (0, 3)
+
+
+def test_tensor_replay_applies_truncation_bounds(tmp_path):
+    _write_params(tmp_path, actual_views=0, orbit_views=0)
+    with pytest.raises(ValueError, match="between 2 and 24 voxels"):
+        replay(tmp_path, 25, backend="open3d_tensor")
+
+
 def test_valid_depth_includes_limits_and_rejects_transparent_samples():
     depth = torch.tensor([0.9, 1, 2, 2.1, float("nan"), float("inf"), 1.5])
     alpha = torch.tensor([0.5] * 6 + [0.49])

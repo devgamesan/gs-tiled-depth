@@ -279,6 +279,26 @@ class RunProfiler:
                 }
             )
 
+    def device_memory_snapshot(self, point: str, **counts: int) -> None:
+        if self.device is None or not torch.cuda.is_initialized():
+            return
+        free, total = torch.cuda.mem_get_info(self.device)
+        with self._lock:
+            self._write(
+                {
+                    "event": "device_memory_snapshot",
+                    "seconds": time.perf_counter() - self._started,
+                    "stage": self._stage,
+                    "tile": self._tile,
+                    "interval": self._epoch,
+                    "point": point,
+                    "device_free_bytes": free,
+                    "device_total_bytes": total,
+                    **self._allocator(),
+                    **counts,
+                }
+            )
+
     def tile_peak_allocated(self) -> int:
         with self._lock:
             stats = self._allocator()
@@ -336,7 +356,8 @@ class RunProfiler:
             "cuda_synchronization_seconds": elapsed.get("cuda_event_synchronization", 0.0),
             "cuda_synchronization_note": (
                 "The first rasterization event may include stream idle time while gsplat "
-                "compiles its extension. No synchronization is added for memory sampling."
+                "compiles its extension. Profiled Open3D CUDA stage boundaries synchronize "
+                "to attribute elapsed time. Memory samples do not synchronize."
             ),
             "checkpoint_bytes": checkpoint_bytes,
             "checkpoint_reuse": checkpoint_reuse,
