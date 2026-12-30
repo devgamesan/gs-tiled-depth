@@ -28,6 +28,7 @@ dependencies = [
   "pillow>=11,<14",
   "safetensors>=0.4,<1",
   "onnxruntime-gpu>=1.21,<1.27",
+  "tensorrt-cu12-libs>=10.13,<11; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 
 [project.scripts]
@@ -76,3 +77,11 @@ dev = [
     "ruff>=0.14,<1",
     "ty>=1.5,<2",
 ]
+
+[[tool.uv.index]]
+name = "nvidia"
+url = "https://pypi.nvidia.com"
+explicit = true
+
+[tool.uv.sources]
+tensorrt-cu12-libs = { index = "nvidia" }

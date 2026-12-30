@@ -20,6 +20,7 @@ from gs_tiled_depth.stereo_depth import (
     _compute_inference_size,
     _pad_to_multiple,
     _prepare_stereo_input,
+    _resolve_trt_cache_dir,
     compute_adaptive_baseline,
     compute_lr_occlusion_mask,
     disparity_to_depth,
@@ -363,3 +364,195 @@ def test_checkpoint_metadata_stability_and_stereo_keys():
         for m in (median_meta, expected_meta, stereo_a, stereo_b, hybrid_meta)
     ]
     assert len(set(hashes)) == 5
+
+
+def test_resolve_trt_cache_dir(monkeypatch, tmp_path):
+    explicit = tmp_path / "custom_trt_cache"
+    monkeypatch.setenv("GS_TILED_DEPTH_TRT_CACHE_DIR", str(explicit))
+    assert _resolve_trt_cache_dir() == explicit
+    assert explicit.is_dir()
+
+    monkeypatch.delenv("GS_TILED_DEPTH_TRT_CACHE_DIR", raising=False)
+    xdg = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg))
+    default_dir = _resolve_trt_cache_dir()
+    assert default_dir == xdg / "gs-tiled-depth" / "trt_cache"
+    assert default_dir.is_dir()
+
+    unwritable_file = tmp_path / "not_a_dir"
+    unwritable_file.write_text("x", encoding="utf-8")
+    monkeypatch.setenv("GS_TILED_DEPTH_TRT_CACHE_DIR", str(unwritable_file))
+    assert _resolve_trt_cache_dir() is None
+
+
+def _install_fake_ort(
+    monkeypatch,
+    *,
+    available_providers: list[str],
+    session_hook,
+):
+    import sys
+
+    class _FakeOptions:
+        log_severity_level = 0
+
+    fake_ort = SimpleNamespace(
+        set_default_logger_severity=lambda _level: None,
+        preload_dlls=lambda directory="": None,
+        get_available_providers=lambda: list(available_providers),
+        SessionOptions=_FakeOptions,
+        InferenceSession=session_hook,
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+
+def test_ensure_session_uses_trt_fp16_with_cache(monkeypatch, tmp_path):
+    import gs_tiled_depth.stereo_depth as mod
+
+    cache_dir = tmp_path / "trt_cache"
+    monkeypatch.setenv("GS_TILED_DEPTH_TRT_CACHE_DIR", str(cache_dir))
+    monkeypatch.delenv("GS_TILED_DEPTH_STEREO_DISABLE_TRT", raising=False)
+    monkeypatch.setattr(mod, "_preload_tensorrt_libs", lambda: True)
+    monkeypatch.setattr(mod, "resolve_stereo_model_path", lambda *_: Path("/tmp/fake.onnx"))
+
+    calls: list[list] = []
+
+    class _FakeTrtSession(_FakeSession):
+        def get_providers(self):
+            return ["TensorrtExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"]
+
+    def fake_inference_session(model_path, sess_options=None, providers=None):
+        del model_path, sess_options
+        calls.append(providers)
+        return _FakeTrtSession()
+
+    _install_fake_ort(
+        monkeypatch,
+        available_providers=[
+            "TensorrtExecutionProvider",
+            "CUDAExecutionProvider",
+            "CPUExecutionProvider",
+        ],
+        session_hook=fake_inference_session,
+    )
+
+    estimator = StereoDepthEstimator(device="cuda:1")
+    estimator._ensure_session()
+
+    assert len(calls) == 1
+    trt_name, trt_opts = calls[0][0]
+    assert trt_name == "TensorrtExecutionProvider"
+    assert trt_opts == {
+        "device_id": 1,
+        "trt_fp16_enable": True,
+        "trt_engine_cache_enable": True,
+        "trt_engine_cache_path": str(cache_dir),
+    }
+    assert calls[0][1] == ("CUDAExecutionProvider", {"device_id": 1})
+    assert calls[0][2] == "CPUExecutionProvider"
+    assert estimator._use_cuda_iobinding is True
+
+
+def test_ensure_session_falls_back_to_cuda_on_trt_error(monkeypatch, tmp_path):
+    import gs_tiled_depth.stereo_depth as mod
+
+    monkeypatch.setenv("GS_TILED_DEPTH_TRT_CACHE_DIR", str(tmp_path / "trt_cache"))
+    monkeypatch.delenv("GS_TILED_DEPTH_STEREO_DISABLE_TRT", raising=False)
+    monkeypatch.setattr(mod, "_preload_tensorrt_libs", lambda: True)
+    monkeypatch.setattr(mod, "resolve_stereo_model_path", lambda *_: Path("/tmp/fake.onnx"))
+
+    calls: list[list] = []
+
+    class _FakeCudaSession(_FakeSession):
+        def get_providers(self):
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+    def fake_inference_session(model_path, sess_options=None, providers=None):
+        del model_path, sess_options
+        calls.append(providers)
+        if (
+            providers
+            and isinstance(providers[0], tuple)
+            and providers[0][0] == ("TensorrtExecutionProvider")
+        ):
+            raise RuntimeError("TRT init boom")
+        return _FakeCudaSession()
+
+    _install_fake_ort(
+        monkeypatch,
+        available_providers=[
+            "TensorrtExecutionProvider",
+            "CUDAExecutionProvider",
+            "CPUExecutionProvider",
+        ],
+        session_hook=fake_inference_session,
+    )
+
+    estimator = StereoDepthEstimator(device="cuda:0")
+    estimator._ensure_session()
+
+    assert len(calls) == 2
+    assert calls[0][0][0] == "TensorrtExecutionProvider"
+    assert calls[1] == [("CUDAExecutionProvider", {"device_id": 0}), "CPUExecutionProvider"]
+    assert estimator._use_cuda_iobinding is True
+
+
+def test_ensure_session_skips_trt_when_disabled_or_missing_and_cpu(monkeypatch):
+    import gs_tiled_depth.stereo_depth as mod
+
+    monkeypatch.setattr(mod, "resolve_stereo_model_path", lambda *_: Path("/tmp/fake.onnx"))
+
+    calls: list[list] = []
+
+    class _FakeFallbackSession(_FakeSession):
+        def __init__(self, active):
+            super().__init__()
+            self._active = active
+
+        def get_providers(self):
+            return self._active
+
+    def fake_inference_session(model_path, sess_options=None, providers=None):
+        del model_path, sess_options
+        calls.append(providers)
+        active = (
+            ["CPUExecutionProvider"]
+            if providers == ["CPUExecutionProvider"]
+            else [
+                "CUDAExecutionProvider",
+                "CPUExecutionProvider",
+            ]
+        )
+        return _FakeFallbackSession(active)
+
+    _install_fake_ort(
+        monkeypatch,
+        available_providers=[
+            "TensorrtExecutionProvider",
+            "CUDAExecutionProvider",
+            "CPUExecutionProvider",
+        ],
+        session_hook=fake_inference_session,
+    )
+
+    # Disabled via env var
+    monkeypatch.setenv("GS_TILED_DEPTH_STEREO_DISABLE_TRT", "1")
+    monkeypatch.setattr(mod, "_preload_tensorrt_libs", lambda: True)
+    est_disabled = StereoDepthEstimator(device="cuda:0")
+    est_disabled._ensure_session()
+    assert calls[-1] == [("CUDAExecutionProvider", {"device_id": 0}), "CPUExecutionProvider"]
+    assert est_disabled._use_cuda_iobinding is True
+
+    # TensorRT libraries missing
+    monkeypatch.delenv("GS_TILED_DEPTH_STEREO_DISABLE_TRT", raising=False)
+    monkeypatch.setattr(mod, "_preload_tensorrt_libs", lambda: False)
+    est_missing = StereoDepthEstimator(device="cuda:0")
+    est_missing._ensure_session()
+    assert calls[-1] == [("CUDAExecutionProvider", {"device_id": 0}), "CPUExecutionProvider"]
+    assert est_missing._use_cuda_iobinding is True
+
+    # CPU device
+    est_cpu = StereoDepthEstimator(device="cpu")
+    est_cpu._ensure_session()
+    assert calls[-1] == ["CPUExecutionProvider"]
+    assert est_cpu._use_cuda_iobinding is False
