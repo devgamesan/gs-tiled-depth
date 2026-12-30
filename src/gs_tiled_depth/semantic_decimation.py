@@ -8,6 +8,7 @@ import threading
 import time
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from typing import Any
 
 import numpy as np
@@ -18,6 +19,7 @@ from scipy.spatial import cKDTree
 from ._partition import _assign_partitions, _shared_vertices
 from ._replay import _safe, _used_indices, native_roots
 from ._simplification import topology_with_boundary
+from ._simplify_worker import SimplifyWorkerPool
 from .console import log as log_message
 from .mesh_validation import validate_mesh_topology
 
@@ -57,11 +59,72 @@ _EDGE_KIND_SEMANTIC = np.uint8(2)
 _EDGE_KIND_BOUNDARY = np.uint8(4)
 
 _FAST_SIMPLIFY_LOCK = threading.Lock()
+_SIMPLIFY_POOL_BUDGET_BYTES = 768 * 1024 * 1024
+_SIMPLIFY_WORKER_BASE_BYTES = 48 * 1024 * 1024
+_SIMPLIFY_BYTES_PER_FACE = 450
 
 
 def _default_patch_workers() -> int:
     """Return bounded worker count for concurrent patch decimation."""
     return min(6, max(1, os.cpu_count() or 1))
+
+
+def _can_use_simplify_pool() -> bool:
+    """Return True when fast_simplification.simplify is unpatched and safe to call in workers."""
+    import fast_simplification
+    from fast_simplification.simplify import simplify as original_simplify
+
+    return getattr(fast_simplification, "simplify", None) is original_simplify
+
+
+def _effective_simplify_pool_workers(
+    max_patch_faces: int,
+    requested_workers: int,
+    budget_bytes: int = _SIMPLIFY_POOL_BUDGET_BYTES,
+) -> int:
+    """Bound subprocess worker count by estimated per-worker RSS; 0 falls back to lock."""
+    if requested_workers < 2:
+        return 0
+    per_worker_bytes = _SIMPLIFY_WORKER_BASE_BYTES + max(0, int(max_patch_faces)) * (
+        _SIMPLIFY_BYTES_PER_FACE
+    )
+    allowed = max(0, int(budget_bytes) // per_worker_bytes)
+    capped = min(int(requested_workers), allowed)
+    return capped if capped >= 2 else 0
+
+
+def _propose_collapses(
+    local_v: np.ndarray,
+    local_f: np.ndarray,
+    scale_m: float,
+    target_count: int,
+    preserve_border: bool,
+    simplify_executor: SimplifyWorkerPool | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Prepare contiguous arrays and compute fast_simplification collapse proposals."""
+    scaled_pts = np.ascontiguousarray(local_v * scale_m, dtype=np.float64)
+    tris_i32 = np.ascontiguousarray(local_f, dtype=np.int32)
+    if simplify_executor is not None:
+        return simplify_executor.simplify(
+            scaled_pts,
+            tris_i32,
+            target_count,
+            preserve_border,
+            7.0,
+        )
+
+    import fast_simplification
+
+    # fast_simplification stores mesh buffers in global C++ namespace Simplify vectors.
+    with _FAST_SIMPLIFY_LOCK:
+        return fast_simplification.simplify(
+            scaled_pts,
+            tris_i32,
+            target_count=target_count,
+            preserve_border=preserve_border,
+            return_collapses=True,
+            agg=7,
+        )
 
 
 def default_tolerance_decimation_settings() -> dict[str, Any]:
@@ -1599,10 +1662,9 @@ def _run_patch_replay_and_validate(
     sem_v: np.ndarray | None = None,
     cur_bound_u: np.ndarray | None = None,
     cur_bound_v: np.ndarray | None = None,
+    simplify_executor: SimplifyWorkerPool | None = None,
 ) -> dict[str, Any]:
     """Run one QEM replay pass and validate against the reference patch."""
-    import fast_simplification
-
     n_faces = len(local_f)
     n_verts = len(local_v)
     out: dict[str, Any] = {
@@ -1623,16 +1685,14 @@ def _run_patch_replay_and_validate(
         return out
 
     try:
-        # fast_simplification stores mesh buffers in global C++ namespace Simplify vectors.
-        with _FAST_SIMPLIFY_LOCK:
-            native_pts, native_tris, collapses = fast_simplification.simplify(
-                local_v * scale_m,
-                local_f,
-                target_count=target_count,
-                preserve_border=preserve_border,
-                return_collapses=True,
-                agg=7,
-            )
+        native_pts, native_tris, collapses = _propose_collapses(
+            local_v,
+            local_f,
+            scale_m,
+            target_count,
+            preserve_border,
+            simplify_executor=simplify_executor,
+        )
     except Exception as exc:
         out["reason"] = f"simplifier_error:{type(exc).__name__}"
         return out
@@ -1865,6 +1925,7 @@ def _decimate_single_patch(
     precomputed_before_nm: int | None = None,
     precomputed_before_dup: int | None = None,
     precomputed_scene_orig=None,
+    simplify_executor: SimplifyWorkerPool | None = None,
 ) -> dict[str, Any]:
     """Run error-limited QEM replay (plus optional intra-patch Pass 2) and validation on one patch."""
     n_faces = len(faces)
@@ -1995,6 +2056,7 @@ def _decimate_single_patch(
         sem_v=precomputed_sem_v,
         cur_bound_u=before_bu,
         cur_bound_v=before_bv,
+        simplify_executor=simplify_executor,
     )
     stats = dict(pass1["collapse_stats"])
     if not pass1["accepted"]:
@@ -2063,6 +2125,7 @@ def _decimate_single_patch(
             has_base_err=False,
             orig_map_v=cand1_comp,
             orig_map_f=cand1_surv,
+            simplify_executor=simplify_executor,
         )
         for k, v in pass2["collapse_stats"].items():
             stats[k] = stats.get(k, 0) + v
@@ -2123,6 +2186,7 @@ def _run_patch_pass(
     log=log_message,
     label: str = "pass1",
     max_workers: int | None = None,
+    simplify_executor: SimplifyWorkerPool | None = None,
 ) -> dict[str, Any]:
     """Run one multi-patch tolerance decimation pass with direct O(V) shared-vertex merge."""
     from .mesh_simplification import _trim_free_heap_pages
@@ -2299,6 +2363,7 @@ def _run_patch_pass(
             precomputed_before_nm=p_nm,
             precomputed_before_dup=int(p_dup),
             precomputed_scene_orig=scene_orig,
+            simplify_executor=active_simplify_executor,
         )
         del scene_orig, local_v_m, p_normals, feat_u, feat_v, sem_u, sem_v, p_bound, p_keys
 
@@ -2452,14 +2517,26 @@ def _run_patch_pass(
             global_vertex_offset += len(out_v)
 
     workers = _default_patch_workers() if max_workers is None else max(1, int(max_workers))
+    active_simplify_executor: SimplifyWorkerPool | None = simplify_executor
+    simplify_pool_workers = 0
     if workers <= 1 or len(unique_parts) <= 1:
         for pid in unique_parts:
             _merge_patch_result(_process_patch(int(pid)))
     else:
-        # Warm up Numba nogil kernels and disk cache on the main thread before fan-out.
-        _merge_patch_result(_process_patch(int(unique_parts[0])))
-        remaining = [int(pid) for pid in unique_parts[1:]]
-        with ThreadPoolExecutor(max_workers=workers) as executor:
+        with ExitStack() as stack:
+            if active_simplify_executor is None and _can_use_simplify_pool():
+                max_patch_faces = int(counts[unique_parts].max())
+                pool_workers = _effective_simplify_pool_workers(max_patch_faces, workers)
+                if pool_workers >= 2:
+                    active_simplify_executor = stack.enter_context(SimplifyWorkerPool(pool_workers))
+                    simplify_pool_workers = pool_workers
+            elif active_simplify_executor is not None:
+                simplify_pool_workers = active_simplify_executor.max_workers
+
+            # Warm up Numba nogil kernels and disk cache on the main thread before fan-out.
+            _merge_patch_result(_process_patch(int(unique_parts[0])))
+            remaining = [int(pid) for pid in unique_parts[1:]]
+            executor = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
             pending = deque()
             next_idx = 0
             while next_idx < len(remaining) and len(pending) < workers:
@@ -2480,7 +2557,8 @@ def _run_patch_pass(
     log(
         f"[simplification] tolerance {label}: patches={len(unique_parts)} "
         f"accepted={accepted_patches} (intra_pass2={intra_pass2_patches}) "
-        f"rolled_back={rolled_back_patches} workers={workers if len(unique_parts) > 1 else 1}"
+        f"rolled_back={rolled_back_patches} workers={workers if len(unique_parts) > 1 else 1} "
+        f"simplify_pool={simplify_pool_workers}"
     )
 
     if accepted_patches == 0:
