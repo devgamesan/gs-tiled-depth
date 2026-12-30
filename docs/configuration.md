@@ -151,6 +151,7 @@ These options apply to the open3d_tensor backend.
 | **semantic.enabled** | Enable semantic inference and semantic stair flattening; boolean. Flatten-mode stairs require this. | Default false; template true |
 | **semantic.model** | Non-empty string identifying a compatible EoMT model. Use a Hugging Face owner/model ID or a local model directory. | Default and outdoor sample tue-mps/coco_panoptic_eomt_small_640_2x; template and indoor sample tue-mps/ade20k_semantic_eomt_large_512 |
 | **semantic.camera_mode** | Semantic camera selection: combined, auto_surface, or indoor_freespace. | Default combined; template combined |
+| **semantic.transfer_backend** | Label transfer implementation: auto (Warp CUDA when available and within the GPU memory budget), cpu, or cuda. | `auto` |
 | **semantic.floor_veto** | Reject semantic obstacles, walls, ceilings, and stairs during floor replacement; boolean. | Default true; template true |
 | **semantic.ceiling_veto** | Prevent floor-dominated planes from being accepted as ceilings; boolean. | Default true; template true |
 | **semantic.min_confidence** | Minimum semantic confidence; finite number in [0, 1]. | Default 0.5; template 0.5 |
