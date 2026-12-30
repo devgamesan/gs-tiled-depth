@@ -709,6 +709,7 @@ def test_patch_pass_multithreaded_matches_single_threaded():
     assert res_multi["patch_count"] == res_single["patch_count"]
     assert res_multi["accepted_patches"] == res_single["accepted_patches"]
     assert res_multi["rolled_back_patches"] == res_single["rolled_back_patches"]
+    assert res_multi["collapse_stats"] == res_single["collapse_stats"]
     assert np.array_equal(res_multi["faces"], res_single["faces"])
     assert np.array_equal(res_multi["vertices"], res_single["vertices"])
     assert np.array_equal(res_multi["merged_thin_verts"], res_single["merged_thin_verts"])
@@ -813,3 +814,72 @@ def test_count_degenerate_faces_numba_matches_validate_mesh_topology():
         settings={"check_self_intersections": False, "check_t_junctions": False},
     )["counts"]["degenerate_faces"]
     assert _count_degenerate_faces_numba(verts, faces) == ref == 4
+
+
+def test_effective_simplify_pool_workers_respects_budget():
+    from gs_tiled_depth.semantic_decimation import _effective_simplify_pool_workers
+
+    # Default budget fits 6 workers at ~150k faces each (48 MiB + 150k * 450 B ~ 112 MiB/worker).
+    assert _effective_simplify_pool_workers(150_000, 6) == 6
+    # Larger patches reduce the worker count to stay within budget.
+    assert _effective_simplify_pool_workers(300_000, 6) < 6
+    assert _effective_simplify_pool_workers(300_000, 6) >= 2
+    # Huge patches or tiny budgets fall back to the in-process lock (0).
+    assert _effective_simplify_pool_workers(1_000_000, 6) == 0
+    assert _effective_simplify_pool_workers(150_000, 6, budget_bytes=64 * 1024 * 1024) == 0
+    assert _effective_simplify_pool_workers(150_000, 1) == 0
+
+
+def test_patch_pass_falls_back_to_lock_when_simplify_monkeypatched(monkeypatch):
+    import fast_simplification
+
+    import gs_tiled_depth.semantic_decimation as sd
+
+    orig_simplify = fast_simplification.simplify
+    calls = 0
+
+    def wrapped_simplify(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_simplify(*args, **kwargs)
+
+    monkeypatch.setattr(fast_simplification, "simplify", wrapped_simplify)
+    assert sd._can_use_simplify_pool() is False
+
+    mesh = _bumpy_grid(32, 32, spacing=0.05, bump_amplitude=0.003)
+    vertices = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    class_ids = np.full(len(faces), CLASS_TO_ID["wall"], dtype=np.int8)
+    vertex_tol = np.full(len(vertices), 0.015, dtype=np.float64)
+    hard_base = np.zeros(len(vertices), dtype=bool)
+    class_tols = np.full(len(sd.CLASS_NAMES_DECIMATION), 0.015, dtype=np.float64)
+    logs: list[str] = []
+
+    res = sd._run_patch_pass(
+        vertices,
+        faces,
+        class_ids,
+        vertex_tol,
+        hard_base,
+        class_tols_units=class_tols,
+        global_tol_units=0.030,
+        scale_m=1.0,
+        thin_thickness_units=0.0,
+        feature_angle=60.0,
+        cos_max_dev=float(np.cos(np.deg2rad(30.0))),
+        preserve_border=True,
+        patch_target_faces=400,
+        validation_samples=512,
+        check_si=False,
+        voxel_size=0.03,
+        global_floor=0,
+        partition_shift=0,
+        base_vertex_err=None,
+        enable_intra_pass2=False,
+        seed_offset=42,
+        log=logs.append,
+        max_workers=4,
+    )
+    assert res["patch_count"] > 1
+    assert calls > 0
+    assert any("simplify_pool=0" in line for line in logs)
