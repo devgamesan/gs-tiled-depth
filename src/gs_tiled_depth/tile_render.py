@@ -6,7 +6,7 @@ import time
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -106,6 +106,8 @@ def _render_tile_mesh(
     clip_upper=None,
     *,
     median_backend="torch",
+    stereo_settings: dict[str, Any] | None = None,
+    stereo_estimator: Any = None,
     progress_label: str = "[tile]",
 ):
     import open3d as o3d
@@ -223,7 +225,23 @@ def _render_tile_mesh(
     scales_gpu = torch.as_tensor(scales, device=target_device)
     quaternions_gpu = torch.as_tensor(quaternions, device=target_device)
     opacity_gpu = torch.as_tensor(opacity, device=target_device)
+    use_stereo = depth_method in {"stereo", "hybrid"}
+    sh_colors = None
+    if use_stereo:
+        missing_dc = [f"f_dc_{c}" for c in range(3) if f"f_dc_{c}" not in data.columns]
+        if missing_dc:
+            raise ValueError(
+                f"Stereo depth ({depth_method}) requires Gaussian SH color properties "
+                f"({', '.join(missing_dc)}) in the input PLY"
+            )
+        sh_colors = np.column_stack([data.columns[f"f_dc_{c}"][indices] for c in range(3)]).astype(
+            np.float32
+        )[:, None, :]
     colors_gpu = torch.zeros((len(indices), 3), dtype=torch.float32, device=target_device)
+    sh_colors_gpu = (
+        torch.as_tensor(sh_colors, device=target_device) if sh_colors is not None else None
+    )
+    del sh_colors
     if profiler is not None:
         profiler.record("tile_preprocessing", time.perf_counter() - tile_preprocess_started)
         profiler.buffers(
@@ -280,6 +298,7 @@ def _render_tile_mesh(
         "quaternions": quaternions_gpu,
         "opacity": opacity_gpu,
         "colors": colors_gpu,
+        "sh_colors": sh_colors_gpu,
     }
 
     @contextmanager
@@ -331,22 +350,51 @@ def _render_tile_mesh(
             cuda_end = torch.cuda.Event(enable_timing=True)
             cuda_start.record(torch.cuda.current_stream(target_device))
         camera_tensor = torch.as_tensor(world_to_camera, dtype=torch.float32, device=target_device)
-        depth, alpha_image = _render_depth_view(
-            rasterization,
-            gpu_state["points"],
-            gpu_state["quaternions"],
-            gpu_state["scales"],
-            gpu_state["opacity"],
-            gpu_state["colors"],
-            camera_tensor,
-            intrinsics_gpu,
-            width,
-            height,
-            view_near,
-            view_far,
-            depth_method,
-            **depth_options,
-        )
+        if use_stereo:
+            from .stereo_depth import DEFAULT_STEREO_SETTINGS, render_stereo_depth_view
+
+            assert stereo_estimator is not None
+            assert gpu_state["sh_colors"] is not None
+            depth, alpha_image = render_stereo_depth_view(
+                rasterization,
+                cast(torch.Tensor, gpu_state["points"]),
+                cast(torch.Tensor, gpu_state["quaternions"]),
+                cast(torch.Tensor, gpu_state["scales"]),
+                cast(torch.Tensor, gpu_state["opacity"]),
+                cast(torch.Tensor, gpu_state["colors"]),
+                cast(torch.Tensor, gpu_state["sh_colors"]),
+                camera_tensor,
+                intrinsics_gpu,
+                width,
+                height,
+                view_near,
+                view_far,
+                alpha_threshold,
+                voxel_size,
+                normalization_scale,
+                depth_method,
+                stereo_estimator,
+                stereo_settings or DEFAULT_STEREO_SETTINGS,
+                median_backend=median_backend,
+                profile_stage=_profile_stage if profiler is not None else None,
+            )
+        else:
+            depth, alpha_image = _render_depth_view(
+                rasterization,
+                gpu_state["points"],
+                gpu_state["quaternions"],
+                gpu_state["scales"],
+                gpu_state["opacity"],
+                gpu_state["colors"],
+                camera_tensor,
+                intrinsics_gpu,
+                width,
+                height,
+                view_near,
+                view_far,
+                depth_method,
+                **depth_options,
+            )
         if profiler is not None:
             cuda_end.record(torch.cuda.current_stream(target_device))
             raster_cuda_events.append((cuda_start, cuda_end))
@@ -678,7 +726,7 @@ def _render_tile_mesh(
         pending.replace(tile_artifact_dir / "params.npz")
     intrinsic_cache.clear()
     gpu_state.clear()
-    del points_gpu, scales_gpu, quaternions_gpu, opacity_gpu, colors_gpu
+    del points_gpu, scales_gpu, quaternions_gpu, opacity_gpu, colors_gpu, sh_colors_gpu
     if profiler is not None:
         profiler.set_stage("cuda_event_synchronization")
         sync_started = time.perf_counter()

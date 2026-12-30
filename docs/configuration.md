@@ -65,7 +65,7 @@ This mapping is optional. Omitting it disables tile simplification.
 
 | Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **method** | Depth estimator: expected or median. Default is median for nbv and expected for orbit. | Layout-dependent; template median |
+| **method** | Depth estimator: expected, median, stereo, or hybrid. Default is median for nbv and expected for orbit. | Layout-dependent; template median |
 | **median_backend** | Median implementation. NVIDIA CUDA compute capability 8.6 or newer uses Warp by default. | `warp` |
 | **camera_layout** | Adaptive enclosed-view layout (nbv) or fixed external Fibonacci orbit (orbit). | Default nbv; template nbv |
 | **save_maps** | Save per-tile depth, opacity, and validity arrays; boolean. | Default false; template false |
@@ -75,6 +75,21 @@ This mapping is optional. Omitting it disables tile simplification.
 | **camera_margin** | Camera distance multiplier; finite number >= 1. | 1.35 |
 | **clip_radius_factor** | Factor used for camera clipping planes; finite number > 0. | Default 1.15; template 1.15 |
 | **min_alpha** | Minimum rendered opacity for a depth observation; finite number in [0, 1]. | Required; template 0.5 |
+
+### pipelines.reconstruction.virtual_depth.stereo
+
+All fields in this optional mapping have defaults and are used when `virtual_depth.method` is `stereo` or `hybrid`. Models are downloaded from Hugging Face on first use (or pre-downloaded in Docker builds) using commercially licensed NVIDIA ONNX checkpoints via `onnxruntime-gpu`.
+
+| Setting | Purpose and accepted value | Default |
+| --- | --- | --- |
+| **model** | Stereo ONNX model: `fast_foundation_stereo` (`nvidia/c-fast-foundationstereo`, NVIDIA Open Model Agreement) or `foundation_stereo_s` (`nvidia/c-foundationstereo-s`, NVIDIA Open Model License). | `fast_foundation_stereo` |
+| **weights_path** | Optional local `.onnx` file path overriding Hugging Face download. | `null` |
+| **baseline_ratio** | Adaptive stereo baseline as a fraction of mean valid reference depth; finite number in (0, 1]. | `0.07` |
+| **baseline_units** | Optional fixed stereo baseline in input-coordinate units; overrides `baseline_ratio` when set. | `null` |
+| **reprojection_threshold** | Left-right disparity consistency threshold in pixels; finite number > 0. | `3.0` |
+| **hybrid_spread_voxels** | Quartile spread threshold (`d75 - d25`) in voxels for replacing median depth with stereo depth in `hybrid` mode; finite number > 0. | `2.0` |
+| **inference_max_size** | Maximum side length in pixels for stereo ONNX inference (resized proportionally and rounded to multiples of 32, disparity scaled back to render resolution); `null` disables downscaling, or integer >= 32. | `512` |
+| **hybrid_min_uncertain_ratio** | In `hybrid` mode, skip stereo rendering and ONNX inference on views where the fraction of uncertain valid pixels is below this threshold; finite number in [0, 1] (`0.0` disables skipping). | `0.02` |
 
 ### pipelines.reconstruction.virtual_depth.nbv
 
@@ -312,10 +327,19 @@ views controlled by `virtual_depth.views`. Changing `camera_layout` or `nbv`
 parameters invalidates tile checkpoints automatically.
 
 `pipelines.reconstruction.virtual_depth.method` selects `median` (the default
-with `nbv`) or `expected` (the default when `camera_layout` is `orbit`). Median
+with `nbv`), `expected` (the default when `camera_layout` is `orbit`),
+`stereo`, or `hybrid`. Median
 depth selects the first front-to-back Gaussian contribution that reaches 50% of
-the pixel's final opacity, excluding background transmittance. Median uses
-separate checkpoints from Expected Depth. Set
+the pixel's final opacity, excluding background transmittance. `stereo` renders
+a rectified stereo RGB pair with `gsplat` and estimates disparity using a
+commercially licensed NVIDIA FoundationStereo ONNX model via `onnxruntime-gpu`,
+filtering occluded pixels with a left-right reprojection consistency check.
+`hybrid` combines opacity median and stereo depth per view, substituting valid
+stereo depth where median depth is invalid, has wide quartile spread, or lies
+on a depth discontinuity, and falling back to median depth where stereo is
+occluded or invalid. Both `stereo` and `hybrid` require Gaussian SH color
+properties (`f_dc_0`, `f_dc_1`, `f_dc_2`) in the input PLY. Each depth mode uses
+separate tile checkpoints. Set
 `pipelines.reconstruction.virtual_depth.save_maps: true` to save per-tile
 depth, opacity, and validity arrays as compressed NPZ files beside the output.
 For scalable TSDF, see [tile replay](../tools/README.md#replay-a-scalable-tsdf-tile) for camera metadata and offline fusion.

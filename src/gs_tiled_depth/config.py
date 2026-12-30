@@ -247,6 +247,7 @@ def _validate(config: dict[str, Any]) -> None:
         {
             "method",
             "median_backend",
+            "stereo",
             "camera_layout",
             "nbv",
             "save_maps",
@@ -316,11 +317,82 @@ def _validate(config: dict[str, Any]) -> None:
             _integer(nbv["preview_resolution"], "virtual_depth.nbv.preview_resolution", 32)
     default_method = "median" if camera_layout == "nbv" else "expected"
     method = depth.setdefault("method", default_method)
-    if not isinstance(method, str) or method not in {"expected", "median"}:
-        raise ValueError("virtual_depth.method must be expected or median")
+    if not isinstance(method, str) or method not in {"expected", "median", "stereo", "hybrid"}:
+        raise ValueError("virtual_depth.method must be expected, median, stereo, or hybrid")
     median_backend = depth.setdefault("median_backend", "warp")
     if not isinstance(median_backend, str) or median_backend not in {"torch", "warp"}:
         raise ValueError("virtual_depth.median_backend must be torch or warp")
+    stereo = depth.get("stereo")
+    if stereo is not None:
+        _expect_mapping(
+            stereo,
+            "virtual_depth.stereo",
+            {
+                "model",
+                "weights_path",
+                "baseline_ratio",
+                "baseline_units",
+                "reprojection_threshold",
+                "hybrid_spread_voxels",
+                "inference_max_size",
+                "hybrid_min_uncertain_ratio",
+            },
+        )
+        if "model" in stereo:
+            if not isinstance(stereo["model"], str) or stereo["model"] not in {
+                "fast_foundation_stereo",
+                "foundation_stereo_s",
+            }:
+                raise ValueError(
+                    "virtual_depth.stereo.model must be fast_foundation_stereo or foundation_stereo_s"
+                )
+        if "weights_path" in stereo and stereo["weights_path"] is not None:
+            if not isinstance(stereo["weights_path"], str) or not stereo["weights_path"].strip():
+                raise ValueError(
+                    "virtual_depth.stereo.weights_path must be a non-empty string or null"
+                )
+        if "baseline_ratio" in stereo:
+            _finite_number(
+                stereo["baseline_ratio"],
+                "virtual_depth.stereo.baseline_ratio",
+                0.0,
+                minimum_inclusive=False,
+                maximum=1.0,
+            )
+        if "baseline_units" in stereo and stereo["baseline_units"] is not None:
+            _finite_number(
+                stereo["baseline_units"],
+                "virtual_depth.stereo.baseline_units",
+                0.0,
+                minimum_inclusive=False,
+            )
+        if "reprojection_threshold" in stereo:
+            _finite_number(
+                stereo["reprojection_threshold"],
+                "virtual_depth.stereo.reprojection_threshold",
+                0.0,
+                minimum_inclusive=False,
+            )
+        if "hybrid_spread_voxels" in stereo:
+            _finite_number(
+                stereo["hybrid_spread_voxels"],
+                "virtual_depth.stereo.hybrid_spread_voxels",
+                0.0,
+                minimum_inclusive=False,
+            )
+        if "inference_max_size" in stereo and stereo["inference_max_size"] is not None:
+            _integer(
+                stereo["inference_max_size"],
+                "virtual_depth.stereo.inference_max_size",
+                32,
+            )
+        if "hybrid_min_uncertain_ratio" in stereo:
+            _finite_number(
+                stereo["hybrid_min_uncertain_ratio"],
+                "virtual_depth.stereo.hybrid_min_uncertain_ratio",
+                0.0,
+                maximum=1.0,
+            )
     tsdf = _expect_mapping(
         reconstruction.get("tsdf"),
         "tsdf",

@@ -23,8 +23,22 @@ The project source code is MIT licensed. The runtime dependencies are independen
 | safetensors | Apache-2.0 | https://github.com/huggingface/safetensors/blob/main/LICENSE |
 | huggingface-hub (transitive) | Apache-2.0 | https://github.com/huggingface/huggingface_hub/blob/main/LICENSE |
 | tokenizers (transitive) | Apache-2.0 | https://github.com/huggingface/tokenizers/blob/main/LICENSE |
+| onnxruntime-gpu (>=1.21,<1.27) | MIT | https://github.com/microsoft/onnxruntime/blob/main/LICENSE |
+| flatbuffers (transitive) | Apache-2.0 | https://github.com/google/flatbuffers/blob/master/LICENSE |
+| protobuf (transitive) | BSD-3-Clause | https://github.com/protocolbuffers/protobuf/blob/main/LICENSE |
 
 These dependencies use commercial-permitting licenses. OpenUSD uses its own permissive license, which includes additional terms. Review the upstream license text and retain its notices when redistributing OpenUSD. CUDA-enabled PyTorch also relies on NVIDIA CUDA components governed by NVIDIA's license terms.
+
+## Pretrained stereo models (downloaded on demand or during Docker build)
+
+The optional `stereo` and `hybrid` virtual depth modes download commercially licensed ONNX models from Hugging Face rather than bundling weights in the Python wheel:
+
+| Model | Hugging Face repository | License |
+| --- | --- | --- |
+| `fast_foundation_stereo` (default) | `nvidia/c-fast-foundationstereo` | [NVIDIA Open Model Agreement](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-agreement/) |
+| `foundation_stereo_s` | `nvidia/c-foundationstereo-s` | [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/) |
+
+Note: Official DLNR pretrained weights were not adopted because their training datasets (SceneFlow / FlyingThings3D) restrict commercial use.
 
 ## Development tools
 

@@ -39,10 +39,15 @@ uv run gs-tiled-depth --help
 ### Docker
 
 The image includes CUDA 12.8 and precompiled `gsplat` kernels for RTX 30, 40,
-and 50 series GPUs, along with the semantic segmentation runtime packages.
-Mount a cache directory and set `HF_HOME` to reuse downloaded Hugging Face
-models across runs. Install the NVIDIA driver and configure Docker for GPU
-access. [NVIDIA Container Toolkit setup](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#configuring-docker)
+and 50 series GPUs, along with the semantic segmentation and stereo depth
+runtime packages. The default stereo ONNX model (`nvidia/c-fast-foundationstereo`)
+and both sample EoMT semantic segmentation models
+(`tue-mps/ade20k_semantic_eomt_large_512` and
+`tue-mps/coco_panoptic_eomt_small_640_2x`) are pre-downloaded into
+`/opt/hf_cache` (`HF_HOME`) during `docker build` so runs work offline. Mount a
+cache directory and override `HF_HOME` only if you want to reuse additional
+Hugging Face models across runs. Install the NVIDIA driver and configure Docker
+for GPU access. [NVIDIA Container Toolkit setup](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#configuring-docker)
 
 The container runs as root. Depending on your Docker setup, it can create
 root-owned files in the mounted directory.

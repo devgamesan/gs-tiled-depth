@@ -21,6 +21,7 @@ ENV UV_LINK_MODE=copy \
     UV_PYTHON=/usr/bin/python3.12 \
     TORCH_CUDA_ARCH_LIST="8.6;8.9;12.0+PTX" \
     TORCH_EXTENSIONS_DIR=/opt/torch_extensions \
+    HF_HOME=/opt/hf_cache \
     PYTHONDONTWRITEBYTECODE=1
 
 WORKDIR /app
@@ -40,6 +41,17 @@ RUN uv sync --locked --no-dev && uv cache clean
 # Precompile the gsplat CUDA kernels at build time (nvcc only, no GPU needed)
 # so the container does not JIT-compile on first run.
 RUN uv run --no-dev python -c "from gsplat.cuda._backend import _C"
+
+# Pre-download the default commercially licensed stereo ONNX model and both
+# sample EoMT semantic segmentation models into HF_HOME so runs work offline.
+RUN uv run --no-dev python -c "\
+from gs_tiled_depth.stereo_depth import resolve_stereo_model_path; \
+from transformers import AutoImageProcessor, EomtForUniversalSegmentation; \
+resolve_stereo_model_path('fast_foundation_stereo'); \
+for model_id in ('tue-mps/ade20k_semantic_eomt_large_512', 'tue-mps/coco_panoptic_eomt_small_640_2x'): \
+    AutoImageProcessor.from_pretrained(model_id); \
+    EomtForUniversalSegmentation.from_pretrained(model_id); \
+"
 
 ENV PATH="/app/.venv/bin:$PATH"
 
