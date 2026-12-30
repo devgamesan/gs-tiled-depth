@@ -462,7 +462,7 @@ def _validate(config: dict[str, Any]) -> None:
             "max_diameter",
             "geometric_fill_max_diameter",
         },
-        "smoothing": {"enabled", "iterations", "lambda", "mu", "preserve_boundary"},
+        "smoothing": {"enabled", "backend", "iterations", "lambda", "mu", "preserve_boundary"},
         "plane_flattening": {
             "floor",
             "floor_mode",
@@ -487,6 +487,9 @@ def _validate(config: dict[str, Any]) -> None:
     for key in ("cleaning", "hole_filling", "smoothing", "simplification"):
         _boolean(mesh[key].get("enabled"), f"mesh_postprocess.{key}.enabled")
     smoothing = mesh["smoothing"]
+    backend_setting = smoothing.setdefault("backend", "auto")
+    if not isinstance(backend_setting, str) or backend_setting not in {"auto", "cpu", "cuda"}:
+        raise ValueError("smoothing.backend must be auto, cpu, or cuda")
     _boolean(smoothing.setdefault("preserve_boundary", True), "smoothing.preserve_boundary")
     if backend == "shared_grid":
         tile_simplification = reconstruction.get("tile_simplification", {})

@@ -103,11 +103,15 @@ def build_parser() -> argparse.ArgumentParser:
                     "and duplicate faces"
                 ),
             )
-        if name == "flatten-planes":
+        if name in ("flatten-planes", "smooth"):
             stage_parser.add_argument(
                 "--device",
                 default="cuda:0",
-                help="CUDA device for semantic inference, for example cuda:0",
+                help=(
+                    "CUDA device for semantic inference, for example cuda:0"
+                    if name == "flatten-planes"
+                    else "CUDA device for GPU smoothing, for example cuda:0"
+                ),
             )
 
     merge_parser = commands.add_parser(
@@ -337,6 +341,8 @@ def _run_stage(args, config: dict) -> None:
                 up_axis=scene_up_axis,
                 voxel_size=float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"]),
             )
+    elif args.command == "smooth":
+        mesh = operation(mesh, settings, device=args.device, log=_log)
     else:
         mesh = operation(mesh, settings)
     _log(f"[{stage_name}] completed vertices={len(mesh.vertices)} faces={len(mesh.faces)}")

@@ -463,6 +463,7 @@ def apply_pipeline(
     semantic_context: dict | None = None,
     seam_planes: dict[int, np.ndarray] | None = None,
     seam_tolerance: float = 1e-6,
+    device: str | None = None,
 ) -> trimesh.Trimesh:
     settings = config["pipelines"]["mesh_postprocess"]
     pf_settings = settings["plane_flattening"]
@@ -765,11 +766,17 @@ def apply_pipeline(
                 if stage_metrics is not None:
                     stage_metrics[name] = shifted_metrics
             elif name == "smoothing":
+                smoothing_device = device or (
+                    str(semantic_context["device"])
+                    if semantic_context is not None and semantic_context.get("device") is not None
+                    else None
+                )
                 result = operation(
                     result,
                     stage,
                     source_origin=source_origin,
                     consume_input=mesh_source is not None,
+                    device=smoothing_device,
                     log=log,
                 )
             elif name == "plane_flattening":

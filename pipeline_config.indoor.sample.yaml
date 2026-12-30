@@ -47,6 +47,7 @@ pipelines:
 
     smoothing:
       enabled: true             # true / false.
+      backend: auto             # auto (Warp CUDA when it fits), cpu, or cuda.
       iterations: 15            # Integer >= 1. Maximum Taubin pass pairs.
 
     plane_flattening:
