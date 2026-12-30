@@ -780,7 +780,7 @@ def _reconstruct_stitched(
     camera_layout = depth.get("camera_layout", "nbv")
     nbv_settings = {**DEFAULT_NBV_SETTINGS, **(depth.get("nbv") or {})}
     depth_method = depth.get("method", "median" if camera_layout == "nbv" else "expected")
-    requested_median_backend = depth.get("median_backend", "torch")
+    requested_median_backend = depth.get("median_backend", "warp")
     median_backend = (
         _resolve_median_backend(requested_median_backend, device)
         if depth_method == "median"

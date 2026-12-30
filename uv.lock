@@ -312,10 +312,6 @@ dependencies = [
     { name = "trimesh" },
     { name = "usd-convert-gsplat" },
     { name = "usd-core" },
-]
-
-[package.optional-dependencies]
-warp = [
     { name = "warp-lang" },
 ]
 
@@ -343,9 +339,8 @@ requires-dist = [
     { name = "trimesh", specifier = ">=4.6,<5" },
     { name = "usd-convert-gsplat", specifier = ">=0.2.1,<0.3" },
     { name = "usd-core", specifier = ">=25.5,<27" },
-    { name = "warp-lang", marker = "extra == 'warp'", specifier = "==1.12.1" },
+    { name = "warp-lang", specifier = "==1.12.1" },
 ]
-provides-extras = ["warp"]
 
 [package.metadata.requires-dev]
 dev = [

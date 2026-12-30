@@ -438,16 +438,16 @@ Spread is (D75 − D25) in normalized voxel units. No diagnostic changes fusion.
 
 ## Benchmark opacity-median implementations
 
-On a supported NVIDIA CUDA device, install the Warp extra and capture views
+On a supported NVIDIA CUDA device, capture views
 from a real PLY using a median-depth configuration with `open3d_scalable` TSDF.
 The capture directory must be new. Pass the matching reconstruction report to
 limit the scan to its densest tile.
 
 ```bash
-uv sync --locked --extra warp
-uv run --extra warp python tools/benchmark_opacity_median.py capture \
+uv sync --locked
+uv run python tools/benchmark_opacity_median.py capture \
   scene.ply config.yaml captures/median --reference-report report.json
-uv run --extra warp python tools/benchmark_opacity_median.py replay \
+uv run python tools/benchmark_opacity_median.py replay \
   captures/median --repeats 5
 ```
 

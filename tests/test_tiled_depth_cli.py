@@ -138,13 +138,20 @@ def test_virtual_depth_median_backend_validation(tmp_path, backend):
             load_config(path)
 
 
+def test_virtual_depth_median_backend_defaults_to_warp():
+    config = sample_config()
+    assert config["pipelines"]["reconstruction"]["virtual_depth"]["median_backend"] == "warp"
+
+
 @pytest.mark.parametrize(
     ("device", "capability", "installed", "effective"),
     [
         ("cpu", (8, 6), True, "torch"),
-        ("cuda:0", (9, 0), True, "torch"),
+        ("cuda:0", (8, 5), True, "torch"),
         ("cuda:0", (8, 6), False, "torch"),
         ("cuda:0", (8, 6), True, "warp"),
+        ("cuda:0", (8, 9), True, "warp"),
+        ("cuda:0", (12, 0), True, "warp"),
     ],
 )
 def test_virtual_depth_median_backend_falls_back(

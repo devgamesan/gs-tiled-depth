@@ -177,8 +177,8 @@ def _resolve_median_backend(requested: str, device: torch.device) -> str:
     if requested == "warp":
         if device.type != "cuda" or torch.version.hip is not None:
             log("[depth] Warp requires NVIDIA CUDA. Using the PyTorch median backend.")
-        elif torch.cuda.get_device_capability(device) != (8, 6):
-            log("[depth] Warp median requires CUDA compute capability 8.6. Using PyTorch.")
+        elif torch.cuda.get_device_capability(device) < (8, 6):
+            log("[depth] Warp median requires CUDA compute capability 8.6 or newer. Using PyTorch.")
         elif find_spec("warp") is None:
             log("[depth] Warp is not installed. Using the PyTorch median backend.")
         else:

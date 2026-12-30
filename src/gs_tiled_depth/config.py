@@ -310,7 +310,7 @@ def _validate(config: dict[str, Any]) -> None:
     method = depth.setdefault("method", default_method)
     if not isinstance(method, str) or method not in {"expected", "median"}:
         raise ValueError("virtual_depth.method must be expected or median")
-    median_backend = depth.get("median_backend", "torch")
+    median_backend = depth.setdefault("median_backend", "warp")
     if not isinstance(median_backend, str) or median_backend not in {"torch", "warp"}:
         raise ValueError("virtual_depth.median_backend must be torch or warp")
     tsdf = _expect_mapping(

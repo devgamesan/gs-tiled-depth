@@ -20,8 +20,8 @@ def test_warp_opacity_median_matches_gsplat_index_path(opacities, depths, final_
     from gs_tiled_depth._opacity_median_warp import render_opacity_median_warp
 
     device = torch.device("cuda")
-    if torch.cuda.get_device_capability(device) != (8, 6):
-        pytest.skip("Warp opacity median is validated on CUDA compute capability 8.6")
+    if torch.cuda.get_device_capability(device) < (8, 6):
+        pytest.skip("Warp opacity median requires CUDA compute capability 8.6 or newer")
     stream = torch.cuda.Stream(device)
     with torch.cuda.stream(stream):
         count = len(depths)
