@@ -316,7 +316,14 @@ def _run_stage(args, config: dict) -> None:
                     plane_semantic = semantic_sidecar
                 else:
                     assert reproject_semantic_labels is not None
-                    plane_semantic = reproject_semantic_labels(semantic_sidecar, mesh, voxel_size)
+                    plane_semantic = reproject_semantic_labels(
+                        semantic_sidecar,
+                        mesh,
+                        voxel_size,
+                        device=args.device,
+                        transfer_backend=str(semantic_settings.get("transfer_backend", "auto")),
+                        log=_log,
+                    )
             mesh = operation(
                 mesh,
                 settings,

@@ -221,7 +221,7 @@ def test_apply_pipeline_drops_face_semantic_arrays_before_simplification(monkeyp
     monkeypatch.setattr(
         semantic_inference,
         "reproject_semantic_labels",
-        lambda s, m, v: {
+        lambda s, m, v, **_kw: {
             "labels": np.zeros(len(m.faces), dtype=np.int32),
             "confidences": np.zeros(len(m.faces), dtype=np.float32),
             "views": np.zeros(len(m.faces), dtype=np.int32),

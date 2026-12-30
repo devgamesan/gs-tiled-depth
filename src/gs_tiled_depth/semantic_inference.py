@@ -1034,8 +1034,15 @@ def _transfer_multiview(
     batch_size: int = _FACE_BATCH_SIZE,
     include_probs: bool = False,
     progress: Progress | None = None,
+    device: str | torch.device | None = None,
+    transfer_backend: str = "auto",
+    memory_budget_bytes: int | None = None,
+    log=log_message,
+    stats: dict[str, Any] | None = None,
 ) -> dict[str, np.ndarray]:
     """Transfer sparse voxel semantic field to mesh faces in bounded-memory batches."""
+    if transfer_backend not in {"auto", "cpu", "cuda"}:
+        raise ValueError(f"unsupported semantic transfer_backend: {transfer_backend}")
     n_faces = len(mesh.faces)
     num_coarse = len(CLASS_NAMES)
     labels = np.zeros(n_faces, dtype=np.int32)
@@ -1066,6 +1073,37 @@ def _transfer_multiview(
             result["probs"] = probs
             result["face_centroids"] = centroids_out
         return result
+
+    if transfer_backend in {"auto", "cuda"}:
+        target_device = torch.device(device) if device is not None else torch.device("cuda:0")
+        if target_device.type != "cuda" or not torch.cuda.is_available():
+            if transfer_backend == "cuda":
+                raise RuntimeError(
+                    "semantic.transfer_backend 'cuda' requires an available CUDA device "
+                    f"(got {target_device})"
+                )
+        else:
+            from ._semantic_transfer_warp import transfer_multiview_warp
+
+            warp_result = transfer_multiview_warp(
+                mesh.vertices,
+                mesh.faces,
+                field,
+                voxel_size,
+                source_origin=source_origin,
+                radius_voxels=radius_voxels,
+                normal_dot_min=normal_dot_min,
+                normal_weight_power=normal_weight_power,
+                batch_size=batch_size,
+                include_probs=include_probs,
+                device=target_device,
+                memory_budget_bytes=memory_budget_bytes,
+                progress=progress,
+                log=log,
+                stats=stats,
+            )
+            if warp_result is not None:
+                return warp_result
 
     tree = cKDTree(field["centers"])
     radius = radius_voxels * voxel_size
@@ -1546,6 +1584,10 @@ def run_semantic_inference(
         normal_dot_min=0.3,
         normal_weight_power=0.0,
         progress=transfer_progress,
+        device=device,
+        transfer_backend=str(semantic_settings.get("transfer_backend", "auto")),
+        memory_budget_bytes=context.get("semantic_transfer_memory_budget_bytes"),
+        log=log,
     )
     voxel_field = {
         "centers": field["centers"],
@@ -1580,6 +1622,10 @@ def reproject_semantic_labels(
     voxel_size: float,
     *,
     batch_size: int = _FACE_BATCH_SIZE,
+    device: str | torch.device | None = None,
+    transfer_backend: str = "auto",
+    memory_budget_bytes: int | None = None,
+    log=log_message,
 ) -> dict[str, Any]:
     """Reproject semantic predictions onto a modified target mesh in bounded-memory batches."""
     voxel_field = sidecar.get("voxel_field")
@@ -1592,6 +1638,10 @@ def reproject_semantic_labels(
             normal_dot_min=0.3,
             normal_weight_power=0.0,
             batch_size=batch_size,
+            device=device,
+            transfer_backend=transfer_backend,
+            memory_budget_bytes=memory_budget_bytes,
+            log=log,
         )
 
     src_centroids = np.asarray(sidecar["face_centroids"], dtype=np.float32)
