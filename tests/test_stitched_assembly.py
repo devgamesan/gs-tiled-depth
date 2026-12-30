@@ -53,6 +53,7 @@ def _minimal_config(tsdf_backend: str) -> dict:
     cfg = load_config(PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml")
     cfg["pipelines"]["reconstruction"]["tiling"]["tile_size"] = 5.0
     cfg["pipelines"]["reconstruction"]["tiling"]["overlap"] = 1.0
+    cfg["pipelines"]["reconstruction"]["virtual_depth"]["median_backend"] = "torch"
     cfg["pipelines"]["reconstruction"]["tsdf"]["backend"] = tsdf_backend
     cfg["pipelines"]["mesh_postprocess"]["cleaning"]["enabled"] = False
     cfg["pipelines"]["mesh_postprocess"]["hole_filling"]["enabled"] = False

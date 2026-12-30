@@ -871,6 +871,7 @@ def test_shared_grid_seam_length_uses_source_units_and_bumps_cache_key(tmp_path,
     ply.write_bytes(header + rows)
 
     cfg = sample_config()
+    cfg["pipelines"]["reconstruction"]["virtual_depth"]["median_backend"] = "torch"
     cfg["pipelines"]["reconstruction"]["tiling"]["tile_size"] = 5.0
     cfg["pipelines"]["reconstruction"]["tiling"]["overlap"] = 1.0
     cfg["pipelines"]["reconstruction"]["tsdf"]["backend"] = "shared_grid"
@@ -2605,6 +2606,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     source.write_bytes(header.encode() + values.tobytes())
 
     config = sample_config()
+    config["pipelines"]["reconstruction"]["virtual_depth"]["median_backend"] = "torch"
     config["scene"].update({"up_axis": up_axis, "meters_per_unit": 0.01})
     reconstruction = config["pipelines"]["reconstruction"]
     reconstruction["floater_removal"]["enabled"] = False
@@ -3340,6 +3342,7 @@ def test_tsdf_projection_algorithm_set_for_open3d_tensor(tmp_path, monkeypatch):
 
     def run_for_backend(backend: str) -> dict:
         cfg = sample_config()
+        cfg["pipelines"]["reconstruction"]["virtual_depth"]["median_backend"] = "torch"
         cfg["pipelines"]["reconstruction"]["tsdf"]["backend"] = backend
         cfg["pipelines"]["mesh_postprocess"]["cleaning"]["enabled"] = False
         cfg["pipelines"]["mesh_postprocess"]["hole_filling"]["enabled"] = False
