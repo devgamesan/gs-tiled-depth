@@ -138,6 +138,7 @@ def _build_generation_metadata(
     up_axis: str,
     selected_tiles: list[tuple[int, ...]] | None,
     median_backend: str = "torch",
+    stereo_settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     generation: dict[str, Any] = {
         "algorithm": 3,
@@ -167,7 +168,10 @@ def _build_generation_metadata(
     if depth_method != "expected":
         generation["virtual_depth_method"] = depth_method
         generation["virtual_depth_algorithm"] = 2
-        if median_backend == "warp":
+        if depth_method in {"stereo", "hybrid"}:
+            generation["virtual_depth_stereo_algorithm"] = 1
+            generation["virtual_depth_stereo_settings"] = stereo_settings or {}
+        elif median_backend == "warp":
             generation["virtual_depth_median_backend"] = median_backend
             generation["virtual_depth_warp_algorithm"] = 1
     if camera_layout != "orbit":
@@ -266,6 +270,8 @@ def _reconstruct_single_tile(
     tile_simplification_preserve_border: bool,
     run_gpu_peak_memory_bytes: int,
     median_backend: str = "torch",
+    stereo_settings: dict[str, Any] | None = None,
+    stereo_estimator: Any = None,
 ) -> tuple[dict[str, Any], Path, int, str, str]:
     if profiler is not None:
         profiler.set_tile(key, "tile_checkpoint_lookup")
@@ -333,6 +339,8 @@ def _reconstruct_single_tile(
                 tsdf_settings,
                 depth_method=depth_method,
                 median_backend=median_backend,
+                stereo_settings=stereo_settings,
+                stereo_estimator=stereo_estimator,
                 camera_layout=camera_layout,
                 nbv_settings=nbv_settings,
                 meters_per_unit=meters_per_unit,
@@ -783,9 +791,14 @@ def _reconstruct_stitched(
     requested_median_backend = depth.get("median_backend", "warp")
     median_backend = (
         _resolve_median_backend(requested_median_backend, device)
-        if depth_method == "median"
+        if depth_method in {"median", "hybrid"}
         else None
     )
+    stereo_settings: dict[str, Any] | None = None
+    if depth_method in {"stereo", "hybrid"}:
+        from .stereo_depth import DEFAULT_STEREO_SETTINGS
+
+        stereo_settings = {**DEFAULT_STEREO_SETTINGS, **(depth.get("stereo") or {})}
     tsdf = reconstruction["tsdf"]
     anchor_center = tiling.get("grid_anchor_center")
     anchor_size = tiling.get("grid_anchor_size")
@@ -840,6 +853,8 @@ def _reconstruct_stitched(
     if median_backend is not None:
         report["virtual_depth_median_backend"] = median_backend
         report["virtual_depth_requested_median_backend"] = requested_median_backend
+    if stereo_settings is not None:
+        report["virtual_depth_stereo_settings"] = stereo_settings
     started = time.perf_counter()
     if profiler is not None:
         profiler.set_stage("input_loading")
@@ -994,6 +1009,7 @@ def _reconstruct_stitched(
         normalized_voxel_size=normalized_voxel_size,
         depth_method=depth_method,
         median_backend=median_backend or "torch",
+        stereo_settings=stereo_settings,
         camera_layout=camera_layout,
         nbv_settings=nbv_settings,
         meters_per_unit=meters_per_unit,
@@ -1137,63 +1153,78 @@ def _reconstruct_stitched(
         log_message(f"[tiles] processing {len(tile_keys):,} tiles (TSDF={backend_label})")
         if profiler is not None:
             profiler.set_stage("tile_depth_generation")
-        for tile_index, key in enumerate(tile_keys, 1):
-            tile_started_at = time.perf_counter()
-            tile_label = f"[tile {tile_index}/{len(tile_keys)} {key}]"
-            tile_entry, tile_path, run_gpu_peak_memory_bytes, status, face_count = (
-                _reconstruct_single_tile(
-                    key=key,
-                    tile_label=tile_label,
-                    tile_bounds=tiles[key],
-                    normalized_minimum=normalized_minimum,
-                    normalized_maximum=normalized_maximum,
-                    run_root=run_root,
-                    run_hash=run_hash,
-                    tsdf_backend=tsdf_backend,
-                    use_3d_tiling=use_3d_tiling,
-                    core_counts=core_counts,
-                    candidate_indices=candidate_indices,
-                    data=data,
-                    normalization_center=normalization_center,
-                    normalization_scale=normalization_scale,
-                    normalized_voxel_size=normalized_voxel_size,
-                    truncation_voxels=truncation_voxels,
-                    views=views,
-                    resolution=resolution,
-                    fov_degrees=fov_degrees,
-                    alpha_threshold=alpha_threshold,
-                    camera_margin=camera_margin,
-                    clip_radius_factor=clip_radius_factor,
-                    device=device,
-                    up_axis=up_axis,
-                    profiler=profiler,
-                    tsdf_settings=tsdf_settings,
-                    depth_method=depth_method,
-                    median_backend=median_backend or "torch",
-                    camera_layout=camera_layout,
-                    nbv_settings=nbv_settings,
-                    meters_per_unit=meters_per_unit,
-                    artifact_dir=artifact_dir,
-                    shared_volume=shared_volume,
-                    capture=capture,
-                    capture_tile=capture_tile,
-                    tile_simplification_enabled=tile_simplification_enabled,
-                    tile_simplification_ratio=tile_simplification_ratio,
-                    tile_simplification_preserve_border=tile_simplification_preserve_border,
-                    run_gpu_peak_memory_bytes=run_gpu_peak_memory_bytes,
+        stereo_estimator = None
+        if stereo_settings is not None:
+            from .stereo_depth import StereoDepthEstimator
+
+            stereo_estimator = StereoDepthEstimator(
+                model_name=str(stereo_settings["model"]),
+                weights_path=stereo_settings.get("weights_path"),
+                device=device,
+            )
+        try:
+            for tile_index, key in enumerate(tile_keys, 1):
+                tile_started_at = time.perf_counter()
+                tile_label = f"[tile {tile_index}/{len(tile_keys)} {key}]"
+                tile_entry, tile_path, run_gpu_peak_memory_bytes, status, face_count = (
+                    _reconstruct_single_tile(
+                        key=key,
+                        tile_label=tile_label,
+                        tile_bounds=tiles[key],
+                        normalized_minimum=normalized_minimum,
+                        normalized_maximum=normalized_maximum,
+                        run_root=run_root,
+                        run_hash=run_hash,
+                        tsdf_backend=tsdf_backend,
+                        use_3d_tiling=use_3d_tiling,
+                        core_counts=core_counts,
+                        candidate_indices=candidate_indices,
+                        data=data,
+                        normalization_center=normalization_center,
+                        normalization_scale=normalization_scale,
+                        normalized_voxel_size=normalized_voxel_size,
+                        truncation_voxels=truncation_voxels,
+                        views=views,
+                        resolution=resolution,
+                        fov_degrees=fov_degrees,
+                        alpha_threshold=alpha_threshold,
+                        camera_margin=camera_margin,
+                        clip_radius_factor=clip_radius_factor,
+                        device=device,
+                        up_axis=up_axis,
+                        profiler=profiler,
+                        tsdf_settings=tsdf_settings,
+                        depth_method=depth_method,
+                        median_backend=median_backend or "torch",
+                        stereo_settings=stereo_settings,
+                        stereo_estimator=stereo_estimator,
+                        camera_layout=camera_layout,
+                        nbv_settings=nbv_settings,
+                        meters_per_unit=meters_per_unit,
+                        artifact_dir=artifact_dir,
+                        shared_volume=shared_volume,
+                        capture=capture,
+                        capture_tile=capture_tile,
+                        tile_simplification_enabled=tile_simplification_enabled,
+                        tile_simplification_ratio=tile_simplification_ratio,
+                        tile_simplification_preserve_border=tile_simplification_preserve_border,
+                        run_gpu_peak_memory_bytes=run_gpu_peak_memory_bytes,
+                    )
                 )
-            )
-            if not tile_entry["checkpoint_reused"]:
-                tile_entry["elapsed_seconds"] = time.perf_counter() - tile_started_at
-            candidate_indices.pop(key, None)
-            core_counts.pop(key, None)
-            tile_paths[key] = tile_path
-            tile_reports.append(tile_entry)
-            _trim_free_heap_pages()
-            log_message(
-                f"{tile_label} {status} faces={face_count} "
-                f"elapsed={time.perf_counter() - tile_started_at:.1f}s"
-            )
+                if not tile_entry["checkpoint_reused"]:
+                    tile_entry["elapsed_seconds"] = time.perf_counter() - tile_started_at
+                candidate_indices.pop(key, None)
+                core_counts.pop(key, None)
+                tile_paths[key] = tile_path
+                tile_reports.append(tile_entry)
+                _trim_free_heap_pages()
+                log_message(
+                    f"{tile_label} {status} faces={face_count} "
+                    f"elapsed={time.perf_counter() - tile_started_at:.1f}s"
+                )
+        finally:
+            if stereo_estimator is not None:
+                stereo_estimator.close()
         if profiler is not None:
             profiler.set_tile(None, "tile_cleanup")
         if use_3d_tiling:
