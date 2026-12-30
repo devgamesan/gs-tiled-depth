@@ -22,9 +22,10 @@ reused when resuming a run.
 
 Install Python 3.12, `uv`, a CUDA Toolkit with `nvcc`, and a C++ compiler
 supported by the toolkit. Use a toolkit that supports your GPU's compute
-capability. `uv sync` installs the Python dependencies, including PyTorch
-and `gsplat`. The first reconstruction builds the `gsplat` CUDA extension
-if it is missing from the cache.
+capability. `uv sync` installs the Python dependencies, including PyTorch,
+`gsplat`, and Warp. Median depth uses Warp by default on NVIDIA CUDA compute
+capability 8.6 or newer. The first reconstruction builds the `gsplat` CUDA
+extension if it is missing from the cache.
 
 Run these commands from the repository root.
 

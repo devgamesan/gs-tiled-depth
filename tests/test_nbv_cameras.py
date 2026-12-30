@@ -263,6 +263,7 @@ def test_nbv_checkpoint_keys_invalidate_and_preserve_orbit(tmp_path: Path):
     ply.write_bytes(header + rows)
 
     def run_hash_for(cfg: dict) -> dict:
+        cfg["pipelines"]["reconstruction"]["virtual_depth"]["median_backend"] = "torch"
         out = tmp_path / "out.usdc"
         cfg["pipelines"]["mesh_postprocess"]["cleaning"]["enabled"] = False
         cfg["pipelines"]["mesh_postprocess"]["hole_filling"]["enabled"] = False
@@ -486,6 +487,7 @@ def test_reconstruct_stitched_passes_meters_per_unit_and_separates_checkpoints(t
 
     def run_with_mpu(mpu: float) -> tuple[dict, list[float]]:
         cfg = _base_config()
+        cfg["pipelines"]["reconstruction"]["virtual_depth"]["median_backend"] = "torch"
         cfg["scene"]["meters_per_unit"] = mpu
         cfg["pipelines"]["mesh_postprocess"]["cleaning"]["enabled"] = False
         cfg["pipelines"]["mesh_postprocess"]["hole_filling"]["enabled"] = False

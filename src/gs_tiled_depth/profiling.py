@@ -82,6 +82,14 @@ _ALLOCATOR_FIELDS = {
     "reserved_bytes.all.peak": "pytorch_reserved_interval_peak_bytes",
 }
 
+_DEVICE_MEMORY_HANDOFFS = {
+    "gaussian_host_to_device_transfer",
+    "mesh_extraction",
+    "postprocess_semantic",
+    "tile_cleanup",
+    "output",
+}
+
 
 def _metrics() -> dict:
     return dict.fromkeys(_PEAK_FIELDS.values()) | {
@@ -108,6 +116,7 @@ class RunProfiler:
         self.peaks: dict[str, dict] = {}
         self.attributed_peaks: dict[str, dict] = {}
         self.sample_counts = dict.fromkeys((*_PEAK_FIELDS, "rss_high_water_bytes"), 0)
+        self.device_memory_handoffs: list[dict] = []
         self._stage = "initialization"
         self._tile: tuple[int, ...] | None = None
         self._epoch = 0
@@ -235,6 +244,25 @@ class RunProfiler:
                 if metric.endswith("_interval_peak_bytes"):
                     del values[metric]
         self._observation(event, values)
+        if (
+            self._stage in _DEVICE_MEMORY_HANDOFFS
+            and self.device is not None
+            and torch.cuda.is_initialized()
+        ):
+            try:
+                free, total = torch.cuda.mem_get_info(self.device)
+            except RuntimeError:
+                return
+            handoff = {
+                "boundary": event,
+                "seconds": time.perf_counter() - self._started,
+                "stage": self._stage,
+                "tile": self._tile,
+                "device_free_bytes": free,
+                "device_total_bytes": total,
+            }
+            self.device_memory_handoffs.append(handoff)
+            self._write({"event": "device_memory_handoff", **handoff})
 
     def _end_stage(self) -> None:
         self._boundary("stage_end")
@@ -318,6 +346,7 @@ class RunProfiler:
             "process_vram_source": "nvidia-smi compute-apps query backed by NVML, by GPU UUID and PID",
             "process_vram_sample_interval_seconds": self.sample_interval_seconds,
             "gpu_uuid": self.gpu_uuid,
+            "device_memory_handoffs": self.device_memory_handoffs,
             "process_memory_source": (
                 "/proc/self/status VmRSS and VmHWM at stage boundaries and periodically, "
                 "/proc/self/smaps_rollup Pss periodically"
@@ -332,11 +361,14 @@ class RunProfiler:
             ),
             "gpu_peak_memory_bytes": tile_peak,
             "gpu_peak_memory_scope": "current-run-maximum-of-new-tiles",
-            "cuda_timing_method": "CUDA events around each gsplat rasterization call",
+            "cuda_timing_method": (
+                "CUDA events around each depth render and separately around gsplat output, "
+                "opacity median, depth masking, and NBV coverage"
+            ),
             "cuda_synchronization_seconds": elapsed.get("cuda_event_synchronization", 0.0),
             "cuda_synchronization_note": (
-                "The first rasterization event may include stream idle time while gsplat "
-                "compiles its extension. No synchronization is added for memory sampling."
+                "Events are read at tile end. They can include idle time during compilation "
+                "or host work within a stage. No synchronization is added for memory sampling."
             ),
             "checkpoint_bytes": checkpoint_bytes,
             "checkpoint_reuse": checkpoint_reuse,

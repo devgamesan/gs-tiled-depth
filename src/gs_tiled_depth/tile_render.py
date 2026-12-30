@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import time
+from collections import defaultdict
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -102,6 +105,7 @@ def _render_tile_mesh(
     clip_lower=None,
     clip_upper=None,
     *,
+    median_backend="torch",
     progress_label: str = "[tile]",
 ):
     import open3d as o3d
@@ -231,6 +235,9 @@ def _render_tile_mesh(
         )
     valid_depth_pixels = 0
     raster_cuda_events = []
+    stage_cuda_events: dict[str, list[tuple[torch.cuda.Event, torch.cuda.Event]]] = defaultdict(
+        list
+    )
     rasterization_host_seconds = 0.0
     first_rasterization_host_seconds = 0.0
     transfer_seconds = 0.0
@@ -275,6 +282,28 @@ def _render_tile_mesh(
         "colors": colors_gpu,
     }
 
+    @contextmanager
+    def _profile_stage(name: str):
+        assert profiler is not None
+        profiler.set_stage(name)
+        stream = torch.cuda.current_stream(target_device)
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record(stream)
+        started = time.perf_counter()
+        yield
+        elapsed = time.perf_counter() - started
+        end.record(stream)
+        stage_cuda_events[name].append((start, end))
+        profiler.record(name, elapsed)
+
+    profile_stage = _profile_stage if profiler is not None else nullcontext
+    depth_options: dict[str, Any] = {}
+    if profiler is not None:
+        depth_options["profile_stage"] = _profile_stage
+    if median_backend != "torch":
+        depth_options["median_backend"] = median_backend
+
     def _integrate_view(
         world_to_camera: np.ndarray,
         view_focal: float,
@@ -300,7 +329,7 @@ def _render_tile_mesh(
         if profiler is not None:
             cuda_start = torch.cuda.Event(enable_timing=True)
             cuda_end = torch.cuda.Event(enable_timing=True)
-            cuda_start.record()
+            cuda_start.record(torch.cuda.current_stream(target_device))
         camera_tensor = torch.as_tensor(world_to_camera, dtype=torch.float32, device=target_device)
         depth, alpha_image = _render_depth_view(
             rasterization,
@@ -316,34 +345,35 @@ def _render_tile_mesh(
             view_near,
             view_far,
             depth_method,
+            **depth_options,
         )
         if profiler is not None:
-            cuda_end.record()
+            cuda_end.record(torch.cuda.current_stream(target_device))
             raster_cuda_events.append((cuda_start, cuda_end))
         render_call_seconds = time.perf_counter() - render_started
         rasterization_host_seconds += render_call_seconds
         if view_index == 0:
             first_rasterization_host_seconds = render_call_seconds
-        if profiler is not None:
-            profiler.set_stage("depth_masking")
-        valid = _valid_depth(depth, alpha_image, view_near, view_far, alpha_threshold)
+        with profile_stage("depth_masking"):
+            valid = _valid_depth(depth, alpha_image, view_near, view_far, alpha_threshold)
+            masked_depth = torch.where(valid, depth, 0.0).to(torch.float32)
         if probes_gpu is not None and agree_gpu is not None:
-            _update_probe_coverage_gpu(
-                agree_gpu,
-                probes_gpu,
-                depth,
-                valid,
-                intrinsic_matrix,
-                world_to_camera,
-                view_near,
-                view_far,
-                voxel_size,
-                target_device,
-            )
+            with profile_stage("nbv_probe_coverage"):
+                _update_probe_coverage_gpu(
+                    agree_gpu,
+                    probes_gpu,
+                    depth,
+                    valid,
+                    intrinsic_matrix,
+                    world_to_camera,
+                    view_near,
+                    view_far,
+                    voxel_size,
+                    target_device,
+                )
         if profiler is not None:
             profiler.set_stage("device_to_host_transfer_and_wait")
         transfer_started = time.perf_counter()
-        masked_depth = torch.where(valid, depth, 0.0).to(torch.float32)
         if tile_artifact_dir is not None:
             if view_index == 0:
                 first_view.update(intrinsic_matrix=intrinsic_matrix, far=view_far, near=view_near)
@@ -402,25 +432,33 @@ def _render_tile_mesh(
             del depth_image
         else:
             depth_array = masked_depth.cpu().numpy()
+            transfer_seconds += time.perf_counter() - transfer_started
             if shared_grid_backend:
-                depth_array = _mask_depth_to_tile_core(
-                    depth_array,
-                    intrinsic_matrix,
-                    world_to_camera,
+                mask_lower, mask_upper, mask_dimensions = (
                     shared_core_lower,
                     shared_core_upper,
                     shared_dimensions,
                 )
-            elif core_mask_lower is not None and core_mask_upper is not None:
-                depth_array = _mask_depth_to_tile_core(
-                    depth_array,
-                    intrinsic_matrix,
-                    world_to_camera,
+            else:
+                mask_lower, mask_upper, mask_dimensions = (
                     core_mask_lower,
                     core_mask_upper,
                     core_mask_dims,
                 )
-            transfer_seconds += time.perf_counter() - transfer_started
+            if mask_lower is not None and mask_upper is not None:
+                if profiler is not None:
+                    profiler.set_stage("depth_masking_tile_core")
+                mask_started = time.perf_counter()
+                depth_array = _mask_depth_to_tile_core(
+                    depth_array,
+                    intrinsic_matrix,
+                    world_to_camera,
+                    mask_lower,
+                    mask_upper,
+                    mask_dimensions,
+                )
+                if profiler is not None:
+                    profiler.record("depth_masking_tile_core", time.perf_counter() - mask_started)
             rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
                 color,
                 o3d.geometry.Image(np.ascontiguousarray(depth_array)),
@@ -641,41 +679,12 @@ def _render_tile_mesh(
     intrinsic_cache.clear()
     gpu_state.clear()
     del points_gpu, scales_gpu, quaternions_gpu, opacity_gpu, colors_gpu
-    if not valid_depth_pixels:
-        if not shared_grid_backend:
-            del volume
-            _trim_free_heap_pages()
-        if profiler is not None:
-            profiler.set_stage("cuda_event_synchronization")
-            sync_started = time.perf_counter()
-            for _, event in raster_cuda_events:
-                event.synchronize()
-            profiler.record("cuda_event_synchronization", time.perf_counter() - sync_started)
-            profiler.record("rasterization_host_calls", rasterization_host_seconds)
-            profiler.record("first_rasterization_host_call", first_rasterization_host_seconds)
-            profiler.record("device_to_host_transfer_and_wait", transfer_seconds)
-            profiler.record("tsdf_integration", integration_seconds)
-            profiler.record(
-                "cuda_event_elapsed",
-                sum(start.elapsed_time(end) for start, end in raster_cuda_events) / 1000.0,
-            )
-            if raster_cuda_events:
-                profiler.record(
-                    "first_rasterization_cuda_event",
-                    raster_cuda_events[0][0].elapsed_time(raster_cuda_events[0][1]) / 1000.0,
-                )
-        return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), 0
-    if shared_grid_backend:
-        if profiler is not None:
-            profiler.record("rasterization_host_calls", rasterization_host_seconds)
-            profiler.record("device_to_host_transfer_and_wait", transfer_seconds)
-            profiler.record("tsdf_integration", integration_seconds)
-        return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
     if profiler is not None:
         profiler.set_stage("cuda_event_synchronization")
         sync_started = time.perf_counter()
-        for _, event in raster_cuda_events:
-            event.synchronize()
+        # All events were enqueued on the same per-thread stream.
+        if raster_cuda_events:
+            torch.cuda.current_stream(target_device).synchronize()
         profiler.record("cuda_event_synchronization", time.perf_counter() - sync_started)
         profiler.record("rasterization_host_calls", rasterization_host_seconds)
         profiler.record("first_rasterization_host_call", first_rasterization_host_seconds)
@@ -690,6 +699,16 @@ def _render_tile_mesh(
                 "first_rasterization_cuda_event",
                 raster_cuda_events[0][0].elapsed_time(raster_cuda_events[0][1]) / 1000.0,
             )
+        for name, events in stage_cuda_events.items():
+            profiler.record(
+                f"{name}_cuda_event",
+                sum(start.elapsed_time(end) for start, end in events) / 1000.0,
+            )
+    if not valid_depth_pixels or shared_grid_backend:
+        if not shared_grid_backend:
+            del volume
+            _trim_free_heap_pages()
+        return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
     if profiler is not None:
         profiler.set_stage("mesh_extraction")
     backend_name = settings.get("backend", "open3d_scalable")
