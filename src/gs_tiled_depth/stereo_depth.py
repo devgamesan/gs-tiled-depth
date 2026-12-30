@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import gc
+import importlib.util
+import os
 from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
@@ -42,6 +45,76 @@ _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
 _PAD_DIVISOR = 32
 _MIN_DISPARITY = 1e-3
+_TRT_CACHE_ENV = "GS_TILED_DEPTH_TRT_CACHE_DIR"
+_TRT_DISABLE_ENV = "GS_TILED_DEPTH_STEREO_DISABLE_TRT"
+_TRT_PRELOAD_LIBS = (
+    "libnvinfer.so.10",
+    "libnvinfer_plugin.so.10",
+    "libnvonnxparser.so.10",
+)
+_TRT_REQUIRED_LIBS = ("libnvinfer.so.10", "libnvonnxparser.so.10")
+_LOADED_TRT_HANDLES: list[Any] = []
+
+
+def _is_trt_disabled() -> bool:
+    return os.environ.get(_TRT_DISABLE_ENV, "").strip().lower() in {"1", "true", "yes"}
+
+
+def _resolve_trt_cache_dir() -> Path | None:
+    """Resolve a writable directory for cached TensorRT engines, or None if unavailable."""
+    raw = os.environ.get(_TRT_CACHE_ENV, "").strip()
+    if raw:
+        cache_dir = Path(raw).expanduser()
+    else:
+        xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+        base = Path(xdg_cache).expanduser() if xdg_cache else Path.home() / ".cache"
+        cache_dir = base / "gs-tiled-depth" / "trt_cache"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        log(f"[stereo] warning: cannot create TensorRT cache dir {cache_dir}: {exc}")
+        return None
+    if not os.access(cache_dir, os.W_OK):
+        log(f"[stereo] warning: TensorRT cache dir is not writable: {cache_dir}")
+        return None
+    return cache_dir
+
+
+def _preload_tensorrt_libs() -> bool:
+    """Preload TensorRT 10 shared libraries from tensorrt_libs or system library paths."""
+    spec = importlib.util.find_spec("tensorrt_libs")
+    search_dirs: list[Path] = []
+    if spec is not None and spec.submodule_search_locations:
+        search_dirs = [Path(loc) for loc in spec.submodule_search_locations]
+    elif spec is not None and spec.origin is not None:
+        search_dirs = [Path(spec.origin).parent]
+
+    loaded: set[str] = set()
+    for directory in search_dirs:
+        if not directory.is_dir():
+            continue
+        for name in _TRT_PRELOAD_LIBS:
+            lib_path = directory / name
+            if not lib_path.is_file():
+                continue
+            try:
+                handle = ctypes.CDLL(str(lib_path), mode=ctypes.RTLD_GLOBAL)
+                _LOADED_TRT_HANDLES.append(handle)
+                loaded.add(name)
+            except OSError:
+                continue
+
+    for name in _TRT_REQUIRED_LIBS:
+        if name in loaded:
+            continue
+        try:
+            handle = ctypes.CDLL(name, mode=ctypes.RTLD_GLOBAL)
+            _LOADED_TRT_HANDLES.append(handle)
+            loaded.add(name)
+        except OSError:
+            return False
+
+    return all(name in loaded for name in _TRT_REQUIRED_LIBS)
 
 
 def resolve_stereo_model_path(model_name: str, weights_path: str | None = None) -> Path:
@@ -153,22 +226,68 @@ class StereoDepthEstimator:
             options = ort.SessionOptions()
             options.log_severity_level = 3
             providers: list[Any]
+            cuda_providers: list[Any] | None = None
+            trt_cache_dir: Path | None = None
             if self.device.type == "cuda":
                 device_id = self.device.index if self.device.index is not None else 0
-                providers = [
-                    ("CUDAExecutionProvider", {"device_id": device_id}),
-                    "CPUExecutionProvider",
-                ]
+                cuda_provider = ("CUDAExecutionProvider", {"device_id": device_id})
+                cuda_providers = [cuda_provider, "CPUExecutionProvider"]
+                available = ort.get_available_providers()
+                if (
+                    not _is_trt_disabled()
+                    and "TensorrtExecutionProvider" in available
+                    and _preload_tensorrt_libs()
+                ):
+                    trt_options: dict[str, Any] = {
+                        "device_id": device_id,
+                        "trt_fp16_enable": True,
+                    }
+                    trt_cache_dir = _resolve_trt_cache_dir()
+                    if trt_cache_dir is not None:
+                        trt_options["trt_engine_cache_enable"] = True
+                        trt_options["trt_engine_cache_path"] = str(trt_cache_dir)
+                    providers = [
+                        ("TensorrtExecutionProvider", trt_options),
+                        cuda_provider,
+                        "CPUExecutionProvider",
+                    ]
+                    if trt_cache_dir is None or not any(trt_cache_dir.iterdir()):
+                        log(
+                            "[stereo] initializing TensorRT FP16 engine "
+                            "(first build may take several minutes)"
+                        )
+                else:
+                    providers = cuda_providers
             else:
                 providers = ["CPUExecutionProvider"]
-            session = ort.InferenceSession(
-                str(model_path), sess_options=options, providers=providers
-            )
+
+            try:
+                session = ort.InferenceSession(
+                    str(model_path), sess_options=options, providers=providers
+                )
+            except Exception as exc:
+                if cuda_providers is None or providers is cuda_providers:
+                    raise
+                log(
+                    "[stereo] warning: TensorrtExecutionProvider initialization failed "
+                    f"({exc}); falling back to CUDAExecutionProvider"
+                )
+                session = ort.InferenceSession(
+                    str(model_path), sess_options=options, providers=cuda_providers
+                )
+
             active = session.get_providers()
-            self._use_cuda_iobinding = (
-                self.device.type == "cuda" and "CUDAExecutionProvider" in active
+            self._use_cuda_iobinding = self.device.type == "cuda" and (
+                "TensorrtExecutionProvider" in active or "CUDAExecutionProvider" in active
             )
-            log(f"[stereo] loaded {model_path.name} with providers={active}")
+            if "TensorrtExecutionProvider" in active:
+                cache_note = f"cache={trt_cache_dir}" if trt_cache_dir is not None else "cache=off"
+                log(
+                    f"[stereo] loaded {model_path.name} with providers={active} "
+                    f"(fp16=True, {cache_note})"
+                )
+            else:
+                log(f"[stereo] loaded {model_path.name} with providers={active}")
 
         inputs = session.get_inputs()
         outputs = session.get_outputs()

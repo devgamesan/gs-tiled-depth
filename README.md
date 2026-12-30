@@ -38,15 +38,18 @@ uv run gs-tiled-depth --help
 
 ### Docker
 
-The image includes CUDA 12.8 and precompiled `gsplat` kernels for RTX 30, 40,
+The image includes CUDA 12.8, TensorRT 10 runtime libraries for `sm_86`/`sm_89`/`sm_120`+PTX (FP16 `stereo`/`hybrid` acceleration), and precompiled `gsplat` kernels for RTX 30, 40,
 and 50 series GPUs, along with the semantic segmentation and stereo depth
 runtime packages. The default stereo ONNX model (`nvidia/c-fast-foundationstereo`)
 and both sample EoMT semantic segmentation models
 (`tue-mps/ade20k_semantic_eomt_large_512` and
 `tue-mps/coco_panoptic_eomt_small_640_2x`) are pre-downloaded into
-`/opt/hf_cache` (`HF_HOME`) during `docker build` so runs work offline. Mount a
-cache directory and override `HF_HOME` only if you want to reuse additional
-Hugging Face models across runs. Install the NVIDIA driver and configure Docker
+`/opt/hf_cache` (`HF_HOME`) during `docker build`, and `HF_HUB_OFFLINE=1` is set
+so runs work offline without external network access. Mount a host directory to
+`/opt/trt_cache` (`GS_TILED_DEPTH_TRT_CACHE_DIR`) to persist compiled TensorRT
+engines across container runs and avoid the first-run engine build (several minutes);
+override `HF_HOME` and unset `HF_HUB_OFFLINE` only if you want to fetch
+additional Hugging Face models. Install the NVIDIA driver and configure Docker
 for GPU access. [NVIDIA Container Toolkit setup](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#configuring-docker)
 
 The container runs as root. Depending on your Docker setup, it can create
@@ -57,7 +60,7 @@ directory.
 
 ```bash
 docker build -t gs-tiled-depth .
-docker run --rm --gpus all -v "$PWD:/work" gs-tiled-depth \
+docker run --rm --gpus all -v "$PWD:/work" -v "$PWD/trt-cache:/opt/trt_cache" gs-tiled-depth \
   reconstruct /work/scene.ply \
   --config /work/pipeline_config.outdoor.sample.yaml \
   --output /work/scene.usdc \
@@ -98,8 +101,14 @@ defaults to `tue-mps/ade20k_semantic_eomt_large_512` and the outdoor sample
 defaults to `tue-mps/coco_panoptic_eomt_small_640_2x`; models are downloaded
 from Hugging Face on first run. Set `semantic.enabled` and `stairs` to `false`
 to run geometry-only plane flattening, or set `floor` to `false` to disable
-floor correction. See the [configuration guide](docs/configuration.md) for
-depth methods and postprocessing settings.
+floor correction. See the [configuration guide](docs/configuration.md) for depth methods and
+postprocessing settings. Keep the default `median` depth method for general
+and outdoor scenes (wide depth ranges and sky can increase stereo floaters).
+For indoor or close-range scenes, `virtual_depth.method: hybrid` (or `stereo`)
+can improve detail around thin structures and sparse Gaussians; the first run
+with an empty TensorRT cache builds the FP16 engine (several minutes—around
+10 minutes on an RTX 3060), and subsequent runs reuse the cached engine in a
+few seconds.
 
 Set `pipelines.mesh_postprocess.remeshing.enabled` to `true` to try
 experimental adaptive remeshing of the assembled mesh. It runs after structural

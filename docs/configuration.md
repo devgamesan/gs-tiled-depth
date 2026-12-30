@@ -80,6 +80,17 @@ This mapping is optional. Omitting it disables tile simplification.
 
 All fields in this optional mapping have defaults and are used when `virtual_depth.method` is `stereo` or `hybrid`. Models are downloaded from Hugging Face on first use (or pre-downloaded in Docker builds) using commercially licensed NVIDIA ONNX checkpoints via `onnxruntime-gpu`.
 
+On CUDA devices, stereo inference automatically uses `TensorrtExecutionProvider` with FP16 precision and engine caching when the TensorRT 10 runtime libraries (`tensorrt-cu12-libs` on Linux x86_64, or system-installed TensorRT 10) are available, and falls back automatically to `CUDAExecutionProvider` (and `CPUExecutionProvider`) if TensorRT is unavailable or fails to initialize. The first `stereo` or `hybrid` run with an empty engine cache builds the TensorRT FP16 engine, which takes several minutes (about 10 minutes on an RTX 3060) and temporarily uses substantial host RAM; subsequent runs reuse the cached engine in a few seconds.
+
+- `GS_TILED_DEPTH_TRT_CACHE_DIR`: Directory for cached TensorRT engines (default: `$XDG_CACHE_HOME/gs-tiled-depth/trt_cache` or `~/.cache/gs-tiled-depth/trt_cache`; `/opt/trt_cache` in Docker).
+- `GS_TILED_DEPTH_STEREO_DISABLE_TRT`: Set to `1`, `true`, or `yes` to disable TensorRT and run stereo inference directly on `CUDAExecutionProvider` (FP32).
+
+**Choosing a depth method:**
+
+- Keep `median` (default for `nbv`) for general and outdoor scenes with wide depth ranges, sky, or distant backgrounds, where stereo disparity errors can increase floaters.
+- Use `hybrid` for indoor or close-range scenes where thin structures, furniture, or sparse Gaussians benefit from stereo depth completion; with a warm TensorRT cache, runtime is comparable to `median`.
+- Use `stereo` only when you specifically want pure stereo depth (for comparison or close-range scenes where `median` is unreliable).
+
 | Setting | Purpose and accepted value | Default |
 | --- | --- | --- |
 | **model** | Stereo ONNX model: `fast_foundation_stereo` (`nvidia/c-fast-foundationstereo`, NVIDIA Open Model Agreement) or `foundation_stereo_s` (`nvidia/c-foundationstereo-s`, NVIDIA Open Model License). | `fast_foundation_stereo` |
