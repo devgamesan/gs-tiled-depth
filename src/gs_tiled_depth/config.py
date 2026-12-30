@@ -152,6 +152,7 @@ def _validate(config: dict[str, Any]) -> None:
             "model",
             "camera_mode",
             "transfer_backend",
+            "raycast_backend",
             "floor_veto",
             "ceiling_veto",
             "min_confidence",
@@ -162,6 +163,7 @@ def _validate(config: dict[str, Any]) -> None:
     semantic.setdefault("model", "tue-mps/coco_panoptic_eomt_small_640_2x")
     semantic.setdefault("camera_mode", "combined")
     transfer_backend = semantic.setdefault("transfer_backend", "auto")
+    raycast_backend = semantic.setdefault("raycast_backend", "auto")
     semantic.setdefault("floor_veto", True)
     semantic.setdefault("ceiling_veto", True)
     semantic.setdefault("min_confidence", 0.5)
@@ -176,6 +178,8 @@ def _validate(config: dict[str, Any]) -> None:
         )
     if not isinstance(transfer_backend, str) or transfer_backend not in {"auto", "cpu", "cuda"}:
         raise ValueError("plane_flattening.semantic.transfer_backend must be auto, cpu, or cuda")
+    if not isinstance(raycast_backend, str) or raycast_backend not in {"auto", "cpu", "cuda"}:
+        raise ValueError("plane_flattening.semantic.raycast_backend must be auto, cpu, or cuda")
     _finite_number(
         semantic["min_confidence"], "plane_flattening.semantic.min_confidence", 0.0, maximum=1.0
     )
