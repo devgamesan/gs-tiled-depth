@@ -463,6 +463,7 @@ def apply_pipeline(
     semantic_context: dict | None = None,
     seam_planes: dict[int, np.ndarray] | None = None,
     seam_tolerance: float = 1e-6,
+    device: str | None = None,
 ) -> trimesh.Trimesh:
     settings = config["pipelines"]["mesh_postprocess"]
     pf_settings = settings["plane_flattening"]
@@ -765,11 +766,17 @@ def apply_pipeline(
                 if stage_metrics is not None:
                     stage_metrics[name] = shifted_metrics
             elif name == "smoothing":
+                smoothing_device = device or (
+                    str(semantic_context["device"])
+                    if semantic_context is not None and semantic_context.get("device") is not None
+                    else None
+                )
                 result = operation(
                     result,
                     stage,
                     source_origin=source_origin,
                     consume_input=mesh_source is not None,
+                    device=smoothing_device,
                     log=log,
                 )
             elif name == "plane_flattening":
@@ -805,10 +812,19 @@ def apply_pipeline(
                     else:
                         from .semantic_inference import reproject_semantic_labels
 
+                        reproject_device = device or (
+                            str(semantic_context["device"])
+                            if semantic_context is not None
+                            and semantic_context.get("device") is not None
+                            else None
+                        )
                         plane_semantic = reproject_semantic_labels(
                             semantic_sidecar,
                             result,
                             config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
+                            device=reproject_device,
+                            transfer_backend=str(semantic_settings.get("transfer_backend", "auto")),
+                            log=log,
                         )
                         if not remeshing_enabled and not post_plane_flattening:
                             semantic_sidecar = None
@@ -917,10 +933,21 @@ def apply_pipeline(
                                 if reloaded is not None:
                                     source_sidecar = reloaded
                             if "voxel_field" in source_sidecar:
+                                reproject_device = device or (
+                                    str(semantic_context["device"])
+                                    if semantic_context is not None
+                                    and semantic_context.get("device") is not None
+                                    else None
+                                )
                                 simp_semantic = reproject_semantic_labels(
                                     source_sidecar,
                                     result,
                                     config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
+                                    device=reproject_device,
+                                    transfer_backend=str(
+                                        semantic_settings.get("transfer_backend", "auto")
+                                    ),
+                                    log=log,
                                 )
                     active_protected_mask = (
                         simp_protected_mask if simp_protected_mask is not None else tread_face_mask
@@ -1032,10 +1059,19 @@ def apply_pipeline(
                     else:
                         from .semantic_inference import reproject_semantic_labels
 
+                        reproject_device = device or (
+                            str(semantic_context["device"])
+                            if semantic_context is not None
+                            and semantic_context.get("device") is not None
+                            else None
+                        )
                         labels = reproject_semantic_labels(
                             semantic_sidecar,
                             result,
                             config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
+                            device=reproject_device,
+                            transfer_backend=str(semantic_settings.get("transfer_backend", "auto")),
+                            log=log,
                         )["labels"]
                 if remesh_protected_mask is None:
                     remesh_protected_mask = tread_face_mask
@@ -1103,10 +1139,19 @@ def apply_pipeline(
                     ):
                         from .semantic_inference import reproject_semantic_labels
 
+                        reproject_device = device or (
+                            str(semantic_context["device"])
+                            if semantic_context is not None
+                            and semantic_context.get("device") is not None
+                            else None
+                        )
                         sw_semantic = reproject_semantic_labels(
                             sw_semantic,
                             result,
                             config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
+                            device=reproject_device,
+                            transfer_backend=str(semantic_settings.get("transfer_backend", "auto")),
+                            log=log,
                         )
                     semantic_sidecar = None
                     semantic_sidecar_ref = None

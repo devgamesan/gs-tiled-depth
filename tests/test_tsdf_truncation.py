@@ -425,6 +425,7 @@ def test_reconstruct_stitched_distinguishes_empty_tile_statuses(
     source = tmp_path / "scene.ply"
     _write_minimal_ply(source)
     cfg = _sample_config("open3d_scalable")
+    cfg["pipelines"]["reconstruction"]["virtual_depth"]["median_backend"] = "torch"
     cfg["pipelines"]["reconstruction"]["tiling"].update({"tile_size": 10.0, "overlap": 0.0})
     for stage in cfg["pipelines"]["mesh_postprocess"].values():
         if "enabled" in stage:

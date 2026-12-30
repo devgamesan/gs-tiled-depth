@@ -100,6 +100,41 @@ def test_gpu_query_spanning_stages_is_counted_at_run_level(tmp_path, monkeypatch
     assert summary["process_vram_peak_bytes"] == 1024
 
 
+def test_device_memory_handoffs_only_query_initialized_cuda(tmp_path, monkeypatch):
+    initialized = False
+    device = torch.device("cuda:0")
+    calls = []
+
+    def memory_info(device):
+        calls.append(device)
+        return 11, 22
+
+    monkeypatch.setattr(profiling.RunProfiler, "_sample", lambda self: None)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: initialized)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", memory_info)
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda _: {})
+    with profiling.RunProfiler(tmp_path / "mesh.usdc") as profiler:
+        profiler.device = device
+        profiler.set_tile((1, 2), "gaussian_host_to_device_transfer")
+        assert not calls
+        initialized = True
+        profiler.set_stage("gsplat_output")
+        profiler.set_tile(None, "postprocess_semantic")
+        summary = profiler.finish()
+
+    assert calls == [device] * 3
+    handoffs = summary["device_memory_handoffs"]
+    assert [(entry["stage"], entry["boundary"]) for entry in handoffs] == [
+        ("gaussian_host_to_device_transfer", "stage_end"),
+        ("postprocess_semantic", "stage_start"),
+        ("postprocess_semantic", "stage_end"),
+    ]
+    assert handoffs[0]["tile"] == (1, 2)
+    assert handoffs[0]["device_free_bytes"] == 11
+    assert handoffs[0]["device_total_bytes"] == 22
+    assert any(event["event"] == "device_memory_handoff" for event in _events(profiler))
+
+
 def test_failure_keeps_timeline_and_next_run_uses_new_file(tmp_path, monkeypatch):
     monkeypatch.setattr(profiling.RunProfiler, "_sample", lambda self: None)
     output = tmp_path / "mesh.usdc"

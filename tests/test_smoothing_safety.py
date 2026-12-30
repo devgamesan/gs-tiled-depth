@@ -62,7 +62,7 @@ def test_smoothing_protects_skinny_faces_at_a_concave_boundary(failure):
 def test_smoothing_stops_when_a_complete_taubin_pair_restores_the_vertices(monkeypatch):
     mesh = _fan([(-1, -1), (1, -1), (1, 1), (-1, 1)], (0.75, 0))
     # The center contracts to 0.5, then expands back to exactly 0.75.
-    settings = {**_SETTINGS, "iterations": 8, "lambda": 1 / 3, "mu": -0.5}
+    settings = {**_SETTINGS, "backend": "cpu", "iterations": 8, "lambda": 1 / 3, "mu": -0.5}
     limit = Mock(wraps=_limit_smoothing_step)
     monkeypatch.setattr("gs_tiled_depth.mesh_smoothing._limit_smoothing_step", limit)
 
