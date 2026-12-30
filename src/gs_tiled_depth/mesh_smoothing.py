@@ -132,6 +132,8 @@ def smooth_mesh(
     *,
     source_origin: np.ndarray | None = None,
     consume_input: bool = False,
+    device: str | None = None,
+    memory_budget_bytes: int | None = None,
     log=log_message,
 ) -> trimesh.Trimesh:
     iterations = int(settings["iterations"])
@@ -220,6 +222,48 @@ def smooth_mesh(
 
     lam = float(settings["lambda"])
     mu = float(settings["mu"])
+    backend = str(settings.get("backend", "auto"))
+    if backend not in {"auto", "cpu", "cuda"}:
+        raise ValueError(f"unsupported smoothing backend: {backend}")
+    warp_result: np.ndarray | None = None
+    if backend in {"auto", "cuda"}:
+        import torch
+
+        target_device = device if device is not None else "cuda:0"
+        torch_device = torch.device(target_device)
+        if torch_device.type != "cuda" or not torch.cuda.is_available():
+            if backend == "cuda":
+                raise RuntimeError(
+                    f"smoothing.backend 'cuda' requires an available CUDA device (got {target_device})"
+                )
+        else:
+            from ._smoothing_warp import smooth_mesh_warp
+
+            warp_result = smooth_mesh_warp(
+                source,
+                faces,
+                indptr,
+                indices,
+                fixed,
+                referenced,
+                source_origin,
+                iterations,
+                lam,
+                mu,
+                device=torch_device,
+                memory_budget_bytes=memory_budget_bytes,
+                log=log,
+            )
+    if warp_result is not None:
+        vertices = warp_result
+        del indptr, indices
+        if consume_input and vertices is not source:
+            mesh.vertices = None
+            del source
+            gc.collect()
+        _trim_free_heap_pages()
+        return trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+
     step_scale = np.empty(vertex_count, dtype=np.float32)
     buf_a = np.empty_like(source)
     buf_b: np.ndarray | None = None

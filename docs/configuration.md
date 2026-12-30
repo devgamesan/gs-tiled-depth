@@ -66,6 +66,7 @@ This mapping is optional. Omitting it disables tile simplification.
 | Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
 | **method** | Depth estimator: expected or median. Default is median for nbv and expected for orbit. | Layout-dependent; template median |
+| **median_backend** | Median implementation. NVIDIA CUDA compute capability 8.6 or newer uses Warp by default. | `warp` |
 | **camera_layout** | Adaptive enclosed-view layout (nbv) or fixed external Fibonacci orbit (orbit). | Default nbv; template nbv |
 | **save_maps** | Save per-tile depth, opacity, and validity arrays; boolean. | Default false; template false |
 | **views** | Number of external orbit views; integer >= 4. Used with camera_layout orbit. | Required; template 24 |
@@ -131,6 +132,7 @@ These options apply to the open3d_tensor backend.
 | Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
 | **enabled** | Run Taubin smoothing; boolean. | Required; template true |
+| **backend** | Smoothing implementation: auto (Warp CUDA when available and within the GPU memory budget), cpu, or cuda. | `auto` |
 | **iterations** | Maximum pass pairs; integer >= 1. | Required; template 15 |
 | **lambda** | Forward smoothing step; finite number in (0, 1). | 0.5 |
 | **mu** | Shrinkage correction; finite number >= -1 and < -lambda. | -0.53 |
@@ -149,6 +151,8 @@ These options apply to the open3d_tensor backend.
 | **semantic.enabled** | Enable semantic inference and semantic stair flattening; boolean. Flatten-mode stairs require this. | Default false; template true |
 | **semantic.model** | Non-empty string identifying a compatible EoMT model. Use a Hugging Face owner/model ID or a local model directory. | Default and outdoor sample tue-mps/coco_panoptic_eomt_small_640_2x; template and indoor sample tue-mps/ade20k_semantic_eomt_large_512 |
 | **semantic.camera_mode** | Semantic camera selection: combined, auto_surface, or indoor_freespace. | Default combined; template combined |
+| **semantic.transfer_backend** | Label transfer implementation: auto (Warp CUDA when available and within the GPU memory budget), cpu, or cuda. | `auto` |
+| **semantic.raycast_backend** | Camera placement raycast implementation: auto (Warp CUDA when available and within the GPU memory budget), cpu, or cuda. | `auto` |
 | **semantic.floor_veto** | Reject semantic obstacles, walls, ceilings, and stairs during floor replacement; boolean. | Default true; template true |
 | **semantic.ceiling_veto** | Prevent floor-dominated planes from being accepted as ceilings; boolean. | Default true; template true |
 | **semantic.min_confidence** | Minimum semantic confidence; finite number in [0, 1]. | Default 0.5; template 0.5 |
@@ -315,6 +319,14 @@ separate checkpoints from Expected Depth. Set
 `pipelines.reconstruction.virtual_depth.save_maps: true` to save per-tile
 depth, opacity, and validity arrays as compressed NPZ files beside the output.
 For scalable TSDF, see [tile replay](../tools/README.md#replay-a-scalable-tsdf-tile) for camera metadata and offline fusion.
+
+The fused median uses Warp by default on NVIDIA CUDA devices with compute
+capability 8.6 or newer. The Warp wheel uses CUDA 12.9 and requires a
+compatible NVIDIA driver. The first launch may compile the kernel. CPU, HIP,
+older compute capabilities, and quartile diagnostics use Torch. The Warp
+kernel was exercised on compute capabilities 8.6 and 12.0; other supported
+devices have not all been validated. The effective median backend distinguishes
+tile checkpoints.
 
 ## Simplify tiles before stitching
 

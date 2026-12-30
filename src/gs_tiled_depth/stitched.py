@@ -62,7 +62,7 @@ from .tiling import _tile_core_count as _tile_core_count
 from .tiling import _tile_core_count_3d as _tile_core_count_3d
 from .tiling import _tile_gaussian_indices as _tile_gaussian_indices
 from .tiling import _tile_gaussian_indices_3d as _tile_gaussian_indices_3d
-from .virtual_depth import DEFAULT_NBV_SETTINGS
+from .virtual_depth import DEFAULT_NBV_SETTINGS, _resolve_median_backend
 from .virtual_depth import _camera_matrices as _camera_matrices
 from .virtual_depth import _fibonacci_directions as _fibonacci_directions
 from .virtual_depth import _mask_depth_to_tile_core as _mask_depth_to_tile_core
@@ -137,6 +137,7 @@ def _build_generation_metadata(
     tile_simplification_preserve_border: bool,
     up_axis: str,
     selected_tiles: list[tuple[int, ...]] | None,
+    median_backend: str = "torch",
 ) -> dict[str, Any]:
     generation: dict[str, Any] = {
         "algorithm": 3,
@@ -166,6 +167,9 @@ def _build_generation_metadata(
     if depth_method != "expected":
         generation["virtual_depth_method"] = depth_method
         generation["virtual_depth_algorithm"] = 2
+        if median_backend == "warp":
+            generation["virtual_depth_median_backend"] = median_backend
+            generation["virtual_depth_warp_algorithm"] = 1
     if camera_layout != "orbit":
         generation["virtual_depth_camera_layout"] = camera_layout
         generation["virtual_depth_nbv_algorithm"] = 3
@@ -261,6 +265,7 @@ def _reconstruct_single_tile(
     tile_simplification_ratio: float,
     tile_simplification_preserve_border: bool,
     run_gpu_peak_memory_bytes: int,
+    median_backend: str = "torch",
 ) -> tuple[dict[str, Any], Path, int, str, str]:
     if profiler is not None:
         profiler.set_tile(key, "tile_checkpoint_lookup")
@@ -327,6 +332,7 @@ def _reconstruct_single_tile(
                 profiler,
                 tsdf_settings,
                 depth_method=depth_method,
+                median_backend=median_backend,
                 camera_layout=camera_layout,
                 nbv_settings=nbv_settings,
                 meters_per_unit=meters_per_unit,
@@ -774,6 +780,12 @@ def _reconstruct_stitched(
     camera_layout = depth.get("camera_layout", "nbv")
     nbv_settings = {**DEFAULT_NBV_SETTINGS, **(depth.get("nbv") or {})}
     depth_method = depth.get("method", "median" if camera_layout == "nbv" else "expected")
+    requested_median_backend = depth.get("median_backend", "warp")
+    median_backend = (
+        _resolve_median_backend(requested_median_backend, device)
+        if depth_method == "median"
+        else None
+    )
     tsdf = reconstruction["tsdf"]
     anchor_center = tiling.get("grid_anchor_center")
     anchor_size = tiling.get("grid_anchor_size")
@@ -825,6 +837,9 @@ def _reconstruct_stitched(
         },
         "mesh_postprocess_settings": config["pipelines"]["mesh_postprocess"],
     }
+    if median_backend is not None:
+        report["virtual_depth_median_backend"] = median_backend
+        report["virtual_depth_requested_median_backend"] = requested_median_backend
     started = time.perf_counter()
     if profiler is not None:
         profiler.set_stage("input_loading")
@@ -978,6 +993,7 @@ def _reconstruct_stitched(
         normalized_overlap=normalized_overlap,
         normalized_voxel_size=normalized_voxel_size,
         depth_method=depth_method,
+        median_backend=median_backend or "torch",
         camera_layout=camera_layout,
         nbv_settings=nbv_settings,
         meters_per_unit=meters_per_unit,
@@ -1153,6 +1169,7 @@ def _reconstruct_stitched(
                     profiler=profiler,
                     tsdf_settings=tsdf_settings,
                     depth_method=depth_method,
+                    median_backend=median_backend or "torch",
                     camera_layout=camera_layout,
                     nbv_settings=nbv_settings,
                     meters_per_unit=meters_per_unit,
@@ -1290,6 +1307,7 @@ def _reconstruct_stitched(
             semantic_context=semantic_context,
             seam_planes=seam_planes,
             seam_tolerance=voxel_size * seam_plane_tolerance_voxels,
+            device=str(device),
         )
         report["postprocess_checkpoint_reused_stages"] = postprocess_reused_stages
         if profiler is not None:

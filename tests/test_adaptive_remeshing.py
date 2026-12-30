@@ -336,7 +336,7 @@ def test_empty_stair_mask_is_not_reused_after_simplification(
 
     monkeypatch.setattr(semantic, "run_semantic_inference", inference)
     monkeypatch.setattr(
-        semantic, "reproject_semantic_labels", lambda _data, mesh, _v: inference(mesh)
+        semantic, "reproject_semantic_labels", lambda _data, mesh, _v, **_kw: inference(mesh)
     )
     monkeypatch.setattr(stairs, "flatten_stairs", empty_stairs)
     monkeypatch.setattr(meshops, "simplify_mesh", simplify)
@@ -482,7 +482,9 @@ def test_tolerance_pre_plane_flattening_propagates_tread_mask_without_inversion(
         return source
 
     monkeypatch.setattr(semantic, "run_semantic_inference", inference)
-    monkeypatch.setattr(semantic, "reproject_semantic_labels", lambda _data, m, _v: inference(m))
+    monkeypatch.setattr(
+        semantic, "reproject_semantic_labels", lambda _data, m, _v, **_kw: inference(m)
+    )
     monkeypatch.setattr(stairs, "flatten_stairs", flatten_stairs)
     monkeypatch.setattr(meshops, "simplify_mesh", simplify)
     monkeypatch.setattr(remeshing, "adaptive_remesh", remesh)

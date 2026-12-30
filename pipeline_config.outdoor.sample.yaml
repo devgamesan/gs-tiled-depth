@@ -24,6 +24,7 @@ pipelines:
 
     virtual_depth:
       method: median            # median or expected.
+      median_backend: warp      # warp (NVIDIA CUDA compute capability >= 8.6) or torch.
       camera_layout: nbv        # nbv (adaptive) or orbit (fixed).
       views: 24                 # Integer >= 4. Used with orbit.
       resolution: [768, 768]    # [width, height] in pixels. Each integer >= 32.
@@ -46,6 +47,7 @@ pipelines:
 
     smoothing:
       enabled: true             # true / false.
+      backend: auto             # auto (Warp CUDA when it fits), cpu, or cuda.
       iterations: 15            # Integer >= 1. Maximum Taubin pass pairs.
 
     plane_flattening:
@@ -61,6 +63,8 @@ pipelines:
         # Example models include tue-mps/ade20k_semantic_eomt_large_512 (indoor)
         # and tue-mps/coco_panoptic_eomt_small_640_2x (outdoor).
         model: tue-mps/coco_panoptic_eomt_small_640_2x
+        transfer_backend: auto  # auto (Warp CUDA when it fits), cpu, or cuda.
+        raycast_backend: auto   # auto (Warp CUDA when it fits), cpu, or cuda.
 
     simplification:
       enabled: true             # true / false.

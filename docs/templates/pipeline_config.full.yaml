@@ -51,6 +51,7 @@ pipelines:
 
     virtual_depth:
       method: median              # median (default with nbv) or expected.
+      median_backend: warp       # warp (NVIDIA CUDA compute capability >= 8.6) or torch.
       camera_layout: nbv          # nbv (default: orbit pass + adaptive enclosed interior views) or orbit.
       nbv:
         orbit_views: 24           # Integer >= 0. Initial external Fibonacci orbit views at vertical_fov_degrees.
@@ -112,6 +113,7 @@ pipelines:
       # Move neighboring mesh vertices in small steps to reduce fine surface variation.
       # Taubin smoothing counteracts shrinkage. The standalone command is smooth.
       enabled: true                # true / false. Include smoothing in one-shot reconstruction when true.
+      backend: auto                # auto (Warp CUDA when within the memory budget), cpu, or cuda.
       iterations: 15               # Maximum pass pairs (integer >= 1). Stops early if all vertices are unchanged.
       lambda: 0.5                  # Finite number > 0 and < 1. Larger values make each forward step stronger.
       mu: -0.53                    # Finite number >= -1 and < -lambda. A more negative value increases shrinkage correction.
@@ -131,6 +133,8 @@ pipelines:
         enabled: true              # true / false. Flatten-mode stairs require true.
         model: tue-mps/ade20k_semantic_eomt_large_512 # Non-empty string. Compatible EoMT model as a Hugging Face owner/model ID or local directory.
         camera_mode: combined        # combined, auto_surface, or indoor_freespace.
+        transfer_backend: auto       # auto (Warp CUDA when within the memory budget), cpu, or cuda.
+        raycast_backend: auto        # auto (Warp CUDA when within the memory budget), cpu, or cuda.
         floor_veto: true             # true / false. Veto obstacle, wall/ceiling, and stair faces during floor replacement.
         ceiling_veto: true           # true / false. Prevent floor-dominated planes from being accepted as ceilings.
         min_confidence: 0.5          # 0 to 1. Minimum confidence for semantic veto decisions.

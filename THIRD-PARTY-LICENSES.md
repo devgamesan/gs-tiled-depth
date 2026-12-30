@@ -5,6 +5,7 @@ The project source code is MIT licensed. The runtime dependencies are independen
 | Dependency | License | Upstream license |
 | --- | --- | --- |
 | gsplat 1.5.3 | Apache-2.0 | https://github.com/nerfstudio-project/gsplat/blob/v1.5.3/LICENSE |
+| NVIDIA Warp 1.12.1 | Apache-2.0 | https://github.com/NVIDIA/warp/blob/v1.12.1/LICENSE.md |
 | PyTorch 2.8 | BSD-3-Clause | https://github.com/pytorch/pytorch/blob/v2.8.0/LICENSE |
 | Open3D 0.19 | MIT | https://github.com/isl-org/Open3D/blob/v0.19.0/LICENSE |
 | OpenUSD (`usd-core`) | Tomorrow Open Source Technology License 1.0 | https://github.com/PixarAnimationStudios/OpenUSD/blob/v26.11/LICENSE.txt |

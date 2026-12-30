@@ -81,7 +81,7 @@ def main():
 
     # Reuse production filtering, tile assignment and tensor preparation.
     # Only the first render call is intercepted, before integration or saving.
-    def capture(rasterization, points, quats, scales, opacity, colors, *_):
+    def capture(rasterization, points, quats, scales, opacity, colors, *_, **_options):
         inputs = (rasterization, points, quats, scales, opacity, colors)
         for index, view in enumerate(args.views):
             name = f"view_{view:03d}.npz"

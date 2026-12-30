@@ -151,6 +151,8 @@ def _validate(config: dict[str, Any]) -> None:
             "enabled",
             "model",
             "camera_mode",
+            "transfer_backend",
+            "raycast_backend",
             "floor_veto",
             "ceiling_veto",
             "min_confidence",
@@ -160,6 +162,8 @@ def _validate(config: dict[str, Any]) -> None:
     semantic.setdefault("enabled", False)
     semantic.setdefault("model", "tue-mps/coco_panoptic_eomt_small_640_2x")
     semantic.setdefault("camera_mode", "combined")
+    transfer_backend = semantic.setdefault("transfer_backend", "auto")
+    raycast_backend = semantic.setdefault("raycast_backend", "auto")
     semantic.setdefault("floor_veto", True)
     semantic.setdefault("ceiling_veto", True)
     semantic.setdefault("min_confidence", 0.5)
@@ -172,6 +176,10 @@ def _validate(config: dict[str, Any]) -> None:
         raise ValueError(
             "plane_flattening.semantic.camera_mode must be combined, auto_surface, or indoor_freespace"
         )
+    if not isinstance(transfer_backend, str) or transfer_backend not in {"auto", "cpu", "cuda"}:
+        raise ValueError("plane_flattening.semantic.transfer_backend must be auto, cpu, or cuda")
+    if not isinstance(raycast_backend, str) or raycast_backend not in {"auto", "cpu", "cuda"}:
+        raise ValueError("plane_flattening.semantic.raycast_backend must be auto, cpu, or cuda")
     _finite_number(
         semantic["min_confidence"], "plane_flattening.semantic.min_confidence", 0.0, maximum=1.0
     )
@@ -238,6 +246,7 @@ def _validate(config: dict[str, Any]) -> None:
         "virtual_depth",
         {
             "method",
+            "median_backend",
             "camera_layout",
             "nbv",
             "save_maps",
@@ -309,6 +318,9 @@ def _validate(config: dict[str, Any]) -> None:
     method = depth.setdefault("method", default_method)
     if not isinstance(method, str) or method not in {"expected", "median"}:
         raise ValueError("virtual_depth.method must be expected or median")
+    median_backend = depth.setdefault("median_backend", "warp")
+    if not isinstance(median_backend, str) or median_backend not in {"torch", "warp"}:
+        raise ValueError("virtual_depth.median_backend must be torch or warp")
     tsdf = _expect_mapping(
         reconstruction.get("tsdf"),
         "tsdf",
@@ -458,7 +470,7 @@ def _validate(config: dict[str, Any]) -> None:
             "max_diameter",
             "geometric_fill_max_diameter",
         },
-        "smoothing": {"enabled", "iterations", "lambda", "mu", "preserve_boundary"},
+        "smoothing": {"enabled", "backend", "iterations", "lambda", "mu", "preserve_boundary"},
         "plane_flattening": {
             "floor",
             "floor_mode",
@@ -483,6 +495,9 @@ def _validate(config: dict[str, Any]) -> None:
     for key in ("cleaning", "hole_filling", "smoothing", "simplification"):
         _boolean(mesh[key].get("enabled"), f"mesh_postprocess.{key}.enabled")
     smoothing = mesh["smoothing"]
+    backend_setting = smoothing.setdefault("backend", "auto")
+    if not isinstance(backend_setting, str) or backend_setting not in {"auto", "cpu", "cuda"}:
+        raise ValueError("smoothing.backend must be auto, cpu, or cuda")
     _boolean(smoothing.setdefault("preserve_boundary", True), "smoothing.preserve_boundary")
     if backend == "shared_grid":
         tile_simplification = reconstruction.get("tile_simplification", {})
