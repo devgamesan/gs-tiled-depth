@@ -64,6 +64,7 @@ pipelines:
         # and tue-mps/coco_panoptic_eomt_small_640_2x (outdoor).
         model: tue-mps/ade20k_semantic_eomt_large_512
         transfer_backend: auto  # auto (Warp CUDA when it fits), cpu, or cuda.
+        raycast_backend: auto   # auto (Warp CUDA when it fits), cpu, or cuda.
 
     simplification:
       enabled: true             # true / false.

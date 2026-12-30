@@ -593,8 +593,16 @@ def _indoor_freespace_cameras(
     n_occupied_cells: int = 1,
     *,
     progress: Progress | None = None,
+    device: str | torch.device | None = None,
+    raycast_backend: str = "auto",
+    memory_budget_bytes: int | None = None,
+    chunk_faces: int | None = None,
+    log=log_message,
+    stats: dict[str, Any] | None = None,
 ):
     """Place eye-level cameras in mesh-verified free space, preferring finite surface hits."""
+    if raycast_backend not in {"auto", "cpu", "cuda"}:
+        raise ValueError(f"unsupported semantic raycast_backend: {raycast_backend}")
     if not len(mesh.faces):
         return [], 0.0, 0.0, 0.0
     from .mesh_simplification import _trim_free_heap_pages
@@ -647,19 +655,6 @@ def _indoor_freespace_cameras(
     if not rep_points:
         return [], 0.0, 0.0, 0.0
 
-    use_chunked = len(mesh.faces) > _FREESPACE_RAYCAST_CHUNK_FACES
-    scene = None
-    if not use_chunked:
-        verts_f32 = np.ascontiguousarray(mesh.vertices, dtype=np.float32)
-        faces_i32 = np.ascontiguousarray(mesh.faces, dtype=np.int32)
-        t_mesh = o3d.t.geometry.TriangleMesh()
-        t_mesh.vertex.positions = o3d.core.Tensor(verts_f32)
-        t_mesh.triangle.indices = o3d.core.Tensor(faces_i32)
-        scene = o3d.t.geometry.RaycastingScene()
-        scene.add_triangles(t_mesh)
-        del verts_f32, faces_i32, t_mesh
-        _trim_free_heap_pages()
-
     rep_arr = np.asarray(rep_points, dtype=np.float64)
     starts = rep_arr + up_vec * (0.1 * units_per_meter)
     heights = (1.35, 1.85)
@@ -667,70 +662,128 @@ def _indoor_freespace_cameras(
     rays_all = np.vstack(
         [np.hstack((starts, np.broadcast_to(up_vec, starts.shape))) for _ in heights]
     ).astype(np.float32)
-    if scene is None:
-        dists_all, hits_all = _chunked_raycast_queries(
-            mesh.vertices, mesh.faces, dist_points=cands_all, rays=rays_all, progress=progress
-        )
-        assert dists_all is not None and hits_all is not None
-    else:
-        dists_all = scene.compute_distance(o3d.core.Tensor(cands_all.astype(np.float32))).numpy()
-        hits_all = scene.cast_rays(o3d.core.Tensor(rays_all))["t_hit"].numpy()
 
-    n_rep = len(rep_arr)
+    warp_raycaster = None
+    if raycast_backend in {"auto", "cuda"}:
+        target_device = torch.device(device) if device is not None else torch.device("cuda:0")
+        if target_device.type != "cuda" or not torch.cuda.is_available():
+            if raycast_backend == "cuda":
+                raise RuntimeError(
+                    "semantic.raycast_backend 'cuda' requires an available CUDA device "
+                    f"(got {target_device})"
+                )
+        else:
+            from ._semantic_raycast_warp import create_warp_mesh_raycaster
 
-    def _find_stations(clearance_thresh: float) -> list[np.ndarray]:
-        stations_out: list[np.ndarray] = []
-        for idx_h, h_m in enumerate(heights):
-            h = h_m * units_per_meter
-            sl = slice(idx_h * n_rep, (idx_h + 1) * n_rep)
-            ok = (dists_all[sl] >= clearance_thresh) & (hits_all[sl] > (h - 0.05 * units_per_meter))
-            if np.any(ok):
-                stations_out.extend(cands_all[sl][ok])
-        return stations_out
+            warp_raycaster = create_warp_mesh_raycaster(
+                mesh.vertices,
+                mesh.faces,
+                device=target_device,
+                max_dist_points=len(cands_all),
+                max_rays=max(len(rays_all), count * 4),
+                memory_budget_bytes=memory_budget_bytes,
+                chunk_faces=chunk_faces,
+                log=log,
+                stats=stats,
+            )
 
-    valid_cands = _find_stations(min_clearance_units)
-    if len(valid_cands) < 4:
-        valid_cands = _find_stations(0.25 * units_per_meter)
-    if not valid_cands:
-        return [], 0.0, 0.0, 0.0
+    scene = None
+    try:
+        if warp_raycaster is not None:
+            dists_all, hits_all = warp_raycaster.query(
+                dist_points=cands_all, rays=rays_all, progress=progress
+            )
+            assert dists_all is not None and hits_all is not None
+        else:
+            use_chunked = len(mesh.faces) > _FREESPACE_RAYCAST_CHUNK_FACES
+            if not use_chunked:
+                verts_f32 = np.ascontiguousarray(mesh.vertices, dtype=np.float32)
+                faces_i32 = np.ascontiguousarray(mesh.faces, dtype=np.int32)
+                t_mesh = o3d.t.geometry.TriangleMesh()
+                t_mesh.vertex.positions = o3d.core.Tensor(verts_f32)
+                t_mesh.triangle.indices = o3d.core.Tensor(faces_i32)
+                scene = o3d.t.geometry.RaycastingScene()
+                scene.add_triangles(t_mesh)
+                del verts_f32, faces_i32, t_mesh
+                _trim_free_heap_pages()
+                dists_all = scene.compute_distance(
+                    o3d.core.Tensor(cands_all.astype(np.float32))
+                ).numpy()
+                hits_all = scene.cast_rays(o3d.core.Tensor(rays_all))["t_hit"].numpy()
+            else:
+                dists_all, hits_all = _chunked_raycast_queries(
+                    mesh.vertices,
+                    mesh.faces,
+                    dist_points=cands_all,
+                    rays=rays_all,
+                    progress=progress,
+                )
+                assert dists_all is not None and hits_all is not None
 
-    cand_arr = np.asarray(valid_cands, dtype=np.float64)
-    max_stations = max(6, count // 3) if n_occupied_cells > 1 else max(6, count // 4)
-    selected_idx = [0]
-    min_dists = np.linalg.norm(cand_arr - cand_arr[0], axis=1)
-    while len(selected_idx) < min(max_stations, len(cand_arr)):
-        nxt = int(np.argmax(min_dists))
-        if min_dists[nxt] < 0.4 * units_per_meter:
-            break
-        selected_idx.append(nxt)
-        min_dists = np.minimum(min_dists, np.linalg.norm(cand_arr - cand_arr[nxt], axis=1))
-    stations = cand_arr[selected_idx]
+        n_rep = len(rep_arr)
 
-    pitch = math.radians(-22.0)
-    cos_p, sin_p = math.cos(pitch), math.sin(pitch)
-    h0, h1 = horiz_idx
-    diag_src = float(np.linalg.norm(mesh.bounds[1] - mesh.bounds[0]))
-    max_hit = max(diag_src * 1.5, 4.0 * units_per_meter)
+        def _find_stations(clearance_thresh: float) -> list[np.ndarray]:
+            stations_out: list[np.ndarray] = []
+            for idx_h, h_m in enumerate(heights):
+                h = h_m * units_per_meter
+                sl = slice(idx_h * n_rep, (idx_h + 1) * n_rep)
+                ok = (dists_all[sl] >= clearance_thresh) & (
+                    hits_all[sl] > (h - 0.05 * units_per_meter)
+                )
+                if np.any(ok):
+                    stations_out.extend(cands_all[sl][ok])
+            return stations_out
 
-    ray_meta: list[tuple[int, np.ndarray, np.ndarray]] = []
-    ray_rows: list[np.ndarray] = []
-    for s_idx, pos in enumerate(stations):
-        for k in range(4):
-            az = math.radians(k * 90.0 + (s_idx % 2) * 45.0)
-            direction = np.zeros(3, dtype=np.float64)
-            direction[h0] = cos_p * math.cos(az)
-            direction[h1] = cos_p * math.sin(az)
-            direction[up_idx] = sin_p
-            ray_meta.append((s_idx, pos, direction))
-            ray_rows.append(np.concatenate((pos, direction)).astype(np.float32))
-    station_rays = np.asarray(ray_rows, dtype=np.float32)
-    if scene is None:
-        _, station_hits = _chunked_raycast_queries(
-            mesh.vertices, mesh.faces, rays=station_rays, progress=progress
-        )
-        assert station_hits is not None
-    else:
-        station_hits = scene.cast_rays(o3d.core.Tensor(station_rays))["t_hit"].numpy()
+        valid_cands = _find_stations(min_clearance_units)
+        if len(valid_cands) < 4:
+            valid_cands = _find_stations(0.25 * units_per_meter)
+        if not valid_cands:
+            return [], 0.0, 0.0, 0.0
+
+        cand_arr = np.asarray(valid_cands, dtype=np.float64)
+        max_stations = max(6, count // 3) if n_occupied_cells > 1 else max(6, count // 4)
+        selected_idx = [0]
+        min_dists = np.linalg.norm(cand_arr - cand_arr[0], axis=1)
+        while len(selected_idx) < min(max_stations, len(cand_arr)):
+            nxt = int(np.argmax(min_dists))
+            if min_dists[nxt] < 0.4 * units_per_meter:
+                break
+            selected_idx.append(nxt)
+            min_dists = np.minimum(min_dists, np.linalg.norm(cand_arr - cand_arr[nxt], axis=1))
+        stations = cand_arr[selected_idx]
+
+        pitch = math.radians(-22.0)
+        cos_p, sin_p = math.cos(pitch), math.sin(pitch)
+        h0, h1 = horiz_idx
+        diag_src = float(np.linalg.norm(mesh.bounds[1] - mesh.bounds[0]))
+        max_hit = max(diag_src * 1.5, 4.0 * units_per_meter)
+
+        ray_meta: list[tuple[int, np.ndarray, np.ndarray]] = []
+        ray_rows: list[np.ndarray] = []
+        for s_idx, pos in enumerate(stations):
+            for k in range(4):
+                az = math.radians(k * 90.0 + (s_idx % 2) * 45.0)
+                direction = np.zeros(3, dtype=np.float64)
+                direction[h0] = cos_p * math.cos(az)
+                direction[h1] = cos_p * math.sin(az)
+                direction[up_idx] = sin_p
+                ray_meta.append((s_idx, pos, direction))
+                ray_rows.append(np.concatenate((pos, direction)).astype(np.float32))
+        station_rays = np.asarray(ray_rows, dtype=np.float32)
+        if warp_raycaster is not None:
+            _, station_hits = warp_raycaster.query(rays=station_rays, progress=progress)
+            assert station_hits is not None
+        elif scene is None:
+            _, station_hits = _chunked_raycast_queries(
+                mesh.vertices, mesh.faces, rays=station_rays, progress=progress
+            )
+            assert station_hits is not None
+        else:
+            station_hits = scene.cast_rays(o3d.core.Tensor(station_rays))["t_hit"].numpy()
+    finally:
+        if warp_raycaster is not None:
+            warp_raycaster.close()
+        del scene
 
     def _collect_candidates(clearance_floor: float):
         found = []
@@ -752,7 +805,8 @@ def _indoor_freespace_cameras(
         return [], 0.0, 0.0, 0.0
 
     # Prefer balanced station coverage with moderate finite hit distances.
-    candidates.sort(key=lambda x: -x[1])
+    # Quantize to 1e-4 m (0.1 mm) so float32 raycast rounding does not flip exact ties.
+    candidates.sort(key=lambda x: -round(x[1] / units_per_meter, 4))
     chosen = []
     chosen_ids: set[int] = set()
     per_station: dict[int, int] = {}
@@ -1422,6 +1476,10 @@ def run_semantic_inference(
             fov_degrees,
             n_occupied_cells=n_cells,
             progress=camera_progress,
+            device=device,
+            raycast_backend=str(semantic_settings.get("raycast_backend", "auto")),
+            memory_budget_bytes=context.get("semantic_raycast_memory_budget_bytes"),
+            log=log,
         )
         if cams_f:
             cameras_groups.append((cams_f, focal_f, near_f, far_f))

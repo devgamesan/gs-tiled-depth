@@ -134,6 +134,7 @@ pipelines:
         model: tue-mps/ade20k_semantic_eomt_large_512 # Non-empty string. Compatible EoMT model as a Hugging Face owner/model ID or local directory.
         camera_mode: combined        # combined, auto_surface, or indoor_freespace.
         transfer_backend: auto       # auto (Warp CUDA when within the memory budget), cpu, or cuda.
+        raycast_backend: auto        # auto (Warp CUDA when within the memory budget), cpu, or cuda.
         floor_veto: true             # true / false. Veto obstacle, wall/ceiling, and stair faces during floor replacement.
         ceiling_veto: true           # true / false. Prevent floor-dominated planes from being accepted as ceilings.
         min_confidence: 0.5          # 0 to 1. Minimum confidence for semantic veto decisions.
