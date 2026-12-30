@@ -113,6 +113,7 @@ pipelines:
       # Move neighboring mesh vertices in small steps to reduce fine surface variation.
       # Taubin smoothing counteracts shrinkage. The standalone command is smooth.
       enabled: true                # true / false. Include smoothing in one-shot reconstruction when true.
+      backend: auto                # auto (Warp CUDA when within the memory budget), cpu, or cuda.
       iterations: 15               # Maximum pass pairs (integer >= 1). Stops early if all vertices are unchanged.
       lambda: 0.5                  # Finite number > 0 and < 1. Larger values make each forward step stronger.
       mu: -0.53                    # Finite number >= -1 and < -lambda. A more negative value increases shrinkage correction.

@@ -132,6 +132,7 @@ These options apply to the open3d_tensor backend.
 | Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
 | **enabled** | Run Taubin smoothing; boolean. | Required; template true |
+| **backend** | Smoothing implementation: auto (Warp CUDA when available and within the GPU memory budget), cpu, or cuda. | `auto` |
 | **iterations** | Maximum pass pairs; integer >= 1. | Required; template 15 |
 | **lambda** | Forward smoothing step; finite number in (0, 1). | 0.5 |
 | **mu** | Shrinkage correction; finite number >= -1 and < -lambda. | -0.53 |

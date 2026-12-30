@@ -1307,6 +1307,7 @@ def _reconstruct_stitched(
             semantic_context=semantic_context,
             seam_planes=seam_planes,
             seam_tolerance=voxel_size * seam_plane_tolerance_voxels,
+            device=str(device),
         )
         report["postprocess_checkpoint_reused_stages"] = postprocess_reused_stages
         if profiler is not None:

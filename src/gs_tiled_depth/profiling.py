@@ -85,6 +85,7 @@ _ALLOCATOR_FIELDS = {
 _DEVICE_MEMORY_HANDOFFS = {
     "gaussian_host_to_device_transfer",
     "mesh_extraction",
+    "postprocess_smoothing",
     "postprocess_semantic",
     "tile_cleanup",
     "output",

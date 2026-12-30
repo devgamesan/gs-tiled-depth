@@ -24,8 +24,10 @@ Install Python 3.12, `uv`, a CUDA Toolkit with `nvcc`, and a C++ compiler
 supported by the toolkit. Use a toolkit that supports your GPU's compute
 capability. `uv sync` installs the Python dependencies, including PyTorch,
 `gsplat`, and Warp. Median depth uses Warp by default on NVIDIA CUDA compute
-capability 8.6 or newer. The first reconstruction builds the `gsplat` CUDA
-extension if it is missing from the cache.
+capability 8.6 or newer. Mesh smoothing uses Warp on CUDA by default when
+the mesh fits within the GPU memory budget, falling back to CPU otherwise.
+The first reconstruction builds the `gsplat` CUDA extension if it is missing
+from the cache.
 
 Run these commands from the repository root.
 
