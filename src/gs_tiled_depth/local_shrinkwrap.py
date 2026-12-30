@@ -32,7 +32,7 @@ _VALID_SIGN_RULES = frozenset({"consensus", "flood_fill", "normal", "raycast"})
 
 def _default_shrinkwrap_workers() -> int:
     """Return bounded worker count for concurrent shrinkwrap region evaluation."""
-    return min(6, max(1, os.cpu_count() or 1))
+    return min(2, max(1, os.cpu_count() or 1))
 
 
 def default_local_shrinkwrap_settings() -> dict[str, Any]:

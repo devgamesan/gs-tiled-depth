@@ -553,10 +553,14 @@ def flatten_mesh_planes(
             )
         )
     face_cand_ids: np.ndarray | None = None
+    stage1_planes: list[tuple[np.ndarray | None, float | None]] | None = None
     if use_floor_box and stage1_floors:
         face_cand_ids = np.full(len(mesh.faces), -1, dtype=np.int32)
-        for idx, (cand_mask, _, _) in enumerate(stage1_floors):
+        stage1_planes = []
+        for idx, (cand_mask, n_world, d_world) in enumerate(stage1_floors):
             face_cand_ids[cand_mask] = idx
+            stage1_planes.append((n_world, d_world))
+        stage1_floors.clear()
     if regions or terrain:
         vertices = np.asarray(mesh.vertices)
         faces = np.asarray(mesh.faces)
@@ -624,16 +628,23 @@ def flatten_mesh_planes(
             if metrics["merged_faces"]:
                 mesh.remove_unreferenced_vertices()
     if use_floor_box:
-        from .floor_box_replacement import replace_floor_with_boxes
+        import gc
 
+        from .floor_box_replacement import replace_floor_with_boxes
+        from .mesh_simplification import _trim_free_heap_pages
+
+        gc.collect()
+        _trim_free_heap_pages()
         box_semantic = _reproject_semantic_safe(semantic_data, semantic_src_mesh, mesh, voxel_size)
-        predetected_floors = None
+        if not use_stair_replace:
+            del semantic_src_mesh
+            semantic_src_mesh = None
+        predetected_face_cand_ids = None
+        predetected_planes = None
         predetected_vetoed = False
-        if stage1_floors and face_cand_ids is not None and len(face_cand_ids) == len(mesh.faces):
-            predetected_floors = [
-                (face_cand_ids == idx, n_world, d_world)
-                for idx, (_, n_world, d_world) in enumerate(stage1_floors)
-            ]
+        if stage1_planes and face_cand_ids is not None and len(face_cand_ids) == len(mesh.faces):
+            predetected_face_cand_ids = face_cand_ids
+            predetected_planes = stage1_planes
             predetected_vetoed = True
         floor_box: dict = {}
         mesh = replace_floor_with_boxes(
@@ -643,12 +654,24 @@ def flatten_mesh_planes(
             semantic_data=box_semantic,
             semantic_settings=semantic_settings if box_semantic is not None else None,
             source_origin=source_origin,
-            predetected_floors=predetected_floors,
+            predetected_face_cand_ids=predetected_face_cand_ids,
+            predetected_planes=predetected_planes,
             predetected_vetoed=predetected_vetoed,
             metrics=floor_box,
             log=log,
             face_protection=face_protection,
         )
+        del (
+            box_semantic,
+            predetected_face_cand_ids,
+            predetected_planes,
+            face_cand_ids,
+            stage1_planes,
+        )
+        face_cand_ids = None
+        stage1_planes = None
+        gc.collect()
+        _trim_free_heap_pages()
         metrics["floor_box_replacement"] = floor_box
         log(
             f"[floor_box] detected={floor_box['detected']} "
@@ -659,11 +682,18 @@ def flatten_mesh_planes(
             f"net_face_delta={floor_box['net_face_delta']}"
         )
     if use_stair_replace:
+        import gc
+
+        from .mesh_simplification import _trim_free_heap_pages
         from .stair_mesh_replacement import replace_stairs_with_mesh
 
         stair_semantic = _reproject_semantic_safe(
             semantic_data, semantic_src_mesh, mesh, voxel_size
         )
+        del semantic_src_mesh
+        semantic_src_mesh = None
+        gc.collect()
+        _trim_free_heap_pages()
         stair_replace: dict = {}
         mesh = replace_stairs_with_mesh(
             mesh,
@@ -676,6 +706,9 @@ def flatten_mesh_planes(
             log=log,
             face_protection=face_protection,
         )
+        del stair_semantic
+        gc.collect()
+        _trim_free_heap_pages()
         metrics["stair_mesh_replacement"] = stair_replace
         log(
             f"[stair_replace] detected={stair_replace['detected']} "
@@ -684,7 +717,7 @@ def flatten_mesh_planes(
             f"blended_vertices={stair_replace['blended_vertices']} "
             f"net_face_delta={stair_replace['net_face_delta']}"
         )
-    del semantic_src_mesh
+    semantic_src_mesh = None
     return mesh
 
 

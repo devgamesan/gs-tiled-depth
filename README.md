@@ -60,7 +60,8 @@ docker run --rm --gpus all -v "$PWD:/work" gs-tiled-depth \
 ## Reconstruct a mesh
 
 Copy the [indoor](pipeline_config.indoor.sample.yaml) or
-[outdoor](pipeline_config.outdoor.sample.yaml) sample to `scene-config.yaml`.
+[outdoor](pipeline_config.outdoor.sample.yaml) sample to `scene-config.yaml`. For advanced settings, copy the options
+you need from the [full configuration template](docs/templates/pipeline_config.full.yaml).
 Set `scene.up_axis` to `Y` or `Z` to match the input PLY. The exported mesh
 uses the source coordinate frame. Both samples default to a voxel size of
 `0.03` input units (3 cm for meter-based scenes). Lower `tsdf.voxel_size` to

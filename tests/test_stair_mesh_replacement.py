@@ -339,3 +339,36 @@ def test_reproject_semantic_safe_without_face_centroids() -> None:
     assert np.all(reproj["labels"] == 3)
     assert np.allclose(reproj["confidences"], 0.9)
     assert np.all(reproj["views"] == 4)
+
+
+def test_blend_seam_vertices_in_place_matches_copy() -> None:
+    from gs_tiled_depth.stair_mesh_replacement import _blend_seam_vertices
+
+    strip = _make_grid_floor_y(2.0, 1.0, 0.1, lambda x, z: np.full_like(x, 0.01))
+    verts = np.asarray(strip.vertices, dtype=np.float64)
+    faces = np.asarray(strip.faces, dtype=np.int64)
+    records = [
+        {
+            "u_hat": np.array([1.0, 0.0], dtype=np.float64),
+            "v_hat": np.array([0.0, 1.0], dtype=np.float64),
+            "u_edges": np.array([0.0, 1.0], dtype=np.float64),
+            "tread_y": np.array([0.0, 0.0], dtype=np.float64),
+            "y_base": 0.0,
+            "v_min": -0.5,
+            "v_max": 0.5,
+        }
+    ]
+    copied, cnt_copy, rb_copy = _blend_seam_vertices(
+        verts, faces, records, 0.2, 0.05, in_place=False
+    )
+    ip_buf = verts.copy()
+    moved_out: list[np.ndarray] = []
+    inplace, cnt_ip, rb_ip = _blend_seam_vertices(
+        ip_buf, faces, records, 0.2, 0.05, in_place=True, moved_vertices_out=moved_out
+    )
+    assert inplace is ip_buf
+    assert cnt_ip == cnt_copy > 0
+    assert rb_ip == rb_copy
+    np.testing.assert_array_equal(inplace, copied)
+    expected_moved = np.flatnonzero(np.max(np.abs(copied - verts), axis=1) > 1e-6)
+    np.testing.assert_array_equal(np.sort(np.concatenate(moved_out)), expected_moved)

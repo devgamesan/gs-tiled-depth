@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
-from collections import Counter, deque
+import gc
+from collections import Counter
 from typing import Any
 
 import numpy as np
 import trimesh
+from numba import njit
 from scipy.spatial import cKDTree
 
 from ._topology_edits import LocalTopologyEdits, edge_key, preserves_normal
 from .console import log as log_message
 from .mesh_geometry import _face_geometry_arrays
-from .mesh_topology import _unique_face_keep_mask
+from .mesh_topology import _FACE_BATCH_SIZE, _UINT32_MAX, _unique_face_keep_mask
 from .mesh_validation import (
     _DEGENERATE_AREA_EPS,
     _OPPOSITE_NORMAL_DOT,
@@ -246,6 +248,135 @@ def _merge_coincident_vertices_conservative(
     return work_v, work_f, merged
 
 
+@njit(cache=True)
+def _winding_bfs_numba(
+    n_faces: int,
+    e_f0: np.ndarray,
+    e_f1: np.ndarray,
+    e_flip: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Run CSR BFS over 2-manifold edges to propagate consistent winding."""
+    m = len(e_f0)
+    deg = np.zeros(n_faces, dtype=np.int32)
+    for i in range(m):
+        deg[e_f0[i]] += 1
+        deg[e_f1[i]] += 1
+
+    offsets = np.empty(n_faces + 1, dtype=np.int64)
+    offsets[0] = 0
+    for i in range(n_faces):
+        offsets[i + 1] = offsets[i] + deg[i]
+
+    total_adj = offsets[n_faces]
+    idx_dtype = e_f0.dtype
+    nbrs = np.empty(total_adj, dtype=idx_dtype)
+    nbr_flip = np.empty(total_adj, dtype=np.uint8)
+    nbr_eid = np.empty(total_adj, dtype=idx_dtype)
+    cursor = offsets[:-1].copy()
+    for i in range(m):
+        f0 = e_f0[i]
+        f1 = e_f1[i]
+        fl = e_flip[i]
+        p0 = cursor[f0]
+        nbrs[p0] = f1
+        nbr_flip[p0] = fl
+        nbr_eid[p0] = i
+        cursor[f0] = p0 + 1
+        p1 = cursor[f1]
+        nbrs[p1] = f0
+        nbr_flip[p1] = fl
+        nbr_eid[p1] = i
+        cursor[f1] = p1 + 1
+
+    sign = np.full(n_faces, -1, dtype=np.int8)
+    flip_face = np.zeros(n_faces, dtype=np.bool_)
+    conflict_seen = np.zeros(m, dtype=np.bool_)
+    queue = np.empty(n_faces, dtype=idx_dtype)
+
+    conflict_cap = 256
+    conflict_eids = np.empty(conflict_cap, dtype=np.int64)
+    n_conflicts = 0
+
+    comp_cap = 256
+    comp_first = np.empty(comp_cap, dtype=np.int64)
+    comp_count = np.empty(comp_cap, dtype=np.int64)
+    n_oriented = 0
+
+    for start in range(n_faces):
+        if sign[start] != -1 or deg[start] == 0:
+            continue
+        sign[start] = 0
+        head = 0
+        tail = 1
+        queue[0] = start
+        has_conflict = False
+        while head < tail:
+            cur = queue[head]
+            head += 1
+            cur_s = sign[cur]
+            p_start = offsets[cur]
+            p_end = offsets[cur + 1]
+            for p in range(p_start, p_end):
+                nxt = nbrs[p]
+                expected = cur_s ^ nbr_flip[p]
+                ns = sign[nxt]
+                if ns == -1:
+                    sign[nxt] = expected
+                    queue[tail] = nxt
+                    tail += 1
+                elif ns != expected:
+                    has_conflict = True
+                    eid = nbr_eid[p]
+                    if not conflict_seen[eid]:
+                        conflict_seen[eid] = True
+                        if n_conflicts == conflict_cap:
+                            new_cap = conflict_cap * 2
+                            new_arr = np.empty(new_cap, dtype=np.int64)
+                            new_arr[:n_conflicts] = conflict_eids
+                            conflict_eids = new_arr
+                            conflict_cap = new_cap
+                        conflict_eids[n_conflicts] = eid
+                        n_conflicts += 1
+
+        if has_conflict:
+            continue
+
+        ones = 0
+        for q in range(tail):
+            if sign[queue[q]] == 1:
+                ones += 1
+        flip_val = np.int8(0) if ones > tail // 2 else np.int8(1)
+        flipped_here = 0
+        first_flipped = -1
+        for q in range(tail):
+            node = queue[q]
+            if sign[node] == flip_val:
+                flip_face[node] = True
+                if first_flipped == -1:
+                    first_flipped = node
+                flipped_here += 1
+        if flipped_here > 0:
+            if n_oriented == comp_cap:
+                new_cap = comp_cap * 2
+                nf = np.empty(new_cap, dtype=np.int64)
+                nc = np.empty(new_cap, dtype=np.int64)
+                nf[:n_oriented] = comp_first
+                nc[:n_oriented] = comp_count
+                comp_first = nf
+                comp_count = nc
+                comp_cap = new_cap
+            comp_first[n_oriented] = first_flipped
+            comp_count[n_oriented] = flipped_here
+            n_oriented += 1
+
+    return (
+        flip_face,
+        conflict_eids[:n_conflicts],
+        comp_first[:n_oriented],
+        comp_count[:n_oriented],
+    )
+
+
 def _repair_winding_consistency(
     vertices: np.ndarray,
     faces: np.ndarray,
@@ -258,87 +389,113 @@ def _repair_winding_consistency(
     max_items: int,
 ) -> tuple[np.ndarray, int]:
     """Propagate consistent face winding across 2-manifold edges per component via BFS."""
-    if not len(faces):
+    n_faces = len(faces)
+    if not n_faces:
         return faces, 0
 
-    edge_to_directed: dict[tuple[int, int], list[tuple[int, int]]] = {}
-    for fi in range(len(faces)):
-        a, b, c = int(faces[fi, 0]), int(faces[fi, 1]), int(faces[fi, 2])
-        for u, v in ((a, b), (b, c), (c, a)):
-            if u < v:
-                edge_to_directed.setdefault((u, v), []).append((fi, 1))
-            else:
-                edge_to_directed.setdefault((v, u), []).append((fi, -1))
+    n_verts = len(vertices)
+    idx_dtype = np.int32 if max(n_verts, n_faces) <= np.iinfo(np.int32).max else np.int64
+    u_arr = np.empty(n_faces * 3, dtype=idx_dtype)
+    v_arr = np.empty(n_faces * 3, dtype=idx_dtype)
+    f_arr = np.empty(n_faces * 3, dtype=idx_dtype)
+    d_arr = np.empty(n_faces * 3, dtype=np.uint8)
+    face_ids = np.arange(n_faces, dtype=idx_dtype)
+    for edge_idx, (c0, c1) in enumerate(((0, 1), (1, 2), (2, 0))):
+        sl = slice(edge_idx * n_faces, (edge_idx + 1) * n_faces)
+        a = faces[:, c0].astype(idx_dtype, copy=False)
+        b = faces[:, c1].astype(idx_dtype, copy=False)
+        forward = a < b
+        u_arr[sl] = np.where(forward, a, b)
+        v_arr[sl] = np.where(forward, b, a)
+        f_arr[sl] = face_ids
+        d_arr[sl] = forward.astype(np.uint8)
+    del face_ids
 
-    # Build 2-manifold adjacency graph with relative flip sign:
-    # same direction (+1) means one face must be flipped relative to the other.
-    adj: list[list[tuple[int, int, tuple[int, int]]]] = [[] for _ in range(len(faces))]
-    for edge, inc in edge_to_directed.items():
-        if len(inc) != 2:
-            continue
-        (f0, d0), (f1, d1) = inc
-        if f0 == f1:
-            continue
-        needs_flip = 1 if d0 == d1 else 0
-        adj[f0].append((f1, needs_flip, edge))
-        adj[f1].append((f0, needs_flip, edge))
+    if n_verts <= _UINT32_MAX:
+        keys = (u_arr.astype(np.uint64) << np.uint64(32)) | v_arr.astype(np.uint64)
+        order = np.argsort(keys, kind="quicksort")
+        keys_s = keys[order]
+        del keys
+        starts = np.flatnonzero(np.r_[True, keys_s[1:] != keys_s[:-1]])
+        del keys_s
+    else:
+        order = np.lexsort((v_arr, u_arr))
+        u_s = u_arr[order]
+        v_s = v_arr[order]
+        diff = (u_s[1:] != u_s[:-1]) | (v_s[1:] != v_s[:-1])
+        starts = np.flatnonzero(np.r_[True, diff])
+        del u_s, v_s, diff
 
-    sign = np.full(len(faces), -1, dtype=np.int8)
+    counts = np.diff(np.r_[starts, len(u_arr)])
+    pair_starts = starts[counts == 2]
+    del starts, counts
+    if not len(pair_starts):
+        del u_arr, v_arr, f_arr, d_arr, order
+        return faces, 0
+
+    o0 = order[pair_starts]
+    o1 = order[pair_starts + 1]
+    del pair_starts, order
+    f0_all = f_arr[o0]
+    f1_all = f_arr[o1]
+    del f_arr
+    non_self = f0_all != f1_all
+    if not np.any(non_self):
+        del u_arr, v_arr, d_arr, o0, o1, f0_all, f1_all
+        return faces, 0
+    o0 = o0[non_self]
+    o1 = o1[non_self]
+    e_f0 = np.ascontiguousarray(f0_all[non_self], dtype=idx_dtype)
+    e_f1 = np.ascontiguousarray(f1_all[non_self], dtype=idx_dtype)
+    del f0_all, f1_all, non_self
+    e_flip = np.ascontiguousarray((d_arr[o0] == d_arr[o1]).astype(np.uint8))
+    del d_arr
+    e_u = u_arr[o0]
+    e_v = v_arr[o0]
+    del u_arr, v_arr, o0, o1
+
+    flip_face, conflict_eids, comp_first, comp_count = _winding_bfs_numba(
+        n_faces, e_f0, e_f1, e_flip
+    )
+    del e_f0, e_f1, e_flip
+
+    for eid in conflict_eids.tolist():
+        mid = 0.5 * (vertices[int(e_u[eid])] + vertices[int(e_v[eid])])
+        _record_region(
+            rejected,
+            rejected_total,
+            max_items,
+            defect="winding_inconsistencies",
+            reason="non_orientable_conflict_preserved",
+            point=mid,
+            origin=origin,
+        )
+    del e_u, e_v, conflict_eids
+
+    flipped_total = int(comp_count.sum())
+    if not flipped_total:
+        del flip_face, comp_first, comp_count
+        _release_heap_if_large(n_faces)
+        return faces, 0
+
     out_faces = faces.copy()
-    flipped_total = 0
-
-    for start in range(len(faces)):
-        if sign[start] != -1 or not adj[start]:
-            continue
-        sign[start] = 0
-        comp_nodes = [start]
-        conflicts: set[tuple[int, int]] = set()
-        queue: deque[int] = deque([start])
-        while queue:
-            cur = queue.popleft()
-            cur_s = int(sign[cur])
-            for nxt, needs_flip, edge in adj[cur]:
-                expected = cur_s ^ needs_flip
-                if sign[nxt] == -1:
-                    sign[nxt] = expected
-                    comp_nodes.append(nxt)
-                    queue.append(nxt)
-                elif int(sign[nxt]) != expected and edge not in conflicts:
-                    conflicts.add(edge)
-                    mid = 0.5 * (vertices[edge[0]] + vertices[edge[1]])
-                    _record_region(
-                        rejected,
-                        rejected_total,
-                        max_items,
-                        defect="winding_inconsistencies",
-                        reason="non_orientable_conflict_preserved",
-                        point=mid,
-                        origin=origin,
-                    )
-
-        if conflicts:
-            continue
-
-        comp_arr = np.asarray(comp_nodes, dtype=np.int64)
-        flip_mask = sign[comp_arr] == 1
-        # Choose orientation that flips the minority of faces in the component.
-        if int(np.count_nonzero(flip_mask)) > len(comp_arr) // 2:
-            flip_mask = ~flip_mask
-        to_flip = comp_arr[flip_mask]
-        if len(to_flip):
-            out_faces[to_flip] = out_faces[to_flip][:, [0, 2, 1]]
-            flipped_total += int(len(to_flip))
-            center = vertices[out_faces[to_flip[0]]].mean(axis=0)
-            _record_region(
-                accepted,
-                accepted_total,
-                max_items,
-                defect="winding_inconsistencies",
-                reason=f"oriented_{len(to_flip)}_faces",
-                point=center,
-                origin=origin,
-            )
-
+    flip_idx = np.flatnonzero(flip_face)
+    del flip_face
+    out_faces[flip_idx] = out_faces[flip_idx][:, [0, 2, 1]]
+    del flip_idx
+    for first_fi, cnt in zip(comp_first.tolist(), comp_count.tolist(), strict=True):
+        center = vertices[out_faces[first_fi]].mean(axis=0)
+        _record_region(
+            accepted,
+            accepted_total,
+            max_items,
+            defect="winding_inconsistencies",
+            reason=f"oriented_{cnt}_faces",
+            point=center,
+            origin=origin,
+        )
+    del comp_first, comp_count
+    _release_heap_if_large(n_faces)
     return out_faces, flipped_total
 
 
@@ -730,6 +887,22 @@ def _strip_internal_details(report: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in report.items() if k != "_details"}
 
 
+def _prune_repair_details(report: dict[str, Any]) -> None:
+    """Drop heavy per-face diagnostic arrays not consumed by repair passes."""
+    details = report.get("_details")
+    if isinstance(details, dict):
+        for key in ("face_areas", "face_normals", "face_centers", "boundary_loops"):
+            details.pop(key, None)
+
+
+def _release_heap_if_large(face_count: int) -> None:
+    if face_count >= _FACE_BATCH_SIZE:
+        from .mesh_simplification import _trim_free_heap_pages
+
+        gc.collect()
+        _trim_free_heap_pages()
+
+
 def repair_mesh_topology(
     mesh: trimesh.Trimesh,
     settings: dict[str, Any] | None = None,
@@ -754,6 +927,8 @@ def repair_mesh_topology(
         source_origin=origin,
         return_details=mode == "repair",
     )
+    if mode == "repair":
+        _prune_repair_details(current_report)
     before_report = _strip_internal_details(current_report)
     before_geom = _geometry_summary(mesh, origin)
     log(
@@ -811,13 +986,15 @@ def repair_mesh_topology(
     )
 
     def _validate_candidate(vertices: np.ndarray, faces: np.ndarray) -> dict[str, Any]:
-        return validate_mesh_topology(
+        report = validate_mesh_topology(
             trimesh.Trimesh(vertices=vertices, faces=faces, process=False),
             voxel_size=voxel_size,
             settings=cfg,
             source_origin=origin,
             return_details=True,
         )
+        _prune_repair_details(report)
+        return report
 
     def _commit_pass(
         name: str,
@@ -859,9 +1036,12 @@ def repair_mesh_topology(
             return False
         work_v, work_f = vertices, faces
         current_report = candidate_report
+        _release_heap_if_large(len(work_f))
         return True
 
     # Share the last committed validation with the next pass, including its defect IDs.
+    cand_v: np.ndarray | None
+    cand_f: np.ndarray | None
     cand_v, cand_f, deg_rem, dup_rem, unused_rem = _cleanup_degenerate_and_duplicate(work_v, work_f)
     cleaned = False
     if deg_rem or dup_rem or unused_rem:
@@ -874,6 +1054,8 @@ def repair_mesh_topology(
         )
         if deg_rem or unused_rem:
             cleaned = _commit_pass("invalid_geometry_cleanup", cand_v, cand_f, 0)
+    cand_v = cand_f = None
+    _release_heap_if_large(len(work_f))
     if cleaned:
         repairs_applied["degenerate_faces_removed"] = deg_rem
         repairs_applied["duplicate_faces_removed"] = dup_rem
@@ -909,6 +1091,8 @@ def repair_mesh_topology(
         )
         if merged and _commit_pass("vertex_merge", cand_v, cand_f, accepted_before):
             repairs_applied["duplicate_vertices_merged"] = merged
+        cand_v = cand_f = None
+        _release_heap_if_large(len(work_f))
 
     if cfg["repair_winding"] and current_report["_details"]["winding_inconsistencies"]:
         accepted_before = accepted_total[0]
@@ -924,6 +1108,8 @@ def repair_mesh_topology(
         )
         if flipped and _commit_pass("winding", work_v, cand_f, accepted_before):
             repairs_applied["faces_reoriented"] = flipped
+        cand_f = None
+        _release_heap_if_large(len(work_f))
 
     # Split T-junctions before pinch vertices. A junction can join two disconnected fans.
     if cfg["repair_t_junctions"] and current_report["_details"]["t_junctions"]:
@@ -944,6 +1130,8 @@ def repair_mesh_topology(
         )
         if splits and _commit_pass("t_junctions", work_v, cand_f, accepted_before):
             repairs_applied["t_junctions_split"] = splits
+        cand_f = None
+        _release_heap_if_large(len(work_f))
 
     if cfg["repair_non_manifold"] and current_report["_details"]["non_manifold_edges"]:
         accepted_before = accepted_total[0]
@@ -959,6 +1147,8 @@ def repair_mesh_topology(
         )
         if fins_removed and _commit_pass("non_manifold_fins", cand_v, cand_f, accepted_before):
             repairs_applied["non_manifold_fins_removed"] = fins_removed
+        cand_v = cand_f = None
+        _release_heap_if_large(len(work_f))
 
     fans = {
         vid: vertex_fans
@@ -1018,6 +1208,8 @@ def repair_mesh_topology(
                         point=work_v[vid],
                         origin=origin,
                     )
+        cand_v = cand_f = None
+        _release_heap_if_large(len(work_f))
 
     if cfg["repair_self_intersections"] and current_report["_details"]["self_intersection_pairs"]:
         accepted_before = accepted_total[0]
@@ -1034,6 +1226,8 @@ def repair_mesh_topology(
         )
         if slivers_removed and _commit_pass("self_intersections", cand_v, cand_f, accepted_before):
             repairs_applied["self_intersection_slivers_removed"] = slivers_removed
+        cand_v = cand_f = None
+        _release_heap_if_large(len(work_f))
 
     if any(repairs_applied.values()):
         result = trimesh.Trimesh(vertices=work_v, faces=work_f, process=False)

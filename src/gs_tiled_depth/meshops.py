@@ -203,6 +203,7 @@ def _simplify_with_protected_faces(
                     other_stage.get("partitioned", True)
                     and len(other_mapped_f) >= _PARTITION_MIN_FACES
                 ),
+                scratch_dir=scratch,
                 log=log,
                 metrics=other_metrics,
             )
@@ -268,6 +269,109 @@ def _simplify_with_protected_faces(
             temp_ctx.cleanup()
 
 
+def _canonical_exact_sorted(verts: np.ndarray, ord_idx: np.ndarray) -> np.ndarray:
+    """Assign each sorted vertex its canonical representative ID among exact duplicates."""
+    n = len(ord_idx)
+    canon = np.empty(n, dtype=np.int64)
+    for i in range(n):
+        idx = ord_idx[i]
+        x = verts[idx, 0]
+        y = verts[idx, 1]
+        z = verts[idx, 2]
+        rep = idx
+        j = i - 1
+        while j >= 0:
+            pidx = ord_idx[j]
+            if verts[pidx, 0] != x:
+                break
+            if verts[pidx, 1] == y and verts[pidx, 2] == z:
+                rep = canon[j]
+                break
+            j -= 1
+        canon[i] = rep
+    return canon
+
+
+def _query_sorted_x(
+    verts_old: np.ndarray,
+    ord_idx: np.ndarray,
+    sx: np.ndarray,
+    old_canon: np.ndarray,
+    verts_new: np.ndarray,
+    tol: float,
+) -> np.ndarray:
+    """Query nearest old canonical vertex ID within Euclidean tolerance using sorted X."""
+    n_old = len(ord_idx)
+    n_new = len(verts_new)
+    tol_sq = tol * tol
+    out = np.full(n_new, -1, dtype=np.int64)
+    for i in range(n_new):
+        qx = verts_new[i, 0]
+        qy = verts_new[i, 1]
+        qz = verts_new[i, 2]
+        target_lo = qx - tol
+        lo = 0
+        hi = n_old
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if sx[mid] < target_lo:
+                lo = mid + 1
+            else:
+                hi = mid
+        best_d2 = tol_sq + 1.0
+        best_rep = -1
+        limit_hi = qx + tol
+        j = lo
+        while j < n_old and sx[j] <= limit_hi:
+            oidx = ord_idx[j]
+            dy = qy - verts_old[oidx, 1]
+            if -tol <= dy <= tol:
+                dz = qz - verts_old[oidx, 2]
+                if -tol <= dz <= tol:
+                    dx = qx - sx[j]
+                    d2 = dx * dx + dy * dy + dz * dz
+                    if d2 <= tol_sq and (
+                        d2 < best_d2 or (d2 == best_d2 and old_canon[j] < best_rep)
+                    ):
+                        best_d2 = d2
+                        best_rep = old_canon[j]
+            j += 1
+        out[i] = best_rep
+    return out
+
+
+def _get_sorted_x_kernels():
+    """Return lazily compiled Numba kernels for sorted-X vertex matching."""
+    global _SORTED_X_KERNELS
+    if _SORTED_X_KERNELS is None:
+        from numba import njit
+
+        _SORTED_X_KERNELS = (
+            njit(cache=True)(_canonical_exact_sorted),
+            njit(cache=True)(_query_sorted_x),
+        )
+    return _SORTED_X_KERNELS
+
+
+_SORTED_X_KERNELS = None
+
+
+def _match_vertices_sorted_x(
+    old_verts: np.ndarray,
+    new_verts: np.ndarray,
+    tolerance: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Match vertices by sorted-X sweep within tolerance without building a full cKDTree."""
+    canon_fn, query_fn = _get_sorted_x_kernels()
+    order = np.ascontiguousarray(np.argsort(old_verts[:, 0], kind="mergesort"), dtype=np.int64)
+    sorted_x = np.ascontiguousarray(old_verts[order, 0], dtype=np.float64)
+    canon = canon_fn(old_verts, order)
+    old_ids = np.empty(len(old_verts), dtype=np.int64)
+    old_ids[order] = canon
+    new_ids = query_fn(old_verts, order, sorted_x, canon, new_verts, float(tolerance))
+    return old_ids, new_ids
+
+
 def _unchanged_faces(
     vertices: np.ndarray,
     faces: np.ndarray,
@@ -275,24 +379,42 @@ def _unchanged_faces(
     excluded: np.ndarray | None,
 ) -> np.ndarray:
     """Match triangle geometry across index remapping and coordinate roundoff."""
-    from scipy.spatial import cKDTree
+    from .mesh_topology import _FACE_BATCH_SIZE
 
     if not len(faces) or not len(current.faces):
         return np.zeros(len(current.faces), dtype=bool)
 
-    # Both queries use the same representative for coincident vertices.
-    tree = cKDTree(vertices)
-    _, old_ids = tree.query(vertices)
-    distances, new_ids = tree.query(current.vertices)
-    tolerance = 32 * np.finfo(np.float64).eps * max(1.0, float(np.abs(vertices).max()))
-    new_ids[distances > tolerance] = -1
+    old_verts = np.ascontiguousarray(vertices, dtype=np.float64)
+    new_verts = np.ascontiguousarray(current.vertices, dtype=np.float64)
+    tolerance = float(32 * np.finfo(np.float64).eps * max(1.0, float(np.abs(old_verts).max())))
+    old_ids, new_ids = _match_vertices_sorted_x(old_verts, new_verts, tolerance)
     old_faces = faces if excluded is None else faces[~excluded]
 
     def face_rows(ids: np.ndarray) -> np.ndarray:
         rows = np.sort(np.asarray(ids, dtype=np.int64), axis=1)
-        return rows.view(np.dtype("V24")).ravel()
+        return np.ascontiguousarray(rows).view(np.dtype("V24")).ravel()
 
-    return np.isin(face_rows(new_ids[current.faces]), face_rows(old_ids[old_faces]))
+    old_keys = np.sort(face_rows(old_ids[old_faces]))
+    del old_ids
+    cur_faces = np.asarray(current.faces)
+    result = np.zeros(len(cur_faces), dtype=bool)
+    n_old_keys = len(old_keys)
+    if n_old_keys == 0:
+        return result
+    for start in range(0, len(cur_faces), _FACE_BATCH_SIZE):
+        stop = min(start + _FACE_BATCH_SIZE, len(cur_faces))
+        mapped = new_ids[cur_faces[start:stop]]
+        valid_row = (mapped >= 0).all(axis=1)
+        if not np.any(valid_row):
+            continue
+        keys = face_rows(mapped[valid_row])
+        pos = np.searchsorted(old_keys, keys)
+        hit = pos < n_old_keys
+        hit[hit] &= old_keys[pos[hit]] == keys[hit]
+        result_slice = result[start:stop]
+        result_slice[valid_row] = hit
+    del old_keys, new_ids
+    return result
 
 
 def _postprocess_stage_key(

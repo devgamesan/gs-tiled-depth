@@ -16,7 +16,7 @@ from .console import Progress, log
 DEFAULT_NBV_SETTINGS: dict[str, int | float] = {
     "orbit_views": 24,
     "max_positions": 12,
-    "interior_fov_degrees": 90.0,
+    "interior_fov_degrees": 90,  # Match the original samples in serialized checkpoint settings.
     "interior_near_units": 0.05,
     "target_coverage": 0.88,
     "min_gain": 0.008,

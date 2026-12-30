@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -644,10 +645,10 @@ def _pack_cell_entries(
         total += dx * dy * dz
 
     keys = np.empty(total, dtype=np.uint64)
-    lids = np.empty(total, dtype=np.int64)
+    lids = np.empty(total, dtype=np.int32)
     out = 0
     for idx in range(n):
-        la = normal_local[idx]
+        la = np.int32(normal_local[idx])
         x0 = lo_cells[idx, 0]
         y0 = lo_cells[idx, 1]
         z0 = lo_cells[idx, 2]
@@ -676,12 +677,25 @@ def _pack_cell_entries(
 
 
 @njit(cache=True, nogil=True)
+def _load_triangle(vertices: np.ndarray, v0: int, v1: int, v2: int, out: np.ndarray) -> None:
+    out[0, 0] = vertices[v0, 0]
+    out[0, 1] = vertices[v0, 1]
+    out[0, 2] = vertices[v0, 2]
+    out[1, 0] = vertices[v1, 0]
+    out[1, 1] = vertices[v1, 1]
+    out[1, 2] = vertices[v1, 2]
+    out[2, 0] = vertices[v2, 0]
+    out[2, 1] = vertices[v2, 1]
+    out[2, 2] = vertices[v2, 2]
+
+
+@njit(cache=True, nogil=True)
 def _scan_sorted_cell_pairs(
     cell_keys: np.ndarray,
     local_ids: np.ndarray,
     valid_ids: np.ndarray,
     faces: np.ndarray,
-    tris: np.ndarray,
+    vertices: np.ndarray,
     bmin: np.ndarray,
     bmax: np.ndarray,
     start_idx: int,
@@ -692,6 +706,8 @@ def _scan_sorted_cell_pairs(
     cap = 1024
     out_a = np.empty(cap, dtype=np.int64)
     out_b = np.empty(cap, dtype=np.int64)
+    ta = np.empty((3, 3), dtype=np.float64)
+    tb = np.empty((3, 3), dtype=np.float64)
     count = 0
 
     run_start = start_idx
@@ -707,7 +723,7 @@ def _scan_sorted_cell_pairs(
                 min_a0, min_a1, min_a2 = bmin[la, 0], bmin[la, 1], bmin[la, 2]
                 max_a0, max_a1, max_a2 = bmax[la, 0], bmax[la, 1], bmax[la, 2]
                 f0, f1, f2 = faces[fa, 0], faces[fa, 1], faces[fa, 2]
-                ta = tris[la]
+                loaded_a = False
                 for j in range(i + 1, run_end):
                     lb = local_ids[j]
                     if la == lb:
@@ -735,7 +751,11 @@ def _scan_sorted_cell_pairs(
                         or g2 == f2
                     ):
                         continue
-                    if _triangles_intersect(ta, tris[lb]):
+                    if not loaded_a:
+                        _load_triangle(vertices, f0, f1, f2, ta)
+                        loaded_a = True
+                    _load_triangle(vertices, g0, g1, g2, tb)
+                    if _triangles_intersect(ta, tb):
                         if count == cap:
                             new_cap = cap * 2
                             new_a = np.empty(new_cap, dtype=np.int64)
@@ -791,7 +811,7 @@ def _scan_large_vs_normal_pairs(
     large_threshold: float,
     valid_ids: np.ndarray,
     faces: np.ndarray,
-    tris: np.ndarray,
+    vertices: np.ndarray,
     bmin: np.ndarray,
     bmax: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -800,6 +820,8 @@ def _scan_large_vs_normal_pairs(
     cap = 256
     out_a = np.empty(cap, dtype=np.int64)
     out_b = np.empty(cap, dtype=np.int64)
+    ta = np.empty((3, 3), dtype=np.float64)
+    tb = np.empty((3, 3), dtype=np.float64)
     count = 0
 
     for idx in range(len(large_local)):
@@ -808,7 +830,7 @@ def _scan_large_vs_normal_pairs(
         min_a0, min_a1, min_a2 = bmin[la, 0], bmin[la, 1], bmin[la, 2]
         max_a0, max_a1, max_a2 = bmax[la, 0], bmax[la, 1], bmax[la, 2]
         f0, f1, f2 = faces[fa, 0], faces[fa, 1], faces[fa, 2]
-        ta = tris[la]
+        loaded_a = False
 
         # Every normal face has extent <= large_threshold along all axes, so any
         # overlapping face has bmin[axis] in [bmin[la, axis] - large_threshold - eps,
@@ -840,7 +862,11 @@ def _scan_large_vs_normal_pairs(
                 or g2 == f2
             ):
                 continue
-            if _triangles_intersect(ta, tris[lb]):
+            if not loaded_a:
+                _load_triangle(vertices, f0, f1, f2, ta)
+                loaded_a = True
+            _load_triangle(vertices, g0, g1, g2, tb)
+            if _triangles_intersect(ta, tb):
                 if count == cap:
                     new_cap = cap * 2
                     new_a = np.empty(new_cap, dtype=np.int64)
@@ -867,7 +893,7 @@ def _scan_large_vs_large_pairs(
     axis: int,
     valid_ids: np.ndarray,
     faces: np.ndarray,
-    tris: np.ndarray,
+    vertices: np.ndarray,
     bmin: np.ndarray,
     bmax: np.ndarray,
     start_idx: int,
@@ -879,6 +905,8 @@ def _scan_large_vs_large_pairs(
     cap = 256
     out_a = np.empty(cap, dtype=np.int64)
     out_b = np.empty(cap, dtype=np.int64)
+    ta = np.empty((3, 3), dtype=np.float64)
+    tb = np.empty((3, 3), dtype=np.float64)
     count = 0
 
     for i in range(start_idx, stop_idx):
@@ -888,7 +916,7 @@ def _scan_large_vs_large_pairs(
         max_a0, max_a1, max_a2 = bmax[la, 0], bmax[la, 1], bmax[la, 2]
         limit = bmax[la, axis] + eps
         f0, f1, f2 = faces[fa, 0], faces[fa, 1], faces[fa, 2]
-        ta = tris[la]
+        loaded_a = False
         for j in range(i + 1, n_large):
             if large_bmin_axis[j] > limit:
                 break
@@ -916,7 +944,11 @@ def _scan_large_vs_large_pairs(
                 or g2 == f2
             ):
                 continue
-            if _triangles_intersect(ta, tris[lb]):
+            if not loaded_a:
+                _load_triangle(vertices, f0, f1, f2, ta)
+                loaded_a = True
+            _load_triangle(vertices, g0, g1, g2, tb)
+            if _triangles_intersect(ta, tb):
                 if count == cap:
                     new_cap = cap * 2
                     new_a = np.empty(new_cap, dtype=np.int64)
@@ -950,18 +982,25 @@ def _detect_self_intersections_chunked(
     if n_valid < 2:
         return []
 
-    tris = np.ascontiguousarray(vertices[faces[valid_ids]], dtype=np.float64)
-    bmin = np.ascontiguousarray(tris.min(axis=1), dtype=np.float64)
-    bmax = np.ascontiguousarray(tris.max(axis=1), dtype=np.float64)
-    extents = bmax - bmin
-    max_dims = extents.max(axis=1)
+    verts_c = np.ascontiguousarray(vertices, dtype=np.float64)
+    faces_c = np.ascontiguousarray(faces)
+    bmin = np.empty((n_valid, 3), dtype=np.float64)
+    bmax = np.empty((n_valid, 3), dtype=np.float64)
+    for start in range(0, n_valid, _FACE_BATCH_SIZE):
+        stop = min(start + _FACE_BATCH_SIZE, n_valid)
+        tri_b = verts_c[faces_c[valid_ids[start:stop]]]
+        bmin[start:stop] = tri_b.min(axis=1)
+        bmax[start:stop] = tri_b.max(axis=1)
+    max_dims = (bmax - bmin).max(axis=1)
     p90 = float(np.percentile(max_dims, 90)) if n_valid > 10 else float(np.max(max_dims))
     cell_size = max(float(voxel_size) * 2.0, p90 * 1.5, 1e-6)
 
     large_threshold = 2.0 * cell_size
     is_large = max_dims > large_threshold
+    del max_dims
     normal_local = np.ascontiguousarray(np.flatnonzero(~is_large), dtype=np.int64)
     large_local = np.ascontiguousarray(np.flatnonzero(is_large), dtype=np.int64)
+    del is_large
 
     found: set[tuple[int, int]] = set()
     budget = max(1, int(chunk_face_budget))
@@ -969,7 +1008,7 @@ def _detect_self_intersections_chunked(
     workers = _default_validation_workers()
 
     # 1. Normal faces via Numba-packed sorted spatial cell-key table in bounded chunks.
-    if len(normal_local) >= 2:
+    if len(normal_local) >= 2 and n_valid <= np.iinfo(np.int32).max:
         origin = bmin[normal_local].min(axis=0)
         inv_cell = 1.0 / cell_size
         lo_cells = np.maximum(
@@ -980,10 +1019,11 @@ def _detect_self_intersections_chunked(
         )
         use_bitpack = bool(int(hi_cells.max()) <= 0x1FFFFF)
         cell_keys, local_ids = _pack_cell_entries(normal_local, lo_cells, hi_cells, use_bitpack)
+        del lo_cells, hi_cells
         order = np.argsort(cell_keys, kind="quicksort")
         cell_keys = np.ascontiguousarray(cell_keys[order])
         local_ids = np.ascontiguousarray(local_ids[order])
-        del order, lo_cells, hi_cells
+        del order
 
         total_entries = len(cell_keys)
         chunks: list[tuple[int, int]] = []
@@ -1007,8 +1047,8 @@ def _detect_self_intersections_chunked(
                         cell_keys,
                         local_ids,
                         valid_ids,
-                        faces,
-                        tris,
+                        faces_c,
+                        verts_c,
                         bmin,
                         bmax,
                         s,
@@ -1023,10 +1063,11 @@ def _detect_self_intersections_chunked(
         else:
             for s, e in chunks:
                 pa, pb = _scan_sorted_cell_pairs(
-                    cell_keys, local_ids, valid_ids, faces, tris, bmin, bmax, s, e
+                    cell_keys, local_ids, valid_ids, faces_c, verts_c, bmin, bmax, s, e
                 )
                 for fa, fb in zip(pa.tolist(), pb.tolist(), strict=True):
                     found.add((fa, fb))
+        del cell_keys, local_ids
 
     # 2. Oversized faces via exact sorted-axis sweep-and-prune across balanced workers.
     if len(large_local):
@@ -1054,8 +1095,8 @@ def _detect_self_intersections_chunked(
                             axis,
                             large_threshold,
                             valid_ids,
-                            faces,
-                            tris,
+                            faces_c,
+                            verts_c,
                             bmin,
                             bmax,
                         )
@@ -1074,13 +1115,14 @@ def _detect_self_intersections_chunked(
                         axis,
                         large_threshold,
                         valid_ids,
-                        faces,
-                        tris,
+                        faces_c,
+                        verts_c,
                         bmin,
                         bmax,
                     )
                     for fa, fb in zip(pa.tolist(), pb.tolist(), strict=True):
                         found.add((fa, fb))
+            del normal_sorted, normal_bmin_axis
 
         if len(large_local) >= 2:
             large_order = np.argsort(bmin[large_local, axis], kind="quicksort")
@@ -1100,8 +1142,8 @@ def _detect_self_intersections_chunked(
                             large_bmin_axis,
                             axis,
                             valid_ids,
-                            faces,
-                            tris,
+                            faces_c,
+                            verts_c,
                             bmin,
                             bmax,
                             s,
@@ -1120,8 +1162,8 @@ def _detect_self_intersections_chunked(
                         large_bmin_axis,
                         axis,
                         valid_ids,
-                        faces,
-                        tris,
+                        faces_c,
+                        verts_c,
                         bmin,
                         bmax,
                         s,
@@ -1129,7 +1171,14 @@ def _detect_self_intersections_chunked(
                     )
                     for fa, fb in zip(pa.tolist(), pb.tolist(), strict=True):
                         found.add((fa, fb))
+            del large_sorted, large_bmin_axis
 
+    del bmin, bmax, normal_local, large_local
+    if n_valid >= _FACE_BATCH_SIZE:
+        from .mesh_simplification import _trim_free_heap_pages
+
+        gc.collect()
+        _trim_free_heap_pages()
     return sorted(found)
 
 
@@ -1149,51 +1198,52 @@ def _detect_t_junctions_chunked(
     vcount = len(vertices)
     valid_faces = faces[valid_ids]
     n_valid = len(valid_faces)
-    u_arr = np.empty(n_valid * 3, dtype=np.int64)
-    v_arr = np.empty(n_valid * 3, dtype=np.int64)
-    f_arr = np.empty(n_valid * 3, dtype=np.int64)
+    idx_dtype = np.int32 if max(vcount, len(faces)) <= np.iinfo(np.int32).max else np.int64
+    u_arr = np.empty(n_valid * 3, dtype=idx_dtype)
+    v_arr = np.empty(n_valid * 3, dtype=idx_dtype)
+    f_arr = np.empty(n_valid * 3, dtype=idx_dtype)
     for edge_idx, (c0, c1) in enumerate(((0, 1), (1, 2), (2, 0))):
         sl = slice(edge_idx * n_valid, (edge_idx + 1) * n_valid)
-        a = valid_faces[:, c0].astype(np.int64, copy=False)
-        b = valid_faces[:, c1].astype(np.int64, copy=False)
+        a = valid_faces[:, c0].astype(idx_dtype, copy=False)
+        b = valid_faces[:, c1].astype(idx_dtype, copy=False)
         forward = a < b
         u_arr[sl] = np.where(forward, a, b)
         v_arr[sl] = np.where(forward, b, a)
         f_arr[sl] = valid_ids
+    del valid_faces, valid_ids
 
     if vcount <= _UINT32_MAX:
         keys = (u_arr.astype(np.uint64) << np.uint64(32)) | v_arr.astype(np.uint64)
         order = np.argsort(keys, kind="quicksort")
         keys_s = keys[order]
-        u_s = u_arr[order]
-        v_s = v_arr[order]
-        f_s = f_arr[order]
+        del keys
         starts = np.flatnonzero(np.r_[True, keys_s[1:] != keys_s[:-1]])
+        del keys_s
     else:
         order = np.lexsort((v_arr, u_arr))
         u_s = u_arr[order]
         v_s = v_arr[order]
-        f_s = f_arr[order]
         diff = (u_s[1:] != u_s[:-1]) | (v_s[1:] != v_s[:-1])
         starts = np.flatnonzero(np.r_[True, diff])
+        del u_s, v_s, diff
 
-    counts = np.diff(np.r_[starts, len(u_s)])
-    edges_u = u_s[starts]
-    edges_v = v_s[starts]
+    n_half = len(u_arr)
+    start_order = order[starts]
+    edges_u = u_arr[start_order]
+    edges_v = v_arr[start_order]
+    del start_order, u_arr, v_arr
+    f_s = f_arr[order]
+    del f_arr, order
+
+    counts = np.diff(np.r_[starts, n_half])
 
     boundary_edge_idx = np.flatnonzero(counts == 1)
     if not len(boundary_edge_idx):
         return []
     cand_verts = np.unique(np.concatenate((edges_u[boundary_edge_idx], edges_v[boundary_edge_idx])))
-    cand_pts = vertices[cand_verts]
+    del boundary_edge_idx
+    cand_pts = np.ascontiguousarray(vertices[cand_verts], dtype=np.float64)
     vertex_tree = cKDTree(cand_pts)
-
-    edge_a = vertices[edges_u]
-    edge_b = vertices[edges_v]
-    edge_vec = edge_b - edge_a
-    edge_len_sq = np.sum(edge_vec * edge_vec, axis=1)
-    edge_len = np.sqrt(np.maximum(edge_len_sq, 0.0))
-    edge_mid = 0.5 * (edge_a + edge_b)
 
     budget = max(1, int(chunk_face_budget))
     found: dict[tuple[int, int, int], dict[str, Any]] = {}
@@ -1201,26 +1251,33 @@ def _detect_t_junctions_chunked(
 
     for start in range(0, len(edges_u), budget):
         stop = min(start + budget, len(edges_u))
-        sub_len = edge_len[start:stop]
+        sub_u = edges_u[start:stop]
+        sub_v = edges_v[start:stop]
+        sub_a = vertices[sub_u]
+        sub_b = vertices[sub_v]
+        sub_vec = sub_b - sub_a
+        sub_len_sq = np.sum(sub_vec * sub_vec, axis=1)
+        sub_len = np.sqrt(np.maximum(sub_len_sq, 0.0))
         eligible = np.flatnonzero(sub_len > 2.0 * tolerance)
         if not len(eligible):
             continue
-        sub_mid = edge_mid[start:stop][eligible]
+        sub_mid = 0.5 * (sub_a[eligible] + sub_b[eligible])
         sub_radii = 0.5 * sub_len[eligible] + tolerance
         hits_list = vertex_tree.query_ball_point(sub_mid, r=sub_radii, workers=workers)
         for rel_i, hits in enumerate(hits_list):
             if not hits:
                 continue
-            ei = start + int(eligible[rel_i])
-            a = int(edges_u[ei])
-            b = int(edges_v[ei])
+            local_ei = int(eligible[rel_i])
+            ei = start + local_ei
+            a = int(sub_u[local_ei])
+            b = int(sub_v[local_ei])
             rs = int(starts[ei])
             rc = int(counts[ei])
             # Incident face vertices of this edge (typically 1–2 faces).
             inc_fids = f_s[rs : rs + rc]
-            pa = edge_a[ei]
-            ab = edge_vec[ei]
-            len_sq = float(edge_len_sq[ei])
+            pa = sub_a[local_ei]
+            ab = sub_vec[local_ei]
+            len_sq = float(sub_len_sq[local_ei])
             for hi in hits:
                 vid = int(cand_verts[hi])
                 if vid == a or vid == b:
@@ -1254,6 +1311,12 @@ def _detect_t_junctions_chunked(
                             "point": [float(pv[0]), float(pv[1]), float(pv[2])],
                         }
 
+    del edges_u, edges_v, starts, counts, f_s, cand_verts, cand_pts, vertex_tree
+    if n_valid >= _FACE_BATCH_SIZE:
+        from .mesh_simplification import _trim_free_heap_pages
+
+        gc.collect()
+        _trim_free_heap_pages()
     return [found[k] for k in sorted(found)]
 
 
