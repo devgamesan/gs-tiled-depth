@@ -160,3 +160,49 @@ def test_t_junction_rejects_a_new_junction_on_the_split_interior_edge():
     assert any(
         item["reason"] == "split_would_create_t_junction" for item in metrics["rejected_regions"]
     )
+
+
+def test_local_edit_rejects_shared_edge_fold_and_shared_vertex_pierce():
+    # Merging vertex 3 onto vertex 0 creates a folded 180-degree pair sharing edge (0, 1).
+    fold_verts = np.array(
+        [
+            [0.0, 0.0, 0.0],  # 0
+            [1.0, 0.0, 0.0],  # 1
+            [0.5, 1.0, 0.0],  # 2
+            [0.0, 0.0, 1e-6],  # 3 (near 0)
+            [0.4, 0.8, 0.0],  # 4
+        ],
+        dtype=np.float64,
+    )
+    fold_faces = np.array([[0, 1, 2], [3, 4, 1]], dtype=np.int64)
+    fold_edits = LocalTopologyEdits(
+        fold_verts,
+        fold_faces,
+        displacement=1e-4,
+        check_intersections=True,
+        junction_tolerance=0.0,
+    )
+    assert fold_edits.rejection({1: (0, 4, 1)}, {}) == "would_create_self_intersection"
+
+    # Merging vertex 3 (z=+1e-5) onto vertex 4 (z=-1e-5) keeps 1 shared vertex (0)
+    # while making opposite edge (4, 5) pierce the interior of face 0.
+    pierce_verts = np.array(
+        [
+            [0.0, 0.0, 0.0],  # 0 (shared vertex)
+            [2.0, -1.0, 0.0],  # 1
+            [2.0, 1.0, 0.0],  # 2
+            [1.0, 0.0, 1e-5],  # 3 (face 1 strictly above z=0 except at 0)
+            [1.0, 0.0, -1e-5],  # 4 (below z=0)
+            [1.0, 0.0, 1.0],  # 5
+        ],
+        dtype=np.float64,
+    )
+    pierce_faces = np.array([[0, 1, 2], [0, 3, 5]], dtype=np.int64)
+    pierce_edits = LocalTopologyEdits(
+        pierce_verts,
+        pierce_faces,
+        displacement=1e-4,
+        check_intersections=True,
+        junction_tolerance=0.0,
+    )
+    assert pierce_edits._intersection_regresses({1: (0, 4, 5)}, {}) is True
