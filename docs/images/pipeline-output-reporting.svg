@@ -22,7 +22,7 @@
   <text class="label" x="54" y="120">Finished mesh</text>
   <path d="M57 218 85 158 112 180 145 140 175 169 216 150 220 226 179 244 136 223 99 247Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="1.5"/>
   <path d="M57 218 112 180 99 247M85 158 112 180 145 140 136 223M112 180 175 169 179 244M145 140 216 150 220 226 175 169M136 223 179 244" fill="none" stroke="#2563a8" stroke-width="1"/>
-  <text class="small" x="54" y="257">Source frame geometry</text>
+  <text class="small" x="54" y="257">Source axes, units, and origin</text>
   <path class="line" d="M258 179h38"/>
   <rect class="card" x="306" y="92" width="265" height="174" rx="16"/>
   <text class="label" x="326" y="120">Mesh file formats</text>

@@ -20,6 +20,21 @@ formats without USD metadata. When no explicit scale is given, non-USD inputs
 are treated as meters. Camera positions and `--voxel-size` use the `before`
 mesh's input units and are converted using that mesh's scale.
 
+Save the following as `camera-metrics.json`. Replace the example coordinates
+with views of your scene. Each view uses an `eye` and `target` in the before
+mesh's input coordinates. The camera uses Y as its up reference. Choose a
+nonzero viewing direction with a component along X or Z.
+
+```json
+{
+  "views": {
+    "west_closeup": {"eye": [-3, 1.6, 2], "target": [0, 0.8, 0]},
+    "central_closeup": {"eye": [0, 1.6, 3], "target": [0, 0.8, 0]},
+    "ground_closeup": {"eye": [1, 0.6, 2], "target": [0, 0, 0]}
+  }
+}
+```
+
 ```bash
 uv run python tools/compare_mesh_quality.py before.usdc after.usdc \
   camera-metrics.json quality-results --voxel-size 0.04
@@ -86,7 +101,7 @@ of the replay measurements.
 
 Run from the repository root on a CUDA host. Use a real Y-up PLY, a
 `scene-config.yaml` based on the indoor or outdoor sample with the
-[25% tile simplification settings](../README.md#reducing-peak-ram-use), and tile
+[25% tile simplification settings](../docs/configuration.md#simplify-tiles-before-stitching), and tile
 indices from the `tiles` list in a full reconstruction report. Choose adjacent
 tiles for a seam or one tile for an interior feature. Use a new output
 directory per selection.
@@ -165,7 +180,7 @@ OPENBLAS_NUM_THREADS=1 uv run python tools/check_gaussians.py \
   unusable quaternions stop the audit.
 - Both grids use the original unfiltered bounds. The audit counts the tile
   intervals intersected by each support box and verifies bucket membership
-  against the [selection thresholds](../docs/configuration.md#tsdf-backends).
+  against the [selection thresholds](../docs/configuration.md#divide-a-tall-scene-into-vertical-tiles).
 - Each tile reports candidate-view pairs where the support box extends
   beyond any image or depth plane, the subset crossing depth limits, and
   candidates never fully inside a view. These conservative box tests do

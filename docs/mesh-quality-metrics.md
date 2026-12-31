@@ -11,6 +11,11 @@ named views independently: `west_closeup`, `central_closeup`, and
 view. The results are not pooled across views. See each illustration below for
 the geometric quantity used by the corresponding fields.
 
+The comparison cameras use world Y as their up reference for every mesh.
+Choose distinct `eye` and `target` positions with a viewing direction that
+is not parallel to Y. See the [camera setup](../tools/README.md#compare-collider-quality)
+for the JSON format.
+
 ## View-based measurements
 
 ### Silhouette IoU
@@ -31,8 +36,10 @@ small projected feature. Read it together with depth and surface measurements.
 
 ![Absolute depth error is the absolute distance between the two hit depths on a common pixel.](mesh-quality-metrics/depth-error.svg)
 
-Depth is measured along each camera ray. On pixels where both meshes have a
-hit, the report computes the absolute difference between their hit distances.
+The comparison measures distance from the camera along each normalized ray.
+On pixels where both meshes have a hit, the report computes the absolute
+difference between those distances. Reconstruction depth maps instead store
+camera Z, the distance projected onto the camera's forward axis.
 For each view it reports `depth_abs_error_median`, `depth_abs_error_p90`, and
 `depth_abs_error_p95`, in meters. Smaller values mean closer depths.
 `depth_p95_pass` checks whether P95 is at most `voxel_size_m`.

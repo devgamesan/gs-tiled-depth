@@ -8,17 +8,16 @@
     </style>
   </defs>
   <rect width="840" height="320" rx="22" fill="#f3f6fb"/>
-  <text class="title" x="36" y="44">Smooth the surface</text><text class="sub" x="38" y="68">Reduce small bumps without pulling protected mesh borders inward.</text>
+  <text class="title" x="36" y="44">Smooth the surface</text><text class="sub" x="38" y="68">Reduce small variations while keeping protected borders fixed.</text>
   <rect class="card" x="34" y="89" width="330" height="192" rx="15"/><text class="label" x="54" y="117">Noisy surface</text>
   <path d="M68 221 98 188 127 202 155 157 183 191 212 165 242 199 281 171 329 221Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="2" stroke-linejoin="round"/>
   <path d="M68 221H329" stroke="#d97706" stroke-width="3" stroke-dasharray="7 5"/>
   <circle cx="68" cy="221" r="5" fill="#d97706"/><circle cx="329" cy="221" r="5" fill="#d97706"/>
-  <text class="small" x="54" y="259">Interior vertices jump between bumps;</text><text class="small" x="54" y="276">the orange open edge stays fixed.</text>
+  <text class="small" x="54" y="259">The cross-section passes through interior vertices.</text><text class="small" x="54" y="276">Orange marks the protected edge.</text>
   <path class="arrow" d="M384 181h68"/>
   <rect class="card" x="476" y="89" width="330" height="192" rx="15"/><text class="label" x="496" y="117">Smoothed surface</text>
-  <path d="M510 221 Q555 175 597 179 T680 178 Q724 179 772 221Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="2"/>
-  <path d="M510 221H772" stroke="#d97706" stroke-width="3" stroke-dasharray="7 5"/>
-  <circle cx="510" cy="221" r="5" fill="#d97706"/><circle cx="772" cy="221" r="5" fill="#d97706"/>
-  <path d="M587 174v20m0-20-6 7m6-7 6 7m90-19v18m0-18-6 7m6-7 6 7" stroke="#0f766e" stroke-width="1.7" fill="none"/>
-  <text class="body" x="496" y="259">Small variations are softened.</text><text class="small" x="496" y="276">Boundaries and selected features remain protected.</text>
+  <path d="M510 221 540 204 569 191 597 186 625 185 654 187 684 191 723 200 771 221Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="2"/>
+  <path d="M510 221H771" stroke="#d97706" stroke-width="3" stroke-dasharray="7 5"/>
+  <circle cx="510" cy="221" r="5" fill="#d97706"/><circle cx="771" cy="221" r="5" fill="#d97706"/>
+  <text class="body" x="496" y="259">Small variations are softened.</text><text class="small" x="496" y="276">The protected edge remains fixed.</text>
 </svg>

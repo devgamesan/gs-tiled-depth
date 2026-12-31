@@ -40,10 +40,10 @@ are assigned to that tile.
 ![Several virtual camera views produce depth images for one tile](images/pipeline-virtual-depth.svg)
 
 For each selected tile, the pipeline places virtual cameras and renders the
-splats on the GPU. A virtual depth image records the distance from a camera to
-the visible surface at each pixel; an opacity image helps identify valid
-samples. `virtual_depth.camera_layout` selects adaptive interior NBV (`nbv`,
-the default) or a fixed external orbit (`orbit`). `virtual_depth.method`
+splats on the GPU. A virtual depth image records the surface's coordinate along
+the camera's forward axis (camera Z) at each pixel. An opacity image helps
+identify valid samples. `virtual_depth.camera_layout` selects adaptive interior
+NBV (`nbv`, the default) or a fixed external orbit (`orbit`). `virtual_depth.method`
 supports four estimators; its default is `median` with `nbv` and `expected`
 with `orbit`:
 
@@ -145,17 +145,20 @@ counteracts shrinkage.
 ![Surface regions receive semantic labels such as floor, wall, stair, or obstacle](images/pipeline-semantic-inference.svg)
 
 When enabled, semantic inference assigns labels and confidence values to mesh
-regions from rendered views. These labels can help veto incorrect surface
-corrections and protect stairs or other features during later stages.
+regions from rendered views. The semantic stage also performs stair-tread
+flattening when `stairs: true` uses `stairs_mode: flatten`. Semantic labels
+can help veto incorrect corrections and protect features during later stages.
 
 ### Plane flattening
 
-![Uneven supported floor and stair surfaces are corrected toward flat planes](images/pipeline-plane-flattening.svg)
+![An illustration of plane correction on uneven surfaces](images/pipeline-plane-flattening.svg)
 
-Plane flattening detects and corrects configured floors, walls, ceilings, and
-stair treads. Unsupported or unsafe candidate regions keep their original
-geometry. Ramp surfaces have a class-specific tolerance in tolerance-based
-simplification, but are not a plane-flattening target.
+Plane flattening detects and corrects configured floors, walls, and ceilings.
+The floor detector can include supported shallow slopes. With `stairs: true`
+and `stairs_mode: replace`, the stage can rebuild eligible straight stair
+flights. Unsupported or unsafe candidate regions keep their original geometry.
+Tolerance-based simplification has a separate error budget for the `ramp`
+class.
 
 ### Final simplification
 
@@ -179,8 +182,9 @@ displacement, and feature-protection limits and can keep the original patch.
 ![A bounded mesh defect is enclosed by a locally reconstructed surface](images/pipeline-local-shrinkwrap.svg)
 
 Optional local shrinkwrap rebuilds selected bounded regions to repair eligible
-gaps or openings. It checks displacement and surface error and can skip a
-region when its evidence or resource limits are insufficient.
+gaps or openings. It checks displacement, surface error, and resource limits.
+Without independent evidence, the default settings can still consider smaller
+openings and apply a diameter limit to larger unverified openings.
 
 ### Topology validation
 

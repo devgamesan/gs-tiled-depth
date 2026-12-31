@@ -1,8 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 190" role="img" aria-labelledby="title desc">
   <title id="title">Before-to-after surface distance</title>
-  <desc id="desc">Sample points on the before surface project to their closest points on the after surface. The arrows show the one-way distances summarized by percentiles.</desc>
-  <rect width="520" height="190" rx="14" fill="#f4f7fb"/><text x="22" y="31" font-family="sans-serif" font-size="17" font-weight="bold" fill="#172b4d">Samples on before → closest after point</text>
-  <path d="M65 135Q170 55 275 130" fill="none" stroke="#3274c8" stroke-width="5"/><path d="M230 135Q335 55 440 130" fill="none" stroke="#ef8d32" stroke-width="5"/>
-  <g fill="#174b91"><circle cx="125" cy="96" r="5"/><circle cx="185" cy="83" r="5"/><circle cx="245" cy="111" r="5"/></g><g stroke="#b33b43" stroke-dasharray="4 3"><path d="M125 96L290 102"/><path d="M185 83L350 82"/><path d="M245 111L410 111"/></g>
-  <text x="82" y="160" font-family="sans-serif" font-size="14" fill="#174b91">before samples</text><text x="322" y="160" font-family="sans-serif" font-size="14" fill="#8b4d0c">after surface</text>
+  <desc id="desc">Each arrow starts at a sample on the before surface and ends at its closest point on the after surface.</desc>
+  <rect width="520" height="190" rx="14" fill="#f4f7fb"/>
+  <text x="22" y="31" font-family="sans-serif" font-size="17" font-weight="bold" fill="#172b4d">Samples on before → closest point on after</text>
+  <defs>
+    <marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
+      <path d="M0 0L6 3L0 6z" fill="#b33b43"/>
+    </marker>
+  </defs>
+  <path d="M62 132H300" stroke="#3274c8" stroke-width="5"/>
+  <path d="M204 76H455" stroke="#ef8d32" stroke-width="5"/>
+  <g fill="none" stroke="#b33b43" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arrow)">
+    <path d="M110 132L204 76"/>
+    <path d="M235 132V76"/>
+    <path d="M280 132V76"/>
+  </g>
+  <g fill="#174b91"><circle cx="110" cy="132" r="5"/><circle cx="235" cy="132" r="5"/><circle cx="280" cy="132" r="5"/></g>
+  <g fill="#a85a0c"><circle cx="204" cy="76" r="3"/><circle cx="235" cy="76" r="3"/><circle cx="280" cy="76" r="3"/></g>
+  <text x="62" y="155" font-family="sans-serif" font-size="14" fill="#174b91">before samples</text>
+  <text x="455" y="64" text-anchor="end" font-family="sans-serif" font-size="14" fill="#8b4d0c">after surface</text>
 </svg>

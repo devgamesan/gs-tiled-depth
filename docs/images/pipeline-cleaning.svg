@@ -16,9 +16,7 @@
   <text class="small" x="54" y="258">Duplicate face and an unused vertex</text>
   <path class="arrow" d="M384 181h68"/>
   <rect class="card" x="476" y="89" width="330" height="205" rx="15"/><text class="label" x="496" y="117">After cleaning</text>
-  <path class="mesh" d="M524 228 577 153 630 228ZM630 228 683 153 758 228Z"/>
-  <path d="m520 240 238 0" stroke="#6dbd9a" stroke-width="2"/>
-  <text class="body" x="496" y="256">Keep connected surface faces.</text>
-  <text class="small" x="496" y="274">Remove unused points and duplicate</text>
-  <text class="small" x="496" y="290">or invalid faces.</text>
+  <path class="mesh" d="M514 228 557 153 599 228ZM599 228 641 153 684 228ZM641 153 684 228 726 153Z"/>
+  <text class="body" x="496" y="256">The three distinct faces are kept.</text>
+  <text class="small" x="496" y="274">The overlapping copy and unused vertex are removed.</text>
 </svg>
