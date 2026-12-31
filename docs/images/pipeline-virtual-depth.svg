@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="840" height="360" viewBox="0 0 840 360" role="img" aria-labelledby="title desc">
   <title id="title">Stage 4: render virtual depth per tile</title>
-  <desc id="desc">Several virtual cameras view one tile of Gaussian splats. The GPU renders depth maps that record the distance to visible surfaces from each camera, without using the splat colors.</desc>
+  <desc id="desc">Several virtual cameras view one tile of Gaussian splats. The GPU renders depth maps that record the distance to visible surfaces from each camera. Stereo and hybrid methods also render the splats' colors to estimate disparity.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#64748b"/></marker>
     <linearGradient id="depth" x1="0" x2="1" y1="0" y2="0"><stop stop-color="#e2e8f0"/><stop offset=".45" stop-color="#93c5fd"/><stop offset="1" stop-color="#1d4ed8"/></linearGradient>
@@ -57,5 +57,5 @@
   </g>
   <rect x="449" y="274" width="340" height="34" rx="9" fill="#f0fdf8" stroke="#6dbd9a"/>
   <text class="body" x="619" y="296" text-anchor="middle">Pixel value = distance to the visible surface</text>
-  <text class="small" x="619" y="320" text-anchor="middle">Depth records geometry, not the scene's color.</text>
+  <text class="small" x="619" y="320" text-anchor="middle">Stereo and hybrid modes also render splat color.</text>
 </svg>
