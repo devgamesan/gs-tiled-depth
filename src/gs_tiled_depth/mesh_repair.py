@@ -723,11 +723,57 @@ def _repair_t_junctions(
         check_intersections=check_self_intersections,
         junction_tolerance=t_junction_tolerance,
     )
+    split_children: dict[tuple[int, int], int] = {}
+
+    def _resolve_active_host_edge(edge_a: int, edge_b: int, point: np.ndarray) -> tuple[int, int]:
+        key = (edge_a, edge_b) if edge_a < edge_b else (edge_b, edge_a)
+        if key not in split_children:
+            return edge_a, edge_b
+        # Traverse binary split history to find active child sub-edges.
+        stack = [key]
+        active: list[tuple[int, int]] = []
+        seen: set[tuple[int, int]] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            mid = split_children.get(cur)
+            if mid is None:
+                active.append(cur)
+                continue
+            u, v = cur
+            stack.append((u, mid) if u < mid else (mid, u))
+            stack.append((mid, v) if mid < v else (v, mid))
+        best_edge: tuple[int, int] | None = None
+        best_dist = float("inf")
+        for sub_a, sub_b in active:
+            if not edits.host_edges(sub_a, sub_b):
+                continue
+            pa = vertices[sub_a]
+            pb = vertices[sub_b]
+            ab = pb - pa
+            len_sq = float(np.dot(ab, ab))
+            if len_sq <= 0.0:
+                continue
+            t = float(np.dot(point - pa, ab) / len_sq)
+            if t <= 0.0 or t >= 1.0:
+                continue
+            proj = pa + t * ab
+            dist = float(np.linalg.norm(point - proj))
+            if dist <= t_junction_tolerance and dist < best_dist:
+                best_dist = dist
+                best_edge = (sub_a, sub_b)
+        return best_edge if best_edge is not None else (edge_a, edge_b)
+
     splits_applied = 0
     for item in t_junctions:
         vertex = int(item["vertex"])
         a, b = item["edge"]
         hosts = edits.host_edges(a, b)
+        if not hosts:
+            a, b = _resolve_active_host_edge(a, b, np.asarray(vertices[vertex], dtype=np.float64))
+            hosts = edits.host_edges(a, b)
         if not hosts:
             continue
         reason = None
@@ -773,6 +819,8 @@ def _repair_t_junctions(
             continue
 
         edits.commit(replacements, parents)
+        split_key = (a, b) if a < b else (b, a)
+        split_children[split_key] = vertex
         splits_applied += 1
         _record_region(
             accepted,

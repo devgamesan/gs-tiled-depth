@@ -721,3 +721,60 @@ def test_ensure_session_skips_trt_when_disabled_or_missing_and_cpu(monkeypatch):
     est_cpu._ensure_session()
     assert calls[-1] == ["CPUExecutionProvider"]
     assert est_cpu._use_cuda_iobinding is False
+
+
+def test_hybrid_fill_invalid_median_does_not_skip_when_median_invalid(monkeypatch):
+    def fake_raster(**kwargs):
+        height, width = kwargs["height"], kwargs["width"]
+        if kwargs["render_mode"] == "ED":
+            return (
+                torch.full((1, height, width, 1), 4.0, dtype=torch.float32),
+                torch.ones((1, height, width, 1), dtype=torch.float32),
+                {},
+            )
+        return (
+            torch.zeros((2, height, width, 3), dtype=torch.float32),
+            torch.ones((2, height, width, 1), dtype=torch.float32),
+            {},
+        )
+
+    def fake_median(meta, alpha, *, quartiles=None):
+        del meta, alpha
+        med = torch.zeros((64, 64), dtype=torch.float32)
+        if quartiles is not None:
+            quartiles["d25"] = torch.zeros((64, 64), dtype=torch.float32)
+            quartiles["d75"] = torch.zeros((64, 64), dtype=torch.float32)
+        return med
+
+    import gs_tiled_depth.stereo_depth as mod
+
+    monkeypatch.setattr(mod, "_render_opacity_median", fake_median)
+    sess = _FakeSession(output_value=10.0)
+    estimator = StereoDepthEstimator(device="cpu", session_factory=lambda *_: sess)
+    render_stereo_depth_view(
+        fake_raster,
+        torch.zeros((1, 3)),
+        torch.zeros((1, 4)),
+        torch.ones((1, 3)),
+        torch.ones((1,)),
+        torch.zeros((1, 3)),
+        torch.zeros((1, 1, 3)),
+        torch.eye(4),
+        torch.eye(3).unsqueeze(0),
+        64,
+        64,
+        0.1,
+        20.0,
+        0.5,
+        0.05,
+        1.0,
+        "hybrid",
+        estimator,
+        {
+            **DEFAULT_STEREO_SETTINGS,
+            "hybrid_min_uncertain_ratio": 0.02,
+            "hybrid_fill_invalid_median": True,
+        },
+        median_backend="torch",
+    )
+    assert sess.calls > 0

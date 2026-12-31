@@ -276,3 +276,34 @@ def test_packed_neighbors_checks_both_endpoints():
 
     with pytest.raises(IndexError):
         packed_neighbors(np.array([5 << 32], dtype=np.uint64), 3, np.zeros(3, dtype=bool), True)
+
+
+def test_taubin_mu_global_rollback_reverts_lambda_shrink(monkeypatch):
+    from gs_tiled_depth import mesh_smoothing
+
+    mesh = trimesh.creation.icosphere(subdivisions=1)
+    original = np.asarray(mesh.vertices, dtype=np.float64).copy()
+    calls = {"n": 0}
+    orig_limit = mesh_smoothing._limit_smoothing_step
+
+    def limit_reject_mu(candidate, previous, *args, **kwargs):
+        calls["n"] += 1
+        # Accept lambda (call 1), globally reject mu (call 2).
+        if calls["n"] == 2:
+            return previous
+        return orig_limit(candidate, previous, *args, **kwargs)
+
+    monkeypatch.setattr(mesh_smoothing, "_limit_smoothing_step", limit_reject_mu)
+    result = mesh_smoothing.smooth_mesh(
+        mesh.copy(),
+        {
+            "enabled": True,
+            "backend": "cpu",
+            "iterations": 3,
+            "lambda": 0.5,
+            "mu": -0.53,
+            "preserve_boundary": True,
+        },
+    )
+    assert calls["n"] == 2
+    np.testing.assert_array_equal(result.vertices, original)

@@ -467,3 +467,174 @@ def test_merge_boxes_transitive_and_deterministic_order() -> None:
     np.testing.assert_array_equal(merged[1][0], [0.0, 0.0, 0.0])
     np.testing.assert_array_equal(merged[1][1], [3.0, 1.0, 1.0])
     assert merged[1][2] == "mixed_defects"
+
+
+def test_shrinkwrap_reeval_tracks_protected_mask_and_semantic_labels(monkeypatch) -> None:
+    from gs_tiled_depth import local_shrinkwrap as lsw
+
+    # Two overlapping explicit regions: first edit changes face count,
+    # second region triggers needs_reeval=True and must not raise IndexError
+    # or silently drop semantic stair protection.
+    mesh = trimesh.creation.box(extents=(2.0, 2.0, 2.0))
+    n_faces = len(mesh.faces)
+    protected_mask = np.zeros(n_faces, dtype=bool)
+    semantic_labels = np.zeros(n_faces, dtype=np.int32)
+    semantic_labels[-1] = lsw._STAIRS_SEMANTIC_ID
+    seen_lengths: list[tuple[int, int, int]] = []
+    calls = {"n": 0}
+
+    def fake_eval(cand, work_v, work_f, **kwargs):
+        calls["n"] += 1
+        pm = kwargs["protected_face_mask"]
+        sd = kwargs["semantic_data"]
+        seen_lengths.append((len(work_f), len(pm), len(sd["labels"])))
+        in_roi = np.zeros(len(work_f), dtype=bool)
+        if cand["id"] == "region-0":
+            in_roi[0] = True
+            # Replace 1 face with 2 faces to force face count change.
+            cand_v = work_v[work_f[0]].copy()
+            mid = cand_v.mean(axis=0)
+            cand_v = np.vstack((cand_v, mid))
+            cand_f = np.array([[0, 1, 3], [1, 2, 3]], dtype=np.int64)
+            return {
+                "entry": {"id": cand["id"], "status": "accepted"},
+                "status": "accepted",
+                "cand_v": cand_v,
+                "cand_f": cand_f,
+                "in_roi_mask": in_roi,
+                "box_min": np.array([-2.0, -2.0, -2.0]),
+                "box_max": np.array([2.0, 2.0, 2.0]),
+                "pad_world": 0.1,
+                "shift_max": 0.0,
+                "internal_faces_removed": 0,
+                "elapsed": 0.0,
+            }
+        # Second region: check the original stair face (shifted from -1 to n_faces - 2
+        # after region-0 replaced face 0 with 2 appended faces) is still marked as stairs.
+        stair_idx = (n_faces - 1) if len(work_f) == n_faces else (n_faces - 2)
+        in_roi[stair_idx] = True
+        veto = lsw._check_vetos(
+            cfg=lsw._resolve_settings({}),
+            cand=cand,
+            orig_local_vertices=work_v,
+            orig_local_faces=work_f[in_roi],
+            cand_vertices=work_v,
+            cand_faces=work_f[in_roi],
+            orig_scene=None,
+            in_roi_mask=in_roi,
+            protected_face_mask=pm,
+            semantic_data=sd,
+            evidence=None,
+            free_space_points=None,
+            free_space_rays=None,
+            local_voxel=0.03,
+        )
+        return {
+            "entry": {"id": cand["id"], "status": "vetoed", "reason": veto},
+            "status": "vetoed",
+            "box_min": np.array([-2.0, -2.0, -2.0]),
+            "box_max": np.array([2.0, 2.0, 2.0]),
+            "pad_world": 0.1,
+            "elapsed": 0.0,
+        }
+
+    monkeypatch.setattr(lsw, "_evaluate_candidate_on_snapshot", fake_eval)
+    monkeypatch.setattr(
+        lsw,
+        "propose_shrinkwrap_candidates",
+        lambda *_a, **_kw: {
+            "proposed_total": 2,
+            "truncated": False,
+            "topology_report": {},
+            "candidates": [
+                {"id": "region-0", "kind": "region"},
+                {"id": "region-1", "kind": "region"},
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        lsw,
+        "_clip_and_weld_roi_patch",
+        lambda wv, outer_f, cv, cf, _bmin, _bmax, _wt: (
+            np.vstack((wv, cv)),
+            np.vstack((outer_f, cf + len(wv))),
+            0,
+        ),
+    )
+
+    metrics: dict = {}
+    lsw.shrinkwrap_mesh(
+        mesh,
+        {"enabled": True},
+        protected_face_mask=protected_mask,
+        semantic_data={"labels": semantic_labels},
+        max_workers=1,
+        metrics=metrics,
+    )
+    # Re-evaluation of region-1 saw updated face count (n_faces - 1 + 2 = n_faces + 1).
+    assert seen_lengths[-1] == (n_faces + 1, n_faces + 1, n_faces + 1)
+    assert metrics["vetoed_regions"] == 1
+    assert metrics["regions"][1]["reason"] == "protected_stair_semantic"
+
+
+def test_propose_shrinkwrap_candidates_shifts_explicit_regions_by_source_origin():
+    from gs_tiled_depth import local_shrinkwrap as lsw
+
+    mesh = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+    origin = np.array([100.0, 200.0, 300.0], dtype=np.float64)
+    proposal = lsw.propose_shrinkwrap_candidates(
+        mesh,
+        {
+            "enabled": True,
+            "auto_propose_candidates": False,
+            "regions": [{"min": [99.0, 199.0, 299.0], "max": [101.0, 201.0, 301.0]}],
+        },
+        voxel_size=0.05,
+        source_origin=origin,
+    )
+    assert len(proposal["candidates"]) == 1
+    np.testing.assert_allclose(proposal["candidates"][0]["min"], [-1.0, -1.0, -1.0])
+    np.testing.assert_allclose(proposal["candidates"][0]["max"], [1.0, 1.0, 1.0])
+
+
+def test_check_vetos_requires_local_evidence_for_large_opening():
+    from gs_tiled_depth import local_shrinkwrap as lsw
+
+    # Large open square loop (diagonal ~2.83m > default max_unverified_opening_diameter=0.8m).
+    verts = np.array(
+        [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [0.0, 2.0, 0.0]],
+        dtype=np.float64,
+    )
+    faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+    cfg = lsw._resolve_settings({})
+    common = dict(
+        cfg=cfg,
+        cand={"kind": "explicit_region"},
+        orig_local_vertices=verts,
+        orig_local_faces=faces,
+        cand_vertices=verts,
+        cand_faces=faces,
+        orig_scene=None,
+        in_roi_mask=np.ones(2, dtype=bool),
+        protected_face_mask=None,
+        semantic_data=None,
+        free_space_points=None,
+        free_space_rays=None,
+        local_voxel=0.03,
+    )
+    # Distant evidence must NOT disable unverified_large_opening veto.
+    veto_far = lsw._check_vetos(
+        evidence={
+            "positions": np.array([[100.0, 100.0, 100.0]], dtype=np.float32),
+            "tolerance": 0.1,
+        },
+        **common,
+    )
+    assert veto_far is not None and veto_far.startswith("unverified_large_opening:")
+
+    # Evidence inside the opening allows proceeding.
+    veto_near = lsw._check_vetos(
+        evidence={"positions": np.array([[1.0, 1.0, 0.0]], dtype=np.float32), "tolerance": 0.1},
+        **common,
+    )
+    assert veto_near is None

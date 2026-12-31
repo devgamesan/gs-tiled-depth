@@ -372,3 +372,31 @@ def test_blend_seam_vertices_in_place_matches_copy() -> None:
     np.testing.assert_array_equal(inplace, copied)
     expected_moved = np.flatnonzero(np.max(np.abs(copied - verts), axis=1) > 1e-6)
     np.testing.assert_array_equal(np.sort(np.concatenate(moved_out)), expected_moved)
+
+
+def test_stair_replacement_preserves_large_floor_triangle_spanning_footprint() -> None:
+    from gs_tiled_depth.stair_mesh_replacement import replace_stairs_with_mesh
+
+    base = _make_surface_staircase(steps=6, rise=0.17, run=0.28, width=1.2)
+    # Add one large floor triangle whose centroid lies near the stair midpoint
+    # while its vertices extend far outside the stair footprint.
+    v_extra = np.array(
+        [
+            [-4.0, 0.5, -4.0],
+            [6.0, 0.5, -4.0],
+            [1.0, 0.5, 6.0],
+        ],
+        dtype=np.float64,
+    )
+    n_base = len(base.vertices)
+    combined = trimesh.Trimesh(
+        vertices=np.vstack((base.vertices, v_extra)),
+        faces=np.vstack((base.faces, [[n_base, n_base + 1, n_base + 2]])),
+        process=False,
+    )
+    metrics: dict = {}
+    out = replace_stairs_with_mesh(combined, "Y", 0.03, metrics=metrics)
+    # The large triangle's vertices must still exist unchanged in the output mesh.
+    assert any(np.allclose(pt, v_extra[0]) for pt in out.vertices)
+    assert any(np.allclose(pt, v_extra[1]) for pt in out.vertices)
+    assert any(np.allclose(pt, v_extra[2]) for pt in out.vertices)

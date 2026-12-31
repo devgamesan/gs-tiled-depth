@@ -82,9 +82,13 @@ def _gaussian_support_half_extents(data, indices, normalization_scale, up_axis):
             [data.columns[f"scale_{axis}"][source_indices] for axis in range(3)]
         ).astype(np.float64)
         scales = np.exp(scales) * normalization_scale
+        if not np.isfinite(scales).all():
+            raise ValueError("Gaussian scales produce non-finite support extents")
         quaternions = _transformed_quaternions(data, source_indices, up_axis).astype(np.float64)
         opacity = _activated_opacity(data.columns, source_indices).astype(np.float64)
         extents, visible = _covariance_support_half_extents(scales, quaternions, opacity)
+        if not np.isfinite(extents).all():
+            raise ValueError("Gaussian scales produce non-finite support extents")
         half_extents[chunk_start:chunk_stop] = extents
         eligible[chunk_start:chunk_stop] = visible
     return half_extents, eligible

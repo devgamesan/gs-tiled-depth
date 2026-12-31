@@ -171,7 +171,7 @@ def _build_generation_metadata(
         if depth_method in {"stereo", "hybrid"}:
             generation["virtual_depth_stereo_algorithm"] = 2
             generation["virtual_depth_stereo_settings"] = stereo_settings or {}
-        elif median_backend == "warp":
+        if depth_method in {"median", "hybrid"} and median_backend == "warp":
             generation["virtual_depth_median_backend"] = median_backend
             generation["virtual_depth_warp_algorithm"] = 1
     if camera_layout != "orbit":
@@ -365,7 +365,7 @@ def _reconstruct_single_tile(
                     if tsdf_backend == "shared_grid"
                     else (
                         {"clip_lower": clip_lower, "clip_upper": clip_upper}
-                        if tsdf_backend == "open3d_scalable"
+                        if tsdf_backend in {"open3d_scalable", "fvdb_sparse"}
                         else {}
                     )
                 ),
@@ -694,8 +694,10 @@ def _build_postprocess_inputs(
             "source_origin": source_origin,
             "device": device,
         }
-    if post["hole_filling"]["enabled"] or any(
-        pf.get(k, False) for k in ("floor", "walls", "ceiling")
+    if (
+        post["hole_filling"]["enabled"]
+        or post.get("local_shrinkwrap", {}).get("enabled", False)
+        or any(pf.get(k, False) for k in ("floor", "walls", "ceiling"))
     ):
         # Fill the centered evidence in batches without retaining a second
         # full copy of the Gaussian positions through postprocessing.
@@ -1231,6 +1233,8 @@ def _select_tile_gaussians(
     support_half_extents, eligible_gaussians = _gaussian_support_half_extents(
         data, active_indices, normalization_scale, cfg.up_axis
     )
+    grid_coords = np.asarray(list(tiles.keys()), dtype=np.int64)
+    grid_bounds = (grid_coords.min(axis=0), grid_coords.max(axis=0))
     if cfg.use_3d_tiling:
         assert horizontal_origin is not None
         assert normalized_vertical_origin is not None
@@ -1253,6 +1257,7 @@ def _select_tile_gaussians(
             active_indices,
             support_half_extents,
             eligible_gaussians,
+            grid_bounds,
         )
     else:
         first_key = next(iter(tiles))
@@ -1266,6 +1271,7 @@ def _select_tile_gaussians(
             active_indices,
             support_half_extents,
             eligible_gaussians,
+            grid_bounds,
         )
     del normalized_positions, support_half_extents, eligible_gaussians
     tile_keys = sorted(tiles.keys() & candidate_indices.keys())
@@ -1459,7 +1465,16 @@ def _run_postprocess_and_write_output(
     if profiler is not None:
         profiler.set_stage("postprocessing")
     seam_planes = None
-    if config["pipelines"]["mesh_postprocess"].get("remeshing", {}).get("enabled"):
+    post_settings = config["pipelines"]["mesh_postprocess"]
+    simp_settings = post_settings.get("simplification", {})
+    need_seam_planes = bool(
+        post_settings.get("remeshing", {}).get("enabled")
+        or (
+            simp_settings.get("enabled", False)
+            and str(simp_settings.get("mode", "ratio")) == "tolerance"
+        )
+    )
+    if need_seam_planes:
         seam_planes = {}
         for axis in range(3 if cfg.use_3d_tiling else 2):
             column = coordinate_transform[axis]
@@ -1497,24 +1512,48 @@ def _run_postprocess_and_write_output(
         for stage_name, elapsed in stage_elapsed.items():
             profiler.record(f"postprocess_{stage_name}", elapsed)
         profiler.record("topology_aggregation", sum(stage_topology_elapsed.values()))
-    last_stage = next(
-        (
-            name
-            for name in (
-                "topology_validation",
-                "local_shrinkwrap",
-                "remeshing",
-                "plane_flattening",
-                "simplification",
-                "semantic",
-                "smoothing",
-                "hole_filling",
-                "cleaning",
-            )
-            if name in mesh_topology
-        ),
-        "stitched",
+    pf_settings = post_settings["plane_flattening"]
+    pf_enabled = bool(
+        pf_settings["floor"]
+        or pf_settings["walls"]
+        or pf_settings["ceiling"]
+        or (
+            pf_settings.get("stairs", False)
+            and pf_settings.get("stairs_mode", "flatten") == "replace"
+        )
     )
+    post_plane_flattening = bool(
+        simp_settings.get("enabled", False)
+        and str(simp_settings.get("mode", "ratio")) == "tolerance"
+        and pf_enabled
+        and simp_settings.get("tolerance", {}).get("post_plane_flattening", True)
+    )
+    stage_order = (
+        (
+            "topology_validation",
+            "local_shrinkwrap",
+            "remeshing",
+            "simplification",
+            "plane_flattening",
+            "semantic",
+            "smoothing",
+            "hole_filling",
+            "cleaning",
+        )
+        if post_plane_flattening
+        else (
+            "topology_validation",
+            "local_shrinkwrap",
+            "remeshing",
+            "plane_flattening",
+            "simplification",
+            "semantic",
+            "smoothing",
+            "hole_filling",
+            "cleaning",
+        )
+    )
+    last_stage = next((name for name in stage_order if name in mesh_topology), "stitched")
     mesh_topology["final"] = mesh_topology[last_stage].copy()
     cfg.report["mesh_topology"] = mesh_topology
     cfg.report["postprocess_elapsed_seconds"] = time.perf_counter() - post_started
@@ -1547,6 +1586,11 @@ def _run_postprocess_and_write_output(
             voxel_size=cfg.voxel_size,
             settings=tv_settings,
         )
+        if not cfg.report["usd_readback_validation"]["passed"]:
+            log_message(
+                "[topology_validation] warning: USD readback validation failed: "
+                f"{cfg.report['usd_readback_validation']['topology_regressions']}"
+            )
     cfg.report.update(
         {
             "status": "completed",

@@ -142,7 +142,47 @@ def _clip_axis_plane(
                 new_quad_vertices,
             )
 
-        tri_mask = ~quad_mask
+        zero_mask = cut_signs_sum == 0
+        if zero_mask.any():
+            zero_faces = cut_faces[zero_mask]
+            zero_signs = cut_signs[zero_mask]
+            zero_int_points = int_points[zero_mask]
+            num_zero = len(zero_faces)
+            row_idx = np.arange(num_zero)
+            kept_idx = np.where(zero_signs == -1)[1]
+            zero_idx = np.where(zero_signs == 0)[1]
+            drop_idx = np.where(zero_signs == 1)[1]
+            kept_then_zero = ((kept_idx + 1) % 3) == zero_idx
+            edge_idx = np.where(kept_then_zero, drop_idx, kept_idx)
+            new_zero_ids = np.arange(next_vertex_id, next_vertex_id + num_zero, dtype=np.int64)
+            new_zero_vertices = zero_int_points[row_idx, edge_idx, :]
+            kept_verts = zero_faces[row_idx, kept_idx]
+            zero_verts = zero_faces[row_idx, zero_idx]
+            new_zero_faces = np.empty((num_zero, 3), dtype=np.int64)
+            new_zero_faces[:, 0] = kept_verts
+            new_zero_faces[:, 1] = np.where(kept_then_zero, zero_verts, new_zero_ids)
+            new_zero_faces[:, 2] = np.where(kept_then_zero, new_zero_ids, zero_verts)
+            new_vertex_chunks.append(new_zero_vertices)
+            new_face_chunks.append(new_zero_faces)
+            next_vertex_id += num_zero
+            del (
+                zero_faces,
+                zero_signs,
+                zero_int_points,
+                row_idx,
+                kept_idx,
+                zero_idx,
+                drop_idx,
+                kept_then_zero,
+                edge_idx,
+                new_zero_ids,
+                new_zero_vertices,
+                kept_verts,
+                zero_verts,
+                new_zero_faces,
+            )
+
+        tri_mask = cut_signs_sum > 0
         if tri_mask.any():
             tri_faces = cut_faces[tri_mask]
             tri_signs = cut_signs[tri_mask]
@@ -175,7 +215,16 @@ def _clip_axis_plane(
                 new_tri_vertices,
             )
 
-        del cut_faces, cut_signs, cut_signs_sum, int_points, quad_mask, tri_mask, kept_faces
+        del (
+            cut_faces,
+            cut_signs,
+            cut_signs_sum,
+            int_points,
+            quad_mask,
+            zero_mask,
+            tri_mask,
+            kept_faces,
+        )
         if len(new_vertex_chunks) > 1:
             vertices = np.concatenate(new_vertex_chunks, axis=0)
         del new_vertex_chunks
@@ -236,6 +285,12 @@ def clip_tile(vertices, faces, lower, upper):
             del remap
         del band_ids, unique_rel, inverse
     del band_mask
+    a, b, c = faces.T
+    valid = (a != b) & (b != c) & (c != a)
+    if not valid.all():
+        faces = faces[valid]
+    if not len(faces):
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
     vertices = _compact_vertices_in_place(vertices, faces)
     _trim_free_heap_pages()
     return vertices.reshape(-1, 3), faces.reshape(-1, 3)
@@ -619,7 +674,20 @@ def _join_tiles_from_loader(
             progress.update(index, len(ordered_tiles), detail="scanning tile boundaries")
         points, source_faces, lower, upper = load_part(tile)
         source_faces = np.asarray(source_faces, dtype=np.int64)
-        face_indices = _unique_face_indices(source_faces)
+        if len(source_faces):
+            non_degenerate = (
+                (source_faces[:, 0] != source_faces[:, 1])
+                & (source_faces[:, 1] != source_faces[:, 2])
+                & (source_faces[:, 2] != source_faces[:, 0])
+            )
+            if not np.all(non_degenerate):
+                valid_ids = np.flatnonzero(non_degenerate)
+                face_indices = valid_ids[_unique_face_indices(source_faces[valid_ids])]
+            else:
+                face_indices = _unique_face_indices(source_faces)
+            del non_degenerate
+        else:
+            face_indices = np.empty(0, dtype=np.int64)
         triangles = source_faces
         if len(face_indices) < len(source_faces):
             triangles = source_faces[face_indices]

@@ -3875,3 +3875,162 @@ def test_cli_flatten_planes_stairs_only_skips_plane_flattening(tmp_path, monkeyp
     )
     assert order == ["semantic", "stairs"]
     assert output.is_file()
+
+
+def test_read_gaussian_ply_rejects_non_finite_attributes(tmp_path):
+    ply_path = tmp_path / "bad_attr.ply"
+    dtype = np.dtype(
+        [
+            ("x", "<f4"),
+            ("y", "<f4"),
+            ("z", "<f4"),
+            ("scale_0", "<f4"),
+            ("scale_1", "<f4"),
+            ("scale_2", "<f4"),
+            ("rot_0", "<f4"),
+            ("rot_1", "<f4"),
+            ("rot_2", "<f4"),
+            ("rot_3", "<f4"),
+            ("opacity", "<f4"),
+        ]
+    )
+    header = (
+        "ply\n"
+        "format binary_little_endian 1.0\n"
+        "element vertex 1\n"
+        + "".join(f"property float {name}\n" for name in dtype.names or ())
+        + "end_header\n"
+    ).encode("ascii")
+    record = np.zeros(1, dtype=dtype)
+    record["scale_0"] = np.nan
+    ply_path.write_bytes(header + record.tobytes())
+    with pytest.raises(ValueError, match="non-finite"):
+        read_gaussian_ply(ply_path)
+
+    record["scale_0"] = 0.0
+    record["rot_0"] = np.inf
+    ply_path.write_bytes(header + record.tobytes())
+    with pytest.raises(ValueError, match="non-finite"):
+        read_gaussian_ply(ply_path)
+
+
+def test_gaussian_support_half_extents_rejects_overflow_scales():
+    class _DummyData:
+        count = 1
+        columns = {
+            "scale_0": np.array([400.0], dtype=np.float32),
+            "scale_1": np.array([0.0], dtype=np.float32),
+            "scale_2": np.array([0.0], dtype=np.float32),
+            "rot_0": np.array([1.0], dtype=np.float32),
+            "rot_1": np.array([0.0], dtype=np.float32),
+            "rot_2": np.array([0.0], dtype=np.float32),
+            "rot_3": np.array([0.0], dtype=np.float32),
+            "opacity": np.array([10.0], dtype=np.float32),
+        }
+
+    with pytest.raises(ValueError, match="non-finite support extents"):
+        stitched._gaussian_support_half_extents(_DummyData(), None, 1.0, "Z")
+
+
+def test_tile_buckets_clamp_to_grid_bounds_and_no_zero_width_tiles():
+    from gs_tiled_depth.tiling import _tile_grid, _tile_grid_3d
+
+    tiles_2d = _tile_grid(
+        np.array([0.0, 0.0, 0.0]),
+        np.array([2.0, 2.0, 1.0]),
+        1.0,
+        0.1,
+        None,
+        None,
+    )
+    assert set(tiles_2d.keys()) == {(0, 0), (0, 1), (1, 0), (1, 1)}
+
+    tiles_3d = _tile_grid_3d(
+        np.array([0.0, 0.0, 0.0]),
+        np.array([2.0, 2.0, 2.0]),
+        1.0,
+        1.0,
+        np.array([0.0, 0.0]),
+        0.0,
+    )
+    assert (2, 0, 0) not in tiles_3d
+    assert (1, 1, 1) in tiles_3d
+
+    # Point strictly on maximum boundary plus a huge-support Gaussian must stay in grid_bounds.
+    positions = np.array([[0.5, 0.5, 0.5], [2.0, 2.0, 2.0]], dtype=np.float64)
+    support = np.array([[1000.0, 1000.0, 1000.0], [0.0, 0.0, 0.0]], dtype=np.float64)
+    grid_bounds_2d = (np.array([0, 0]), np.array([1, 1]))
+    _, buckets_2d = stitched._tile_gaussian_buckets_2d(
+        positions[:, 0],
+        positions[:, 1],
+        np.array([0.0, 0.0]),
+        1.0,
+        0.0,
+        None,
+        support,
+        None,
+        grid_bounds_2d,
+    )
+    assert set(buckets_2d.keys()) == {(0, 0), (0, 1), (1, 0), (1, 1)}
+    assert 1 in buckets_2d[(1, 1)]
+
+    grid_bounds_3d = (np.array([0, 0, 0]), np.array([1, 1, 1]))
+    _, buckets_3d = stitched._tile_gaussian_buckets_3d(
+        positions,
+        np.array([0.0, 0.0, 0.0]),
+        np.array([1.0, 1.0, 1.0]),
+        np.zeros(3),
+        None,
+        support,
+        None,
+        grid_bounds_3d,
+    )
+    assert set(buckets_3d.keys()).issubset(set(tiles_3d.keys()))
+    assert 1 in buckets_3d[(1, 1, 1)]
+
+
+def test_generation_metadata_distinguishes_hybrid_median_backend():
+    common = {
+        "source_sha256": "abc",
+        "tile_size": 1.0,
+        "overlap": 0.1,
+        "voxel_size": 0.05,
+        "views": 8,
+        "resolution": (64, 64),
+        "fov_degrees": 60.0,
+        "alpha_threshold": 0.5,
+        "camera_margin": 1.1,
+        "clip_radius_factor": 2.0,
+        "truncation_voxels": 4.0,
+        "anchor_center": None,
+        "anchor_size": None,
+        "weld_match_tolerance_voxels": 0.5,
+        "seam_plane_tolerance_voxels": 0.5,
+        "normalization_scale": 1.0,
+        "normalization_center": np.zeros(3),
+        "normalized_tile_size": 1.0,
+        "normalized_overlap": 0.1,
+        "normalized_voxel_size": 0.05,
+        "depth_method": "hybrid",
+        "camera_layout": "orbit",
+        "nbv_settings": {},
+        "meters_per_unit": 1.0,
+        "tsdf_backend": "open3d_scalable",
+        "tsdf_settings": {},
+        "use_3d_tiling": False,
+        "vertical_tile_size": None,
+        "vertical_overlap": 0.0,
+        "vertical_grid_origin": 0.0,
+        "normalized_vertical_origin": None,
+        "floater_removal": {"enabled": False},
+        "tile_simplification_enabled": False,
+        "tile_simplification_ratio": 1.0,
+        "tile_simplification_preserve_border": True,
+        "up_axis": "Z",
+        "selected_tiles": None,
+        "stereo_settings": {"model": "dummy"},
+    }
+    meta_torch = stitched._build_generation_metadata(**common, median_backend="torch")
+    meta_warp = stitched._build_generation_metadata(**common, median_backend="warp")
+    assert meta_torch != meta_warp
+    assert meta_warp["virtual_depth_median_backend"] == "warp"

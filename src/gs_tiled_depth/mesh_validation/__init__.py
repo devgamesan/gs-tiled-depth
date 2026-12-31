@@ -571,13 +571,25 @@ def validate_usd_readback(
     # USD stores local float32 coordinates shifted by bounding-box center.
     bounds_scale = float(np.max(np.abs(expected_v))) if len(expected_v) else 1.0
     float32_tol = max(1e-5, bounds_scale * 2e-6)
+    expected_report = validate_mesh_topology(
+        expected_mesh, voxel_size=voxel_size, settings=settings
+    )
     readback_report = validate_mesh_topology(loaded, voxel_size=voxel_size, settings=settings)
+    expected_counts = expected_report["counts"]
+    readback_counts = readback_report["counts"]
+    topology_regressions = {
+        key: {"before": int(expected_counts[key]), "after": int(readback_counts[key])}
+        for key in _TRACKED_DEFECT_KEYS
+        if readback_counts[key] > expected_counts[key]
+    }
+    topology_preserved = len(topology_regressions) == 0
 
     passed = (
         vertex_match
         and face_match
         and face_exact_match
         and (max_coord_error is None or max_coord_error <= float32_tol)
+        and topology_preserved
     )
     return {
         "passed": bool(passed),
@@ -587,6 +599,8 @@ def validate_usd_readback(
         "face_indices_exact_match": bool(face_exact_match),
         "max_coordinate_error": max_coord_error,
         "coordinate_tolerance": float32_tol,
+        "topology_preserved": bool(topology_preserved),
+        "topology_regressions": topology_regressions,
         "topology": readback_report,
     }
 

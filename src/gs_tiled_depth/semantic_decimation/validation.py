@@ -167,8 +167,8 @@ def _validate_patch_boundary(
     if preserve_border:
         if len(after_keys) > before_keys_len:
             return "boundary_changed"
-        if len(before_boundary):
-            if not len(after_boundary):
+        if np.any(before_boundary):
+            if not np.any(after_boundary):
                 return "boundary_changed"
             before_bpts = before_v[before_boundary]
             after_bpts = after_v[after_boundary]
@@ -284,6 +284,15 @@ def _run_patch_replay_and_validate(
             cur_bu, cur_bv = _unpack_boundary_edges(cur_bound_mask, cur_bound_keys)
         else:
             cur_bu, cur_bv = cur_bound_u, cur_bound_v
+    elif np.any(local_shared):
+        if cur_bound_u is None or cur_bound_v is None:
+            cur_bound_mask, cur_bound_keys, _, _ = topology_with_boundary(local_f, n_verts)
+            all_bu, all_bv = _unpack_boundary_edges(cur_bound_mask, cur_bound_keys)
+        else:
+            all_bu, all_bv = cur_bound_u, cur_bound_v
+        touches = local_shared[all_bu] | local_shared[all_bv]
+        cur_bu = all_bu[touches]
+        cur_bv = all_bv[touches]
     else:
         cur_bu = np.empty(0, dtype=np.int32)
         cur_bv = np.empty(0, dtype=np.int32)

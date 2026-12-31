@@ -18,7 +18,7 @@ def _tile_grid(minimum, maximum, tile_size, voxel_size, anchor_center, anchor_si
             * voxel_size
         )
     low = np.floor((horizontal_minimum - origin) / tile_size).astype(int)
-    high = np.floor((horizontal_maximum - origin) / tile_size).astype(int)
+    high = np.maximum(np.ceil((horizontal_maximum - origin) / tile_size).astype(int) - 1, low)
     tiles = {}
     for first in range(low[0], high[0] + 1):
         for second in range(low[1], high[1] + 1):
@@ -43,7 +43,7 @@ def _tile_grid_3d(
     origin = np.asarray((*horizontal_origin, vertical_origin), dtype=np.float64)
     sizes = np.asarray((tile_size, tile_size, vertical_tile_size), dtype=np.float64)
     low = np.floor((minimum - origin) / sizes).astype(int)
-    high = np.floor((maximum - origin) / sizes).astype(int)
+    high = np.maximum(np.ceil((maximum - origin) / sizes).astype(int) - 1, low)
     tiles = {}
     for first in range(low[0], high[0] + 1):
         for second in range(low[1], high[1] + 1):
@@ -113,6 +113,30 @@ def _tile_gaussian_indices_3d(positions, lower, upper, overlap) -> np.ndarray:
     return np.flatnonzero(keep)
 
 
+def _tile_offset_ranges(core_tile, maximum_extent, overlap, sizes, grid_bounds):
+    if not np.all(np.isfinite(maximum_extent)) or np.any(maximum_extent < 0):
+        raise ValueError("Gaussian support half-extents must be finite and non-negative")
+    reach_f = np.ceil((maximum_extent + overlap) / sizes)
+    if not np.all(np.isfinite(reach_f)):
+        raise ValueError("Tile reach overflowed due to extreme Gaussian support extents")
+    if grid_bounds is None:
+        return [range(-int(limit), int(limit) + 1) for limit in reach_f]
+    grid_low, grid_high = grid_bounds
+    ranges = []
+    for d in range(len(sizes)):
+        g_lo = int(grid_low[d])
+        g_hi = int(grid_high[d])
+        c_d = core_tile[d]
+        span = max(g_hi - c_d, c_d - g_lo, 0)
+        limit = int(min(float(reach_f[d]), float(span) + 1.0))
+        lo = max(-limit, g_lo - c_d)
+        hi = min(limit, g_hi - c_d)
+        if c_d == g_hi + 1 and lo > hi:
+            lo = hi = -1
+        ranges.append(range(lo, hi + 1))
+    return ranges
+
+
 def _tile_gaussian_buckets_3d(
     positions,
     origin,
@@ -121,6 +145,7 @@ def _tile_gaussian_buckets_3d(
     source_indices=None,
     support_half_extents=None,
     eligible=None,
+    grid_bounds=None,
 ):
     """Assign each Gaussian support to every intersecting 3D tile."""
     core_keys = np.floor((positions - origin) / sizes).astype(np.int32)
@@ -131,6 +156,7 @@ def _tile_gaussian_buckets_3d(
 
     buckets: dict[tuple[int, int, int], list[np.ndarray]] = {}
     core_counts = {}
+    grid_high = None if grid_bounds is None else tuple(int(v) for v in grid_bounds[1])
     for start, stop in zip(group_starts, group_stops, strict=True):
         key = sorted_keys[start]
         core_tile = tuple(map(int, key))
@@ -144,8 +170,7 @@ def _tile_gaussian_buckets_3d(
         if not np.any(visible):
             continue
         maximum_extent = extents[visible].max(axis=0)
-        reach = np.ceil((maximum_extent + overlap) / sizes).astype(np.int64)
-        ranges = [range(-limit, limit + 1) for limit in reach]
+        ranges = _tile_offset_ranges(core_tile, maximum_extent, overlap, sizes, grid_bounds)
         for x_offset in ranges[0]:
             for y_offset in ranges[1]:
                 for z_offset in ranges[2]:
@@ -156,9 +181,14 @@ def _tile_gaussian_buckets_3d(
                     )
                     lower = origin + np.asarray(tile) * sizes - overlap
                     upper = origin + (np.asarray(tile) + 1) * sizes + overlap
-                    selected = visible & np.all(
-                        (points + extents >= lower) & (points - extents < upper), axis=1
-                    )
+                    if grid_high is not None and any(tile[d] == grid_high[d] for d in range(3)):
+                        upper_inc = np.asarray([tile[d] == grid_high[d] for d in range(3)])
+                        in_upper = np.where(
+                            upper_inc, points - extents <= upper, points - extents < upper
+                        )
+                    else:
+                        in_upper = points - extents < upper
+                    selected = visible & np.all((points + extents >= lower) & in_upper, axis=1)
                     if np.any(selected):
                         buckets.setdefault(tile, []).append(indices[selected])
     candidate_indices = {tile: np.sort(np.concatenate(chunks)) for tile, chunks in buckets.items()}
@@ -178,6 +208,7 @@ def _tile_gaussian_buckets_2d(
     source_indices=None,
     support_half_extents=None,
     eligible=None,
+    grid_bounds=None,
 ):
     """Assign each Gaussian support to every intersecting 2D tile."""
     positions = np.column_stack((x, y))
@@ -190,6 +221,7 @@ def _tile_gaussian_buckets_2d(
 
     buckets: dict[tuple[int, int], list[np.ndarray]] = {}
     core_counts = {}
+    grid_high = None if grid_bounds is None else tuple(int(v) for v in grid_bounds[1])
     for start, stop in zip(group_starts, group_stops, strict=True):
         core_tile = tuple(map(int, sorted_keys[start]))
         core_counts[core_tile] = int(stop - start)
@@ -204,16 +236,20 @@ def _tile_gaussian_buckets_2d(
         if not np.any(visible):
             continue
         maximum_extent = extents[visible].max(axis=0)
-        reach = np.ceil((maximum_extent + overlap) / sizes).astype(np.int64)
-        ranges = [range(-limit, limit + 1) for limit in reach]
+        ranges = _tile_offset_ranges(core_tile, maximum_extent, overlap, sizes, grid_bounds)
         for x_offset in ranges[0]:
             for y_offset in ranges[1]:
                 tile = (core_tile[0] + x_offset, core_tile[1] + y_offset)
                 lower = origin + np.asarray(tile) * sizes - overlap
                 upper = origin + (np.asarray(tile) + 1) * sizes + overlap
-                selected = visible & np.all(
-                    (points + extents >= lower) & (points - extents < upper), axis=1
-                )
+                if grid_high is not None and any(tile[d] == grid_high[d] for d in range(2)):
+                    upper_inc = np.asarray([tile[d] == grid_high[d] for d in range(2)])
+                    in_upper = np.where(
+                        upper_inc, points - extents <= upper, points - extents < upper
+                    )
+                else:
+                    in_upper = points - extents < upper
+                selected = visible & np.all((points + extents >= lower) & in_upper, axis=1)
                 if np.any(selected):
                     buckets.setdefault(tile, []).append(indices[selected])
     candidate_indices = {tile: np.sort(np.concatenate(chunks)) for tile, chunks in buckets.items()}

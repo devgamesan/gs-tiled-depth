@@ -260,3 +260,228 @@ def test_apply_pipeline_drops_face_semantic_arrays_before_simplification(monkeyp
     assert "confidences" not in sidecar
     assert "views" not in sidecar
     assert "voxel_field" in sidecar
+
+
+def test_resume_remeshing_disabled_shrinkwrap_restores_protection_and_sidecar(
+    monkeypatch, tmp_path
+):
+    from gs_tiled_depth import meshops, semantic_inference
+
+    config = _base_config()
+    post = config["pipelines"]["mesh_postprocess"]
+    post["cleaning"]["enabled"] = False
+    post["hole_filling"]["enabled"] = False
+    post["smoothing"]["enabled"] = False
+    post["simplification"]["enabled"] = False
+    post["remeshing"] = {"enabled": False}
+    post["local_shrinkwrap"] = {"enabled": True}
+    post["plane_flattening"]["floor"] = False
+    post["plane_flattening"]["walls"] = False
+    post["plane_flattening"]["ceiling"] = False
+    post["plane_flattening"]["semantic"]["enabled"] = True
+
+    mesh = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+    sidecar_path = tmp_path / "semantic_sidecar_cafebabe1234.npz"
+    sidecar = {
+        "labels": np.full(len(mesh.faces), 3, dtype=np.int32),
+        "confidences": np.full(len(mesh.faces), 0.9, dtype=np.float32),
+        "views": np.full(len(mesh.faces), 2, dtype=np.int32),
+        "voxel_field": {
+            "centers": np.zeros((1, 3), dtype=np.float32),
+            "scores": np.ones((1, 5), dtype=np.float32),
+            "normals": np.array([[0, 1, 0]], dtype=np.float32),
+            "view_counts": np.array([2], dtype=np.int32),
+            "voxel_size": 0.04,
+        },
+        "model": "dummy",
+        "commit": "abc",
+        "camera_count": 2,
+        "inference_seconds": 0.5,
+    }
+    monkeypatch.setattr(semantic_inference, "_sidecar_cache_key", lambda *a, **kw: "cafebabe123456")
+    monkeypatch.setattr(semantic_inference, "run_semantic_inference", lambda *a, **kw: sidecar)
+    semantic_inference._save_sidecar(sidecar_path, "cafebabe123456", sidecar)
+
+    observed: dict = {}
+
+    def spy_shrinkwrap(m, _stage, **kw):
+        observed["semantic_data"] = kw.get("semantic_data")
+        observed["protected_face_mask"] = kw.get("protected_face_mask")
+        return m
+
+    monkeypatch.setattr(meshops, "shrinkwrap_mesh", spy_shrinkwrap)
+    ckpt_dir = tmp_path / "ckpt"
+    semantic_context = {
+        "work_dir": str(tmp_path),
+        "source_sha256": "abc",
+        "up_axis": "Y",
+        "voxel_size": 0.02,
+    }
+    apply_pipeline(
+        mesh.copy(),
+        config,
+        checkpoint_dir=ckpt_dir,
+        checkpoint_base_key="base-key",
+        semantic_context=semantic_context,
+    )
+    assert observed["semantic_data"] is not None
+    assert len(observed["semantic_data"]["labels"]) == len(mesh.faces)
+
+    # Save a checkpoint right before local_shrinkwrap with shrinkwrap_protected_mask.
+    (ckpt_dir / "postprocess-local_shrinkwrap.npz").unlink()
+    observed.clear()
+    reused: list[str] = []
+    apply_pipeline(
+        mesh.copy(),
+        config,
+        checkpoint_dir=ckpt_dir,
+        checkpoint_base_key="base-key",
+        reused_stages=reused,
+        semantic_context=semantic_context,
+    )
+    assert reused == ["semantic"]
+    assert observed["semantic_data"] is not None
+    assert "labels" in observed["semantic_data"]
+    assert len(observed["semantic_data"]["labels"]) == len(mesh.faces)
+
+
+def test_tolerance_simplification_seam_planes_and_final_topology(monkeypatch, tmp_path):
+    from gs_tiled_depth import meshops, stitched
+
+    config = _base_config()
+    post = config["pipelines"]["mesh_postprocess"]
+    post["cleaning"]["enabled"] = False
+    post["hole_filling"]["enabled"] = False
+    post["smoothing"]["enabled"] = False
+    post["remeshing"] = {"enabled": False}
+    post["local_shrinkwrap"] = {"enabled": False}
+    post["plane_flattening"]["floor"] = True
+    post["plane_flattening"]["semantic"]["enabled"] = False
+    post["simplification"] = {
+        "enabled": True,
+        "mode": "tolerance",
+        "target_face_ratio": 0.5,
+        "target_face_count": None,
+        "preserve_border": True,
+        "partitioned": False,
+        "tolerance": {"post_plane_flattening": True},
+    }
+
+    # Verify stage key changes when seam_planes changes for tolerance simplification.
+    enabled = [("simplification", meshops.simplify_mesh, post["simplification"])]
+    keys_none = meshops._compute_postprocess_stage_keys(
+        enabled,
+        "base",
+        config,
+        remeshing_enabled=False,
+        post_plane_flattening=True,
+        shrinkwrap_enabled=False,
+        stairs_enabled=False,
+        stairs_mode="flatten",
+        seam_planes=None,
+        seam_tolerance=0.01,
+    )
+    keys_with = meshops._compute_postprocess_stage_keys(
+        enabled,
+        "base",
+        config,
+        remeshing_enabled=False,
+        post_plane_flattening=True,
+        shrinkwrap_enabled=False,
+        stairs_enabled=False,
+        stairs_mode="flatten",
+        seam_planes={0: np.array([1.0])},
+        seam_tolerance=0.01,
+    )
+    assert keys_none["simplification"] != keys_with["simplification"]
+
+    # Verify stitched._run_postprocess_and_write_output builds seam_planes and picks
+    # simplification as mesh_topology["final"] when post_plane_flattening=True.
+    mesh = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+    captured: dict = {}
+
+    def fake_apply_pipeline(_m, _cfg, **kw):
+        captured["seam_planes"] = kw["seam_planes"]
+        kw["stage_topology"]["plane_flattening"] = {"boundary_edges": 9, "non_manifold_edges": 1}
+        kw["stage_topology"]["simplification"] = {"boundary_edges": 0, "non_manifold_edges": 0}
+        return mesh
+
+    monkeypatch.setattr(stitched, "apply_pipeline", fake_apply_pipeline)
+    monkeypatch.setattr(stitched, "save_mesh_atomic", lambda *_a, **_kw: None)
+
+    cfg = stitched._StitchedRunConfig(
+        source=tmp_path / "in.ply",
+        up_axis="Z",
+        meters_per_unit=1.0,
+        device=stitched.torch.device("cpu"),
+        reconstruction=config["pipelines"]["reconstruction"],
+        tiling=config["pipelines"]["reconstruction"]["tiling"],
+        depth=config["pipelines"]["reconstruction"]["virtual_depth"],
+        tsdf=config["pipelines"]["reconstruction"]["tsdf"],
+        tile_simplification_enabled=False,
+        tile_simplification_ratio=1.0,
+        tile_simplification_preserve_border=True,
+        use_3d_tiling=False,
+        camera_layout="orbit",
+        nbv_settings={},
+        depth_method="expected",
+        median_backend=None,
+        stereo_settings=None,
+        anchor_center=None,
+        anchor_size=None,
+        tile_size=1.0,
+        overlap=0.1,
+        voxel_size=0.05,
+        views=4,
+        resolution=(64, 64),
+        fov_degrees=60.0,
+        alpha_threshold=0.5,
+        camera_margin=1.1,
+        clip_radius_factor=2.0,
+        truncation_voxels=4.0,
+        tsdf_backend="open3d_scalable",
+        tsdf_settings={},
+        weld_match_tolerance_voxels=0.5,
+        seam_plane_tolerance_voxels=0.5,
+        report={},
+    )
+    tiles = {
+        (0, 0): (
+            np.array([0.0, 0.0]),
+            np.array([1.0, 1.0]),
+            np.array([-np.inf, -np.inf]),
+            np.array([1.0, np.inf]),
+        ),
+        (1, 0): (
+            np.array([1.0, 0.0]),
+            np.array([2.0, 1.0]),
+            np.array([1.0, -np.inf]),
+            np.array([np.inf, np.inf]),
+        ),
+    }
+    stitched._run_postprocess_and_write_output(
+        cfg,
+        config,
+        [mesh],
+        output=tmp_path / "out.usdc",
+        overwrite=True,
+        run_root=tmp_path,
+        stitched_key="stitched",
+        source_origin=np.zeros(3),
+        mesh_topology={"stitched": {"boundary_edges": 12, "non_manifold_edges": 2}},
+        tiles=tiles,
+        coordinate_transform=np.eye(3),
+        normalization_scale=1.0,
+        semantic_context=None,
+        hole_evidence=None,
+        capture=None,
+        capture_mesh=lambda *_a: None,
+        tile_reports=[],
+        generation={},
+        run_gpu_peak_memory_bytes=0,
+        started=0.0,
+        profiler=None,
+    )
+    assert captured["seam_planes"] is not None
+    np.testing.assert_allclose(captured["seam_planes"][0], [1.0])
+    assert cfg.report["mesh_topology"]["final"] == {"boundary_edges": 0, "non_manifold_edges": 0}

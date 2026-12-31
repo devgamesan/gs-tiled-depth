@@ -612,6 +612,8 @@ def test_cli_validate_topology_and_usd_readback(tmp_path):
 
     readback = validate_usd_readback(input_usd, mesh, voxel_size=0.03)
     assert readback["passed"] is True
+    assert readback["topology_preserved"] is True
+    assert readback["topology_regressions"] == {}
     assert readback["vertex_count_match"] is True
     assert readback["face_count_match"] is True
 
@@ -638,6 +640,138 @@ def test_cli_validate_topology_and_usd_readback(tmp_path):
     data = json.loads(report_path.read_text(encoding="utf-8"))
     assert data["mode"] == "repair"
     assert data["after"]["is_valid_open_manifold"] is True
+
+
+def test_validate_usd_readback_fails_on_topology_regression(tmp_path):
+    # Vertex 1 collapses onto vertex 0 under float32 quantization shifted by x=1000.
+    mesh = trimesh.Trimesh(
+        vertices=np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [1e-5, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1000.0, 1.0, 0.0],
+            ],
+            dtype=np.float64,
+        ),
+        faces=np.array([[0, 1, 2], [1, 3, 2]], dtype=np.int64),
+        process=False,
+    )
+    out_usd = tmp_path / "regress.usdc"
+    save_mesh_atomic(mesh, out_usd, _base_config(), overwrite=True)
+
+    readback = validate_usd_readback(out_usd, mesh, voxel_size=0.03)
+    assert readback["topology_preserved"] is False
+    assert readback["passed"] is False
+    assert readback["topology_regressions"]["degenerate_faces"] == {"before": 0, "after": 1}
+
+
+def test_repair_multiple_t_junctions_on_same_host_edge():
+    from gs_tiled_depth.mesh_repair import repair_mesh_topology
+
+    # One long host edge (0 -> 1) along y=0 with two T-junction vertices (3, 4) sitting on it.
+    vertices = np.array(
+        [
+            [0.0, 0.0, 0.0],  # 0
+            [3.0, 0.0, 0.0],  # 1
+            [1.5, 2.0, 0.0],  # 2 (host triangle [0, 1, 2])
+            [1.0, 0.0, 0.0],  # 3 (T-junction on edge 0-1)
+            [2.0, 0.0, 0.0],  # 4 (second T-junction on edge 0-1)
+            [1.5, -1.0, 0.0],  # 5
+        ],
+        dtype=np.float64,
+    )
+    faces = np.array(
+        [
+            [0, 1, 2],
+            [0, 5, 3],
+            [3, 5, 4],
+            [4, 5, 1],
+        ],
+        dtype=np.int64,
+    )
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    metrics: dict = {}
+    repaired = repair_mesh_topology(
+        mesh,
+        {"enabled": True, "mode": "repair", "max_t_junction_face_growth_ratio": 1.0},
+        voxel_size=0.03,
+        metrics=metrics,
+    )
+    after = validate_mesh_topology(repaired, voxel_size=0.03)
+    assert after["counts"]["t_junctions"] == 0
+    assert len(repaired.faces) == 6
+
+
+def test_usd_empty_export_and_left_handed_readback(tmp_path):
+    from pxr import Gf, Usd, UsdGeom
+
+    empty_mesh = trimesh.Trimesh(
+        vertices=np.empty((0, 3), dtype=np.float64),
+        faces=np.empty((0, 3), dtype=np.int64),
+        process=False,
+    )
+    empty_usd = tmp_path / "empty.usdc"
+    save_mesh_atomic(empty_mesh, empty_usd, _base_config(), overwrite=True)
+    assert empty_usd.is_file()
+
+    lh_usd = tmp_path / "left_handed.usdc"
+    stage = Usd.Stage.CreateNew(str(lh_usd))
+    UsdGeom.SetStageUpAxis(stage, "Z")
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    m = UsdGeom.Mesh.Define(stage, "/Tri")
+    m.CreatePointsAttr([Gf.Vec3f(0, 0, 0), Gf.Vec3f(1, 0, 0), Gf.Vec3f(0, 1, 0)])
+    m.CreateFaceVertexCountsAttr([3])
+    m.CreateFaceVertexIndicesAttr([0, 1, 2])
+    m.CreateOrientationAttr(UsdGeom.Tokens.leftHanded)
+    stage.GetRootLayer().Save()
+
+    from gs_tiled_depth.meshio import load_mesh
+
+    loaded = load_mesh(lh_usd)
+    # Reversing [0, 1, 2] -> [2, 1, 0] flips the normal from +Z to -Z.
+    np.testing.assert_array_equal(loaded.faces, [[2, 1, 0]])
+
+
+def test_self_intersections_detects_folded_edge_and_shared_vertex_pierce():
+    # Folded 180-degree pair sharing edge (0, 1) in z=0 plane with opposite vertices on same side.
+    folded = trimesh.Trimesh(
+        vertices=np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.5, 1.0, 0.0],
+                [0.4, 0.8, 0.0],
+            ],
+            dtype=np.float64,
+        ),
+        faces=np.array([[0, 1, 2], [0, 3, 1]], dtype=np.int64),
+        process=False,
+    )
+    rep_folded = validate_mesh_topology(folded, voxel_size=0.03)
+    assert rep_folded["counts"]["self_intersections"] == 1
+
+    # Single shared vertex 0; opposite edge (3, 4) of triangle 1 pierces interior of triangle 0.
+    piercing = trimesh.Trimesh(
+        vertices=np.array(
+            [
+                [0.0, 0.0, 0.0],  # shared vertex 0
+                [2.0, -1.0, 0.0],  # 1
+                [2.0, 1.0, 0.0],  # 2
+                [1.0, 0.0, -1.0],  # 3
+                [1.0, 0.0, 1.0],  # 4
+            ],
+            dtype=np.float64,
+        ),
+        faces=np.array([[0, 1, 2], [0, 3, 4]], dtype=np.int64),
+        process=False,
+    )
+    rep_pierce = validate_mesh_topology(piercing, voxel_size=0.03)
+    assert rep_pierce["counts"]["self_intersections"] == 1
+
+    # Clean open quad must remain 0 self-intersections.
+    rep_quad = validate_mesh_topology(_open_quad_mesh(), voxel_size=0.03)
+    assert rep_quad["counts"]["self_intersections"] == 0
 
 
 def test_non_manifold_vertex_fans_fast_path_parity():

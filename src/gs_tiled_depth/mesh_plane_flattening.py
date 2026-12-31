@@ -442,18 +442,27 @@ def _reproject_semantic_safe(
     src_mesh: trimesh.Trimesh | None,
     dst_mesh: trimesh.Trimesh,
     voxel_size: float,
+    *,
+    device: str | None = None,
+    transfer_backend: str = "auto",
 ) -> dict | None:
     if semantic_data is None:
         return None
     n_src = len(semantic_data["labels"])
-    if len(dst_mesh.faces) == n_src:
+    if src_mesh is not None and dst_mesh.faces is src_mesh.faces and len(dst_mesh.faces) == n_src:
         return semantic_data
     if "voxel_field" in semantic_data or (
         "face_centroids" in semantic_data and "probs" in semantic_data
     ):
         from .semantic_inference import reproject_semantic_labels
 
-        return reproject_semantic_labels(semantic_data, dst_mesh, voxel_size)
+        return reproject_semantic_labels(
+            semantic_data,
+            dst_mesh,
+            voxel_size,
+            device=device,
+            transfer_backend=transfer_backend,
+        )
     if src_mesh is not None and len(src_mesh.faces) == n_src and len(dst_mesh.faces):
         from scipy.spatial import cKDTree
 
@@ -485,6 +494,7 @@ def flatten_mesh_planes(
     semantic_data: dict | None = None,
     semantic_settings: dict | None = None,
     face_protection: _FaceProtection | None = None,
+    device: str | None = None,
 ) -> trimesh.Trimesh:
     """Correct surfaces, reconcile their junctions and retriangulate planar interiors."""
     from .intersections import align_intersections
@@ -635,7 +645,15 @@ def flatten_mesh_planes(
 
         gc.collect()
         _trim_free_heap_pages()
-        box_semantic = _reproject_semantic_safe(semantic_data, semantic_src_mesh, mesh, voxel_size)
+        transfer_backend = str((semantic_settings or {}).get("transfer_backend", "auto"))
+        box_semantic = _reproject_semantic_safe(
+            semantic_data,
+            semantic_src_mesh,
+            mesh,
+            voxel_size,
+            device=device,
+            transfer_backend=transfer_backend,
+        )
         if not use_stair_replace:
             del semantic_src_mesh
             semantic_src_mesh = None
@@ -687,8 +705,14 @@ def flatten_mesh_planes(
         from .mesh_simplification import _trim_free_heap_pages
         from .stair_mesh_replacement import replace_stairs_with_mesh
 
+        transfer_backend = str((semantic_settings or {}).get("transfer_backend", "auto"))
         stair_semantic = _reproject_semantic_safe(
-            semantic_data, semantic_src_mesh, mesh, voxel_size
+            semantic_data,
+            semantic_src_mesh,
+            mesh,
+            voxel_size,
+            device=device,
+            transfer_backend=transfer_backend,
         )
         del semantic_src_mesh
         semantic_src_mesh = None

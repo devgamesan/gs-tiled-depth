@@ -344,6 +344,11 @@ def _decimate_single_patch(
             intra_pass2_accepted = True
 
     final_v_err_m = _query_closest_distances(scene_orig, chosen["vertices"])
+    if len(chosen["faces"]):
+        chosen_face_centers = chosen["vertices"][chosen["faces"]].mean(axis=1)
+        face_err_m = _query_closest_distances(scene_orig, chosen_face_centers)
+        for corner in range(3):
+            np.maximum.at(final_v_err_m, chosen["faces"][:, corner], face_err_m)
     if has_base_err:
         final_v_err_m = final_v_err_m + chosen["cand_max_init_err"]
 
