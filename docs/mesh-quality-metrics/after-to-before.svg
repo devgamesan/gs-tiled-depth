@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 190" role="img" aria-labelledby="title desc">
+  <title id="title">After-to-before surface distance</title>
+  <desc id="desc">Sample points on the after surface project to their closest points on the before surface. The arrows show the reverse one-way distances.</desc>
+  <rect width="520" height="190" rx="14" fill="#f4f7fb"/><text x="22" y="31" font-family="sans-serif" font-size="17" font-weight="bold" fill="#172b4d">Samples on after → closest before point</text>
+  <path d="M65 135Q170 55 275 130" fill="none" stroke="#3274c8" stroke-width="5"/><path d="M230 135Q335 55 440 130" fill="none" stroke="#ef8d32" stroke-width="5"/>
+  <g fill="#a85a0c"><circle cx="290" cy="102" r="5"/><circle cx="350" cy="82" r="5"/><circle cx="410" cy="111" r="5"/></g><g stroke="#b33b43" stroke-dasharray="4 3"><path d="M290 102L125 96"/><path d="M350 82L185 83"/><path d="M410 111L245 111"/></g>
+  <text x="82" y="160" font-family="sans-serif" font-size="14" fill="#174b91">before surface</text><text x="322" y="160" font-family="sans-serif" font-size="14" fill="#8b4d0c">after samples</text>
+</svg>

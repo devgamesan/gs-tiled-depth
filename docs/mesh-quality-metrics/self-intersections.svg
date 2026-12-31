@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 190" role="img" aria-labelledby="title desc">
+  <title id="title">Mesh self-intersection</title>
+  <desc id="desc">Two non-adjacent triangular surface patches cross. The self-intersection result indicates whether such intersections exist in a mesh.</desc>
+  <rect width="520" height="190" rx="14" fill="#f4f7fb"/><text x="22" y="31" font-family="sans-serif" font-size="17" font-weight="bold" fill="#172b4d">Do non-adjacent faces cross?</text>
+  <path d="M105 135L255 58L405 135z" fill="#3274c8" fill-opacity=".48" stroke="#245a9f" stroke-width="3"/><path d="M165 55L345 55L255 155z" fill="#ef8d32" fill-opacity=".5" stroke="#ad5d12" stroke-width="3"/>
+  <circle cx="255" cy="105" r="8" fill="#b92736"/><path d="M267 104h95" stroke="#b92736" stroke-width="2"/><text x="370" y="110" font-family="sans-serif" font-size="14" fill="#9d2d26">crossing</text>
+</svg>

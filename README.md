@@ -238,7 +238,9 @@ for details.
 
 Use [`tools/compare_mesh_quality.py`](tools/compare_mesh_quality.py) to compare
 mesh quality and collision-related defects. For metrics, input units, options,
-and benchmark usage, see the [tool documentation](tools/README.md).
+and benchmark usage, see the [tool documentation](tools/README.md). For an
+explanation of every reported metric and how to interpret it, see the
+[mesh quality metrics guide](docs/mesh-quality-metrics.md).
 
 ## Run one mesh postprocessing stage
 
