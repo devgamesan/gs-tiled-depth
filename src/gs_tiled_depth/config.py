@@ -333,7 +333,11 @@ def _validate(config: dict[str, Any]) -> None:
                 "baseline_ratio",
                 "baseline_units",
                 "reprojection_threshold",
+                "min_disparity",
+                "min_alpha",
                 "hybrid_spread_voxels",
+                "hybrid_fill_invalid_median",
+                "hybrid_max_depth_diff_ratio",
                 "inference_max_size",
                 "hybrid_min_uncertain_ratio",
             },
@@ -373,10 +377,39 @@ def _validate(config: dict[str, Any]) -> None:
                 0.0,
                 minimum_inclusive=False,
             )
+        if "min_disparity" in stereo:
+            _finite_number(
+                stereo["min_disparity"],
+                "virtual_depth.stereo.min_disparity",
+                0.0,
+                minimum_inclusive=False,
+            )
+        if "min_alpha" in stereo and stereo["min_alpha"] is not None:
+            _finite_number(
+                stereo["min_alpha"],
+                "virtual_depth.stereo.min_alpha",
+                0.0,
+                maximum=1.0,
+            )
         if "hybrid_spread_voxels" in stereo:
             _finite_number(
                 stereo["hybrid_spread_voxels"],
                 "virtual_depth.stereo.hybrid_spread_voxels",
+                0.0,
+                minimum_inclusive=False,
+            )
+        if "hybrid_fill_invalid_median" in stereo:
+            _boolean(
+                stereo["hybrid_fill_invalid_median"],
+                "virtual_depth.stereo.hybrid_fill_invalid_median",
+            )
+        if (
+            "hybrid_max_depth_diff_ratio" in stereo
+            and stereo["hybrid_max_depth_diff_ratio"] is not None
+        ):
+            _finite_number(
+                stereo["hybrid_max_depth_diff_ratio"],
+                "virtual_depth.stereo.hybrid_max_depth_diff_ratio",
                 0.0,
                 minimum_inclusive=False,
             )

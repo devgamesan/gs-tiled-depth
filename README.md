@@ -102,13 +102,16 @@ defaults to `tue-mps/coco_panoptic_eomt_small_640_2x`; models are downloaded
 from Hugging Face on first run. Set `semantic.enabled` and `stairs` to `false`
 to run geometry-only plane flattening, or set `floor` to `false` to disable
 floor correction. See the [configuration guide](docs/configuration.md) for depth methods and
-postprocessing settings. Keep the default `median` depth method for general
-and outdoor scenes (wide depth ranges and sky can increase stereo floaters).
-For indoor or close-range scenes, `virtual_depth.method: hybrid` (or `stereo`)
-can improve detail around thin structures and sparse Gaussians; the first run
-with an empty TensorRT cache builds the FP16 engine (several minutes—around
-10 minutes on an RTX 3060), and subsequent runs reuse the cached engine in a
-few seconds.
+postprocessing settings. Keep the default `median` depth method for the fastest reconstruction and
+lowest floater ratio on general and outdoor scenes.
+Use `virtual_depth.method: hybrid` when you want stereo depth completion to
+reduce boundary edges and holes (indoor or outdoor scenes); quality gates limit
+floaters while falling back to `median` on occluded regions. Pure `stereo` has
+no `median` fallback, so tight indoor scenes may need looser gates in
+`virtual_depth.stereo` (see the configuration guide). The first `hybrid` or
+`stereo` run with an empty TensorRT cache builds the FP16 engine (several
+minutes—around 10 minutes on an RTX 3060), and subsequent runs reuse the cached
+engine in a few seconds.
 
 Set `pipelines.mesh_postprocess.remeshing.enabled` to `true` to try
 experimental adaptive remeshing of the assembled mesh. It runs after structural
