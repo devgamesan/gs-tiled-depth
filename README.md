@@ -13,6 +13,10 @@ as the standard logit-space `opacity` property or as the pre-activated
 large scenes in tiles, and joins the tile meshes. Completed tiles can be
 reused when resuming a run.
 
+Project dependencies and default pretrained models use licenses that permit
+commercial use, subject to their terms. See the
+[third-party license list](THIRD-PARTY-LICENSES.md) for details.
+
 ## Requirements
 
 - Linux x86_64, an NVIDIA GPU, and a compatible NVIDIA driver.

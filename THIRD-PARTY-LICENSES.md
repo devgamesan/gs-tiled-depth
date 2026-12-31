@@ -41,6 +41,15 @@ The optional `stereo` and `hybrid` virtual depth modes download commercially lic
 
 Note: Official DLNR pretrained weights were not adopted because their training datasets (SceneFlow / FlyingThings3D) restrict commercial use.
 
+## Pretrained semantic segmentation models (downloaded on demand or during Docker build)
+
+The Docker image pre-downloads these models, which are also the defaults in the sample configurations:
+
+| Model | Hugging Face repository | License |
+| --- | --- | --- |
+| `tue-mps/ade20k_semantic_eomt_large_512` | [tue-mps/ade20k_semantic_eomt_large_512](https://huggingface.co/tue-mps/ade20k_semantic_eomt_large_512) | MIT |
+| `tue-mps/coco_panoptic_eomt_small_640_2x` | [tue-mps/coco_panoptic_eomt_small_640_2x](https://huggingface.co/tue-mps/coco_panoptic_eomt_small_640_2x) | MIT |
+
 ## Development tools
 
 Development-only dependencies are not distributed with the package:
