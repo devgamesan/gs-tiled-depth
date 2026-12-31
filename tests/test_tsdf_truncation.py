@@ -164,7 +164,9 @@ def _slanted_plane_depth(
     return np.where((depth > 0.1) & (depth < 8.0), depth, 0.0)
 
 
-@pytest.mark.parametrize("backend", ["open3d_scalable", "open3d_tensor", "shared_grid"])
+@pytest.mark.parametrize(
+    "backend", ["open3d_scalable", "open3d_tensor", "shared_grid", "fvdb_sparse"]
+)
 @pytest.mark.parametrize("value", [0.25, 0.5, 1.0, 1.99])
 def test_truncation_voxels_rejects_below_minimum(tmp_path, backend, value):
     cfg = _sample_config(backend)
@@ -173,7 +175,9 @@ def test_truncation_voxels_rejects_below_minimum(tmp_path, backend, value):
         config_module.load_config(_write_config(tmp_path, cfg))
 
 
-@pytest.mark.parametrize("backend", ["open3d_scalable", "open3d_tensor", "shared_grid"])
+@pytest.mark.parametrize(
+    "backend", ["open3d_scalable", "open3d_tensor", "shared_grid", "fvdb_sparse"]
+)
 @pytest.mark.parametrize("value", [2.0, 4.0])
 def test_truncation_voxels_accepts_supported_values(tmp_path, backend, value):
     cfg = _sample_config(backend)
@@ -191,6 +195,18 @@ def test_truncation_voxels_tensor_upper_bound(tmp_path):
     for bad in (24.01, 32.0):
         cfg["pipelines"]["reconstruction"]["tsdf"]["truncation_voxels"] = bad
         with pytest.raises(ValueError, match="tsdf.truncation_voxels must be ≥ 2.0 and ≤ 24.0"):
+            config_module.load_config(_write_config(tmp_path, cfg))
+
+
+def test_truncation_voxels_fvdb_upper_bound(tmp_path):
+    cfg = _sample_config("fvdb_sparse")
+    cfg["pipelines"]["reconstruction"]["tsdf"]["truncation_voxels"] = 15.0
+    loaded = config_module.load_config(_write_config(tmp_path, cfg))
+    assert loaded["pipelines"]["reconstruction"]["tsdf"]["truncation_voxels"] == 15.0
+
+    for bad in (15.01, 24.0):
+        cfg["pipelines"]["reconstruction"]["tsdf"]["truncation_voxels"] = bad
+        with pytest.raises(ValueError, match="tsdf.truncation_voxels must be ≥ 2.0 and ≤ 15.0"):
             config_module.load_config(_write_config(tmp_path, cfg))
 
 

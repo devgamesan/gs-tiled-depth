@@ -189,6 +189,12 @@ def _build_generation_metadata(
         generation["tsdf_backend"] = tsdf_backend
         generation["tsdf_settings"] = tsdf_settings
         generation["open3d_version"] = importlib.metadata.version("open3d")
+    elif tsdf_backend == "fvdb_sparse":
+        from .fvdb_tsdf import fvdb_core_version
+
+        generation["tsdf_backend"] = tsdf_backend
+        generation["tsdf_settings"] = tsdf_settings
+        generation["fvdb_core_version"] = fvdb_core_version()
     if use_3d_tiling:
         assert vertical_tile_size is not None
         assert normalized_vertical_origin is not None
@@ -221,7 +227,7 @@ def _build_generation_metadata(
     if selected_tiles is not None:
         generation["selected_tiles"] = sorted(selected_tiles)
     generation["tsdf_projection_algorithm"] = 2
-    if tsdf_backend == "open3d_scalable":
+    if tsdf_backend in {"open3d_scalable", "fvdb_sparse"}:
         generation["tsdf_core_depth_masking"] = 1
     if tsdf_backend != "shared_grid":
         # Version 3 also changed tile simplification in the experimental branch.
@@ -861,6 +867,18 @@ def _prepare_stitched_run(
             "block_count": int(open3d_tensor.get("block_count", 16384)),
             "weight_threshold": float(open3d_tensor.get("weight_threshold", 0.0)),
             "vram_budget_mib": int(open3d_tensor.get("vram_budget_mib", 4096)),
+        }
+    elif tsdf_backend == "fvdb_sparse":
+        from .fvdb_tsdf import DEFAULT_FVDB_VRAM_BUDGET_MIB, DEFAULT_FVDB_WEIGHT_THRESHOLD
+
+        fvdb_sparse = tsdf.get("fvdb_sparse", {})
+        tsdf_settings["fvdb_sparse"] = {
+            "weight_threshold": float(
+                fvdb_sparse.get("weight_threshold", DEFAULT_FVDB_WEIGHT_THRESHOLD)
+            ),
+            "vram_budget_mib": int(
+                fvdb_sparse.get("vram_budget_mib", DEFAULT_FVDB_VRAM_BUDGET_MIB)
+            ),
         }
     weld_match_tolerance_voxels = float(tiling["weld_match_tolerance_voxels"])
     seam_plane_tolerance_voxels = float(tiling["seam_plane_tolerance_voxels"])

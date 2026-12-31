@@ -29,6 +29,7 @@ dependencies = [
   "safetensors>=0.4,<1",
   "onnxruntime-gpu>=1.21,<1.27",
   "tensorrt-cu12-libs>=10.13,<11; sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "fvdb-core==0.3.0+pt28.cu128; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 
 [project.scripts]
@@ -67,7 +68,7 @@ python-version = "3.12"
 # pxr (usd-core) はコンパイル済み拡張で、モジュールメンバーは実行時に
 # 動的に注入されるため静的解決できない。Any に置き換える(スコープ付きの例外)。
 # Warp kernel annotations and intrinsics are interpreted by its CUDA compiler.
-replace-imports-with-any = ["pxr.**", "scipy.spatial.**", "transformers.**", "safetensors.**", "huggingface_hub.**", "warp", "warp.**", "onnxruntime", "onnxruntime.**"]
+replace-imports-with-any = ["pxr.**", "scipy.spatial.**", "transformers.**", "safetensors.**", "huggingface_hub.**", "warp", "warp.**", "onnxruntime", "onnxruntime.**", "fvdb", "fvdb.**"]
 # scipy.spatial の cKDTree はコンパイル済みモジュール (_ckdtree) の
 # star-import で公開されており、静的解決できない。
 
@@ -83,5 +84,11 @@ name = "nvidia"
 url = "https://pypi.nvidia.com"
 explicit = true
 
+[[tool.uv.index]]
+name = "fvdb"
+url = "https://d36m13axqqhiit.cloudfront.net/simple"
+explicit = true
+
 [tool.uv.sources]
 tensorrt-cu12-libs = { index = "nvidia" }
+fvdb-core = { index = "fvdb" }

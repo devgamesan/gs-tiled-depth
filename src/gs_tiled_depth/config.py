@@ -10,6 +10,7 @@ import yaml.resolver  # noqa: F401 -- imported explicitly so yaml.resolver is st
 
 MIN_TSDF_TRUNCATION_VOXELS = 2.0
 MAX_TENSOR_TSDF_TRUNCATION_VOXELS = 24.0
+MAX_FVDB_TSDF_TRUNCATION_VOXELS = 15.0
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
@@ -434,12 +435,18 @@ def _validate(config: dict[str, Any]) -> None:
             "truncation_voxels",
             "backend",
             "open3d_tensor",
+            "fvdb_sparse",
         },
     )
     open3d_tensor = _expect_mapping(
         tsdf.get("open3d_tensor", {}),
         "tsdf.open3d_tensor",
         {"block_count", "weight_threshold", "vram_budget_mib"},
+    )
+    fvdb_sparse = _expect_mapping(
+        tsdf.get("fvdb_sparse", {}),
+        "tsdf.fvdb_sparse",
+        {"weight_threshold", "vram_budget_mib"},
     )
     _boolean(floater.get("enabled"), "floater_removal.enabled")
     _boolean(floater.setdefault("low_opacity_enabled", True), "floater_removal.low_opacity_enabled")
@@ -552,13 +559,23 @@ def _validate(config: dict[str, Any]) -> None:
         "open3d_scalable",
         "open3d_tensor",
         "shared_grid",
+        "fvdb_sparse",
     }:
-        raise ValueError("tsdf.backend must be open3d_scalable, open3d_tensor, or shared_grid")
+        raise ValueError(
+            "tsdf.backend must be open3d_scalable, open3d_tensor, shared_grid, or fvdb_sparse"
+        )
+    max_truncation = (
+        MAX_TENSOR_TSDF_TRUNCATION_VOXELS
+        if backend == "open3d_tensor"
+        else MAX_FVDB_TSDF_TRUNCATION_VOXELS
+        if backend == "fvdb_sparse"
+        else None
+    )
     _finite_number(
         tsdf.setdefault("truncation_voxels", 4.0),
         "tsdf.truncation_voxels",
         MIN_TSDF_TRUNCATION_VOXELS,
-        maximum=MAX_TENSOR_TSDF_TRUNCATION_VOXELS if backend == "open3d_tensor" else None,
+        maximum=max_truncation,
     )
     if "block_count" in open3d_tensor:
         _integer(open3d_tensor["block_count"], "tsdf.open3d_tensor.block_count", 1)
@@ -566,6 +583,10 @@ def _validate(config: dict[str, Any]) -> None:
         _finite_number(open3d_tensor["weight_threshold"], "tsdf.open3d_tensor.weight_threshold", 0)
     if "vram_budget_mib" in open3d_tensor:
         _integer(open3d_tensor["vram_budget_mib"], "tsdf.open3d_tensor.vram_budget_mib", 1)
+    if "weight_threshold" in fvdb_sparse:
+        _finite_number(fvdb_sparse["weight_threshold"], "tsdf.fvdb_sparse.weight_threshold", 0)
+    if "vram_budget_mib" in fvdb_sparse:
+        _integer(fvdb_sparse["vram_budget_mib"], "tsdf.fvdb_sparse.vram_budget_mib", 1)
 
     for key, allowed in {
         "cleaning": {"enabled", "min_component_area", "min_triangle_area"},

@@ -126,9 +126,9 @@ All fields in this optional mapping have defaults.
 
 | Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **backend** | TSDF path: open3d_scalable, open3d_tensor, or shared_grid. | Default open3d_scalable; template open3d_scalable |
+| **backend** | TSDF path: open3d_scalable, open3d_tensor, shared_grid, or fvdb_sparse. | Default open3d_scalable; template open3d_scalable |
 | **voxel_size** | TSDF voxel size; finite number > 0 in input-coordinate units. | Required; template 0.03 |
-| **truncation_voxels** | TSDF half-band in voxels; finite number >= 2, and <= 24 with open3d_tensor. | 4.0 |
+| **truncation_voxels** | TSDF half-band in voxels; finite number >= 2, <= 24 with open3d_tensor, and <= 15 with fvdb_sparse. | 4.0 |
 
 ### pipelines.reconstruction.tsdf.open3d_tensor
 
@@ -139,6 +139,15 @@ These options apply to the open3d_tensor backend.
 | **block_count** | Maximum 16³-voxel blocks per tile; integer >= 1. | Default 16384; template 16384 |
 | **weight_threshold** | Minimum TSDF weight for mesh extraction; finite number >= 0. | Default 0.0; template 0.0 |
 | **vram_budget_mib** | Estimated TSDF allocation limit in MiB; integer >= 1. | Default 4096; template 4096 |
+
+### pipelines.reconstruction.tsdf.fvdb_sparse
+
+These options apply to the fvdb_sparse backend.
+
+| Setting | Purpose and accepted value | Default / template |
+| --- | --- | --- |
+| **weight_threshold** | Minimum TSDF weight for mesh extraction (strictly greater than threshold); finite number >= 0. | Default 0.0; template 0.0 |
+| **vram_budget_mib** | Per-tile VRAM growth limit for sparse TSDF integration in MiB; integer >= 1. | Default 4096; template 4096 |
 
 ### pipelines.mesh_postprocess.cleaning
 
@@ -474,9 +483,29 @@ fixed. All backends still use CUDA for virtual-depth rendering.
 `open3d_scalable` remains the default and reference backend. `open3d_tensor`
 is an optional CUDA path; benchmark it with the target scenes and hardware
 before use because performance and memory use are workload dependent.
+`fvdb_sparse` is an optional CUDA path using NVIDIA `fvdb-core` (Linux x86_64)
+for per-tile sparse TSDF fusion and sparse Marching Cubes on a shared normalized
+voxel lattice; it requires `fvdb-core` matching the installed PyTorch/CUDA
+build.
 `shared_grid` is an experimental diagnostic for inspecting tile seams and may
 use substantially more host RAM, so ensure sufficient memory before running
 it.
+
+fVDB-only options belong under `tsdf.fvdb_sparse`:
+
+```yaml
+pipelines:
+  reconstruction:
+    tsdf:
+      backend: fvdb_sparse
+      fvdb_sparse:
+        weight_threshold: 0.0
+        vram_budget_mib: 4096
+```
+
+Invalid depth pixels (`depth == 0`) are passed with zero weight, and voxels
+with `weight <= weight_threshold` are excluded before Marching Cubes.
+`fvdb_sparse` checkpoints are tied to their settings and `fvdb-core` version.
 
 Tensor-only options belong under `tsdf.open3d_tensor`:
 
@@ -522,6 +551,9 @@ spans `2 * truncation_voxels * voxel_size`). The default is `4.0`
   16³-voxel blocks (step `2 * truncation_voxels / 3` voxels). Above `24.0`
   voxels, the kernel can skip the block containing the surface and extract zero
   faces. Validation rejects values above `24.0` for `open3d_tensor`.
+- **Maximum (`15.0` voxels, `fvdb_sparse` only):** `fvdb-core` 0.3.0 caps
+  surface-band dilation at `< 16` voxels (`MAX_PAD_VOXELS = 16`). Validation
+  rejects values above `15.0` for `fvdb_sparse`.
 - **Incidence-angle and trade-off notes:** Steep grazing views (above ~60°)
   thin the optical-Z crossing relative to the voxel lattice, so narrow bands
   are more vulnerable to dropouts. Narrower supported bands (for example
