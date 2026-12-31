@@ -1346,6 +1346,16 @@ def shrinkwrap_mesh(
 
     work_v = np.asarray(mesh.vertices, dtype=np.float64).copy()
     work_f = np.asarray(mesh.faces, dtype=np.int64).copy()
+    work_protected_mask = (
+        np.asarray(protected_face_mask, dtype=bool).copy()
+        if protected_face_mask is not None
+        else None
+    )
+    work_semantic_data: dict[str, Any] | None = None
+    if semantic_data is not None:
+        work_semantic_data = dict(semantic_data)
+        if "labels" in semantic_data:
+            work_semantic_data["labels"] = np.asarray(semantic_data["labels"]).copy()
 
     def _shift(pt: np.ndarray) -> list[float]:
         p = np.asarray(pt, dtype=np.float64).reshape(3)
@@ -1396,8 +1406,8 @@ def shrinkwrap_mesh(
             max_surface_error=max_surface_error,
             weld_tol=weld_tol,
             evidence=evidence,
-            semantic_data=semantic_data,
-            protected_face_mask=protected_face_mask,
+            semantic_data=work_semantic_data,
+            protected_face_mask=work_protected_mask,
             free_space_points=free_space_points,
             free_space_rays=free_space_rays,
             shift_fn=_shift,
@@ -1505,6 +1515,30 @@ def shrinkwrap_mesh(
             work_f = new_f
             if orig_comp_labels is not None:
                 comp_labels_stale = True
+
+        # Keep protection mask and face semantic labels aligned with updated work_f.
+        keep_mask = ~in_roi_mask
+        n_kept = int(np.count_nonzero(keep_mask))
+        n_added = len(work_f) - n_kept
+        if work_protected_mask is not None and len(work_protected_mask) == len(keep_mask):
+            kept_prot = work_protected_mask[keep_mask]
+            work_protected_mask = (
+                np.concatenate((kept_prot, np.zeros(n_added, dtype=bool)))
+                if n_added > 0
+                else kept_prot
+            )
+        if (
+            work_semantic_data is not None
+            and "labels" in work_semantic_data
+            and len(work_semantic_data["labels"]) == len(keep_mask)
+        ):
+            labels = work_semantic_data["labels"]
+            kept_labels = labels[keep_mask]
+            work_semantic_data["labels"] = (
+                np.concatenate((kept_labels, np.zeros(n_added, dtype=labels.dtype)))
+                if n_added > 0
+                else kept_labels
+            )
 
         accepted_padded_boxes.append((cand_pmin, cand_pmax))
         accepted_count += 1

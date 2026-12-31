@@ -502,6 +502,11 @@ def _run_validate_topology(args, config: dict) -> None:
             metrics["usd_readback_validation"] = validate_usd_readback(
                 output, result, voxel_size=voxel_size, settings=settings
             )
+            if not metrics["usd_readback_validation"]["passed"]:
+                _log(
+                    "[topology_validation] warning: USD readback validation failed: "
+                    f"{metrics['usd_readback_validation']['topology_regressions']}"
+                )
     if args.report is not None:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(

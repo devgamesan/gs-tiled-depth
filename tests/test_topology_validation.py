@@ -612,6 +612,8 @@ def test_cli_validate_topology_and_usd_readback(tmp_path):
 
     readback = validate_usd_readback(input_usd, mesh, voxel_size=0.03)
     assert readback["passed"] is True
+    assert readback["topology_preserved"] is True
+    assert readback["topology_regressions"] == {}
     assert readback["vertex_count_match"] is True
     assert readback["face_count_match"] is True
 
@@ -638,6 +640,30 @@ def test_cli_validate_topology_and_usd_readback(tmp_path):
     data = json.loads(report_path.read_text(encoding="utf-8"))
     assert data["mode"] == "repair"
     assert data["after"]["is_valid_open_manifold"] is True
+
+
+def test_validate_usd_readback_fails_on_topology_regression(tmp_path):
+    # Vertex 1 collapses onto vertex 0 under float32 quantization shifted by x=1000.
+    mesh = trimesh.Trimesh(
+        vertices=np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [1e-5, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1000.0, 1.0, 0.0],
+            ],
+            dtype=np.float64,
+        ),
+        faces=np.array([[0, 1, 2], [1, 3, 2]], dtype=np.int64),
+        process=False,
+    )
+    out_usd = tmp_path / "regress.usdc"
+    save_mesh_atomic(mesh, out_usd, _base_config(), overwrite=True)
+
+    readback = validate_usd_readback(out_usd, mesh, voxel_size=0.03)
+    assert readback["topology_preserved"] is False
+    assert readback["passed"] is False
+    assert readback["topology_regressions"]["degenerate_faces"] == {"before": 0, "after": 1}
 
 
 def test_non_manifold_vertex_fans_fast_path_parity():

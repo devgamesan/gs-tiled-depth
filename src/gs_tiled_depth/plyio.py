@@ -135,12 +135,30 @@ def read_gaussian_ply(path: str | Path) -> GaussianPly:
     minimum = np.full(3, np.inf, dtype=np.float64)
     maximum = np.full(3, -np.inf, dtype=np.float64)
     axes = tuple(np.asarray(columns[name]) for name in ("x", "y", "z"))
+    checked_attributes = tuple(
+        np.asarray(columns[name])
+        for name in (
+            "scale_0",
+            "scale_1",
+            "scale_2",
+            "rot_0",
+            "rot_1",
+            "rot_2",
+            "rot_3",
+            "opacity",
+            "opacity_linear",
+        )
+        if name in columns
+    )
     chunk_size = 1_000_000
     for start in range(0, count, chunk_size):
         stop = min(start + chunk_size, count)
         positions = np.column_stack([axis[start:stop] for axis in axes])
         if not np.isfinite(positions).all():
             raise ValueError("PLY positions contain non-finite values")
+        for attr in checked_attributes:
+            if not np.isfinite(attr[start:stop]).all():
+                raise ValueError("PLY attributes contain non-finite values")
         minimum = np.minimum(minimum, positions.min(axis=0))
         maximum = np.maximum(maximum, positions.max(axis=0))
     return GaussianPly(

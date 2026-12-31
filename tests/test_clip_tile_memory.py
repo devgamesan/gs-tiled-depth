@@ -239,3 +239,86 @@ def test_core_margin_depth_masking_preserves_inside_and_zeroes_outside() -> None
     assert np.all(masked[3, :] == 0.0)
     assert np.all(masked[:, 0] == 0.0)
     assert np.all(masked[:, 3] == 0.0)
+
+
+def test_clip_tile_zero_band_vertex_no_extrapolation_and_shared_vertex() -> None:
+    # Triangle spans x >= 0 with one vertex kept (1.01e-8), one inside the
+    # zero-band tolerance (0.99e-8 <= trimesh_tol.merge=1e-8), and one dropped (-1.0).
+    # Adjacent retained triangle shares the zero-band vertex id 1.
+    vertices = np.array(
+        [
+            [1.01e-8, 0.0, 0.0],  # 0: kept (-1)
+            [0.99e-8, 1.0, 0.0],  # 1: zero band (0)
+            [-1.0, 0.0, 1.0],  # 2: dropped (+1)
+            [0.5, 0.5, 0.0],  # 3: kept (-1)
+        ],
+        dtype=np.float64,
+    )
+    faces = np.array(
+        [
+            [0, 1, 2],  # (-1, 0, +1)
+            [0, 3, 1],  # (-1, -1, 0) sharing vertex 1 and edge (0, 1)
+        ],
+        dtype=np.int64,
+    )
+    lower = np.array([0.0], dtype=np.float64)
+    upper = np.array([np.inf], dtype=np.float64)
+
+    out_v, out_f = tile_mesh.clip_tile(vertices, faces, lower, upper)
+    assert len(out_f) == 2
+    assert out_v[:, 1].max() <= 1.0 + 1e-12
+    assert out_v[:, 1].min() >= -1e-12
+    assert out_v[:, 2].max() <= 1.0 + 1e-12
+    assert out_v[:, 2].min() >= -1e-12
+    # The clipped edge must remain strictly interior to the original triangle.
+    assert np.all(out_v[:, 0] >= -1e-12)
+    # Adjacent triangles must share the exact edge (0, 1) without a slit.
+    _, topo = tile_mesh._boundary_edges(out_f, return_topology=True, vertex_count=len(out_v))
+    assert topo["non_manifold_edges"] == 0
+    assert topo["boundary_edges"] == 4
+
+
+def test_clip_tile_removes_degenerate_faces_after_merge() -> None:
+    vertices = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, 1e-11, 0.0],  # merges with vertex 0 at digits=10
+            [0.5, 0.5, 0.0],
+            [0.5, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    faces = np.array([[0, 1, 2], [0, 3, 2]], dtype=np.int64)
+    lower = np.array([0.0, 0.0], dtype=np.float64)
+    upper = np.array([1.0, 1.0], dtype=np.float64)
+
+    _, out_f = tile_mesh.clip_tile(vertices, faces, lower, upper)
+    assert len(out_f) == 1
+    assert np.all(out_f[:, 0] != out_f[:, 1])
+    assert np.all(out_f[:, 1] != out_f[:, 2])
+    assert np.all(out_f[:, 2] != out_f[:, 0])
+
+
+def test_join_tiles_ignores_degenerate_faces_before_boundary_detection() -> None:
+    # Degenerate face [0, 0, 1] would otherwise double-count boundary edge (0, 1).
+    v0 = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 0.5, 0.0]], dtype=np.float64)
+    f0 = np.array([[0, 1, 2], [0, 0, 1]], dtype=np.int64)
+    v1 = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, -0.5, 0.0]], dtype=np.float64)
+    f1 = np.array([[0, 2, 1]], dtype=np.int64)
+    tiles = {
+        (0, 0): (v0, f0, np.array([0.0, 0.0]), np.array([1.0, 1.0])),
+        (0, 1): (v1, f1, np.array([0.0, -1.0]), np.array([1.0, 0.0])),
+    }
+    points, faces, _ = tile_mesh.join_tiles_from_loader(
+        list(tiles.keys()),
+        lambda key: tiles[key],
+        0.1,
+        match_tolerance_voxels=0.5,
+        plane_tolerance_voxels=0.5,
+    )
+    assert len(faces) == 2
+    assert np.all(faces[:, 0] != faces[:, 1])
+    assert np.all(faces[:, 1] != faces[:, 2])
+    assert np.all(faces[:, 2] != faces[:, 0])
+    _, topo = tile_mesh._boundary_edges(faces, return_topology=True, vertex_count=len(points))
+    assert topo["non_manifold_edges"] == 0
