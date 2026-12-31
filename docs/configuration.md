@@ -91,7 +91,7 @@ On CUDA devices, stereo inference automatically uses `TensorrtExecutionProvider`
 - Use `hybrid` for indoor or close-range scenes—and on outdoor scenes when reducing boundary edges and holes matters more than raw speed; quality gates (subpixel left-right consistency, minimum disparity and opacity, and median consistency checking) limit floaters while falling back to `median` on occluded regions. With a warm TensorRT cache, indoor runtime is comparable to `median`.
 - Use `stereo` only when you specifically want pure stereo depth without `median` fallback. Because strict quality gates reject occluded pixels, tight indoor scenes may benefit from relaxing `reprojection_threshold` (for example `2.0`–`3.0`), `min_alpha` (`null`), or `baseline_ratio` (`0.07`).
 
-| Setting | Purpose and accepted value | Default |
+| Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
 | **model** | Stereo ONNX model: `fast_foundation_stereo` (`nvidia/c-fast-foundationstereo`, NVIDIA Open Model Agreement) or `foundation_stereo_s` (`nvidia/c-foundationstereo-s`, NVIDIA Open Model License). | `fast_foundation_stereo` |
 | **weights_path** | Optional local `.onnx` file path overriding Hugging Face download. | `null` |
