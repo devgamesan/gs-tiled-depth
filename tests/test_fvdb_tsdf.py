@@ -242,8 +242,9 @@ def test_reclaim_excess_cuda_cache_threshold(monkeypatch):
     vol = fvdb_tsdf.FvdbSparseTsdfVolume(
         voxel_size=0.05,
         truncation_voxels=4.0,
-        device="cuda:0",
+        device="cpu",
     )
+    vol._device = torch.device("cuda:0")
     threshold = fvdb_tsdf.FVDB_EXCESS_CACHE_RECLAIM_BYTES
     # Below threshold: should not flush cache.
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 100 * 1024**2)
