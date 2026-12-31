@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 190" role="img" aria-labelledby="title desc">
+  <title id="title">Symmetric normal-angle error</title>
+  <desc id="desc">A sampled face normal and the closest face normal are compared by their angle. The same measurement is made in both surface directions; lower angles mean more aligned normals.</desc>
+  <rect width="520" height="190" rx="14" fill="#f4f7fb"/><text x="22" y="31" font-family="sans-serif" font-size="17" font-weight="bold" fill="#172b4d">Compare sampled and closest face normals</text>
+  <path d="M105 145h270" stroke="#3274c8" stroke-width="5"/><path d="M105 145l150-92" stroke="#ef8d32" stroke-width="5"/><path d="M180 145A75 75 0 0 0 168 104" fill="none" stroke="#b33b43" stroke-width="3"/>
+  <text x="203" y="128" font-family="sans-serif" font-size="15" fill="#9c2731">angle error</text><text x="295" y="166" font-family="sans-serif" font-size="13" fill="#174b91">closest normal</text><text x="85" y="58" font-family="sans-serif" font-size="13" fill="#8b4d0c">sample normal</text>
+</svg>

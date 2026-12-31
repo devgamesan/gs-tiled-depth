@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 190" role="img" aria-labelledby="title desc">
+  <title id="title">Symmetric sample fraction within one voxel</title>
+  <desc id="desc">Distances from surface samples in both directions are combined. The share at or below one voxel is the symmetric fraction within one voxel.</desc>
+  <rect width="520" height="190" rx="14" fill="#f4f7fb"/><text x="22" y="31" font-family="sans-serif" font-size="17" font-weight="bold" fill="#172b4d">Samples from both surfaces</text>
+  <rect x="60" y="68" width="255" height="48" rx="8" fill="#55a981"/><rect x="315" y="68" width="145" height="48" rx="8" fill="#e5a18f"/><path d="M315 55v78" stroke="#963c2b" stroke-width="2" stroke-dasharray="5 4"/>
+  <g fill="#fff"><circle cx="90" cy="92" r="6"/><circle cx="127" cy="92" r="6"/><circle cx="164" cy="92" r="6"/><circle cx="201" cy="92" r="6"/><circle cx="238" cy="92" r="6"/><circle cx="275" cy="92" r="6"/><circle cx="350" cy="92" r="6"/><circle cx="407" cy="92" r="6"/></g>
+  <text x="87" y="151" font-family="sans-serif" font-size="14" fill="#14543b">distance ≤ voxel</text><text x="333" y="151" font-family="sans-serif" font-size="14" fill="#7d3020">&gt; voxel</text>
+</svg>

@@ -6,6 +6,9 @@ error, bidirectional surface distance percentiles, normal angle error, edge
 topology, self-intersections, and final face count. Distances and voxel
 thresholds in the report are in meters.
 
+See the [mesh quality metrics guide](../docs/mesh-quality-metrics.md) for the
+meaning and interpretation of each reported metric, with illustrations.
+
 Pass `--skip-self-intersection-check` to omit the potentially expensive
 self-intersection check. The report sets `self_intersection_checked` to
 `false` and the self-intersection results to `null`; other topology counts are
