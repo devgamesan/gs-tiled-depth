@@ -278,9 +278,16 @@ def test_patch_rollback_and_rejection_reason_on_validation_failure():
         }
     }
     metrics: dict = {}
-    with patch(
-        "gs_tiled_depth.semantic_decimation.validate_mesh_topology",
+    topo_mock = patch(
+        "gs_tiled_depth.semantic_decimation.patching.validate_mesh_topology",
         side_effect=[bad_report, worse_report],
+    )
+    with (
+        topo_mock as mock_topo,
+        patch(
+            "gs_tiled_depth.semantic_decimation.validation.validate_mesh_topology",
+            mock_topo,
+        ),
     ):
         out = decimate_mesh_tolerance(mesh, settings, meters_per_unit=1.0, metrics=metrics)
 
@@ -722,6 +729,7 @@ def test_patch_pass_multithreaded_matches_single_threaded():
 
 def test_pass2_skips_thin_obstacle_raycast_and_preserves_protection(monkeypatch):
     import gs_tiled_depth.semantic_decimation as sd
+    import gs_tiled_depth.semantic_decimation.patching as sd_patching
 
     # Multi-patch bumpy grid plus a thin two-sided 2 cm wall plate that triggers thin protection.
     floor = _bumpy_grid(32, 32, spacing=0.05, bump_amplitude=0.003)
@@ -761,7 +769,7 @@ def test_pass2_skips_thin_obstacle_raycast_and_preserves_protection(monkeypatch)
         return orig_detect(*args, **kwargs)
 
     monkeypatch.setattr(sd, "_run_patch_pass", spy_run_pass)
-    monkeypatch.setattr(sd, "_detect_thin_obstacle_vertices", spy_detect)
+    monkeypatch.setattr(sd_patching, "_detect_thin_obstacle_vertices", spy_detect)
 
     settings = default_tolerance_decimation_settings()
     settings["patch_target_faces"] = 400
