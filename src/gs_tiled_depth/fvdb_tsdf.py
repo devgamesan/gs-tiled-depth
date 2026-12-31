@@ -14,6 +14,7 @@ import torch
 MAX_FVDB_TSDF_TRUNCATION_VOXELS = 15.0
 DEFAULT_FVDB_VRAM_BUDGET_MIB = 4096
 DEFAULT_FVDB_WEIGHT_THRESHOLD = 0.0
+FVDB_EXCESS_CACHE_RECLAIM_BYTES = 512 * 1024**2
 
 
 def import_fvdb() -> Any:
@@ -150,6 +151,14 @@ class FvdbSparseTsdfVolume:
     def peak_vram_delta_bytes(self) -> int:
         return self._peak_vram_delta_bytes
 
+    def _reclaim_excess_cuda_cache(self) -> None:
+        if self._device.type != "cuda" or not torch.cuda.is_available():
+            return
+        reserved = torch.cuda.memory_reserved(self._device)
+        allocated = torch.cuda.memory_allocated(self._device)
+        if reserved - allocated >= FVDB_EXCESS_CACHE_RECLAIM_BYTES:
+            torch.cuda.empty_cache()
+
     def _check_vram_budget(self, stage: str) -> None:
         if self._device.type != "cuda" or not torch.cuda.is_available():
             return
@@ -258,6 +267,7 @@ class FvdbSparseTsdfVolume:
         active = self.active_voxel_count
         if active > self._peak_active_voxels:
             self._peak_active_voxels = active
+        self._reclaim_excess_cuda_cache()
         self._check_vram_budget("integration")
         return valid_count
 

@@ -232,6 +232,31 @@ def test_fvdb_volume_reports_oom(monkeypatch):
         vol.integrate(depth, np.eye(3), np.eye(4))
 
 
+def test_reclaim_excess_cuda_cache_threshold(monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(fvdb_tsdf, "import_fvdb", lambda: _make_fake_fvdb([]))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (8 * 1024**3, 12 * 1024**3))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("empty_cache"))
+
+    vol = fvdb_tsdf.FvdbSparseTsdfVolume(
+        voxel_size=0.05,
+        truncation_voxels=4.0,
+        device="cuda:0",
+    )
+    threshold = fvdb_tsdf.FVDB_EXCESS_CACHE_RECLAIM_BYTES
+    # Below threshold: should not flush cache.
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 100 * 1024**2)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 100 * 1024**2 + threshold - 1)
+    vol._reclaim_excess_cuda_cache()
+    assert calls == []
+
+    # At threshold: should flush cache.
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 100 * 1024**2 + threshold)
+    vol._reclaim_excess_cuda_cache()
+    assert calls == ["empty_cache"]
+
+
 def test_checkpoint_generation_includes_fvdb_settings(monkeypatch):
     monkeypatch.setattr(fvdb_tsdf, "fvdb_core_version", lambda: "0.3.0+pt28.cu128")
     common = dict(
