@@ -1132,6 +1132,23 @@ def _fit_and_validate_chain(
     on_stair = (ey >= y_sof_at - 0.5 * voxel_size) & (ey <= y_top_at + removal_tol)
     if use_semantic:
         on_stair &= ~(obstacle_mask[env_ids] & (ey > y_top_at + 0.5 * removal_tol))
+    # Do not delete large surrounding floor/landing triangles whose centroid falls
+    # inside the stair footprint while their vertices extend well outside it.
+    if np.any(on_stair):
+        vert_margin = 2.0 * voxel_size
+        cand_tris = vertices[faces[env_ids[on_stair]]]
+        tri_xz = cand_tris[:, :, [0, 2]]
+        tri_u = tri_xz @ u_hat
+        tri_v = tri_xz @ v_hat
+        verts_inside = np.all(
+            (tri_u >= u_lo - vert_margin)
+            & (tri_u <= u_hi + vert_margin)
+            & (tri_v >= v_lo - vert_margin)
+            & (tri_v <= v_hi + vert_margin),
+            axis=1,
+        )
+        on_stair_ids = np.flatnonzero(on_stair)
+        on_stair[on_stair_ids[~verts_inside]] = False
     cand_remove = env_ids[on_stair]
     if len(cand_remove) == 0:
         _record_rejection(summary, "empty_cutout", {"chain": chain_idx})

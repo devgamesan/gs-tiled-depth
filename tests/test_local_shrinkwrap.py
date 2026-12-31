@@ -575,3 +575,66 @@ def test_shrinkwrap_reeval_tracks_protected_mask_and_semantic_labels(monkeypatch
     assert seen_lengths[-1] == (n_faces + 1, n_faces + 1, n_faces + 1)
     assert metrics["vetoed_regions"] == 1
     assert metrics["regions"][1]["reason"] == "protected_stair_semantic"
+
+
+def test_propose_shrinkwrap_candidates_shifts_explicit_regions_by_source_origin():
+    from gs_tiled_depth import local_shrinkwrap as lsw
+
+    mesh = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+    origin = np.array([100.0, 200.0, 300.0], dtype=np.float64)
+    proposal = lsw.propose_shrinkwrap_candidates(
+        mesh,
+        {
+            "enabled": True,
+            "auto_propose_candidates": False,
+            "regions": [{"min": [99.0, 199.0, 299.0], "max": [101.0, 201.0, 301.0]}],
+        },
+        voxel_size=0.05,
+        source_origin=origin,
+    )
+    assert len(proposal["candidates"]) == 1
+    np.testing.assert_allclose(proposal["candidates"][0]["min"], [-1.0, -1.0, -1.0])
+    np.testing.assert_allclose(proposal["candidates"][0]["max"], [1.0, 1.0, 1.0])
+
+
+def test_check_vetos_requires_local_evidence_for_large_opening():
+    from gs_tiled_depth import local_shrinkwrap as lsw
+
+    # Large open square loop (diagonal ~2.83m > default max_unverified_opening_diameter=0.8m).
+    verts = np.array(
+        [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [0.0, 2.0, 0.0]],
+        dtype=np.float64,
+    )
+    faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+    cfg = lsw._resolve_settings({})
+    common = dict(
+        cfg=cfg,
+        cand={"kind": "explicit_region"},
+        orig_local_vertices=verts,
+        orig_local_faces=faces,
+        cand_vertices=verts,
+        cand_faces=faces,
+        orig_scene=None,
+        in_roi_mask=np.ones(2, dtype=bool),
+        protected_face_mask=None,
+        semantic_data=None,
+        free_space_points=None,
+        free_space_rays=None,
+        local_voxel=0.03,
+    )
+    # Distant evidence must NOT disable unverified_large_opening veto.
+    veto_far = lsw._check_vetos(
+        evidence={
+            "positions": np.array([[100.0, 100.0, 100.0]], dtype=np.float32),
+            "tolerance": 0.1,
+        },
+        **common,
+    )
+    assert veto_far is not None and veto_far.startswith("unverified_large_opening:")
+
+    # Evidence inside the opening allows proceeding.
+    veto_near = lsw._check_vetos(
+        evidence={"positions": np.array([[1.0, 1.0, 0.0]], dtype=np.float32), "tolerance": 0.1},
+        **common,
+    )
+    assert veto_near is None

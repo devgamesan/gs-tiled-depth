@@ -919,3 +919,54 @@ def test_validate_patch_boundary_rejects_disappeared_boundary_without_error():
         preserve_border=True,
     )
     assert reason == "boundary_changed"
+
+
+def test_decimate_single_patch_carries_face_centroid_error_in_vertex_err():
+    import open3d as o3d
+
+    from gs_tiled_depth.semantic_decimation import CLASS_NAMES_DECIMATION
+    from gs_tiled_depth.semantic_decimation.patching import _decimate_single_patch
+
+    # Create a small curved ridge where simplifying a center vertex leaves surviving
+    # vertices on the original mesh while the new face centroid deviates from it.
+    mesh = _bumpy_grid(12, 12, spacing=0.08, bump_amplitude=0.015)
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    class_ids = np.full(len(faces), CLASS_TO_ID["wall"], dtype=np.int8)
+    vtol = np.full(len(verts), 0.05, dtype=np.float64)
+    hard = np.zeros(len(verts), dtype=bool)
+    class_tols = np.full(len(CLASS_NAMES_DECIMATION), 0.05, dtype=np.float64)
+
+    res = _decimate_single_patch(
+        verts,
+        faces,
+        class_ids,
+        vtol,
+        hard,
+        local_shared=np.zeros(len(verts), dtype=bool),
+        preserve_border=True,
+        feature_angle=60.0,
+        class_tols_units=class_tols,
+        global_tol_units=0.05,
+        scale_m=1.0,
+        cos_max_dev=float(np.cos(np.deg2rad(45.0))),
+        voxel_size=0.03,
+        validation_samples=512,
+        check_self_intersections=False,
+        min_face_count=4,
+        seed=42,
+        local_base_err=None,
+        enable_intra_pass2=False,
+    )
+    assert res["accepted"] is True
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(
+        o3d.core.Tensor(verts.astype(np.float32), dtype=o3d.core.Dtype.Float32),
+        o3d.core.Tensor(faces.astype(np.uint32), dtype=o3d.core.Dtype.UInt32),
+    )
+    centers = res["vertices"][res["faces"]].mean(axis=1).astype(np.float32)
+    closest = scene.compute_closest_points(o3d.core.Tensor(centers, dtype=o3d.core.Dtype.Float32))
+    face_err = np.linalg.norm(centers - closest["points"].numpy(), axis=1)
+    assert float(face_err.max()) > 0.0
+    for corner in range(3):
+        assert np.all(res["vertex_err_units"][res["faces"][:, corner]] >= face_err - 1e-6)

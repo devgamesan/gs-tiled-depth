@@ -733,6 +733,47 @@ def test_usd_empty_export_and_left_handed_readback(tmp_path):
     np.testing.assert_array_equal(loaded.faces, [[2, 1, 0]])
 
 
+def test_self_intersections_detects_folded_edge_and_shared_vertex_pierce():
+    # Folded 180-degree pair sharing edge (0, 1) in z=0 plane with opposite vertices on same side.
+    folded = trimesh.Trimesh(
+        vertices=np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.5, 1.0, 0.0],
+                [0.4, 0.8, 0.0],
+            ],
+            dtype=np.float64,
+        ),
+        faces=np.array([[0, 1, 2], [0, 3, 1]], dtype=np.int64),
+        process=False,
+    )
+    rep_folded = validate_mesh_topology(folded, voxel_size=0.03)
+    assert rep_folded["counts"]["self_intersections"] == 1
+
+    # Single shared vertex 0; opposite edge (3, 4) of triangle 1 pierces interior of triangle 0.
+    piercing = trimesh.Trimesh(
+        vertices=np.array(
+            [
+                [0.0, 0.0, 0.0],  # shared vertex 0
+                [2.0, -1.0, 0.0],  # 1
+                [2.0, 1.0, 0.0],  # 2
+                [1.0, 0.0, -1.0],  # 3
+                [1.0, 0.0, 1.0],  # 4
+            ],
+            dtype=np.float64,
+        ),
+        faces=np.array([[0, 1, 2], [0, 3, 4]], dtype=np.int64),
+        process=False,
+    )
+    rep_pierce = validate_mesh_topology(piercing, voxel_size=0.03)
+    assert rep_pierce["counts"]["self_intersections"] == 1
+
+    # Clean open quad must remain 0 self-intersections.
+    rep_quad = validate_mesh_topology(_open_quad_mesh(), voxel_size=0.03)
+    assert rep_quad["counts"]["self_intersections"] == 0
+
+
 def test_non_manifold_vertex_fans_fast_path_parity():
     from gs_tiled_depth.mesh_validation import _non_manifold_vertex_fans
 

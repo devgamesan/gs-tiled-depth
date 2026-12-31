@@ -694,8 +694,10 @@ def _build_postprocess_inputs(
             "source_origin": source_origin,
             "device": device,
         }
-    if post["hole_filling"]["enabled"] or any(
-        pf.get(k, False) for k in ("floor", "walls", "ceiling")
+    if (
+        post["hole_filling"]["enabled"]
+        or post.get("local_shrinkwrap", {}).get("enabled", False)
+        or any(pf.get(k, False) for k in ("floor", "walls", "ceiling"))
     ):
         # Fill the centered evidence in batches without retaining a second
         # full copy of the Gaussian positions through postprocessing.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import math
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -285,6 +286,160 @@ def _load_triangle(vertices: np.ndarray, v0: int, v1: int, v2: int, out: np.ndar
 
 
 @njit(cache=True, nogil=True)
+def _segment_pierces_triangle_interior(
+    p00: float,
+    p01: float,
+    p02: float,
+    p10: float,
+    p11: float,
+    p12: float,
+    v00: float,
+    v01: float,
+    v02: float,
+    v10: float,
+    v11: float,
+    v12: float,
+    v20: float,
+    v21: float,
+    v22: float,
+) -> bool:
+    """Return True if segment (p0, p1) crosses the strict interior of triangle (v0, v1, v2)."""
+    e10 = v10 - v00
+    e11 = v11 - v01
+    e12 = v12 - v02
+    e20 = v20 - v00
+    e21 = v21 - v01
+    e22 = v22 - v02
+    d0 = p10 - p00
+    d1 = p11 - p01
+    d2 = p12 - p02
+
+    h0 = d1 * e22 - d2 * e21
+    h1 = d2 * e20 - d0 * e22
+    h2 = d0 * e21 - d1 * e20
+    det = e10 * h0 + e11 * h1 + e12 * h2
+    if abs(det) <= 1e-12:
+        return False
+    inv_det = 1.0 / det
+
+    s0 = p00 - v00
+    s1 = p01 - v01
+    s2 = p02 - v02
+    u = inv_det * (s0 * h0 + s1 * h1 + s2 * h2)
+    if u <= 1e-9 or u >= 1.0 - 1e-9:
+        return False
+
+    q0 = s1 * e12 - s2 * e11
+    q1 = s2 * e10 - s0 * e12
+    q2 = s0 * e11 - s1 * e10
+    v = inv_det * (d0 * q0 + d1 * q1 + d2 * q2)
+    if v <= 1e-9 or u + v >= 1.0 - 1e-9:
+        return False
+
+    t = inv_det * (e20 * q0 + e21 * q1 + e22 * q2)
+    return 1e-9 < t < 1.0 - 1e-9
+
+
+@njit(cache=True, nogil=True)
+def _shared_triangles_intersect(
+    vertices: np.ndarray,
+    f0: int,
+    f1: int,
+    f2: int,
+    g0: int,
+    g1: int,
+    g2: int,
+) -> bool:
+    """Check intersection between triangles sharing 1 vertex or 1 edge without false positives."""
+    a0_s = f0 == g0 or f0 == g1 or f0 == g2
+    a1_s = f1 == g0 or f1 == g1 or f1 == g2
+    a2_s = f2 == g0 or f2 == g1 or f2 == g2
+    shared_count = int(a0_s) + int(a1_s) + int(a2_s)
+    if shared_count == 3:
+        return False  # Duplicate face handled separately.
+    if shared_count == 2:
+        if not a0_s:
+            p, u, v = f0, f1, f2
+        elif not a1_s:
+            p, u, v = f1, f2, f0
+        else:
+            p, u, v = f2, f0, f1
+        if g0 != u and g0 != v:
+            q = g0
+        elif g1 != u and g1 != v:
+            q = g1
+        else:
+            q = g2
+        ex = vertices[v, 0] - vertices[u, 0]
+        ey = vertices[v, 1] - vertices[u, 1]
+        ez = vertices[v, 2] - vertices[u, 2]
+        px = vertices[p, 0] - vertices[u, 0]
+        py = vertices[p, 1] - vertices[u, 1]
+        pz = vertices[p, 2] - vertices[u, 2]
+        qx = vertices[q, 0] - vertices[u, 0]
+        qy = vertices[q, 1] - vertices[u, 1]
+        qz = vertices[q, 2] - vertices[u, 2]
+        nax = ey * pz - ez * py
+        nay = ez * px - ex * pz
+        naz = ex * py - ey * px
+        nbx = ey * qz - ez * qy
+        nby = ez * qx - ex * qz
+        nbz = ex * qy - ey * qx
+        la2 = nax * nax + nay * nay + naz * naz
+        lb2 = nbx * nbx + nby * nby + nbz * nbz
+        if la2 <= 1e-24 or lb2 <= 1e-24:
+            return False
+        dot_nn = nax * nbx + nay * nby + naz * nbz
+        return dot_nn > (1.0 - 1e-6) * math.sqrt(la2 * lb2)
+
+    if a0_s:
+        su, a1, a2 = f0, f1, f2
+    elif a1_s:
+        su, a1, a2 = f1, f2, f0
+    else:
+        su, a1, a2 = f2, f0, f1
+    if g0 == su:
+        b1, b2 = g1, g2
+    elif g1 == su:
+        b1, b2 = g2, g0
+    else:
+        b1, b2 = g0, g1
+    return _segment_pierces_triangle_interior(
+        vertices[a1, 0],
+        vertices[a1, 1],
+        vertices[a1, 2],
+        vertices[a2, 0],
+        vertices[a2, 1],
+        vertices[a2, 2],
+        vertices[su, 0],
+        vertices[su, 1],
+        vertices[su, 2],
+        vertices[b1, 0],
+        vertices[b1, 1],
+        vertices[b1, 2],
+        vertices[b2, 0],
+        vertices[b2, 1],
+        vertices[b2, 2],
+    ) or _segment_pierces_triangle_interior(
+        vertices[b1, 0],
+        vertices[b1, 1],
+        vertices[b1, 2],
+        vertices[b2, 0],
+        vertices[b2, 1],
+        vertices[b2, 2],
+        vertices[su, 0],
+        vertices[su, 1],
+        vertices[su, 2],
+        vertices[a1, 0],
+        vertices[a1, 1],
+        vertices[a1, 2],
+        vertices[a2, 0],
+        vertices[a2, 1],
+        vertices[a2, 2],
+    )
+
+
+@njit(cache=True, nogil=True)
 def _scan_sorted_cell_pairs(
     cell_keys: np.ndarray,
     local_ids: np.ndarray,
@@ -345,12 +500,14 @@ def _scan_sorted_cell_pairs(
                         or g2 == f1
                         or g2 == f2
                     ):
-                        continue
-                    if not loaded_a:
-                        _load_triangle(vertices, f0, f1, f2, ta)
-                        loaded_a = True
-                    _load_triangle(vertices, g0, g1, g2, tb)
-                    if _triangles_intersect(ta, tb):
+                        hit = _shared_triangles_intersect(vertices, f0, f1, f2, g0, g1, g2)
+                    else:
+                        if not loaded_a:
+                            _load_triangle(vertices, f0, f1, f2, ta)
+                            loaded_a = True
+                        _load_triangle(vertices, g0, g1, g2, tb)
+                        hit = _triangles_intersect(ta, tb)
+                    if hit:
                         if count == cap:
                             new_cap = cap * 2
                             new_a = np.empty(new_cap, dtype=np.int64)
@@ -456,12 +613,14 @@ def _scan_large_vs_normal_pairs(
                 or g2 == f1
                 or g2 == f2
             ):
-                continue
-            if not loaded_a:
-                _load_triangle(vertices, f0, f1, f2, ta)
-                loaded_a = True
-            _load_triangle(vertices, g0, g1, g2, tb)
-            if _triangles_intersect(ta, tb):
+                hit = _shared_triangles_intersect(vertices, f0, f1, f2, g0, g1, g2)
+            else:
+                if not loaded_a:
+                    _load_triangle(vertices, f0, f1, f2, ta)
+                    loaded_a = True
+                _load_triangle(vertices, g0, g1, g2, tb)
+                hit = _triangles_intersect(ta, tb)
+            if hit:
                 if count == cap:
                     new_cap = cap * 2
                     new_a = np.empty(new_cap, dtype=np.int64)
@@ -538,12 +697,14 @@ def _scan_large_vs_large_pairs(
                 or g2 == f1
                 or g2 == f2
             ):
-                continue
-            if not loaded_a:
-                _load_triangle(vertices, f0, f1, f2, ta)
-                loaded_a = True
-            _load_triangle(vertices, g0, g1, g2, tb)
-            if _triangles_intersect(ta, tb):
+                hit = _shared_triangles_intersect(vertices, f0, f1, f2, g0, g1, g2)
+            else:
+                if not loaded_a:
+                    _load_triangle(vertices, f0, f1, f2, ta)
+                    loaded_a = True
+                _load_triangle(vertices, g0, g1, g2, tb)
+                hit = _triangles_intersect(ta, tb)
+            if hit:
                 if count == cap:
                     new_cap = cap * 2
                     new_a = np.empty(new_cap, dtype=np.int64)

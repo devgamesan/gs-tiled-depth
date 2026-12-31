@@ -316,6 +316,7 @@ def propose_shrinkwrap_candidates(
     settings: dict[str, Any] | None = None,
     *,
     voxel_size: float = 0.03,
+    source_origin: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Select explicit regions/components and optionally propose candidates from #266 defects."""
     cfg = _resolve_settings(settings)
@@ -323,11 +324,19 @@ def propose_shrinkwrap_candidates(
     faces = np.asarray(mesh.faces, dtype=np.int64)
     local_voxel = float(voxel_size) * float(cfg["voxel_size_scale"])
     pad = max(1, int(cfg["overlap_voxels"])) * local_voxel
+    origin_vec = (
+        np.asarray(source_origin, dtype=np.float64).reshape(3)
+        if source_origin is not None
+        else None
+    )
 
     candidates: list[dict[str, Any]] = []
     for idx, region in enumerate(cfg.get("regions") or []):
         bmin = np.asarray(region["min"], dtype=np.float64)
         bmax = np.asarray(region["max"], dtype=np.float64)
+        if origin_vec is not None:
+            bmin = bmin - origin_vec
+            bmax = bmax - origin_vec
         candidates.append(
             {
                 "id": f"region_{idx}",
@@ -835,23 +844,42 @@ def _check_vetos(
             ):
                 return "protected_stair_semantic"
 
-    has_independent_evidence = (
-        (free_space_points is not None and len(free_space_points) > 0)
-        or (free_space_rays is not None and len(free_space_rays) > 0)
-        or (evidence is not None and len(evidence.get("positions", ())) > 0)
+    has_free_space_evidence = (free_space_points is not None and len(free_space_points) > 0) or (
+        free_space_rays is not None and len(free_space_rays) > 0
     )
     if (
         cfg.get("conservative_without_evidence", True)
-        and not has_independent_evidence
+        and not has_free_space_evidence
         and cand["kind"] != "component"
     ):
+        ev_positions = (
+            np.asarray(evidence.get("positions", ()), dtype=np.float64)
+            if evidence is not None
+            else None
+        )
+        has_ev_positions = (
+            ev_positions is not None and ev_positions.ndim == 2 and len(ev_positions) > 0
+        )
+        ev_tol = float(evidence.get("tolerance", 0.0)) if evidence is not None else 0.0
         max_unverified = float(cfg["max_unverified_opening_diameter"])
         for loop in _boundary_loops(orig_local_faces):
             if len(loop) >= 3:
                 pts = orig_local_vertices[np.asarray(loop, dtype=np.int64)]
                 diam = float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0)))
                 if diam > max_unverified:
-                    return f"unverified_large_opening:{diam:.3f}>{max_unverified:.3f}"
+                    supported = False
+                    if has_ev_positions and ev_positions is not None:
+                        center = pts.mean(axis=0)
+                        radius = max(ev_tol, local_voxel, 0.25 * diam)
+                        in_box = np.all(
+                            (ev_positions >= center - radius) & (ev_positions <= center + radius),
+                            axis=1,
+                        )
+                        if np.any(in_box):
+                            dists = np.linalg.norm(ev_positions[in_box] - center, axis=1)
+                            supported = bool(np.any(dists <= radius))
+                    if not supported:
+                        return f"unverified_large_opening:{diam:.3f}>{max_unverified:.3f}"
 
     clearance = float(cfg["free_space_clearance"])
     if (free_space_points is not None and len(free_space_points)) or (
@@ -1365,7 +1393,9 @@ def shrinkwrap_mesh(
 
     log("[local_shrinkwrap] scanning candidates")
     scan_started = time.perf_counter()
-    proposal = propose_shrinkwrap_candidates(mesh, cfg, voxel_size=voxel_size)
+    proposal = propose_shrinkwrap_candidates(
+        mesh, cfg, voxel_size=voxel_size, source_origin=source_origin
+    )
     scan_elapsed = time.perf_counter() - scan_started
     candidates = proposal["candidates"]
     log(
