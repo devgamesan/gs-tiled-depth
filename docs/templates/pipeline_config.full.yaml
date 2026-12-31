@@ -50,8 +50,22 @@ pipelines:
       preserve_border: true         # true / false. Keep tile-core border vertices fixed.
 
     virtual_depth:
-      method: median              # median (default with nbv) or expected.
+      method: median              # median (default with nbv), expected (default with orbit), stereo, or hybrid.
       median_backend: warp       # warp (NVIDIA CUDA compute capability >= 8.6) or torch.
+      stereo:
+        # Used when method is stereo or hybrid.
+        model: fast_foundation_stereo     # fast_foundation_stereo or foundation_stereo_s.
+        weights_path: null                # null or non-empty local .onnx file path overriding Hugging Face download.
+        baseline_ratio: 0.10              # Finite number in (0, 1]. Adaptive stereo baseline fraction of mean valid reference depth.
+        baseline_units: null              # null or finite number > 0, in input-coordinate units. Overrides baseline_ratio when set.
+        reprojection_threshold: 1.0       # Finite number > 0, in pixels. Subpixel left-right disparity consistency threshold.
+        min_disparity: 2.0                # Finite number > 0, in render-resolution pixels. Minimum accepted positive disparity.
+        min_alpha: 0.85                   # null (uses virtual_depth.min_alpha) or 0 to 1. Minimum opacity for accepting stereo depth.
+        hybrid_spread_voxels: 2.0         # Finite number > 0, in voxels. Quartile spread threshold for stereo replacement in hybrid mode.
+        hybrid_fill_invalid_median: false # true / false. In hybrid mode, fill invalid median pixels with valid stereo depth.
+        hybrid_max_depth_diff_ratio: 0.25 # null or finite number > 0. Max relative |stereo - median| / median in hybrid mode.
+        inference_max_size: 768           # null or integer >= 32. Max side length in pixels for stereo ONNX inference.
+        hybrid_min_uncertain_ratio: 0.02  # 0 to 1. In hybrid mode, skip stereo when uncertain valid pixel fraction is below this threshold.
       camera_layout: nbv          # nbv (default: orbit pass + adaptive enclosed interior views) or orbit.
       nbv:
         orbit_views: 24           # Integer >= 0. Initial external Fibonacci orbit views at vertical_fov_degrees.
