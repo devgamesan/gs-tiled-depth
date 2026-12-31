@@ -39,12 +39,13 @@ def _mesh_from_usd(path: Path) -> trimesh.Trimesh:
                     )
             offset += count
         if faces:
+            face_arr = np.asarray(faces, dtype=np.int64)
+            if schema.GetOrientationAttr().Get() == UsdGeom.Tokens.leftHanded:
+                face_arr = face_arr[:, ::-1]
             transform = np.asarray(cache.GetLocalToWorldTransform(prim), dtype=np.float64).T
             homogeneous = np.column_stack((points, np.ones(len(points))))
             world_points = (homogeneous @ transform.T)[:, :3]
-            meshes.append(
-                trimesh.Trimesh(vertices=world_points, faces=np.asarray(faces), process=False)
-            )
+            meshes.append(trimesh.Trimesh(vertices=world_points, faces=face_arr, process=False))
     if not meshes:
         raise ValueError("USD stage contains no triangle meshes")
     return trimesh.util.concatenate(meshes)
@@ -99,18 +100,25 @@ def _write_usd(mesh: trimesh.Trimesh, target: Path, config: dict) -> None:
     UsdGeom.SetStageUpAxis(stage, up_axis)
     UsdGeom.SetStageMetersPerUnit(stage, float(config["scene"]["meters_per_unit"]))
     root = UsdGeom.Xform.Define(stage, "/MeshAsset")
-    bounds = np.asarray(mesh.bounds, dtype=np.float64)
-    origin = (bounds[0] + bounds[1]) / 2
+    vertices = np.asarray(mesh.vertices)
+    if len(vertices):
+        bounds = np.asarray(mesh.bounds, dtype=np.float64)
+        origin = (bounds[0] + bounds[1]) / 2
+    else:
+        origin = np.zeros(3, dtype=np.float64)
     root.AddTranslateOp().Set(Gf.Vec3d(*(float(component) for component in origin)))
     stage.SetDefaultPrim(root.GetPrim())
     usd_mesh = UsdGeom.Mesh.Define(stage, "/MeshAsset/Mesh")
-    vertices = np.asarray(mesh.vertices)
     points = np.empty((len(vertices), 3), dtype=np.float32)
     chunk_size = 250_000
     for start in range(0, len(vertices), chunk_size):
         stop = min(start + chunk_size, len(vertices))
         points[start:stop] = vertices[start:stop] - origin
-    local_bounds = np.stack((points.min(axis=0), points.max(axis=0)))
+    local_bounds = (
+        np.stack((points.min(axis=0), points.max(axis=0)))
+        if len(points)
+        else np.zeros((2, 3), dtype=np.float32)
+    )
     point_array = Vt.Vec3fArray.FromNumpy(points)
     usd_mesh.CreatePointsAttr(point_array)
     del points, point_array

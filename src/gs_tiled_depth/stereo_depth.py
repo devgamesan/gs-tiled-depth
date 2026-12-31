@@ -653,7 +653,13 @@ def render_stereo_depth_view(
         )
         min_uncertain_ratio = float(stereo_settings.get("hybrid_min_uncertain_ratio", 0.02))
         if min_uncertain_ratio > 0.0:
-            if bool(median_valid.any().item()):
+            if fill_invalid_median:
+                denom_mask = median_valid | uncertain_mask
+                denom_count = float(denom_mask.sum().item())
+                uncertain_ratio = (
+                    float(uncertain_mask.sum().item()) / denom_count if denom_count > 0.0 else 0.0
+                )
+            elif bool(median_valid.any().item()):
                 uncertain_ratio = float((uncertain_mask & median_valid).sum().item()) / float(
                     median_valid.sum().item()
                 )

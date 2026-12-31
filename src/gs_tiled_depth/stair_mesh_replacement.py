@@ -730,25 +730,31 @@ def _blend_seam_vertices(
     orig_tris = vertices[touch_faces].copy()
 
     out = vertices if in_place else vertices.copy()
-    out[active_ids, 1] = orig_active_y + delta_y
+    out[moved_vids, 1] = orig_active_y[moved_local] + delta_y[moved_local]
 
     n_orig = np.cross(orig_tris[:, 1] - orig_tris[:, 0], orig_tris[:, 2] - orig_tris[:, 0])
     a_orig = np.linalg.norm(n_orig, axis=1)
-    new_tris = out[touch_faces]
-    n_new = np.cross(new_tris[:, 1] - new_tris[:, 0], new_tris[:, 2] - new_tris[:, 0])
-    a_new = np.linalg.norm(n_new, axis=1)
-    dots = np.sum(n_orig * n_new, axis=1)
-    bad = (a_orig > 1e-12) & ((a_new <= 1e-12) | (dots <= 0.05 * a_orig * a_new))
     rollbacks = 0
-    if np.any(bad):
+    moved_pos = {int(v): i for i, v in enumerate(active_ids.tolist())}
+    while True:
+        new_tris = out[touch_faces]
+        n_new = np.cross(new_tris[:, 1] - new_tris[:, 0], new_tris[:, 2] - new_tris[:, 0])
+        a_new = np.linalg.norm(n_new, axis=1)
+        dots = np.sum(n_orig * n_new, axis=1)
+        bad = (a_orig > 1e-12) & ((a_new <= 1e-12) | (dots <= 0.05 * a_orig * a_new))
+        if not np.any(bad):
+            break
         bad_verts = np.unique(touch_faces[bad].ravel())
-        moved_pos = {int(v): i for i, v in enumerate(active_ids.tolist())}
+        reverted = 0
         for vi in bad_verts.tolist():
             pos = moved_pos.get(vi)
             if pos is not None and moved_local[pos]:
                 out[vi, 1] = orig_active_y[pos]
                 moved_local[pos] = False
-                rollbacks += 1
+                reverted += 1
+        if reverted == 0:
+            break
+        rollbacks += reverted
     final_moved_ids = active_ids[moved_local]
     if moved_vertices_out is not None and len(final_moved_ids):
         moved_vertices_out.append(final_moved_ids)

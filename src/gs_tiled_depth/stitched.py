@@ -365,7 +365,7 @@ def _reconstruct_single_tile(
                     if tsdf_backend == "shared_grid"
                     else (
                         {"clip_lower": clip_lower, "clip_upper": clip_upper}
-                        if tsdf_backend == "open3d_scalable"
+                        if tsdf_backend in {"open3d_scalable", "fvdb_sparse"}
                         else {}
                     )
                 ),

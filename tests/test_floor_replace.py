@@ -418,3 +418,34 @@ def test_batched_face_geometry_matches_unbatched():
     np.testing.assert_allclose(c_areas, expected_areas)
     np.testing.assert_allclose(c_normals, expected_normals)
     np.testing.assert_allclose(centers, verts[faces].mean(axis=1))
+
+
+def test_reproject_semantic_safe_reprojects_when_faces_replaced_with_same_count(monkeypatch):
+    from gs_tiled_depth import mesh_plane_flattening, semantic_inference
+
+    src_mesh = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+    dst_mesh = trimesh.Trimesh(
+        vertices=src_mesh.vertices.copy(),
+        faces=src_mesh.faces.copy(),  # distinct array, same face count
+        process=False,
+    )
+    sem = {
+        "labels": np.ones(len(src_mesh.faces), dtype=np.int32),
+        "confidences": np.ones(len(src_mesh.faces), dtype=np.float32),
+        "views": np.ones(len(src_mesh.faces), dtype=np.int32),
+        "voxel_field": {"centers": np.zeros((1, 3), dtype=np.float32)},
+    }
+    captured: dict = {}
+
+    def fake_reproject(data, _dst, _voxel, *, device=None, transfer_backend="auto"):
+        captured["device"] = device
+        captured["transfer_backend"] = transfer_backend
+        return {"labels": np.full(len(dst_mesh.faces), 2, dtype=np.int32)}
+
+    monkeypatch.setattr(semantic_inference, "reproject_semantic_labels", fake_reproject)
+    out = mesh_plane_flattening._reproject_semantic_safe(
+        sem, src_mesh, dst_mesh, 0.05, device="cpu", transfer_backend="cpu"
+    )
+    assert out is not sem
+    assert captured == {"device": "cpu", "transfer_backend": "cpu"}
+    assert np.all(out["labels"] == 2)

@@ -814,6 +814,7 @@ def _run_plane_flattening_stage(
             if not state.remeshing_enabled and not state.post_plane_flattening:
                 state.semantic_sidecar = None
                 gc.collect()
+    previous_vertices = state.result.vertices
     state.result = operation(
         state.result,
         stage,
@@ -826,13 +827,17 @@ def _run_plane_flattening_stage(
         semantic_data=plane_semantic,
         semantic_settings=state.semantic_settings if plane_semantic is not None else None,
         face_protection=face_protection,
+        device=_reproject_device(state),
     )
     plane_semantic = None
     if state.shrinkwrap_enabled and state.semantic_sidecar is not None:
         state.shrinkwrap_semantic = state.semantic_sidecar
     faces_replaced = state.result.faces is not previous_faces
-    if face_protection is not None and faces_replaced:
+    if face_protection is not None and (
+        faces_replaced or state.result.vertices is not previous_vertices
+    ):
         state.simp_protected_mask = face_protection.mask
+    if face_protection is not None and faces_replaced:
         state.tread_face_mask = None
         state.semantic_face_order_valid = False
     if (

@@ -631,6 +631,8 @@ def _run_smooth_mesh_warp(
             device=torch_device, dtype=torch.float64
         )
         buf_a = torch.empty_like(source_t)
+        buf_b = None
+        buf_c = None
         step_scale_t = torch.empty((vertex_count,), dtype=torch.float32, device=torch_device)
         rejected_t = torch.empty((vertex_count,), dtype=torch.uint8, device=torch_device)
         changed_t = torch.empty((vertex_count,), dtype=torch.uint8, device=torch_device)
@@ -661,13 +663,14 @@ def _run_smooth_mesh_warp(
             progress.update(completed, iterations)
             if stats is not None:
                 stats["iterations_completed"] = completed + 1
-            before_is_source = vertices_t is source_t
+            prev_vertices_t = vertices_t
+            before_is_source = prev_vertices_t is source_t
             before_digest = (
-                None if before_is_source else _vertex_digest_gpu(vertices_t, digest_t, stream)
+                None if before_is_source else _vertex_digest_gpu(prev_vertices_t, digest_t, stream)
             )
             if before_is_source:
                 lam_buf = buf_a
-            elif vertices_t is buf_a:
+            elif prev_vertices_t is buf_a:
                 if buf_b is None:
                     buf_b = torch.empty_like(source_t)
                 lam_buf = buf_b
@@ -677,7 +680,7 @@ def _run_smooth_mesh_warp(
                 _propose_kernel,
                 dim=vertex_count,
                 inputs=[
-                    wp.from_torch(vertices_t, requires_grad=False),
+                    wp.from_torch(prev_vertices_t, requires_grad=False),
                     wp.from_torch(lam_buf, requires_grad=False),
                     indptr_wp,
                     indices_wp,
@@ -690,7 +693,7 @@ def _run_smooth_mesh_warp(
             )
             lam_out, _ = _limit_smoothing_step_warp(
                 lam_buf,
-                vertices_t,
+                prev_vertices_t,
                 source_t,
                 faces_wp,
                 origin_vec,
@@ -707,19 +710,23 @@ def _run_smooth_mesh_warp(
             )
             if lam_out is not lam_buf:
                 break
-            vertices_t = lam_out
 
-            if vertices_t is buf_a:
-                if buf_b is None:
-                    buf_b = torch.empty_like(source_t)
+            if buf_a is not prev_vertices_t and buf_a is not lam_out:
+                mu_buf = buf_a
+            elif buf_b is not None and buf_b is not prev_vertices_t and buf_b is not lam_out:
+                mu_buf = buf_b
+            elif buf_b is None:
+                buf_b = torch.empty_like(source_t)
                 mu_buf = buf_b
             else:
-                mu_buf = buf_a
+                if buf_c is None:
+                    buf_c = torch.empty_like(source_t)
+                mu_buf = buf_c
             wp.launch(
                 _propose_kernel,
                 dim=vertex_count,
                 inputs=[
-                    wp.from_torch(vertices_t, requires_grad=False),
+                    wp.from_torch(lam_out, requires_grad=False),
                     wp.from_torch(mu_buf, requires_grad=False),
                     indptr_wp,
                     indices_wp,
@@ -730,9 +737,9 @@ def _run_smooth_mesh_warp(
                 ],
                 stream=stream,
             )
-            vertices_t, _ = _limit_smoothing_step_warp(
+            mu_out, _ = _limit_smoothing_step_warp(
                 mu_buf,
-                vertices_t,
+                lam_out,
                 source_t,
                 faces_wp,
                 origin_vec,
@@ -747,6 +754,10 @@ def _run_smooth_mesh_warp(
                 stream,
                 stats=stats,
             )
+            if mu_out is not mu_buf:
+                vertices_t = prev_vertices_t
+                break
+            vertices_t = mu_out
             if before_is_source:
                 if bool(torch.equal(source_t, vertices_t)):
                     break

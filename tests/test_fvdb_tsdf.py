@@ -400,3 +400,61 @@ def test_fvdb_synthetic_plane_matches_open3d_cuda():
         assert len(hv) == 0 and len(hf) == 0
     finally:
         vol_high.release()
+
+
+def test_reconstruct_single_tile_passes_clip_bounds_to_fvdb_sparse(monkeypatch, tmp_path):
+    captured: dict = {}
+
+    def fake_render(*_args, **kwargs):
+        captured["clip_lower"] = kwargs.get("clip_lower")
+        captured["clip_upper"] = kwargs.get("clip_upper")
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64), 0
+
+    monkeypatch.setattr(stitched, "_render_tile_mesh", fake_render)
+    monkeypatch.setattr(stitched.torch.cuda, "reset_peak_memory_stats", lambda *_a: None)
+    monkeypatch.setattr(stitched.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(stitched.torch.cuda, "max_memory_allocated", lambda *_a: 0)
+    clip_lo = np.array([0.0, 0.0], dtype=np.float64)
+    clip_hi = np.array([1.0, 1.0], dtype=np.float64)
+    stitched._reconstruct_single_tile(
+        key=(0, 0),
+        tile_label="[tile 1/1]",
+        tile_bounds=(clip_lo, clip_hi, clip_lo, clip_hi),
+        normalized_minimum=np.array([0.0, 0.0, 0.0]),
+        normalized_maximum=np.array([1.0, 1.0, 1.0]),
+        run_root=tmp_path,
+        run_hash="h",
+        tsdf_backend="fvdb_sparse",
+        use_3d_tiling=False,
+        core_counts={(0, 0): 1},
+        candidate_indices={(0, 0): np.array([0], dtype=np.int64)},
+        data=object(),
+        normalization_center=np.zeros(3),
+        normalization_scale=1.0,
+        normalized_voxel_size=0.05,
+        truncation_voxels=4.0,
+        views=4,
+        resolution=(64, 64),
+        fov_degrees=60.0,
+        alpha_threshold=0.5,
+        camera_margin=1.1,
+        clip_radius_factor=2.0,
+        device=torch.device("cpu"),
+        up_axis="Z",
+        profiler=None,
+        tsdf_settings={"backend": "fvdb_sparse"},
+        depth_method="expected",
+        camera_layout="orbit",
+        nbv_settings={},
+        meters_per_unit=1.0,
+        artifact_dir=None,
+        shared_volume=None,
+        capture=None,
+        capture_tile=lambda *_a: None,
+        tile_simplification_enabled=False,
+        tile_simplification_ratio=1.0,
+        tile_simplification_preserve_border=True,
+        run_gpu_peak_memory_bytes=0,
+    )
+    np.testing.assert_array_equal(captured["clip_lower"], clip_lo)
+    np.testing.assert_array_equal(captured["clip_upper"], clip_hi)

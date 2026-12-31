@@ -891,3 +891,31 @@ def test_patch_pass_falls_back_to_lock_when_simplify_monkeypatched(monkeypatch):
     assert res["patch_count"] > 1
     assert calls > 0
     assert any("simplify_pool=0" in line for line in logs)
+
+
+def test_validate_patch_boundary_rejects_disappeared_boundary_without_error():
+    from gs_tiled_depth.semantic_decimation.validation import _validate_patch_boundary
+
+    # Closed tetrahedron (4 verts, 4 faces) has zero boundary edges after edit,
+    # while before_boundary had all 4 vertices marked True.
+    verts = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    faces = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]], dtype=np.int64)
+    before_boundary = np.ones(4, dtype=bool)
+    empty_e = np.empty(0, dtype=np.int32)
+    reason = _validate_patch_boundary(
+        before_boundary,
+        empty_e,
+        empty_e,
+        before_keys_len=3,
+        before_nm=0,
+        before_v=verts,
+        local_shared=np.zeros(4, dtype=bool),
+        after_v=verts,
+        after_f=faces,
+        comp_order=np.arange(4, dtype=np.int32),
+        preserve_border=True,
+    )
+    assert reason == "boundary_changed"
