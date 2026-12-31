@@ -26,21 +26,21 @@
   <rect x="157" y="140" width="83" height="82" rx="5" fill="#1e293b"/>
   <path d="M162 207Q184 190 198 178T235 154V217H162Z" fill="#14b8a6"/>
   <path d="M162 200Q185 188 201 179T235 165" fill="none" stroke="#ccfbf1" stroke-width="3"/>
-  <text class="small" x="54" y="251">Surface distance along each</text>
-  <text class="small" x="54" y="269">camera ray is recorded.</text>
+  <text class="small" x="54" y="251">Each pixel gives depth</text>
+  <text class="small" x="54" y="269">along the camera Z axis.</text>
 
   <path class="line" d="M278 188h38"/>
   <rect class="card" x="326" y="92" width="214" height="194" rx="16"/>
   <text class="label" x="346" y="120">TSDF volume</text>
-  <text class="small" x="346" y="140">distance values in voxels</text>
-  <g transform="translate(354 151)">
+  <text class="small" x="346" y="140">Truncated signed distances</text>
+  <g transform="translate(367 150) scale(.82)">
     <path d="M0 23 60 0 120 23 60 47Z" fill="#dbeafe" stroke="#2563a8" stroke-width="1.5"/>
     <path d="M0 23v76l60 28V47Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="1.5"/>
     <path d="M120 23v76l-60 28V47Z" fill="#93c5fd" stroke="#2563a8" stroke-width="1.5"/>
     <path d="M20 15v86m20-94v103m40-103v103m20-95v86M0 49l60 28 60-28M0 74l60 28 60-28" fill="none" stroke="#2563a8" stroke-width="1"/>
     <path d="M12 69q22-36 41 1t47-1" fill="none" stroke="#f97316" stroke-width="4" stroke-linecap="round"/>
   </g>
-  <text class="small" x="346" y="269">Zero distance traces the surface.</text>
+  <text class="small" x="346" y="269">The zero level traces the surface.</text>
 
   <path class="line" d="M552 188h38"/>
   <rect class="card" x="600" y="92" width="206" height="194" rx="16"/>
@@ -49,7 +49,7 @@
   <path d="M628 215 681 183 674 244M654 161 681 183 711 148 709 225M681 183 741 178 747 241M711 148 772 160 780 220 741 178M709 225 747 241" fill="none" stroke="#2563a8" stroke-width="1"/>
   <text class="small" x="620" y="265">Triangles describe the</text>
   <text class="small" x="620" y="281">estimated surface.</text>
-  <rect x="38" y="309" width="203" height="25" rx="12" fill="#e0f2fe" stroke="#7dd3fc"/>
-  <text x="139" y="326" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-size="12" font-weight="700" fill="#075985">DEFAULT · CPU · OPEN3D_SCALABLE</text>
-  <text class="small" x="258" y="326">Virtual-depth rendering still uses the GPU.</text>
+  <rect x="38" y="309" width="238" height="25" rx="12" fill="#e0f2fe" stroke="#7dd3fc"/>
+  <text x="157" y="326" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-size="12" font-weight="700" fill="#075985">DEFAULT · CPU · OPEN3D_SCALABLE</text>
+  <text class="small" x="291" y="326">Virtual-depth rendering still uses the GPU.</text>
 </svg>

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="1630" viewBox="0 0 960 1630" role="img" aria-labelledby="title desc">
   <title id="title">gs-tiled-depth reconstruction pipeline</title>
-  <desc id="desc">The standard tiled pipeline reads a Gaussian PLY, optionally removes isolated splats, normalizes the scene, and divides it into overlapping tiles. Each tile is rendered to virtual depth, fused into a TSDF, clipped, and optionally simplified. Tile meshes are stitched and transformed back to the source axes and scale. The sample ratio-mode postprocessing order cleans and fills holes, smooths, infers semantic labels and flattens stair treads, simplifies, corrects enabled planes, then optionally remeshes, shrinkwraps local regions, and validates topology before export in the source frame. Tolerance simplification with post-plane flattening moves plane correction before simplification.</desc>
+  <desc id="desc">The standard tiled pipeline reads a Gaussian PLY, optionally removes isolated splats, normalizes the scene, and divides it into overlapping tiles. Each tile is rendered to virtual depth, fused into a TSDF, clipped, and optionally simplified. Tile meshes are stitched and transformed back to the source axes and scale. Enabled postprocessing stages refine the assembled mesh. Export restores the source origin.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
       <path d="M0 0 10 5 0 10Z" fill="#64748b"/>
@@ -31,7 +31,7 @@
       .icon-fill { fill: url(#meshFill); stroke: #2563a8; stroke-width: 1.5; stroke-linejoin: round; }
       .pill { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.2; }
       .pill-text { font-size: 14px; font-weight: 700; text-anchor: middle; }
-      .pill-optional { fill: #fff2df; stroke: #d08a45; }
+      .pill-optional { fill: #fff2df; stroke: #d08a45; stroke-dasharray: 5 3; }
       .pill-green { fill: #dcfce7; stroke: #6dbd9a; }
     </style>
   </defs>
@@ -81,7 +81,7 @@
   <text class="tag" x="188" y="405">TILE SELECTION</text>
   <text class="stage" x="188" y="435">Overlapping tiles</text>
   <text class="body" x="188" y="463">Use horizontal (2D) or XYZ (3D) tiles with overlap for seam handling.</text>
-  <text class="small" x="188" y="482">Each tile is processed independently.</text>
+  <text class="small" x="188" y="482">This path fuses and extracts a mesh for each tile.</text>
 
   <path class="connector" d="M480 491v18"/>
 
@@ -102,8 +102,8 @@
   </g>
   <text class="tag" x="220" y="546">PER TILE · GPU</text>
   <text class="stage" x="220" y="577">Virtual depth</text>
-  <text class="body" x="220" y="606">Render adaptive interior NBV (or orbit) virtual depth and opacity per tile.</text>
-  <text class="small" x="220" y="628">Median depth with NBV is the default; expected depth and orbit remain options.</text>
+  <text class="body" x="220" y="606">Render virtual camera depth and opacity on the GPU.</text>
+  <text class="small" x="220" y="628">The default layout starts with orbit views and can add adaptive interior views.</text>
 
   <path class="connector" d="M480 644v18"/>
 
@@ -118,7 +118,7 @@
   </g>
   <text class="tag" x="220" y="699">DEFAULT · PER TILE · CPU</text>
   <text class="stage" x="220" y="730">TSDF fusion</text>
-  <text class="body" x="220" y="759">Fuse depths that pass the opacity cutoff and extract a triangle mesh.</text>
+  <text class="body" x="220" y="759">Fuse valid depth samples and extract a triangle mesh.</text>
   <text class="small" x="220" y="781">Default backend: Open3D scalable TSDF.</text>
 
   <path class="connector" d="M480 797v18"/>
@@ -166,7 +166,7 @@
   <rect class="card" x="54" y="1206" width="852" height="274" rx="16"/>
   <text class="tag" x="86" y="1237">AFTER STITCHING</text>
   <text class="stage" x="86" y="1267">Restore source axes and scale, then postprocess</text>
-  <text class="small" x="86" y="1291">The first row shows the sample ratio-mode order; stages can be enabled or disabled.</text>
+  <text class="small" x="86" y="1291">The sample ratio path runs enabled stages in the order shown.</text>
 
   <g>
     <rect class="pill" x="82" y="1310" width="74" height="38" rx="9"/>
@@ -186,18 +186,19 @@
     <path class="connector" d="M692 1329h16"/>
     <rect class="pill pill-green" x="712" y="1310" width="168" height="38" rx="9"/>
     <text class="pill-text" x="796" y="1334">Correct planes</text>
+    <path class="connector" d="M796 1348v36h-14"/>
   </g>
   <g>
-    <rect class="pill pill-optional" x="160" y="1365" width="170" height="38" rx="9"/>
-    <text class="pill-text" x="245" y="1389">Remeshing</text>
-    <path class="connector" d="M334 1384h16"/>
-    <rect class="pill pill-optional" x="354" y="1365" width="190" height="38" rx="9"/>
-    <text class="pill-text" x="449" y="1389">Local shrinkwrap</text>
-    <path class="connector" d="M548 1384h16"/>
-    <rect class="pill pill-optional" x="568" y="1365" width="210" height="38" rx="9"/>
-    <text class="pill-text" x="673" y="1389">Topology validation</text>
+    <rect class="pill pill-optional" x="608" y="1365" width="170" height="38" rx="9"/>
+    <text class="pill-text" x="693" y="1389">Remeshing</text>
+    <path class="connector" d="M604 1384h-16"/>
+    <rect class="pill pill-optional" x="394" y="1365" width="190" height="38" rx="9"/>
+    <text class="pill-text" x="489" y="1389">Local shrinkwrap</text>
+    <path class="connector" d="M390 1384h-16"/>
+    <rect class="pill pill-optional" x="160" y="1365" width="210" height="38" rx="9"/>
+    <text class="pill-text" x="265" y="1389">Topology validation</text>
   </g>
-  <text class="small" x="86" y="1430">Both samples enable floor correction; the three optional stages above are disabled.</text>
+  <text class="small" x="86" y="1430">The dashed stages are disabled in both samples.</text>
   <text class="small" x="86" y="1453">Tolerance mode with post_plane_flattening moves plane correction before simplification.</text>
 
   <path class="connector" d="M480 1481v18"/>

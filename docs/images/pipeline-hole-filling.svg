@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="840" height="320" viewBox="0 0 840 320" role="img" aria-labelledby="title desc">
   <title id="title">Postprocessing: fill an eligible hole</title>
-  <desc id="desc">A small eligible opening in the mesh is patched with new triangles. Larger or unsupported openings remain open.</desc>
+  <desc id="desc">A loop of existing boundary edges surrounds an opening. Two new triangles span it without changing the surrounding faces.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#64748b"/></marker>
     <style>
@@ -10,15 +10,16 @@
   <rect width="840" height="320" rx="22" fill="#f3f6fb"/>
   <text class="title" x="36" y="44">Fill eligible holes</text><text class="sub" x="38" y="68">A boundary loop is the ring of mesh edges around an opening.</text>
   <rect class="card" x="34" y="89" width="330" height="192" rx="15"/><text class="label" x="54" y="117">Small open boundary</text>
-  <path d="M67 222 90 152 145 133 196 151 228 219 174 249 113 247Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="2" stroke-linejoin="round"/>
-  <path d="m145 133 23 52 28-34m-28 34 60 34m-60-34-55 62" fill="none" stroke="#2563a8" stroke-width="1.5"/>
-  <ellipse cx="168" cy="185" rx="29" ry="19" fill="#fff" stroke="#d97706" stroke-width="3" stroke-dasharray="5 3"/>
+  <path d="M73 142H325V245H73ZM165 169H237V218H165Z" fill="#bfdbfe" fill-rule="evenodd" stroke="#2563a8" stroke-width="2"/>
+  <path d="M73 142 165 169 325 142 237 169 325 245 237 218 73 245 165 218 73 142" stroke="#2563a8" fill="none"/>
+  <path d="M165 169H237V218H165Z" fill="none" stroke="#d97706" stroke-width="3" stroke-dasharray="5 3"/>
   <text class="small" x="54" y="270">The exposed edge loop marks a hole.</text>
   <path class="arrow" d="M384 181h68"/>
   <rect class="card" x="476" y="89" width="330" height="192" rx="15"/><text class="label" x="496" y="117">After patching</text>
-  <path d="M509 222 532 152 587 133 638 151 670 219 616 249 555 247Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="2" stroke-linejoin="round"/>
-  <path d="m532 152 55-19 22 52-39 14Zm38 47 39-14 61 34-54 30Z" fill="#6ee7b7" stroke="#0f766e" stroke-width="1.5"/>
-  <path d="m587 133 22 52m-22-52-39 61m39-9 61 34" stroke="#0f766e" stroke-width="1.2"/>
-  <text class="body" x="496" y="270">Only small, supported boundaries qualify.</text>
-  <text class="small" x="496" y="288">New triangles bridge the opening; others can remain open.</text>
+  <g transform="translate(442 0)">
+    <path d="M73 142H325V245H73ZM165 169H237V218H165Z" fill="#bfdbfe" fill-rule="evenodd" stroke="#2563a8" stroke-width="2"/>
+    <path d="M73 142 165 169 325 142 237 169 325 245 237 218 73 245 165 218 73 142" stroke="#2563a8" fill="none"/>
+    <path d="M165 169H237V218H165Z M165 169 237 218" fill="#6ee7b7" stroke="#0f766e" stroke-width="2"/>
+  </g>
+  <text class="small" x="496" y="270">Two triangles fill the same edge loop.</text>
 </svg>
