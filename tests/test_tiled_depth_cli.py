@@ -362,7 +362,7 @@ def test_median_depth_uses_final_opacity_for_low_alpha_and_empty_pixels(monkeypa
         (
             "backend",
             "unknown",
-            "tsdf.backend must be open3d_scalable, open3d_tensor, or shared_grid",
+            "tsdf.backend must be open3d_scalable, open3d_tensor, shared_grid, or fvdb_sparse",
         ),
         (
             "open3d_tensor.block_count",
