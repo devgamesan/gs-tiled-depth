@@ -136,6 +136,12 @@ def test_disparity_to_depth_masks_invalid():
     assert depth[1, 0].item() == 0.0
     assert depth[1, 1].item() == 0.0
 
+    disp_low = torch.tensor([[0.5, 1.0, 2.0]], dtype=torch.float32)
+    gated = disparity_to_depth(disp_low, fx=100.0, baseline=0.5, min_disparity=1.0)
+    assert gated[0, 0].item() == 0.0
+    assert gated[0, 1].item() == pytest.approx(50.0)
+    assert gated[0, 2].item() == pytest.approx(25.0)
+
 
 def test_lr_occlusion_mask():
     disp_l2r = torch.full((4, 16), 3.0, dtype=torch.float32)
@@ -148,6 +154,31 @@ def test_lr_occlusion_mask():
     assert bool(mask[2, 9])
 
 
+def test_lr_occlusion_mask_subpixel_and_min_disparity():
+    disp_l2r = torch.full((2, 16), 3.5, dtype=torch.float32)
+    disp_r2l = torch.full((2, 16), 3.5, dtype=torch.float32)
+    # At x=8, x_proj = 4.5 -> linear interpolation of r2l[y, 4] and r2l[y, 5]
+    disp_r2l[0, 4] = 3.0
+    disp_r2l[0, 5] = 4.0  # midpoint = 3.5 -> exact 0.0 error
+    disp_r2l[1, 4] = 2.0
+    disp_r2l[1, 5] = 2.0  # midpoint = 2.0 -> error 1.5 > 1.0
+    mask = compute_lr_occlusion_mask(
+        disp_l2r, disp_r2l, reprojection_threshold=1.0, min_disparity=1.0
+    )
+    assert bool(mask[0, 8])
+    assert not bool(mask[1, 8])
+    # x=15 has x_proj=11.5 (in bounds); rightmost border x=3 has x_proj=-0.5 (out of bounds)
+    assert not bool(mask[0, 3])
+
+    # min_disparity rejects low disparity pixels in l2r and interpolated r2l
+    disp_l2r_low = torch.full((2, 16), 0.75, dtype=torch.float32)
+    disp_r2l_low = torch.full((2, 16), 0.75, dtype=torch.float32)
+    mask_low = compute_lr_occlusion_mask(
+        disp_l2r_low, disp_r2l_low, reprojection_threshold=1.5, min_disparity=1.0
+    )
+    assert not bool(mask_low.any())
+
+
 def test_merge_hybrid_depth_policy():
     median = torch.full((5, 5), 4.0, dtype=torch.float32)
     stereo = torch.full((5, 5), 3.0, dtype=torch.float32)
@@ -158,7 +189,7 @@ def test_merge_hybrid_depth_policy():
 
     # Wide quartile spread -> replaced by stereo
     d25[0, 0], d75[0, 0] = 3.0, 5.0
-    # Invalid median -> replaced by stereo
+    # Invalid median -> replaced only when fill_invalid_median=True
     median[0, 4] = 0.0
     # Wide spread but stereo invalid -> falls back to median
     d25[4, 0], d75[4, 0] = 3.0, 5.0
@@ -166,7 +197,7 @@ def test_merge_hybrid_depth_policy():
     # Depth discontinuity -> center and neighbor replaced by stereo
     median[2, 2] = 6.0
 
-    merged = merge_hybrid_depth(
+    merged_no_fill = merge_hybrid_depth(
         median,
         stereo,
         alpha,
@@ -178,12 +209,52 @@ def test_merge_hybrid_depth_policy():
         alpha_threshold=0.5,
         voxel_size=0.05,
         hybrid_spread_voxels=2.0,
+        fill_invalid_median=False,
     )
-    assert merged[0, 0].item() == pytest.approx(3.0)
-    assert merged[0, 4].item() == pytest.approx(3.0)
-    assert merged[4, 0].item() == pytest.approx(4.0)
-    assert merged[2, 2].item() == pytest.approx(3.0)
-    assert merged[4, 4].item() == pytest.approx(4.0)
+    assert merged_no_fill[0, 0].item() == pytest.approx(3.0)
+    assert merged_no_fill[0, 4].item() == pytest.approx(0.0)
+    assert merged_no_fill[4, 0].item() == pytest.approx(4.0)
+    assert merged_no_fill[2, 2].item() == pytest.approx(3.0)
+    assert merged_no_fill[4, 4].item() == pytest.approx(4.0)
+
+    merged_fill = merge_hybrid_depth(
+        median,
+        stereo,
+        alpha,
+        d25,
+        d75,
+        stereo_valid,
+        near=0.1,
+        far=20.0,
+        alpha_threshold=0.5,
+        voxel_size=0.05,
+        hybrid_spread_voxels=2.0,
+        fill_invalid_median=True,
+    )
+    assert merged_fill[0, 4].item() == pytest.approx(3.0)
+
+    # max_depth_diff_ratio rejects large stereo-vs-median divergence on valid median pixels
+    stereo_div = stereo.clone()
+    stereo_div[0, 0] = 3.5  # |3.5 - 4.0| / 4.0 = 0.125 <= 0.25 -> accepted
+    stereo_div[2, 2] = 3.0  # |3.0 - 6.0| / 6.0 = 0.50 > 0.25 -> rejected
+    merged_capped = merge_hybrid_depth(
+        median,
+        stereo_div,
+        alpha,
+        d25,
+        d75,
+        stereo_valid,
+        near=0.1,
+        far=20.0,
+        alpha_threshold=0.5,
+        voxel_size=0.05,
+        hybrid_spread_voxels=2.0,
+        fill_invalid_median=True,
+        max_depth_diff_ratio=0.25,
+    )
+    assert merged_capped[0, 0].item() == pytest.approx(3.5)
+    assert merged_capped[2, 2].item() == pytest.approx(6.0)
+    assert merged_capped[0, 4].item() == pytest.approx(3.0)  # invalid median bypasses ratio check
 
 
 def test_estimator_padding_lazy_load_and_close():
@@ -269,6 +340,47 @@ def test_config_validation_stereo_and_hybrid():
     with pytest.raises(ValueError, match="hybrid_min_uncertain_ratio"):
         _validate(bad_unc)
 
+    ok_gates = _base_config()
+    ok_gates["pipelines"]["reconstruction"]["virtual_depth"]["method"] = "hybrid"
+    ok_gates["pipelines"]["reconstruction"]["virtual_depth"]["stereo"] = {
+        "min_disparity": 1.5,
+        "min_alpha": 0.9,
+        "hybrid_fill_invalid_median": False,
+        "hybrid_max_depth_diff_ratio": 0.3,
+    }
+    _validate(ok_gates)
+
+    ok_gates_none = _base_config()
+    ok_gates_none["pipelines"]["reconstruction"]["virtual_depth"]["stereo"] = {
+        "min_alpha": None,
+        "hybrid_max_depth_diff_ratio": None,
+    }
+    _validate(ok_gates_none)
+
+    bad_min_disp = _base_config()
+    bad_min_disp["pipelines"]["reconstruction"]["virtual_depth"]["stereo"] = {"min_disparity": 0.0}
+    with pytest.raises(ValueError, match="min_disparity"):
+        _validate(bad_min_disp)
+
+    bad_min_alpha = _base_config()
+    bad_min_alpha["pipelines"]["reconstruction"]["virtual_depth"]["stereo"] = {"min_alpha": 1.2}
+    with pytest.raises(ValueError, match="min_alpha"):
+        _validate(bad_min_alpha)
+
+    bad_fill = _base_config()
+    bad_fill["pipelines"]["reconstruction"]["virtual_depth"]["stereo"] = {
+        "hybrid_fill_invalid_median": "yes"
+    }
+    with pytest.raises(ValueError, match="hybrid_fill_invalid_median"):
+        _validate(bad_fill)
+
+    bad_ratio_cap = _base_config()
+    bad_ratio_cap["pipelines"]["reconstruction"]["virtual_depth"]["stereo"] = {
+        "hybrid_max_depth_diff_ratio": 0.0
+    }
+    with pytest.raises(ValueError, match="hybrid_max_depth_diff_ratio"):
+        _validate(bad_ratio_cap)
+
 
 def test_inference_size_and_disparity_upsampling():
     assert _compute_inference_size(768, 768, 512) == (512, 512)
@@ -339,6 +451,52 @@ def test_hybrid_view_level_skip(monkeypatch):
     assert torch.allclose(depth, torch.full((64, 64), 4.0))
 
 
+def test_render_stereo_depth_view_min_alpha_gate():
+    def fake_raster(**kwargs):
+        height, width = kwargs["height"], kwargs["width"]
+        if kwargs["render_mode"] == "ED":
+            alpha = torch.full((1, height, width, 1), 0.7, dtype=torch.float32)
+            alpha[:, :, width // 2 :, :] = 0.95
+            return (
+                torch.full((1, height, width, 1), 4.0, dtype=torch.float32),
+                alpha,
+                {},
+            )
+        return (
+            torch.zeros((2, height, width, 3), dtype=torch.float32),
+            torch.ones((2, height, width, 1), dtype=torch.float32),
+            {},
+        )
+
+    sess = _FakeSession(output_value=8.0)
+    estimator = StereoDepthEstimator(device="cpu", session_factory=lambda *_: sess)
+    intrinsics = torch.tensor([[[100.0, 0.0, 32.0], [0.0, 100.0, 32.0], [0.0, 0.0, 1.0]]])
+    depth, _ = render_stereo_depth_view(
+        fake_raster,
+        torch.zeros((1, 3)),
+        torch.zeros((1, 4)),
+        torch.ones((1, 3)),
+        torch.ones((1,)),
+        torch.zeros((1, 3)),
+        torch.zeros((1, 1, 3)),
+        torch.eye(4),
+        intrinsics,
+        64,
+        64,
+        0.1,
+        20.0,
+        0.5,
+        0.05,
+        1.0,
+        "stereo",
+        estimator,
+        {**DEFAULT_STEREO_SETTINGS, "min_alpha": 0.85, "min_disparity": 1.0},
+    )
+    # Left half has alpha=0.7 < 0.85 -> rejected; right interior has alpha=0.95 -> accepted.
+    assert not bool((depth[:, :32] > 0.0).any())
+    assert bool((depth[:, 40:] > 0.0).all())
+
+
 def test_checkpoint_metadata_stability_and_stereo_keys():
     median_meta = _build_generation_metadata(**_metadata_kwargs(depth_method="median"))
     expected_meta = _build_generation_metadata(**_metadata_kwargs(depth_method="expected"))
@@ -350,10 +508,17 @@ def test_checkpoint_metadata_stability_and_stereo_keys():
     stereo_a = _build_generation_metadata(
         **_metadata_kwargs(depth_method="stereo", stereo_settings=dict(DEFAULT_STEREO_SETTINGS))
     )
+    assert stereo_a["virtual_depth_stereo_algorithm"] == 2
     stereo_b = _build_generation_metadata(
         **_metadata_kwargs(
             depth_method="stereo",
-            stereo_settings={**DEFAULT_STEREO_SETTINGS, "baseline_ratio": 0.1},
+            stereo_settings={**DEFAULT_STEREO_SETTINGS, "baseline_ratio": 0.12},
+        )
+    )
+    stereo_c = _build_generation_metadata(
+        **_metadata_kwargs(
+            depth_method="stereo",
+            stereo_settings={**DEFAULT_STEREO_SETTINGS, "min_disparity": 3.0},
         )
     )
     hybrid_meta = _build_generation_metadata(
@@ -361,9 +526,9 @@ def test_checkpoint_metadata_stability_and_stereo_keys():
     )
     hashes = [
         hashlib.sha256(json.dumps(m, sort_keys=True).encode()).hexdigest()
-        for m in (median_meta, expected_meta, stereo_a, stereo_b, hybrid_meta)
+        for m in (median_meta, expected_meta, stereo_a, stereo_b, stereo_c, hybrid_meta)
     ]
-    assert len(set(hashes)) == 5
+    assert len(set(hashes)) == 6
 
 
 def test_resolve_trt_cache_dir(monkeypatch, tmp_path):

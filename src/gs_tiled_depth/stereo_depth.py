@@ -21,11 +21,15 @@ from .virtual_depth import _gsplat_first_use, _render_opacity_median, _valid_dep
 DEFAULT_STEREO_SETTINGS: dict[str, Any] = {
     "model": "fast_foundation_stereo",
     "weights_path": None,
-    "baseline_ratio": 0.07,
+    "baseline_ratio": 0.10,
     "baseline_units": None,
-    "reprojection_threshold": 3.0,
+    "reprojection_threshold": 1.0,
+    "min_disparity": 2.0,
+    "min_alpha": 0.85,
     "hybrid_spread_voxels": 2.0,
-    "inference_max_size": 512,
+    "hybrid_fill_invalid_median": False,
+    "hybrid_max_depth_diff_ratio": 0.25,
+    "inference_max_size": 768,
     "hybrid_min_uncertain_ratio": 0.02,
 }
 
@@ -424,7 +428,8 @@ def disparity_to_depth(
     """Convert positive pixel disparity to depth using Z = fx * B / d."""
     if baseline <= 0.0 or fx <= 0.0:
         return torch.zeros_like(disparity, dtype=torch.float32)
-    positive = torch.isfinite(disparity) & (disparity > min_disparity)
+    min_disp = float(min_disparity)
+    positive = torch.isfinite(disparity) & (disparity > 0.0) & (disparity >= min_disp)
     safe_disp = torch.where(positive, disparity, torch.ones_like(disparity))
     depth = (float(fx) * float(baseline)) / safe_disp
     return torch.where(positive, depth, torch.zeros_like(depth)).to(torch.float32)
@@ -434,24 +439,35 @@ def compute_lr_occlusion_mask(
     disp_l2r: torch.Tensor,
     disp_r2l: torch.Tensor,
     reprojection_threshold: float,
+    *,
+    min_disparity: float = _MIN_DISPARITY,
 ) -> torch.Tensor:
-    """Return boolean mask of pixels passing left-right disparity reprojection consistency."""
+    """Return boolean mask of pixels passing subpixel left-right disparity consistency."""
     height, width = int(disp_l2r.shape[0]), int(disp_l2r.shape[1])
     xs = torch.arange(width, device=disp_l2r.device, dtype=torch.float32)
     ys = torch.arange(height, device=disp_l2r.device, dtype=torch.long)
     x_grid = xs.unsqueeze(0).expand(height, width)
     y_grid = ys.unsqueeze(1).expand(height, width)
 
-    x_proj = torch.round(x_grid - disp_l2r).to(torch.long)
-    in_bounds = (x_proj >= 0) & (x_proj < width)
-    x_proj_clamped = x_proj.clamp(0, width - 1)
-    x_reproj = x_proj_clamped.to(torch.float32) + disp_r2l[y_grid, x_proj_clamped]
+    x_proj = x_grid - disp_l2r
+    x0 = torch.floor(x_proj).to(torch.long)
+    x1 = x0 + 1
+    in_bounds = (x0 >= 0) & (x1 < width)
+    x0_clamped = x0.clamp(0, width - 1)
+    x1_clamped = x1.clamp(0, width - 1)
+    weight = (x_proj - x0.to(torch.float32)).clamp(0.0, 1.0)
+    disp_r2l_interp = (1.0 - weight) * disp_r2l[y_grid, x0_clamped] + weight * disp_r2l[
+        y_grid, x1_clamped
+    ]
+    x_reproj = x_proj + disp_r2l_interp
     reproj_error = (x_grid - x_reproj).abs()
+    min_disp = float(min_disparity)
     return (
         in_bounds
         & torch.isfinite(disp_l2r)
-        & torch.isfinite(disp_r2l)
-        & (disp_l2r > _MIN_DISPARITY)
+        & torch.isfinite(disp_r2l_interp)
+        & (disp_l2r >= min_disp)
+        & (disp_r2l_interp >= min_disp)
         & (reproj_error <= float(reprojection_threshold))
     )
 
@@ -467,6 +483,7 @@ def compute_hybrid_uncertain_mask(
     alpha_threshold: float,
     voxel_size: float,
     hybrid_spread_voxels: float,
+    fill_invalid_median: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return (median_valid, uncertain_mask) identifying pixels to replace with stereo depth."""
     median_valid = _valid_depth(median_depth, alpha, near, far, alpha_threshold)
@@ -505,7 +522,9 @@ def compute_hybrid_uncertain_mask(
         max_diff = torch.maximum(max_diff, diff)
     depth_edge = median_valid & (max_diff > edge_threshold)
 
-    uncertain = (~median_valid) | wide_spread | depth_edge
+    uncertain = wide_spread | depth_edge
+    if fill_invalid_median:
+        uncertain = (~median_valid) | uncertain
     return median_valid, uncertain
 
 
@@ -522,11 +541,14 @@ def merge_hybrid_depth(
     alpha_threshold: float,
     voxel_size: float,
     hybrid_spread_voxels: float,
+    fill_invalid_median: bool = False,
+    max_depth_diff_ratio: float | None = None,
+    median_valid: torch.Tensor | None = None,
     uncertain_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Replace uncertain/edge/invalid median depth pixels with valid stereo depth."""
-    if uncertain_mask is None:
-        _, uncertain_mask = compute_hybrid_uncertain_mask(
+    """Replace uncertain/edge (and optionally invalid) median depth pixels with stereo depth."""
+    if median_valid is None or uncertain_mask is None:
+        computed_valid, computed_uncertain = compute_hybrid_uncertain_mask(
             median_depth,
             alpha,
             d25,
@@ -536,8 +558,18 @@ def merge_hybrid_depth(
             alpha_threshold=alpha_threshold,
             voxel_size=voxel_size,
             hybrid_spread_voxels=hybrid_spread_voxels,
+            fill_invalid_median=fill_invalid_median,
         )
+        if median_valid is None:
+            median_valid = computed_valid
+        if uncertain_mask is None:
+            uncertain_mask = computed_uncertain
     use_stereo = stereo_valid & uncertain_mask
+    if max_depth_diff_ratio is not None:
+        depth_consistent = (~median_valid) | (
+            (stereo_depth - median_depth).abs() <= float(max_depth_diff_ratio) * median_depth
+        )
+        use_stereo = use_stereo & depth_consistent
     return torch.where(use_stereo, stereo_depth, median_depth).to(torch.float32)
 
 
@@ -587,9 +619,15 @@ def render_stereo_depth_view(
     alpha_2d = alpha[0, ..., 0]
 
     median_depth: torch.Tensor | None = None
+    median_valid: torch.Tensor | None = None
     d25: torch.Tensor | None = None
     d75: torch.Tensor | None = None
     uncertain_mask: torch.Tensor | None = None
+    fill_invalid_median = bool(stereo_settings.get("hybrid_fill_invalid_median", False))
+    max_depth_diff_ratio_raw = stereo_settings.get("hybrid_max_depth_diff_ratio")
+    max_depth_diff_ratio = (
+        float(max_depth_diff_ratio_raw) if max_depth_diff_ratio_raw is not None else None
+    )
     if method == "hybrid":
         with stage("opacity_median"):
             if median_backend == "warp" and alpha.is_cuda:
@@ -611,6 +649,7 @@ def render_stereo_depth_view(
             alpha_threshold=alpha_threshold,
             voxel_size=voxel_size,
             hybrid_spread_voxels=float(stereo_settings.get("hybrid_spread_voxels", 2.0)),
+            fill_invalid_median=fill_invalid_median,
         )
         min_uncertain_ratio = float(stereo_settings.get("hybrid_min_uncertain_ratio", 0.02))
         if min_uncertain_ratio > 0.0:
@@ -631,7 +670,7 @@ def render_stereo_depth_view(
     baseline = compute_adaptive_baseline(
         ref_depth,
         ref_valid,
-        baseline_ratio=float(stereo_settings.get("baseline_ratio", 0.07)),
+        baseline_ratio=float(stereo_settings.get("baseline_ratio", 0.10)),
         baseline_units_norm=baseline_units_norm,
         max_baseline=max(0.5 * float(far - near), 1e-3),
     )
@@ -663,7 +702,7 @@ def render_stereo_depth_view(
     image_l = rendered_rgb[0].clamp(0.0, 1.0)
     image_r = rendered_rgb[1].clamp(0.0, 1.0)
 
-    inference_max_size = stereo_settings.get("inference_max_size", 512)
+    inference_max_size = stereo_settings.get("inference_max_size", 768)
     with stage("stereo_inference"):
         disp_l2r = estimator.predict_disparity(
             image_l, image_r, inference_max_size=inference_max_size
@@ -676,11 +715,22 @@ def render_stereo_depth_view(
         disp_r2l = torch.flip(disp_r2l_flip, dims=[1])
 
     with stage("stereo_depth_merge"):
-        reproj_threshold = float(stereo_settings.get("reprojection_threshold", 3.0))
-        lr_valid = compute_lr_occlusion_mask(disp_l2r, disp_r2l, reproj_threshold)
+        reproj_threshold = float(stereo_settings.get("reprojection_threshold", 1.0))
+        min_disparity = float(stereo_settings.get("min_disparity", 2.0))
+        stereo_min_alpha = stereo_settings.get("min_alpha")
+        stereo_alpha_threshold = (
+            max(alpha_threshold, float(stereo_min_alpha))
+            if stereo_min_alpha is not None
+            else alpha_threshold
+        )
+        lr_valid = compute_lr_occlusion_mask(
+            disp_l2r, disp_r2l, reproj_threshold, min_disparity=min_disparity
+        )
         fx = float(intrinsics[0, 0, 0].item())
-        stereo_depth = disparity_to_depth(disp_l2r, fx, baseline)
-        stereo_valid = lr_valid & _valid_depth(stereo_depth, alpha_2d, near, far, alpha_threshold)
+        stereo_depth = disparity_to_depth(disp_l2r, fx, baseline, min_disparity=min_disparity)
+        stereo_valid = lr_valid & _valid_depth(
+            stereo_depth, alpha_2d, near, far, stereo_alpha_threshold
+        )
         if method == "hybrid":
             assert median_depth is not None and d25 is not None and d75 is not None
             merged = merge_hybrid_depth(
@@ -695,6 +745,9 @@ def render_stereo_depth_view(
                 alpha_threshold=alpha_threshold,
                 voxel_size=voxel_size,
                 hybrid_spread_voxels=float(stereo_settings.get("hybrid_spread_voxels", 2.0)),
+                fill_invalid_median=fill_invalid_median,
+                max_depth_diff_ratio=max_depth_diff_ratio,
+                median_valid=median_valid,
                 uncertain_mask=uncertain_mask,
             )
             return merged, alpha_2d

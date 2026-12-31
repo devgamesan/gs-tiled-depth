@@ -87,19 +87,23 @@ On CUDA devices, stereo inference automatically uses `TensorrtExecutionProvider`
 
 **Choosing a depth method:**
 
-- Keep `median` (default for `nbv`) for general and outdoor scenes with wide depth ranges, sky, or distant backgrounds, where stereo disparity errors can increase floaters.
-- Use `hybrid` for indoor or close-range scenes where thin structures, furniture, or sparse Gaussians benefit from stereo depth completion; with a warm TensorRT cache, runtime is comparable to `median`.
-- Use `stereo` only when you specifically want pure stereo depth (for comparison or close-range scenes where `median` is unreliable).
+- Keep `median` (default for `nbv`) for the fastest reconstruction and lowest floater ratio on general and outdoor scenes.
+- Use `hybrid` for indoor or close-range scenes—and on outdoor scenes when reducing boundary edges and holes matters more than raw speed; quality gates (subpixel left-right consistency, minimum disparity and opacity, and median consistency checking) limit floaters while falling back to `median` on occluded regions. With a warm TensorRT cache, indoor runtime is comparable to `median`.
+- Use `stereo` only when you specifically want pure stereo depth without `median` fallback. Because strict quality gates reject occluded pixels, tight indoor scenes may benefit from relaxing `reprojection_threshold` (for example `2.0`–`3.0`), `min_alpha` (`null`), or `baseline_ratio` (`0.07`).
 
 | Setting | Purpose and accepted value | Default |
 | --- | --- | --- |
 | **model** | Stereo ONNX model: `fast_foundation_stereo` (`nvidia/c-fast-foundationstereo`, NVIDIA Open Model Agreement) or `foundation_stereo_s` (`nvidia/c-foundationstereo-s`, NVIDIA Open Model License). | `fast_foundation_stereo` |
 | **weights_path** | Optional local `.onnx` file path overriding Hugging Face download. | `null` |
-| **baseline_ratio** | Adaptive stereo baseline as a fraction of mean valid reference depth; finite number in (0, 1]. | `0.07` |
+| **baseline_ratio** | Adaptive stereo baseline as a fraction of mean valid reference depth; finite number in (0, 1]. | `0.10` |
 | **baseline_units** | Optional fixed stereo baseline in input-coordinate units; overrides `baseline_ratio` when set. | `null` |
-| **reprojection_threshold** | Left-right disparity consistency threshold in pixels; finite number > 0. | `3.0` |
+| **reprojection_threshold** | Subpixel left-right disparity consistency threshold in pixels; finite number > 0. | `1.0` |
+| **min_disparity** | Minimum positive pixel disparity accepted in render resolution (rejects noisy far-range estimates); finite number > 0. | `2.0` |
+| **min_alpha** | Minimum rendered opacity for accepting stereo depth; `null` uses `virtual_depth.min_alpha`, or finite number in [0, 1] (effective floor is `max(virtual_depth.min_alpha, min_alpha)`). | `0.85` |
 | **hybrid_spread_voxels** | Quartile spread threshold (`d75 - d25`) in voxels for replacing median depth with stereo depth in `hybrid` mode; finite number > 0. | `2.0` |
-| **inference_max_size** | Maximum side length in pixels for stereo ONNX inference (resized proportionally and rounded to multiples of 32, disparity scaled back to render resolution); `null` disables downscaling, or integer >= 32. | `512` |
+| **hybrid_fill_invalid_median** | In `hybrid` mode, whether to replace invalid median pixels (such as sky or beyond-`far` background) with valid stereo depth; boolean. | `false` |
+| **hybrid_max_depth_diff_ratio** | In `hybrid` mode, maximum allowed relative difference `|stereo - median| / median` when replacing a valid median pixel; `null` disables the check, or finite number > 0. | `0.25` |
+| **inference_max_size** | Maximum side length in pixels for stereo ONNX inference (resized proportionally and rounded to multiples of 32, disparity scaled back to render resolution); `null` disables downscaling, or integer >= 32. Lowering to `512` speeds up inference at the cost of slightly higher boundary edges and floaters. | `768` |
 | **hybrid_min_uncertain_ratio** | In `hybrid` mode, skip stereo rendering and ONNX inference on views where the fraction of uncertain valid pixels is below this threshold; finite number in [0, 1] (`0.0` disables skipping). | `0.02` |
 
 ### pipelines.reconstruction.virtual_depth.nbv
@@ -344,11 +348,13 @@ depth selects the first front-to-back Gaussian contribution that reaches 50% of
 the pixel's final opacity, excluding background transmittance. `stereo` renders
 a rectified stereo RGB pair with `gsplat` and estimates disparity using a
 commercially licensed NVIDIA FoundationStereo ONNX model via `onnxruntime-gpu`,
-filtering occluded pixels with a left-right reprojection consistency check.
-`hybrid` combines opacity median and stereo depth per view, substituting valid
-stereo depth where median depth is invalid, has wide quartile spread, or lies
-on a depth discontinuity, and falling back to median depth where stereo is
-occluded or invalid. Both `stereo` and `hybrid` require Gaussian SH color
+filtering occluded, low-disparity, and semi-transparent pixels with subpixel
+left-right reprojection consistency, minimum disparity, and opacity gates.
+`hybrid` combines opacity median and stereo depth per view, substituting valid,
+consistent stereo depth where median depth has wide quartile spread or lies on
+a depth discontinuity (and optionally where median depth is invalid when
+`hybrid_fill_invalid_median` is `true`), and falling back to median depth where
+stereo is occluded or rejected. Both `stereo` and `hybrid` require Gaussian SH color
 properties (`f_dc_0`, `f_dc_1`, `f_dc_2`) in the input PLY. Each depth mode uses
 separate tile checkpoints. Set
 `pipelines.reconstruction.virtual_depth.save_maps: true` to save per-tile

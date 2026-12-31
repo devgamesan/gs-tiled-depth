@@ -169,7 +169,7 @@ def _build_generation_metadata(
         generation["virtual_depth_method"] = depth_method
         generation["virtual_depth_algorithm"] = 2
         if depth_method in {"stereo", "hybrid"}:
-            generation["virtual_depth_stereo_algorithm"] = 1
+            generation["virtual_depth_stereo_algorithm"] = 2
             generation["virtual_depth_stereo_settings"] = stereo_settings or {}
         elif median_backend == "warp":
             generation["virtual_depth_median_backend"] = median_backend
