@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 190" role="img" aria-labelledby="title desc">
+  <title id="title">Symmetric surface distance distribution</title>
+  <desc id="desc">The cumulative curve combines closest-point distances from both directions. The median, P95 and P99 are at cumulative shares of 50%, 95% and 99%.</desc>
+  <rect width="520" height="190" rx="14" fill="#f4f7fb"/>
+  <text x="22" y="31" font-family="sans-serif" font-size="17" font-weight="bold" fill="#172b4d">Percentiles of the combined sample distances</text>
+  <path d="M73 50V142H477" fill="none" stroke="#52657a"/>
+  <path d="M73 142C118 142 152 116 185 96C218 76 255 61 329 54.6C367 51.3 400 51.1 428 50.92C446 50.8 459 50.1 474 50"
+        fill="none" stroke="#714cb3" stroke-width="3"/>
+  <g fill="none" stroke="#b33b43" stroke-dasharray="4 3">
+    <path d="M73 96H185V142"/>
+    <path d="M73 54.6H329V142"/>
+    <path d="M428 50.92V142"/>
+  </g>
+  <g fill="#b33b43">
+    <circle cx="185" cy="96" r="3.5"/><circle cx="329" cy="54.6" r="3.5"/><circle cx="428" cy="50.92" r="3.5"/>
+  </g>
+  <g text-anchor="middle" font-family="sans-serif" font-size="12" fill="#172b4d">
+    <text x="185" y="160">Median (50%)</text>
+    <text x="329" y="160">P95 (95%)</text>
+    <text x="428" y="160">P99 (99%)</text>
+    <text x="275" y="179">Closest-point distance</text>
+  </g>
+  <text x="56" y="102" text-anchor="middle" transform="rotate(-90 56 102)"
+        font-family="sans-serif" font-size="12" fill="#172b4d">Cumulative share</text>
+</svg>

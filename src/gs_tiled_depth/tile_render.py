@@ -6,7 +6,7 @@ import time
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -14,6 +14,11 @@ import torch.utils.dlpack  # noqa: F401 -- imported explicitly so torch.utils.dl
 
 from .console import Progress
 from .console import log as log_message
+from .fvdb_tsdf import (
+    DEFAULT_FVDB_VRAM_BUDGET_MIB,
+    DEFAULT_FVDB_WEIGHT_THRESHOLD,
+    FvdbSparseTsdfVolume,
+)
 from .gaussian_geometry import _UP_Y_TO_Z, _activated_opacity, _transformed_quaternions
 from .mesh_simplification import _trim_free_heap_pages
 from .virtual_depth import (
@@ -106,6 +111,8 @@ def _render_tile_mesh(
     clip_upper=None,
     *,
     median_backend="torch",
+    stereo_settings: dict[str, Any] | None = None,
+    stereo_estimator: Any = None,
     progress_label: str = "[tile]",
 ):
     import open3d as o3d
@@ -167,8 +174,10 @@ def _render_tile_mesh(
         )
         profiler.set_stage("tsdf_volume_setup")
     settings = tsdf_settings or {}
-    tensor_backend = settings.get("backend", "open3d_scalable") == "open3d_tensor"
-    shared_grid_backend = settings.get("backend") == "shared_grid"
+    backend_name = settings.get("backend", "open3d_scalable")
+    tensor_backend = backend_name == "open3d_tensor"
+    shared_grid_backend = backend_name == "shared_grid"
+    fvdb_backend = backend_name == "fvdb_sparse"
     if tensor_backend:
         tensor_settings = settings.get("open3d_tensor", {})
         backend_device = _open3d_cuda_device(o3d, torch.device(device).index or 0)
@@ -196,6 +205,18 @@ def _render_tile_mesh(
         weight_threshold = float(tensor_settings.get("weight_threshold", 0.0))
     elif shared_grid_backend:
         volume = shared_volume
+    elif fvdb_backend:
+        fvdb_settings = settings.get("fvdb_sparse", {})
+        volume = FvdbSparseTsdfVolume(
+            voxel_size=voxel_size,
+            truncation_voxels=truncation_voxels,
+            device=torch.device(device),
+            vram_budget_mib=int(fvdb_settings.get("vram_budget_mib", DEFAULT_FVDB_VRAM_BUDGET_MIB)),
+            weight_threshold=float(
+                fvdb_settings.get("weight_threshold", DEFAULT_FVDB_WEIGHT_THRESHOLD)
+            ),
+            origin=(0.0, 0.0, 0.0),
+        )
     else:
         volume = o3d.pipelines.integration.ScalableTSDFVolume(
             voxel_length=voxel_size,
@@ -223,7 +244,23 @@ def _render_tile_mesh(
     scales_gpu = torch.as_tensor(scales, device=target_device)
     quaternions_gpu = torch.as_tensor(quaternions, device=target_device)
     opacity_gpu = torch.as_tensor(opacity, device=target_device)
+    use_stereo = depth_method in {"stereo", "hybrid"}
+    sh_colors = None
+    if use_stereo:
+        missing_dc = [f"f_dc_{c}" for c in range(3) if f"f_dc_{c}" not in data.columns]
+        if missing_dc:
+            raise ValueError(
+                f"Stereo depth ({depth_method}) requires Gaussian SH color properties "
+                f"({', '.join(missing_dc)}) in the input PLY"
+            )
+        sh_colors = np.column_stack([data.columns[f"f_dc_{c}"][indices] for c in range(3)]).astype(
+            np.float32
+        )[:, None, :]
     colors_gpu = torch.zeros((len(indices), 3), dtype=torch.float32, device=target_device)
+    sh_colors_gpu = (
+        torch.as_tensor(sh_colors, device=target_device) if sh_colors is not None else None
+    )
+    del sh_colors
     if profiler is not None:
         profiler.record("tile_preprocessing", time.perf_counter() - tile_preprocess_started)
         profiler.buffers(
@@ -280,6 +317,7 @@ def _render_tile_mesh(
         "quaternions": quaternions_gpu,
         "opacity": opacity_gpu,
         "colors": colors_gpu,
+        "sh_colors": sh_colors_gpu,
     }
 
     @contextmanager
@@ -331,22 +369,51 @@ def _render_tile_mesh(
             cuda_end = torch.cuda.Event(enable_timing=True)
             cuda_start.record(torch.cuda.current_stream(target_device))
         camera_tensor = torch.as_tensor(world_to_camera, dtype=torch.float32, device=target_device)
-        depth, alpha_image = _render_depth_view(
-            rasterization,
-            gpu_state["points"],
-            gpu_state["quaternions"],
-            gpu_state["scales"],
-            gpu_state["opacity"],
-            gpu_state["colors"],
-            camera_tensor,
-            intrinsics_gpu,
-            width,
-            height,
-            view_near,
-            view_far,
-            depth_method,
-            **depth_options,
-        )
+        if use_stereo:
+            from .stereo_depth import DEFAULT_STEREO_SETTINGS, render_stereo_depth_view
+
+            assert stereo_estimator is not None
+            assert gpu_state["sh_colors"] is not None
+            depth, alpha_image = render_stereo_depth_view(
+                rasterization,
+                cast(torch.Tensor, gpu_state["points"]),
+                cast(torch.Tensor, gpu_state["quaternions"]),
+                cast(torch.Tensor, gpu_state["scales"]),
+                cast(torch.Tensor, gpu_state["opacity"]),
+                cast(torch.Tensor, gpu_state["colors"]),
+                cast(torch.Tensor, gpu_state["sh_colors"]),
+                camera_tensor,
+                intrinsics_gpu,
+                width,
+                height,
+                view_near,
+                view_far,
+                alpha_threshold,
+                voxel_size,
+                normalization_scale,
+                depth_method,
+                stereo_estimator,
+                stereo_settings or DEFAULT_STEREO_SETTINGS,
+                median_backend=median_backend,
+                profile_stage=_profile_stage if profiler is not None else None,
+            )
+        else:
+            depth, alpha_image = _render_depth_view(
+                rasterization,
+                gpu_state["points"],
+                gpu_state["quaternions"],
+                gpu_state["scales"],
+                gpu_state["opacity"],
+                gpu_state["colors"],
+                camera_tensor,
+                intrinsics_gpu,
+                width,
+                height,
+                view_near,
+                view_far,
+                depth_method,
+                **depth_options,
+            )
         if profiler is not None:
             cuda_end.record(torch.cuda.current_stream(target_device))
             raster_cuda_events.append((cuda_start, cuda_end))
@@ -392,12 +459,12 @@ def _render_tile_mesh(
             if profiler is not None:
                 profiler.set_stage("tsdf_integration")
             integration_started = time.perf_counter()
-            integration_volume = gpu_state["volume"]
+            integration_volume = cast(Any, gpu_state["volume"])
             depth_image = _open3d_depth_image(_pad_tensor_depth(masked_depth), target_device)
             depth_max = float(view_far)
             cam_o3d = o3d.core.Tensor(world_to_camera, o3d.core.float64)
             try:
-                block_coordinates = integration_volume.compute_unique_block_coordinates(  # ty: ignore[missing-union-attribute]
+                block_coordinates = integration_volume.compute_unique_block_coordinates(
                     depth_image,
                     view_intrinsic_tensor,
                     cam_o3d,
@@ -406,15 +473,15 @@ def _render_tile_mesh(
                     truncation_voxels,
                 )
                 if block_coordinates.shape[0] > 0:
-                    active_blocks = integration_volume.hashmap().size()  # ty: ignore[missing-union-attribute]
-                    _, existing_mask = integration_volume.hashmap().find(block_coordinates)  # ty: ignore[missing-union-attribute]
+                    active_blocks = integration_volume.hashmap().size()
+                    _, existing_mask = integration_volume.hashmap().find(block_coordinates)
                     new_blocks = int(existing_mask.logical_not().to(o3d.core.int32).sum().item())
                     if active_blocks + new_blocks > block_count:
                         raise RuntimeError(
                             "Open3D Tensor TSDF exceeded configured block capacity "
                             f"({active_blocks}+{new_blocks} > {block_count})"
                         )
-                    integration_volume.integrate(  # ty: ignore[missing-union-attribute]
+                    integration_volume.integrate(
                         block_coordinates,
                         depth_image,
                         view_intrinsic_tensor,
@@ -430,6 +497,19 @@ def _render_tile_mesh(
                     raise
             valid_count = int(torch.count_nonzero(masked_depth).item())
             del depth_image
+        elif fvdb_backend:
+            if profiler is not None:
+                profiler.set_stage("tsdf_integration")
+            integration_started = time.perf_counter()
+            valid_count = gpu_state["volume"].integrate(  # ty: ignore[missing-union-attribute]
+                masked_depth,
+                intrinsic_matrix,
+                world_to_camera,
+                core_mask_lower=core_mask_lower,
+                core_mask_upper=core_mask_upper,
+                core_mask_dims=core_mask_dims,
+            )
+            integration_seconds += time.perf_counter() - integration_started
         else:
             depth_array = masked_depth.cpu().numpy()
             transfer_seconds += time.perf_counter() - transfer_started
@@ -678,7 +758,7 @@ def _render_tile_mesh(
         pending.replace(tile_artifact_dir / "params.npz")
     intrinsic_cache.clear()
     gpu_state.clear()
-    del points_gpu, scales_gpu, quaternions_gpu, opacity_gpu, colors_gpu
+    del points_gpu, scales_gpu, quaternions_gpu, opacity_gpu, colors_gpu, sh_colors_gpu
     if profiler is not None:
         profiler.set_stage("cuda_event_synchronization")
         sync_started = time.perf_counter()
@@ -706,12 +786,13 @@ def _render_tile_mesh(
             )
     if not valid_depth_pixels or shared_grid_backend:
         if not shared_grid_backend:
+            if fvdb_backend:
+                volume.release()  # ty: ignore[missing-union-attribute]
             del volume
             _trim_free_heap_pages()
         return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
     if profiler is not None:
         profiler.set_stage("mesh_extraction")
-    backend_name = settings.get("backend", "open3d_scalable")
 
     def _warn_empty_extraction() -> None:
         log_message(
@@ -722,12 +803,31 @@ def _render_tile_mesh(
 
     extraction_started = time.perf_counter()
     progress.heartbeat(f"extracting TSDF mesh ({view_index:,} views integrated)")
+    if fvdb_backend:
+        fvdb_volume = cast(FvdbSparseTsdfVolume, volume)
+        try:
+            vertices, triangles = fvdb_volume.extract_triangle_mesh()
+            if profiler is not None:
+                profiler.buffers(
+                    fvdb_active_voxels=fvdb_volume.peak_active_voxels,
+                    fvdb_vram_delta_bytes=fvdb_volume.peak_vram_delta_bytes,
+                )
+        finally:
+            fvdb_volume.release()
+            del volume
+            _trim_free_heap_pages()
+        if profiler is not None:
+            profiler.record("mesh_extraction", time.perf_counter() - extraction_started)
+        if not len(triangles):
+            _warn_empty_extraction()
+            return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
+        return vertices, triangles, valid_depth_pixels
+    o3d_volume = cast(Any, volume)
     try:
-        # The None member comes from the shared_volume default; not None here.
         mesh = (
-            volume.extract_triangle_mesh(weight_threshold=weight_threshold)  # ty: ignore[missing-union-attribute]
+            o3d_volume.extract_triangle_mesh(weight_threshold=weight_threshold)
             if tensor_backend
-            else volume.extract_triangle_mesh()  # ty: ignore[missing-union-attribute]
+            else o3d_volume.extract_triangle_mesh()
         )
     except RuntimeError as exc:
         if tensor_backend and "Tensor has shape {0}" in str(exc):
@@ -742,7 +842,7 @@ def _render_tile_mesh(
         triangles_tensor = mesh.triangle.indices.to(o3d.core.Device("CPU:0"))
         vertices = np.asarray(vertices_tensor.numpy(), dtype=np.float64)
         triangles = np.asarray(triangles_tensor.numpy(), dtype=np.int64)
-        del volume, mesh, vertices_tensor, triangles_tensor
+        del volume, o3d_volume, mesh, vertices_tensor, triangles_tensor
         _trim_free_heap_pages()
         if profiler is not None:
             profiler.record("mesh_extraction", time.perf_counter() - extraction_started)
@@ -750,7 +850,7 @@ def _render_tile_mesh(
             _warn_empty_extraction()
             return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), valid_depth_pixels
         return vertices, triangles, valid_depth_pixels
-    del volume
+    del volume, o3d_volume
     _trim_free_heap_pages()
     if profiler is not None:
         profiler.record("mesh_extraction", time.perf_counter() - extraction_started)

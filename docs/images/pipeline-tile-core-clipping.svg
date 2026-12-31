@@ -18,28 +18,29 @@
     </style>
   </defs>
   <rect width="840" height="360" rx="22" fill="#f3f6fb"/>
-  <text class="title" x="36" y="45">6 · Keep the tile core; simplify it if enabled</text>
+  <text class="title" x="36" y="45">6 · Clip each tile mesh to its core</text>
   <text class="subtitle" x="38" y="70">The overlap is used during reconstruction, then trimmed at the core boundary.</text>
   <rect class="card" x="34" y="92" width="300" height="207" rx="16"/>
   <text class="label" x="54" y="120">Before · extracted surface</text>
   <path class="mesh" d="M54 238 93 156 121 181 156 140 188 172 224 148 310 185 291 253 239 270 185 246 124 269Z"/>
   <path class="meshline" d="M54 238 121 181 124 269M93 156 121 181 156 140 185 246M121 181 188 172 185 246M188 172 224 148 239 270M188 172 291 253 239 270M224 148 310 185 291 253M124 269 185 246"/>
   <rect x="100" y="149" width="177" height="111" fill="none" stroke="#f97316" stroke-width="2.5" stroke-dasharray="7 5"/>
-  <text class="small" x="54" y="286">Dashed outline = core boundary.</text>
+  <text class="small" x="54" y="286">The dashed outline marks the core.</text>
   <path class="line" d="M344 195h36"/>
   <rect class="card" x="390" y="92" width="258" height="207" rx="16"/>
   <text class="label" x="410" y="120">After · clipped to core</text>
-  <rect x="418" y="141" width="202" height="126" rx="4" fill="#fff7ed" stroke="#f97316" stroke-width="2.5"/>
-  <svg x="418" y="141" width="202" height="126" viewBox="0 0 202 126" overflow="hidden">
+  <rect x="418" y="141" width="202" height="126.68" fill="#fff7ed"/>
+  <svg x="418" y="141" width="202" height="126.68" viewBox="7 8 177 111" overflow="hidden">
     <path d="M-39 97 0 15 28 40 63-1 95 31 131 7 217 44 198 112 146 129 92 105 31 128Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="1.4"/>
     <path d="M-39 97 28 40 31 128M0 15 28 40 63-1 92 105M28 40 95 31 92 105M95 31 131 7 146 129M95 31 198 112 146 129M131 7 217 44 198 112M31 128 92 105" fill="none" stroke="#2563a8" stroke-width="1.1"/>
   </svg>
+  <rect x="418" y="141" width="202" height="126.68" fill="none" stroke="#f97316" stroke-width="2.5"/>
   <text class="small" x="410" y="286">Only the orange-box region remains.</text>
   <rect class="optional" x="666" y="92" width="140" height="207" rx="16"/>
   <text x="686" y="120" font-family="Arial,Helvetica,sans-serif" font-size="12" font-weight="700" fill="#9a5416">OPTIONAL</text>
   <text class="label" x="686" y="148">Simplify</text>
   <path d="M689 204 711 165 731 185 756 162 780 182 784 220 752 239 720 223Z" fill="none" stroke="#d08a45" stroke-width="1.5"/>
   <path d="M689 204 731 185 720 223M711 165 731 185 756 162 752 239M731 185 780 182 784 220 752 239" fill="none" stroke="#d08a45" stroke-width="1.2"/>
-  <text class="small" x="686" y="260">Fewer triangles;</text><text class="small" x="686" y="277">borders can stay fixed.</text>
+  <text class="small" x="686" y="260">Reduce the face count.</text><text class="small" x="686" y="277">Keep borders fixed.</text>
   <text class="body" x="38" y="330">Core clipping prevents neighboring tiles from owning duplicate surface patches in their overlap.</text>
 </svg>

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 190" role="img" aria-labelledby="title desc">
+  <title id="title">Symmetric sample fraction within one voxel</title>
+  <desc id="desc">Closest-point distances are pooled from both directions. Six of the eight samples are at or below the one-voxel threshold.</desc>
+  <rect width="520" height="190" rx="14" fill="#f4f7fb"/>
+  <text x="22" y="31" font-family="sans-serif" font-size="17" font-weight="bold" fill="#172b4d">Samples from both surfaces</text>
+  <path d="M66 70H354V116H66z" fill="#c8e8db"/>
+  <path d="M354 70H450V116H354z" fill="#f2d5ce"/>
+  <path d="M354 61V125" stroke="#963c2b" stroke-width="2" stroke-dasharray="5 4"/>
+  <g fill="#378062">
+    <circle cx="90" cy="93" r="7"/><circle cx="138" cy="93" r="7"/><circle cx="186" cy="93" r="7"/>
+    <circle cx="234" cy="93" r="7"/><circle cx="282" cy="93" r="7"/><circle cx="330" cy="93" r="7"/>
+  </g>
+  <g fill="#b2533e">
+    <circle cx="378" cy="93" r="7"/><circle cx="426" cy="93" r="7"/>
+  </g>
+  <g text-anchor="middle" font-family="sans-serif" font-size="14">
+    <text x="210" y="147" fill="#14543b">distance ≤ 1 voxel</text>
+    <text x="402" y="147" fill="#7d3020">distance &gt; 1 voxel</text>
+    <text x="260" y="174" fill="#172b4d">6 / 8 samples are within one voxel</text>
+  </g>
+</svg>

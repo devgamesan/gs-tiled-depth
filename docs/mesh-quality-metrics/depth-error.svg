@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 190" role="img" aria-labelledby="title desc">
+  <title id="title">Absolute depth error on a common hit pixel</title>
+  <desc id="desc">Both meshes have a hit along the same unit camera ray. The bracket shows the absolute difference between their ray distances.</desc>
+  <rect width="520" height="190" rx="14" fill="#f4f7fb"/>
+  <text x="22" y="31" font-family="sans-serif" font-size="17" font-weight="bold" fill="#172b4d">One camera ray · common hit</text>
+  <defs>
+    <marker id="ray" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+      <path d="M0 0L8 4L0 8z" fill="#273f5b"/>
+    </marker>
+  </defs>
+  <path d="M55 115H445" stroke="#273f5b" stroke-width="3" marker-end="url(#ray)"/>
+  <path d="M170 84V145" stroke="#3274c8" stroke-width="9"/>
+  <path d="M310 84V145" stroke="#ef8d32" stroke-width="9"/>
+  <circle cx="55" cy="115" r="6" fill="#273f5b"/>
+  <path d="M170 79V68H310V79" fill="none" stroke="#b33b43" stroke-width="2"/>
+  <text x="240" y="59" text-anchor="middle" font-family="sans-serif" font-size="14" fill="#9c2731">|depth after − depth before|</text>
+  <g text-anchor="middle" font-family="sans-serif" font-size="14" fill="#172b4d">
+    <text x="55" y="168">camera</text>
+    <text x="170" y="168">before hit</text>
+    <text x="310" y="168">after hit</text>
+  </g>
+</svg>

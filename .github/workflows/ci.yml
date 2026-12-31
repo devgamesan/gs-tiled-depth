@@ -25,7 +25,8 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --locked
+        # Skip GPU-only wheels (TensorRT and fVDB) on CPU CI runners while validating uv.lock.
+        run: uv sync --locked --no-install-package tensorrt-cu12-libs --no-install-package fvdb-core
 
       - name: Lint
         run: uv run ruff check src tests

@@ -1034,7 +1034,7 @@ def test_sidecar_cache_key_isolates_non_meter_units():
 
 
 def test_indoor_freespace_cameras_chunked_matches_full_mesh(monkeypatch):
-    import gs_tiled_depth.semantic_inference as sem_mod
+    import gs_tiled_depth.semantic_inference.cameras as sem_cameras
 
     room = _make_closed_room_mesh(width=6.0, height=3.0)
     ctx = {
@@ -1047,7 +1047,7 @@ def test_indoor_freespace_cameras_chunked_matches_full_mesh(monkeypatch):
     full_cams, full_focal, full_near, full_far = _indoor_freespace_cameras(
         room, np.zeros(3, dtype=np.float64), ctx, 16, (512, 512), 60.0, n_occupied_cells=1
     )
-    monkeypatch.setattr(sem_mod, "_FREESPACE_RAYCAST_CHUNK_FACES", max(1, len(room.faces) // 3))
+    monkeypatch.setattr(sem_cameras, "_FREESPACE_RAYCAST_CHUNK_FACES", max(1, len(room.faces) // 3))
     chunk_cams, chunk_focal, chunk_near, chunk_far = _indoor_freespace_cameras(
         room, np.zeros(3, dtype=np.float64), ctx, 16, (512, 512), 60.0, n_occupied_cells=1
     )

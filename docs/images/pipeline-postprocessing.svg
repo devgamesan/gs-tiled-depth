@@ -1,9 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="840" height="470" viewBox="0 0 840 470" role="img" aria-labelledby="title desc">
-  <title id="title">Stage 8: postprocess in the restored source coordinate frame</title>
+  <title id="title">Stage 8: postprocess using the source axes and scale</title>
   <desc id="desc">The default ratio path cleans the mesh, fills holes, smooths, simplifies, then flattens supported planes. Optional remeshing and local shrinkwrap follow, then optional topology validation. Semantic inference can run after smoothing. With tolerance simplification and post-plane flattening enabled, plane flattening runs before final simplification.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#64748b"/></marker>
-    <marker id="back" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M10 0 0 5 10 10Z" fill="#64748b"/></marker>
     <style>
       text { font-family: Arial, Helvetica, sans-serif; fill: #172b4d; }
       .title { font-size: 27px; font-weight: 700; }
@@ -13,18 +12,17 @@
       .card { fill: #fff; stroke: #cbd5e1; stroke-width: 1.4; }
       .optional { fill: #fffaf3; stroke: #d08a45; stroke-width: 1.5; stroke-dasharray: 6 4; }
       .line { stroke: #64748b; stroke-width: 2; fill: none; marker-end: url(#arrow); }
-      .backline { stroke: #64748b; stroke-width: 2; fill: none; marker-end: url(#back); }
     </style>
   </defs>
   <rect width="840" height="470" rx="22" fill="#f3f6fb"/>
-  <text class="title" x="36" y="45">8 · Postprocess the mesh after restoring its source frame</text>
-  <text class="subtitle" x="38" y="70">Default ratio path; only enabled stages run.</text>
+  <text class="title" x="36" y="45">8 · Postprocess using the source axes and scale</text>
+  <text class="subtitle" x="38" y="70">The ratio path runs each enabled stage in the order shown.</text>
   <rect x="34" y="86" width="772" height="29" rx="14" fill="#e0f2fe" stroke="#7dd3fc"/>
-  <text x="420" y="106" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-size="13" font-weight="700" fill="#075985">Mesh coordinates now use the source axes and scale</text>
+  <text x="420" y="106" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-size="13" font-weight="700" fill="#075985">Export restores the source origin after postprocessing</text>
 
   <path class="line" d="M216 178h13"/><path class="line" d="M411 178h13"/><path class="line" d="M606 178h13"/>
   <path class="line" d="M716 217v72"/>
-  <path class="backline" d="M619 326h-13"/><path class="backline" d="M424 326h-13"/><path class="backline" d="M229 326h-13"/>
+  <path class="line" d="M619 326h-15"/><path class="line" d="M424 326h-15"/><path class="line" d="M229 326h-15"/>
 
   <g>
     <rect class="card" x="34" y="137" width="182" height="80" rx="12"/>
@@ -41,7 +39,7 @@
     <text class="label" x="656" y="161">Simplify</text><text class="small" x="634" y="188">reduce triangle count</text>
   </g>
   <rect x="424" y="224" width="377" height="30" rx="10" fill="#eff6ff" stroke="#93c5fd"/>
-  <text x="612" y="244" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-size="12" fill="#1e40af">Optional semantic inference follows smoothing.</text>
+  <text x="612" y="244" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-size="12" fill="#1e40af">Semantic inference and stair-tread flattening can run before simplification.</text>
   <g>
     <rect class="card" x="619" y="289" width="182" height="74" rx="12"/>
     <circle cx="637" cy="307" r="12" fill="#dbeafe" stroke="#60a5fa"/><text x="637" y="312" text-anchor="middle" font-size="12" font-weight="700">5</text>
@@ -57,6 +55,6 @@
     <text class="label" x="71" y="313">Validate topology</text><text class="small" x="49" y="340">optional · check connectivity</text>
   </g>
   <rect x="34" y="382" width="772" height="59" rx="12" fill="#fff" stroke="#cbd5e1"/>
-  <text x="51" y="406" font-family="Arial,Helvetica,sans-serif" font-size="13" font-weight="700">Settings can change the order:</text>
+  <text x="51" y="406" font-family="Arial,Helvetica,sans-serif" font-size="13" font-weight="700">Settings can change the order</text>
   <text class="small" x="51" y="427">Tolerance simplification with post_plane_flattening enabled moves plane flattening before simplification.</text>
 </svg>

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="840" height="360" viewBox="0 0 840 360" role="img" aria-labelledby="title desc">
   <title id="title">Stage 4: render virtual depth per tile</title>
-  <desc id="desc">Several virtual cameras view one tile of Gaussian splats. The GPU renders depth maps that record the distance to visible surfaces from each camera, without using the splat colors.</desc>
+  <desc id="desc">Several virtual cameras view one tile of Gaussian splats. The GPU renders depth maps that record camera-space Z depth at each pixel. Stereo and hybrid methods also render the splats' colors to estimate disparity.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#64748b"/></marker>
     <linearGradient id="depth" x1="0" x2="1" y1="0" y2="0"><stop stop-color="#e2e8f0"/><stop offset=".45" stop-color="#93c5fd"/><stop offset="1" stop-color="#1d4ed8"/></linearGradient>
@@ -30,9 +30,11 @@
     <circle cx="88" cy="170" r="13"/><circle cx="296" cy="170" r="13"/><circle cx="88" cy="260" r="13"/>
   </g>
   <g fill="#fff" stroke="#fff" stroke-width="1">
-    <path d="m84 166 10 4-10 4Z"/><path d="m292 166 10 4-10 4Z"/><path d="m84 256 10 4-10 4Z"/>
+    <path d="m84 166 10 4-10 4Z"/><path d="m300 166-10 4 10 4Z"/><path d="m84 256 10 4-10 4Z"/>
   </g>
-  <path d="M101 170h16M283 170h-16M101 260h16" stroke="#2563a8" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+  <g fill="none" stroke="#2563a8" stroke-width="2" marker-end="url(#arrow)">
+    <path d="M101 170h17"/><path d="M283 170h-16"/><path d="M101 260h17"/>
+  </g>
   <text class="small" x="50" y="313">Camera positions face the same tile from different sides.</text>
 
   <path class="line" d="M372 208h42"/>
@@ -56,6 +58,6 @@
     <text class="small" x="733" y="255" text-anchor="middle">View C</text>
   </g>
   <rect x="449" y="274" width="340" height="34" rx="9" fill="#f0fdf8" stroke="#6dbd9a"/>
-  <text class="body" x="619" y="296" text-anchor="middle">Pixel value = distance to the visible surface</text>
-  <text class="small" x="619" y="320" text-anchor="middle">Depth records geometry, not the scene's color.</text>
+  <text class="body" x="619" y="296" text-anchor="middle">Each pixel stores camera-space Z depth</text>
+  <text class="small" x="619" y="320" text-anchor="middle">Stereo and hybrid modes also render splat color.</text>
 </svg>

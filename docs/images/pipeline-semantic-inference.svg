@@ -8,18 +8,18 @@
     </style>
   </defs>
   <rect width="840" height="320" rx="22" fill="#f3f6fb"/>
-  <text class="title" x="36" y="44">Infer semantic labels · optional</text><text class="sub" x="38" y="68">The model names surface regions; it does not replace the mesh.</text>
+  <text class="title" x="36" y="44">Infer semantic labels · optional</text><text class="sub" x="38" y="68">A segmentation model assigns classes to existing faces.</text>
   <rect class="card" x="34" y="89" width="330" height="192" rx="15"/><text class="label" x="54" y="117">Unlabeled faces</text>
-  <path d="M70 229 117 157 164 229ZM164 229 211 157 258 229ZM258 229 305 157 335 229Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="2" stroke-linejoin="round"/>
-  <path d="M117 157 164 229 211 157M211 157 258 229 305 157" stroke="#2563a8" stroke-width="1.4" fill="none"/>
+  <path d="M70 222 117 150 267 150 314 222Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M117 150 192 222 267 150" fill="none" stroke="#2563a8" stroke-width="2"/>
   <text class="small" x="54" y="262">A triangle mesh has faces but no class names.</text>
   <path class="arrow" d="M384 181h68"/>
-  <rect class="card" x="476" y="89" width="330" height="192" rx="15"/><text class="label" x="496" y="117">Labeled regions</text>
-  <path d="M510 229 557 157 604 229Z" fill="#86efac" stroke="#2563a8" stroke-width="1.8"/>
-  <path d="M604 229 651 157 698 229Z" fill="#93c5fd" stroke="#2563a8" stroke-width="1.8"/>
-  <path d="M698 229 745 157 775 229Z" fill="#fbbf24" stroke="#2563a8" stroke-width="1.8"/>
+  <rect class="card" x="476" y="89" width="330" height="210" rx="15"/><text class="label" x="496" y="117">Labeled regions</text>
+  <path d="M512 222 559 150 634 222Z" fill="#86efac" stroke="#2563a8" stroke-width="1.8"/>
+  <path d="M559 150 709 150 634 222Z" fill="#93c5fd" stroke="#2563a8" stroke-width="1.8"/>
+  <path d="M634 222 709 150 756 222Z" fill="#fbbf24" stroke="#2563a8" stroke-width="1.8"/>
   <rect x="512" y="245" width="72" height="24" rx="12" fill="#dcfce7"/><text class="small" x="548" y="261" text-anchor="middle">floor</text>
   <rect x="596" y="245" width="72" height="24" rx="12" fill="#dbeafe"/><text class="small" x="632" y="261" text-anchor="middle">wall</text>
   <rect x="680" y="245" width="90" height="24" rx="12" fill="#fff2df" stroke="#d08a45"/><text class="small" x="725" y="261" text-anchor="middle">stairs</text>
-  <text class="small" x="496" y="292">Stair labels can seed tread flattening.</text>
+  <text class="small" x="496" y="287">Stair labels can seed tread flattening.</text>
 </svg>

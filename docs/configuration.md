@@ -1,19 +1,332 @@
 # Configuration and reporting
 
-Use the [README](../README.md#reconstruct-a-mesh) to run your first reconstruction.
+Use the [README](../README.md#reconstruct-a-mesh) for installation and the
+first reconstruction command.
+
+[Practical settings](#adjust-reconstruction-and-postprocessing) ·
+[TSDF backends](#tsdf-backends) · [JSON report and profiling](#json-run-report) ·
+[All settings](#configuration-reference)
+
+## Adjust reconstruction and postprocessing
+
+Start with the [indoor](../pipeline_config.indoor.sample.yaml) or
+[outdoor](../pipeline_config.outdoor.sample.yaml) sample. Set `scene.up_axis`
+and `scene.meters_per_unit` to match the input before tuning. For a scene
+measured in centimeters, set `meters_per_unit: 0.01`. A 3 cm voxel then
+requires `voxel_size: 3.0` because voxel size uses input units.
+
+Apply the examples below to the matching fields in your existing YAML. Keep
+the other keys and edit each mapping in place. The loader rejects duplicate
+and unknown keys. See the [full template](templates/pipeline_config.full.yaml)
+for a complete file and the [configuration reference](#configuration-reference)
+for defaults and ranges.
+
+| If you see… | Start here |
+| --- | --- |
+| Stairs, curbs, or thin details disappear in the fused mesh | Try a finer [voxel size](#preserve-fine-details). If sparse Gaussians disappear before rendering, compare a run with [floater filtering](#pipelinesreconstructionfloater_removal) disabled. |
+| Detail is present before simplification and missing afterward | Increase `simplification.target_face_ratio` or use [tolerance mode](#final-simplification) when you can set an acceptable surface error. |
+| Host RAM runs out during fusion or stitching | Try a coarser `tsdf.voxel_size`. If memory peaks during stitching or postprocessing, try [per-tile simplification](#simplify-tiles-before-stitching). |
+| A CUDA TSDF tile exceeds its memory budget | Try a smaller `tiling.tile_size`, a coarser `tsdf.voxel_size`, or the [CPU TSDF backend](#tsdf-backends). Virtual-depth rendering still uses CUDA. |
+| A tall scene has too much geometry in each tile | Use [3D tiling](#divide-a-tall-scene-into-vertical-tiles) to split across height as well as the horizontal plane. |
+| Close-range surfaces have gaps in median depth | Try [hybrid depth](#try-stereo-assisted-depth). Compare openings and floaters with the median run. |
+| A doorway or other opening is filled | Reduce `hole_filling.max_diameter` or disable [hole filling](#hole-filling-checks). Compare the meshes before and after that stage. |
+| You need a mesh with fewer faces | Set a face budget under [final simplification](#final-simplification). Lower the tile face ratio when the intermediate meshes also need to be smaller. |
+| You want floor correction without downloading a semantic model | Use [geometry-only correction](#correct-floors-without-a-semantic-model). |
+| You want to inspect defects before trying repairs | Enable `topology_validation` with `mode: validate` or run the standalone [validation command](../README.md#run-one-mesh-postprocessing-stage). |
+
+### Preserve fine details
+
+For a meter-based scene, try 2 cm voxels for stairs and curb edges. This
+increases the number of voxels and may increase run time and memory. To
+reduce memory, try the same setting with `0.05` for 5 cm voxels.
+
+```yaml
+pipelines:
+  reconstruction:
+    tsdf:
+      voxel_size: 0.02
+```
+
+Check whether a missing feature is already absent before postprocessing.
+`cleaning.min_component_area` removes small edge-connected components,
+and a positive `cleaning.min_triangle_area` removes small triangles.
+Both thresholds use squared input units. Set the component threshold to
+zero to keep small components. If smoothing softens details, reduce
+`smoothing.iterations` or compare with smoothing disabled.
+
+### Divide a tall scene into vertical tiles
+
+Both samples use horizontal tiles. For a meter-based scene, this example
+adds 5 m layers with 1 m vertical overlap. Adjust these distances to the
+input units and the structure of the scene.
+
+```yaml
+pipelines:
+  reconstruction:
+    tiling:
+      mode: 3d
+      vertical_tile_size: 5.0
+      vertical_overlap: 1.0
+```
+
+Tile selection uses each Gaussian's opacity-aware, rotated support.
+Gaussians below activated opacity `1/255` are excluded before tile selection.
+A support box can overlap a tile even when the Gaussian center lies outside
+it. This selection threshold is separate from the rendered opacity cutoff
+`virtual_depth.min_alpha`.
+
+### Try stereo-assisted depth
+
+Both samples use `median` with adaptive NBV cameras. To try stereo
+completion while retaining median depth where stereo is rejected, set
+`method: hybrid`. Hybrid depth, stereo depth, and the semantic correction
+enabled in both samples require `f_dc_0`, `f_dc_1`, and `f_dc_2` in the input PLY.
+
+```yaml
+pipelines:
+  reconstruction:
+    virtual_depth:
+      method: hybrid
+```
+
+Use `camera_layout: orbit` for a fixed external Fibonacci camera rig and set
+its camera count with `views`. NBV starts with `nbv.orbit_views` and adds
+interior views based on probe coverage. Use `method: stereo` for stereo-only
+depth or `method: expected` for opacity-weighted expected depth. The
+[depth reference](#pipelinesreconstructionvirtual_depth) distinguishes
+layout-dependent defaults from sample settings.
+
+To inspect the rendered frames, set `virtual_depth.save_maps: true`. Use a
+fresh `--work-dir` and an output name whose `<output-stem>_artifacts` directory
+does not exist. Keep the output mesh outside the work directory. Depth arrays
+store camera Z. See [tile replay](../tools/README.md#replay-a-scalable-tsdf-tile)
+for the saved camera metadata and offline fusion.
+
+### Correct floors without a semantic model
+
+This keeps geometric floor correction active and disables semantic inference
+and semantic stair flattening. To try geometric replacement of straight
+stair flights, set `stairs: true` and `stairs_mode: replace` together.
+
+```yaml
+pipelines:
+  mesh_postprocess:
+    plane_flattening:
+      floor: true
+      stairs: false
+      semantic:
+        enabled: false
+```
+
+### Check the effect of a change
+
+Change one stage at a time, write a separate mesh and `--report`, and compare
+the affected area as well as the face and boundary-edge counts. Use
+[stage diagnostics](../tools/README.md#diagnose-reconstruction-stages) to
+locate where a feature first changes and the
+[quality metrics guide](mesh-quality-metrics.md) to interpret mesh comparisons.
+Changes to depth, tiling, or floater filtering can invalidate tile checkpoints.
+For timing and memory comparisons, use fresh work directories for both runs.
+
+## Simplify tiles before stitching
+
+Both samples leave tile simplification disabled. Enable it to reduce the
+number of intermediate faces before stitching. This example targets 25%
+of the faces in each clipped tile. Protected borders and topology checks
+can leave more faces.
+
+```yaml
+pipelines:
+  reconstruction:
+    tile_simplification:
+      enabled: true
+      target_face_ratio: 0.25
+      preserve_border: true
+```
+
+### Final simplification
+
+Use `simplification.mode: ratio` for a face budget. Set
+`target_face_ratio` or use `target_face_count` for an explicit target.
+In `tolerance` mode, the configured surface-error limits are in meters
+and `target_face_count` acts as a face-count floor. See the
+[tolerance reference](#pipelinesmesh_postprocesssimplificationtolerance)
+for class-specific budgets and protection settings.
+
+With `partitioned: true` (the default), ratio simplification can process
+meshes with at least 5 million triangles and `preserve_border: true` in
+spatial partitions to reduce peak host RAM. If the result fails boundary
+or topology checks, it can retry the full mesh and use more memory.
+Inspect `postprocess_stage_metrics.simplification` for the target and
+the applied result.
+
+### Hole filling checks
+
+Hole filling accepts or rejects each boundary loop as a whole. It checks
+for self-intersecting boundaries, duplicate faces, non-manifold edges,
+and uses the boundary face normals to reject patches that fold back over
+the surrounding surface.
+
+During reconstruction and in `fill-holes --source`, each fill-triangle
+centroid is checked for a Gaussian within `2 x tsdf.voxel_size` and closer
+than the nearest boundary segment. If this check fails, a small loop can
+still qualify when the patch follows the surrounding surface. The
+edge-length-weighted mean normal dot product must be at least 0.8 and the
+dot product must be nonnegative at every boundary edge.
+
+`geometric_fill_max_diameter` limits this fallback in input-coordinate units,
+using the diagonal of the loop's bounding box. The standard edge-count
+and diameter caps still apply. Both samples set the fallback to 0.04
+(4 cm for meter-based scenes). Set it to 0 or omit it to disable the
+fallback. Running `fill-holes` without `--source` skips the Gaussian check.
+
+The report's `postprocess_stage_metrics.hole_filling` records the loop
+locations and outcomes. When the fallback is enabled,
+`accepted_by_geometry` reports its loop count, triangle count, and area,
+and each patch accepted this way has `method: geometry`.
+
+If an older YAML reports an unknown setting, start from a current sample and
+copy over the settings you use.
+
+## TSDF backends
+
+Every backend uses CUDA for virtual-depth rendering. `tsdf.backend`
+selects how those depth maps are fused and how the mesh is extracted.
+
+| Backend | Fusion and extraction | When to use it |
+| --- | --- | --- |
+| `open3d_scalable` | Open3D CPU TSDF per tile | Default. Start here for general reconstruction or to keep TSDF allocations off the GPU. |
+| `open3d_tensor` | Open3D CUDA voxel blocks per tile | Try on representative tiles with a CUDA-enabled Open3D build. Extraction needs temporary VRAM beyond the configured volume estimate. |
+| `fvdb_sparse` | Sparse CUDA TSDF per tile on a shared voxel lattice | Try with a Linux x86_64 `fvdb-core` build matching PyTorch and CUDA. Tune the volume budget under `tsdf.fvdb_sparse`. |
+| `shared_grid` | One experimental Open3D CPU volume for all tiles | Use to inspect seams. This can use substantially more host RAM. |
+
+The per-tile paths clip and stitch the extracted meshes. `shared_grid`
+assigns depth samples to the tile core containing their 3D positions and
+extracts one mesh. It requires tile simplification and hole filling to be
+disabled. Keep `smoothing.preserve_boundary` and
+`simplification.preserve_border` enabled when their stages are enabled.
+
+### Truncation band limits
+
+The TSDF half-band is `truncation_voxels * voxel_size` in input units.
+The default is 4 voxels, so 3 cm voxels give a 12 cm half-band.
+The minimum is 2 voxels for every backend. The maximum is 24 for
+`open3d_tensor` and 15 for `fvdb_sparse`. Narrow bands can preserve nearby
+surfaces but can leave gaps, especially at grazing angles. Use the
+[per-tile report](#json-run-report) to distinguish missing depth from failed
+extraction or over-clipping.
+
+## Plane flattening
+
+The plane-flattening stage normally follows final simplification. In tolerance
+mode, `simplification.tolerance.post_plane_flattening: true` (the default)
+runs it before final simplification. Semantic inference and semantic-seeded
+stair-tread flattening run in the earlier semantic stage when enabled.
+
+The standalone `flatten-planes` command requires `--source <gaussian.ply>`
+when `plane_flattening.semantic.enabled` is `true` or when `stairs: true`
+uses `stairs_mode: flatten`. With `stairs_mode: replace` and semantic inference
+disabled, `--source` is optional. The `--device` option selects the device
+for semantic inference and defaults to `cuda:0`. For USD inputs, standalone
+stage commands use the authored up axis and unit scale where available and
+otherwise use the corresponding configuration settings.
+
+Wall and ceiling correction are off in both samples. Enable them by
+setting `walls: true` and `ceiling: true` under `plane_flattening`.
+Plane correction groups supported fragments, blends toward fixed edges,
+and checks for flipped or degenerate faces. When source evidence is
+available, it can also fill supported small interior holes. For
+standalone correction, match the TSDF voxel size of the input mesh and
+supply any evidence in the mesh coordinate frame.
+
+### Correct floors and shallow slopes
+
+The floor detector favors the lowest well-supported surface in each
+neighborhood. It can correct shallow slopes up to 15 degrees from
+horizontal and can retain separate elevations side by side. Narrow or
+ambiguous slopes can retain noise. Use `floor: false` to disable floor
+correction or `floor_mode: box` to try bounded slabs on flat regions.
+
+Review `postprocess_stage_metrics.plane_flattening` to see what changed:
+
+- `floor_replacement` reports fitted floor planes and projected areas.
+  Its optional `terrain` section describes height-field correction on
+  irregular ground.
+- `floor_box_replacement` describes accepted slabs and rejected candidates
+  when box correction runs.
+- `intersections`, `gap_filling`, and `remesh` describe adjustments between
+  surfaces, supported bridges or fills, and rebuilt planar patches.
+
+### Stairs
+
+Stair handling follows `plane_flattening.stairs_mode`. The default `flatten`
+mode runs semantic-seeded, geometry-verified stair-tread flattening and
+requires `plane_flattening.semantic.enabled`. Set `stairs_mode` to `replace`
+to detect straight stair flights and rebuild each flight as a clean closed
+triangle patch. `replace` uses semantic evidence to veto candidates when
+available and does not require it. Replacement results are reported under
+`stair_mesh_replacement` in the plane flattening metrics.
+
+## Output coordinate precision
+
+USD stores the mesh origin as a double-precision transform and vertex offsets
+as single-precision local coordinates. PLY, GLB, and STL store vertex
+coordinates as 32-bit floats. OBJ stores decimal text coordinates.
+
+## JSON run report
+
+Use `--report run.json` to save the reconstruction report. Choose a path
+distinct from the input and output files. The CLI replaces an existing report
+at that path. With no report path, it logs progress and a completion summary.
+
+| To inspect… | Look at… |
+| --- | --- |
+| Tile coverage and extraction | `tiles[]` for the tile status and Gaussian and face counts. |
+| Stitching | Remaining seam boundary counts and lengths. These cover tile seams. |
+| Changes during postprocessing | `mesh_topology` for edge counts and `postprocess_stage_metrics` for stage outcomes. Boundary edges can be intentional. Use topology validation to check self-intersections. |
+| Total resources | `elapsed_seconds`, `cpu_peak_rss_bytes`, and `gpu_peak_memory_bytes`. The GPU value is the largest PyTorch allocation peak among newly computed tiles and is zero when all tiles are reused. |
+| Reused work | `checkpoint_reused_tiles`, `stitched_checkpoint_reused`, and `postprocess_checkpoint_reused_stages`. Historical GPU measurements are in `tiles[].historical_gpu_peak_memory_bytes` when available. |
+
+Common tile statuses:
+
+| Status | Meaning |
+| --- | --- |
+| `empty-candidates`, `empty-core` | No Gaussians were selected for rendering. |
+| `empty-depth` | The tile rendered no valid depth pixels. Check the input coverage and depth settings. |
+| `empty-after-extraction` | Fusion saw valid depth but returned no faces. Check voxel size, truncation, and the TSDF backend. |
+| `empty-after-clip` | Extraction produced faces outside the retained tile core. |
+| `empty-after-tile-simplification` | The tile produced faces before simplification and had none afterward. |
+| `completed`, `integrated-into-shared-grid` | The tile produced a mesh or contributed observations to the shared volume. |
+
+### Profile time and memory
+
+Add `--profile` to write a per-run `<output>.profile-<id>.jsonl` timeline
+beside the mesh. The CLI logs its path at startup. With `--report`, the
+JSON report also includes a `profile` summary. The timeline records stage
+boundaries, periodic process samples, and buffer estimates.
+
+- Use RSS for process memory and PSS for a proportional estimate of shared
+  memory. Buffer sizes describe logical sizes.
+- Use PyTorch allocation and reservation peaks for allocator activity.
+  Sampled process VRAM also covers GPU allocations outside PyTorch.
+- Periodic sampling targets a 0.5-second interval. Short peaks can fall
+  between samples. Inspect observation counts and RSS high-water marks
+  before comparing runs. A killed process may leave an incomplete timeline.
 
 ## Configuration reference
 
-Each table is scoped to the full path in its heading; nested names in the
-**Setting** column are relative to that path. Numeric values must be finite.
-Distances use input-coordinate units unless marked in voxels or meters; area
-values use squared input-coordinate units. Voxel values are relative to
-tsdf.voxel_size. “Required” means the loader needs the value when its
-containing mapping is present. The [full template](templates/pipeline_config.full.yaml)
-shows all settings with indoor starting values. A single value in the
-Default / template column is both the implementation default and the value
-in the full template. When supplying class_tolerances_m explicitly, include
-all seven listed classes.
+Settings are relative to the full YAML path in each heading. Numeric values
+must be finite. Distances and areas use input units and squared input units
+unless stated otherwise. Voxel counts use `tsdf.voxel_size`, except the
+[local shrinkwrap settings](#pipelinesmesh_postprocesslocal_shrinkwrap).
+
+The [full template](templates/pipeline_config.full.yaml) shows all setting
+groups with indoor starting values. A single value in the last column is
+both the implementation default and the template value. Required settings
+must be supplied within their containing mapping, including when a stage is
+disabled or a mode does not use the value. For example, the loader requires
+`virtual_depth.views` with NBV and `simplification.target_face_ratio` in
+tolerance mode.
 
 ### scene
 
@@ -45,8 +358,8 @@ all seven listed classes.
 | **overlap** | Horizontal overlap; finite number >= 0. | Required; template 1.0 |
 | **vertical_tile_size** | Vertical tile height; finite number > 0, required when mode is 3d. | Optional in 2d; template 5.0 |
 | **vertical_overlap** | Vertical overlap; finite number >= 0. | Default 0.0; template 1.0 |
-| **vertical_grid_origin** | Height offset for vertical grid planes; any finite number. | Default 0.0; template 0.0 |
-| **grid_anchor_center** | Optional finite [x, y, z] grid anchor center; set together with grid_anchor_size. | Default null; template null |
+| **vertical_grid_origin** | Height offset for vertical grid planes in 3d mode; any finite number. | Default 0.0; template 0.0 |
+| **grid_anchor_center** | Optional finite [x, y, z] grid anchor center in the input frame; set together with grid_anchor_size. | Default null; template null |
 | **grid_anchor_size** | Optional [x, y, z] grid anchor size with each component > 0; set together with grid_anchor_center. | Default null; template null |
 | **weld_match_tolerance_voxels** | Seam vertex matching tolerance; finite number > 0 voxels. | Default 0.25; template 0.25 |
 | **seam_plane_tolerance_voxels** | Tolerance for identifying vertices on tile planes; finite number > 0 voxels. | Default 0.0001; template 0.0001 |
@@ -65,16 +378,51 @@ This mapping is optional. Omitting it disables tile simplification.
 
 | Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **method** | Depth estimator: expected or median. Default is median for nbv and expected for orbit. | Layout-dependent; template median |
-| **median_backend** | Median implementation. NVIDIA CUDA compute capability 8.6 or newer uses Warp by default. | `warp` |
+| **method** | Depth estimator: expected, median, stereo, or hybrid. Default is median for nbv and expected for orbit. | Layout-dependent; template median |
+| **median_backend** | Median implementation for median and hybrid depth, `warp` or `torch`. Warp requires an installed Warp package and an NVIDIA CUDA device with compute capability 8.6 or newer. It falls back to Torch when those conditions are unmet. | `warp` |
 | **camera_layout** | Adaptive enclosed-view layout (nbv) or fixed external Fibonacci orbit (orbit). | Default nbv; template nbv |
 | **save_maps** | Save per-tile depth, opacity, and validity arrays; boolean. | Default false; template false |
-| **views** | Number of external orbit views; integer >= 4. Used with camera_layout orbit. | Required; template 24 |
+| **views** | Number of external orbit views; integer >= 4. Used with camera_layout orbit. The loader also requires it for nbv. | Required; template 24 |
 | **resolution** | [width, height] in pixels; each dimension is an integer >= 32. | Required; template [768, 768] |
 | **vertical_fov_degrees** | Vertical field of view; finite number in (0, 179). | 60 |
 | **camera_margin** | Camera distance multiplier; finite number >= 1. | 1.35 |
 | **clip_radius_factor** | Factor used for camera clipping planes; finite number > 0. | Default 1.15; template 1.15 |
 | **min_alpha** | Minimum rendered opacity for a depth observation; finite number in [0, 1]. | Required; template 0.5 |
+
+### pipelines.reconstruction.virtual_depth.stereo
+
+These settings apply to `stereo` and `hybrid`. The default ONNX model comes
+from Hugging Face and is pre-cached in the Docker image.
+The proposed stereo baseline is clamped for each view using its depth range.
+In hybrid mode, the uncertainty threshold can skip stereo for a whole view,
+including when `hybrid_fill_invalid_median` is enabled. Set
+`hybrid_min_uncertain_ratio: 0` to disable that skip.
+
+ONNX Runtime prefers TensorRT with FP16 when the provider and runtime
+libraries are available. It falls back to CUDA and CPU providers if TensorRT
+is unavailable or fails to initialize. The first engine build may take
+several minutes. An engine cache can be reused across runs.
+
+- Set `GS_TILED_DEPTH_TRT_CACHE_DIR` to store TensorRT engines. The default is
+  `$XDG_CACHE_HOME/gs-tiled-depth/trt_cache` or
+  `~/.cache/gs-tiled-depth/trt_cache`. Docker uses `/opt/trt_cache`.
+- Set `GS_TILED_DEPTH_STEREO_DISABLE_TRT` to `1`, `true`, or `yes` to skip
+  the TensorRT provider.
+
+| Setting | Purpose and accepted value | Default / template |
+| --- | --- | --- |
+| **model** | Stereo ONNX model: `fast_foundation_stereo` (`nvidia/c-fast-foundationstereo`, NVIDIA Open Model Agreement) or `foundation_stereo_s` (`nvidia/c-foundationstereo-s`, NVIDIA Open Model License). | `fast_foundation_stereo` |
+| **weights_path** | Optional local `.onnx` file path overriding Hugging Face download. | `null` |
+| **baseline_ratio** | Adaptive stereo baseline as a fraction of mean valid reference depth; finite number in (0, 1]. | `0.10` |
+| **baseline_units** | Optional fixed stereo baseline in input-coordinate units; overrides `baseline_ratio` when set. | `null` |
+| **reprojection_threshold** | Subpixel left-right disparity consistency threshold in pixels; finite number > 0. | `1.0` |
+| **min_disparity** | Minimum positive pixel disparity accepted in render resolution (rejects noisy far-range estimates); finite number > 0. | `2.0` |
+| **min_alpha** | Minimum rendered opacity for accepting stereo depth; `null` uses `virtual_depth.min_alpha`, or finite number in [0, 1] (effective floor is `max(virtual_depth.min_alpha, min_alpha)`). | `0.85` |
+| **hybrid_spread_voxels** | Quartile spread threshold (`d75 - d25`) in voxels for replacing median depth with stereo depth in `hybrid` mode; finite number > 0. | `2.0` |
+| **hybrid_fill_invalid_median** | In `hybrid` mode, whether to replace invalid median pixels (such as sky or beyond-`far` background) with valid stereo depth; boolean. | `false` |
+| **hybrid_max_depth_diff_ratio** | In `hybrid` mode, maximum allowed relative difference `abs(stereo - median) / median` when replacing a valid median pixel; `null` disables the check, or finite number > 0. | `0.25` |
+| **inference_max_size** | Target maximum side length in pixels before rounding or padding to multiples of 32. Disparity is scaled back to render resolution. Use an integer >= 32, or `null` to disable downscaling. | `768` |
+| **hybrid_min_uncertain_ratio** | In `hybrid` mode, skip stereo rendering and ONNX inference on views where the fraction of valid median pixels flagged as uncertain is below this threshold; finite number in [0, 1] (`0.0` disables skipping). | `0.02` |
 
 ### pipelines.reconstruction.virtual_depth.nbv
 
@@ -96,9 +444,9 @@ All fields in this optional mapping have defaults.
 
 | Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **backend** | TSDF path: open3d_scalable, open3d_tensor, or shared_grid. | Default open3d_scalable; template open3d_scalable |
+| **backend** | TSDF path: open3d_scalable, open3d_tensor, shared_grid, or fvdb_sparse. | Default open3d_scalable; template open3d_scalable |
 | **voxel_size** | TSDF voxel size; finite number > 0 in input-coordinate units. | Required; template 0.03 |
-| **truncation_voxels** | TSDF half-band in voxels; finite number >= 2, and <= 24 with open3d_tensor. | 4.0 |
+| **truncation_voxels** | TSDF half-band in voxels; finite number >= 2, <= 24 with open3d_tensor, and <= 15 with fvdb_sparse. | 4.0 |
 
 ### pipelines.reconstruction.tsdf.open3d_tensor
 
@@ -109,6 +457,15 @@ These options apply to the open3d_tensor backend.
 | **block_count** | Maximum 16³-voxel blocks per tile; integer >= 1. | Default 16384; template 16384 |
 | **weight_threshold** | Minimum TSDF weight for mesh extraction; finite number >= 0. | Default 0.0; template 0.0 |
 | **vram_budget_mib** | Estimated TSDF allocation limit in MiB; integer >= 1. | Default 4096; template 4096 |
+
+### pipelines.reconstruction.tsdf.fvdb_sparse
+
+These options apply to `fvdb_sparse`. The full template shows them in a commented example.
+
+| Setting | Purpose and accepted value | Default / template |
+| --- | --- | --- |
+| **weight_threshold** | Minimum TSDF weight for mesh extraction (strictly greater than threshold); finite number >= 0. | Default 0.0; template 0.0 |
+| **vram_budget_mib** | Per-tile VRAM growth limit during sparse TSDF integration in MiB. Mesh extraction can require additional VRAM; integer >= 1. | Default 4096; template 4096 |
 
 ### pipelines.mesh_postprocess.cleaning
 
@@ -167,7 +524,7 @@ These options apply to the open3d_tensor backend.
 | **target_face_ratio** | Target fraction of faces in ratio mode; finite number in (0, 1]. | Required; template 0.1 |
 | **target_face_count** | Optional face target; null or integer >= 1. Overrides ratio target or sets the tolerance-mode face floor. | Default null; template null |
 | **preserve_border** | Keep open boundary vertices fixed; boolean. | Default true; template true |
-| **partitioned** | Process qualifying large meshes in spatial partitions; boolean. | Default true; template true |
+| **partitioned** | Process qualifying large meshes in spatial partitions in ratio mode; boolean. | Default true; template true |
 
 ### pipelines.mesh_postprocess.simplification.tolerance
 
@@ -209,6 +566,11 @@ are unitless. This mapping is used with simplification.mode tolerance.
 
 ### pipelines.mesh_postprocess.local_shrinkwrap
 
+Local voxel lengths use `voxel_size_scale * tsdf.voxel_size`.
+During reconstruction, configured boxes use the centered processing frame.
+To specify a box in the exported mesh's coordinates, run standalone
+`shrinkwrap --region` on that mesh.
+
 | Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
 | **enabled** | Enable bounded local shrinkwrap; boolean. | false |
@@ -234,6 +596,17 @@ are unitless. This mapping is used with simplification.mode tolerance.
 | **max_unverified_opening_diameter** | Reject larger openings without independent evidence; finite number > 0 in input-coordinate units. | 0.35 |
 | **max_candidate_loop_edges** | Maximum boundary-loop edge count proposed as a candidate; integer >= 3. | 64 |
 | **max_candidate_loop_diameter** | Maximum boundary-loop diameter proposed as a candidate; finite number > 0 in input-coordinate units. | 0.5 |
+
+Standalone `shrinkwrap` enables the stage for that invocation. Pass
+`--source <gaussian.ply>` to supply optional Gaussian surface evidence in the
+mesh coordinate frame. Reconstruction supplies the Gaussian evidence it
+prepares for hole filling or floor, wall, or ceiling correction. Without
+independent evidence, the default settings still allow small openings to be
+considered and reject larger openings in candidates other than whole components.
+The presence of Gaussian positions counts as independent evidence for that
+diameter rule. The separate clearance check uses free-space points or rays
+when supplied to the underlying operation. The CLI has no option to pass
+those free-space observations.
 
 ### pipelines.mesh_postprocess.topology_validation
 
@@ -263,429 +636,3 @@ are unitless. This mapping is used with simplification.mode tolerance.
 | Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
 | **color_srgb** | RGB display color for the whole output mesh; three finite components in [0, 1]. | Required; template [0.72, 0.72, 0.72] |
-
-## Adjust reconstruction and postprocessing
-
-Both indoor and outdoor samples use 2D tiling by default.
-Set `tiling.mode: 3d` and `vertical_tile_size` to also divide along the up axis.
-Tile sizes and overlaps use source coordinate units.
-
-- `floater_removal.enabled` is `true` in both samples to filter isolated
-  Gaussians before tiling. The filter can remove isolated low-opacity
-  Gaussians and large Gaussians with too few nearby smaller Gaussians, and the
-  two checks can be enabled independently (`low_opacity_enabled` and
-  `isolated_scale_enabled`). Set `floater_removal.enabled: false` (or disable
-  either sub-check) if sparse structures such as distant details or thin
-  vegetation are removed unintentionally. Changing floater removal settings
-  invalidates tile checkpoints.
-- Use `tsdf.voxel_size` to control the reconstruction detail. Smaller voxels
-  preserve finer details and can increase time and memory use. Under
-  `pipelines.mesh_postprocess`, you can clean the mesh, fill small holes,
-  smooth the surface, and simplify the result. The sample enables all four
-  stages and aims to keep about 10% of the faces present before simplification.
-  Set `simplification.target_face_count` to use a triangle count instead.
-  Final simplification keeps open boundary vertices fixed by default and
-  rejects candidates that add non-manifold edges or move border vertices,
-  retrying once with a milder target before keeping the mesh unchanged.
-- Cleaning removes duplicate and zero-area triangles before filtering components.
-  A positive `cleaning.min_triangle_area` also removes triangles below that area.
-  Faces that share an edge belong to the same component, even if three or more
-  faces share it. A shared vertex alone does not connect faces.
-  Set `cleaning.min_component_area` to zero to keep small components. Both
-  thresholds use squared input units. If cleaning removes every face, the run
-  stops before export.
-- Set `smoothing.preserve_boundary: true` to pin open boundaries. Smoothing
-  preserves sharp creases and limits vertex movement to avoid flipped or
-  collapsed faces. It stops early if a full pair of passes leaves the mesh
-  unchanged.
-
-`pipelines.reconstruction.virtual_depth.camera_layout` selects `nbv` (the
-default) or `orbit`. `nbv` renders an initial Fibonacci orbit pass
-(`nbv.orbit_views`, default `24`) at `vertical_fov_degrees`, tracks probe depth
-coverage inside the tile, and iteratively adds enclosed free-space interior
-views at `nbv.interior_fov_degrees` (default `90°`) with selective axial
-directions until coverage reaches `nbv.target_coverage` (default `0.88`),
-combined gain drops below `nbv.min_gain` (default `0.008`) for `nbv.patience`
-consecutive positions (default `3`), or `nbv.max_positions` (default `12`) is
-reached. Set `camera_layout: orbit` to use only the fixed external Fibonacci
-views controlled by `virtual_depth.views`. Changing `camera_layout` or `nbv`
-parameters invalidates tile checkpoints automatically.
-
-`pipelines.reconstruction.virtual_depth.method` selects `median` (the default
-with `nbv`) or `expected` (the default when `camera_layout` is `orbit`). Median
-depth selects the first front-to-back Gaussian contribution that reaches 50% of
-the pixel's final opacity, excluding background transmittance. Median uses
-separate checkpoints from Expected Depth. Set
-`pipelines.reconstruction.virtual_depth.save_maps: true` to save per-tile
-depth, opacity, and validity arrays as compressed NPZ files beside the output.
-For scalable TSDF, see [tile replay](../tools/README.md#replay-a-scalable-tsdf-tile) for camera metadata and offline fusion.
-
-The fused median uses Warp by default on NVIDIA CUDA devices with compute
-capability 8.6 or newer. The Warp wheel uses CUDA 12.9 and requires a
-compatible NVIDIA driver. The first launch may compile the kernel. CPU, HIP,
-older compute capabilities, and quartile diagnostics use Torch. The Warp
-kernel was exercised on compute capabilities 8.6 and 12.0; other supported
-devices have not all been validated. The effective median backend distinguishes
-tile checkpoints.
-
-## Simplify tiles before stitching
-
-The standard samples leave this stage disabled. To target 25% of the faces,
-set `enabled: true`, `target_face_ratio: 0.25`, and `preserve_border: true` under
-`pipelines.reconstruction.tile_simplification`. The ratio applies to the
-face count of each clipped tile before stitching. Border preservation can leave
-more faces. Final simplification uses a separate target under
-`pipelines.mesh_postprocess.simplification` and also preserves open boundaries
-by default; set `simplification.preserve_border: false` to let the borders
-collapse.
-
-With border preservation, a triangle with at least two fixed vertices
-cannot be removed by an edge collapse. If these triangles already exceed the
-requested count, simplification starts with a more conservative target
-(at least 54% of the input faces) and smaller error increments.
-
-Both stages try to undo collapses that create duplicate
-faces or increase the number of non-manifold edges. If a candidate remains
-unsafe or is empty, the pipeline tries a milder target and keeps the input
-if both attempts fail. For final simplification, the report's
-`postprocess_stage_metrics.simplification` records the requested and applied
-targets and the reason each rejected candidate was dropped.
-
-### Final simplification
-
-`pipelines.mesh_postprocess.simplification.partitioned` defaults to `true`
-to reduce peak memory by processing spatial regions in sequence (set it to
-`false` to process the whole mesh in one pass). This option only applies to
-meshes with at least 5 million triangles and `preserve_border: true`; faces
-are split into flat spatial partitions targeting at most 20 million triangles
-each (up to 16 partitions, or 32 above 320 million triangles). Smaller meshes
-and meshes with unprotected borders use the whole mesh.
-
-Splits follow the longest sampled axis of each bucket and assign whole
-triangles by their centers. The conservative target rule above considers
-the full mesh before splitting, so a region with fewer protected faces
-does not lose detail simply because the global target is unreachable.
-
-Partitions share fixed vertices along the cuts. If the rejoined mesh
-fails the topology or boundary checks, simplification retries the whole mesh
-and may need more memory. This option does not change per-tile simplification.
-A successful boundary check does not bound the surface error inside each
-region. For collision geometry, compare steps, narrow features, and ground
-clearance with the original mesh before using the partitioned result.
-
-### Hole filling checks
-
-Hole filling accepts or rejects each boundary loop as a whole. It checks
-for self-intersecting boundaries, duplicate faces, non-manifold edges,
-and uses the boundary face normals to reject patches that fold back over
-the surrounding surface.
-
-During reconstruction and in `fill-holes --source`, each fill-triangle
-centroid is checked for a Gaussian within `2 x tsdf.voxel_size` and closer
-than the nearest boundary segment. If this check fails, a small loop can
-still qualify when the patch follows the surrounding surface. The
-edge-length-weighted mean normal dot product must be at least 0.8 and the
-dot product must be nonnegative at every boundary edge.
-
-`geometric_fill_max_diameter` limits this fallback in input-coordinate units,
-using the diagonal of the loop's bounding box. The standard edge-count
-and diameter caps still apply. Both samples set the fallback to 0.04
-(4 cm for meter-based scenes). Set it to 0 or omit it to disable the
-fallback. Running `fill-holes` without `--source` skips the Gaussian check.
-
-The report's `postprocess_stage_metrics.hole_filling` records the loop
-locations and outcomes. When the fallback is enabled,
-`accepted_by_geometry` reports its loop count, triangle count, and area,
-and each patch accepted this way has `method: geometry`.
-
-If an older YAML reports an unknown setting, start from a current sample and
-copy over the settings you use.
-
-## TSDF backends
-
-The tool fuses depth samples that meet the opacity threshold into a truncated
-signed distance field (TSDF) and extracts a surface mesh. With per-tile
-backends, neighboring tiles share input near their edges because their
-reconstruction regions overlap. Gaussian centers are assigned to every tile
-their opacity-aware, rotated 3D support intersects, including tiles with no
-Gaussian centers of their own.
-Tile selection excludes Gaussians with activated opacity below 1/255. For
-opacity `a` at or above that threshold, the support box extends by
-`min(3.33, sqrt(2 * ln(255 * a)))` standard deviations along each world
-axis, using the rotated covariance. The overlap expands each tile before
-the intersection test. Lower bounds are inclusive and upper bounds exclusive.
-This threshold is independent of the rendered depth setting `min_alpha`.
-
-`tsdf.backend` selects the TSDF integration and extraction path. The default
-`open3d_scalable` uses Open3D's CPU `ScalableTSDFVolume` separately for each
-tile. `open3d_tensor` uses Open3D's CUDA `VoxelBlockGrid` separately for each
-tile and requires a CUDA-enabled Open3D build. Both per-tile paths clip and
-weld extracted meshes.
-`shared_grid` integrates every tile's depth views into one CPU
-`ScalableTSDFVolume` and extracts the combined surface once. It is experimental
-and may use substantial CPU memory. For this backend, disable tile
-simplification and hole filling. Each depth pixel is integrated only by the
-tile whose core contains its 3D position. This avoids weighting overlap samples
-from different tile camera rigs as repeated observations. Smoothing must
-preserve mesh boundaries. Final mesh simplification keeps border vertices
-fixed. All backends still use CUDA for virtual-depth rendering.
-
-`open3d_scalable` remains the default and reference backend. `open3d_tensor`
-is an optional CUDA path; benchmark it with the target scenes and hardware
-before use because performance and memory use are workload dependent.
-`shared_grid` is an experimental diagnostic for inspecting tile seams and may
-use substantially more host RAM, so ensure sufficient memory before running
-it.
-
-Tensor-only options belong under `tsdf.open3d_tensor`:
-
-```yaml
-pipelines:
-  reconstruction:
-    tsdf:
-      backend: open3d_tensor
-      open3d_tensor:
-        block_count: 16384
-        weight_threshold: 0.0
-        vram_budget_mib: 4096
-```
-
-Other GPU allocations require additional VRAM. Reconstruction stops if a tile
-exceeds the block capacity or available GPU memory. Tensor checkpoints are
-tied to their settings and Open3D version.
-
-`open3d_tensor` integrates only blocks touched by each view's truncation band
-(unlike `open3d_scalable`, which also carves nearby previously allocated
-blocks in front of later views), so cluttered multi-view scenes can retain more
-uncarved extra surfaces and open boundary edges. In addition, CUDA Marching
-Cubes mesh extraction (`ExtractTriangleMeshCUDA`) allocates substantial
-temporary VRAM beyond the TSDF block estimate (`vram_budget_mib`). Dense tiles
-at fine voxel sizes (such as `0.02`) can fail extraction on 12 GiB GPUs even
-when active blocks stay below `block_count`; use `open3d_scalable`, a coarser
-voxel size, or a smaller tile size in that case.
-
-### Truncation band limits
-
-`tsdf.truncation_voxels` sets the TSDF half-band distance in voxels
-(`truncation_voxels * voxel_size` in input-coordinate units; the full band
-spans `2 * truncation_voxels * voxel_size`). The default is `4.0`
-(0.12 m half-band at 0.03 m voxels, 0.08 m at 0.02 m voxels, 0.20 m at 0.05 m voxels).
-
-- **Minimum (`2.0` voxels, all backends):** Bands at or below `1.0` voxel can
-  drop axis-aligned planes completely depending on subvoxel lattice phase, and
-  bands below `sqrt(3)` (~1.73) voxels can leave phase-dependent holes on
-  oblique surfaces relative to the voxel grid. Validation rejects values below
-  `2.0`.
-- **Maximum (`24.0` voxels, `open3d_tensor` only):** Open3D 0.19.0's CUDA
-  depth-touch kernel samples four points across the integration band for
-  16³-voxel blocks (step `2 * truncation_voxels / 3` voxels). Above `24.0`
-  voxels, the kernel can skip the block containing the surface and extract zero
-  faces. Validation rejects values above `24.0` for `open3d_tensor`.
-- **Incidence-angle and trade-off notes:** Steep grazing views (above ~60°)
-  thin the optical-Z crossing relative to the voxel lattice, so narrow bands
-  are more vulnerable to dropouts. Narrower supported bands (for example
-  `2.5–3.5`) can sharpen closely spaced local features, but increase missing
-  returns and small boundary loops compared with `4.0`.
-- **Empty-extraction diagnostics:** If a tile has valid depth pixels but TSDF
-  extraction returns zero faces, the pipeline logs a warning and records the
-  tile status as `empty-after-extraction` (distinct from `empty-depth` when no
-  valid depth pixels exist and `empty-after-clip` when clipping removes all
-  extracted faces).
-
-## Plane flattening
-
-All enabled surfaces are corrected after final simplification. The standalone
-`flatten-planes` command performs the same corrections on its input mesh. When
-`plane_flattening.semantic.enabled` or `plane_flattening.stairs` is `true`,
-standalone `flatten-planes` requires `--source <gaussian.ply>` (and accepts
-`--device`, defaulting to `cuda:0`) to run semantic veto and stair flattening;
-omitting `--source` exits with an error. For USD inputs, standalone stage
-commands only override `scene.up_axis` and `scene.meters_per_unit` when those
-metadata fields are authored on the input stage.
-Walls and ceilings are processed first, followed by floors. Each surface uses
-its own detection rules. The correction groups nearby fragments, blends
-toward fixed edges, limits new height changes and checks for flipped or
-degenerate triangles, including after rounding to float32.
-
-Floor and ramp correction is enabled by default. Wall and ceiling correction
-are disabled by default. To enable all three surfaces, use the following settings.
-
-```yaml
-pipelines:
-  mesh_postprocess:
-    plane_flattening:
-      floor: true
-      walls: true
-      ceiling: true
-```
-
-Connected coplanar interiors are
-automatically retriangulated when this reduces the face count and preserves
-the contours, winding and area. Collinear contour vertices can be removed
-where no other surface uses them. If these checks fail, the corrected
-vertices keep their existing triangles. Curved ground retains its connectivity.
-
-Shared edges of fitted planes can move toward their intersection by up to
-half a voxel. Small interior holes (at most 16 edges and a bounding box
-diagonal of four voxels) are eligible for filling only when Gaussian positions
-support the proposed triangles and no nearby layer is detected on either side.
-Reconstruction supplies this evidence automatically. For standalone processing,
-pass `flatten-planes --source <gaussian.ply>` in the mesh coordinate frame.
-Without a source, geometry-only mode leaves holes open (and errors if
-`semantic.enabled` or `stairs` is enabled).
-
-Wall detection scores vertical planes and refines the fitted orientation.
-Ceiling detection requires at least 80% of the near-horizontal face area to
-face downward. Wall and ceiling groups need at least 50 faces and 64 voxel
-areas. Nearby fragments can contribute to the same group. Open edges on
-walls and ceilings stay fixed during projection.
-Grouping alone does not fill gaps. Match the configured TSDF voxel size
-to the input reconstruction.
-
-### Replace floors and ramps
-
-Floor correction rebuilds supported ground in the output mesh and can change
-the vertex and triangle counts. Set `floor: false` to disable it.
-
-Set `floor_mode` to `box` under `plane_flattening` to replace detected flat
-floor regions with bounded box/slab geometry instead of planar correction.
-Regions that fail reliability, flatness, footprint or clearance gates keep
-their original triangles, and the rejection reasons are reported in the stage
-logs and the `floor_box_replacement` section of the plane flattening metrics.
-
-The detector favors the lowest well-supported surface in each neighborhood.
-It fits planes up to 15 degrees from horizontal and can retain separate
-elevations side by side. Where floors overlap vertically, the lower one takes
-priority. Roofs or tabletops can still be selected if the ground below is
-missing. This geometric estimate does not establish robot clearance or safe
-traversability.
-
-Nearby fragments on the same plane can contribute to a common floor estimate
-when sampled vertices are within 1.5 voxels. Grouping alone leaves gaps open.
-
-With source evidence, separate fitted floor components can also be joined
-across narrow missing strips. The stage projects opposing open contours
-onto a common plane. Their vertices may have different counts and spacing.
-Contours must advance in the same projected direction after reversing one
-side, stay within two voxels and agree within one degree and 0.06 voxel.
-The stage samples across the gap along its length, checks for obstructions
-and rejects the entire connection if observations are missing along the run.
-Branches, sharp turns, unmatched endpoints and closed loops can prevent a join.
-
-Inspect `gap_filling` to follow the checks. `open_edges` and `contours` count
-exposed edges and runs. `nearby_contours` and `coplanar_contours` count pairs
-that pass proximity and plane checks. `candidate_bridges`, `supported_contours`
-and `bridged_contours` count pairs after triangulation, source verification
-and final acceptance respectively. `bridge_faces` counts triangles added
-before planar retriangulation.
-
-For broad, connected ground that does not fit a single plane or a set of
-well-defined planes, replacement uses a local height field. It estimates the
-grade from surrounding surface samples on a grid spaced four voxels apart
-and adjusts vertex heights before testing for local planes. The
-correction is limited to one voxel on this terrain. Unsupported areas and
-local grades above 15 degrees retain their original heights. On both planes
-and terrain, corrections near transitions are reduced when they would
-introduce sharp height changes along mesh edges.
-
-The corrected terrain is split along its longer horizontal axis until a plane
-fits at least 80% of the projected area or the remaining patch is too small.
-Only triangles with all three heights within 0.06 voxel of the plane qualify.
-Adjacent fits can be combined when they share mesh edges, differ by at most
-one degree and agree within 0.06 voxel in height along the common boundary.
-The combined plane is fitted again using projected area weights. Each side
-must retain at least 90% of its projected area. Outliers keep their triangles.
-Vertices shared with other patches stay fixed. Planar interiors can then be
-retriangulated while curved transitions retain their triangles.
-`terrain.local_planes` counts candidate fits after merging.
-`terrain.merged_local_planes` counts successful joins before triangulation. In `remesh`, `rebuilt_area` and
-`largest_area` report total and largest successfully retriangulated areas in
-squared scene units across all enabled surfaces when any are rebuilt.
-
-Inspect ramps, low obstacles, step edges and openings before collision
-simulation. Narrow or ambiguous sloping regions may retain noise. If
-simplification removes narrow features, increase `target_face_ratio` or
-disable simplification.
-
-Check `postprocess_stage_metrics.plane_flattening` for surface results.
-The `intersections`, `gap_filling` and `remesh` sections summarize the shared
-operations when fitted planes are available.
-
-### Stairs
-
-Stair handling follows `plane_flattening.stairs_mode`. The default `flatten`
-mode runs semantic-seeded, geometry-verified stair-tread flattening and
-requires `plane_flattening.semantic.enabled`. Set `stairs_mode` to `replace`
-to detect straight stair flights and rebuild each flight as a clean closed
-triangle patch. `replace` uses semantic evidence to veto candidates when
-available and does not require it. Replacement results are reported under
-`stair_mesh_replacement` in the plane flattening metrics.
-Its `floor_replacement` section includes floor plane equations
-(`normal · position + offset = 0`), projected areas in squared scene units
-and rejected patch counts. The optional `terrain` section summarizes the
-height-field regions. The `limited_vertices` count records vertices whose
-correction was reduced to limit new steps. If no region is accepted the mesh
-stays unchanged.
-
-## Output coordinate precision
-
-USD stores the mesh origin as a double-precision transform and vertex offsets
-as single-precision local coordinates. PLY, GLB, and STL store vertex
-coordinates as 32-bit floats. OBJ stores decimal text coordinates.
-
-## JSON run report
-
-The JSON run report includes the input hash, Gaussian and face counts per
-tile, the count and total length of remaining seam boundary edges, mesh
-counts, elapsed time, peak process RSS, and peak GPU memory allocated by
-PyTorch. The GPU peak can include measurements stored in reused tile
-checkpoints.
-
-When tile simplification is enabled, the report also records face counts
-before and after simplification and its elapsed time, per tile and in total.
-
-Its `mesh_topology` field records boundary edges, which are used by one face,
-and non-manifold edges, which are used by at least three faces, for the
-stitched mesh, each enabled postprocessing stage, and the final mesh. Counts
-use shared vertex indices. Boundary edges can be intentional, a zero seam
-count does not rule out gaps away from tile boundaries, and these counts do
-not detect self-intersections.
-
-Use `--report` to write the report to a file, replacing it if it exists.
-Without `--report`, the CLI prints the JSON after the progress messages on
-stdout.
-
-With `--profile`, reconstruction also writes a per-run
-`<output>.profile-<id>.jsonl` timeline beside the mesh and adds a `profile`
-summary to the run report. The CLI logs the timeline path at startup.
-Each line is a JSON object. Stage boundary and periodic records include
-the elapsed time, stage, tile when applicable, and measurements in bytes.
-Buffer records describe selected arrays and capacity estimates. A final
-record summarizes the measurements and reports a handled failure if one
-occurred. An externally killed process may leave a partial timeline.
-
-- RSS is measured at stage boundaries and periodically. Linux's RSS
-  high-water mark can show an increase within a short stage even if the
-  allocation was released before the next sample. It is a cumulative
-  process value. PSS is sampled periodically. Array sizes and memory-mapped
-  attribute sizes describe logical data sizes rather than resident pages.
-- PyTorch allocated and reserved peaks cover allocator activity within
-  each stage interval. The top-level legacy GPU peak still summarizes
-  newly computed tiles. Sampled process VRAM includes CUDA memory outside
-  the PyTorch allocator and is matched by GPU UUID and process ID.
-- Periodic sampling targets a 0.5-second interval. Native calls that hold
-  Python's interpreter lock can delay sampling. Use the observation counts
-  to check coverage and the RSS high-water mark to detect missed host-memory
-  peaks. PSS or VRAM queries that span stage transitions count only toward
-  the run-wide summary. The `attributed_peaks` field reports
-  the highest observations with a stage assignment. CUDA work may outlive
-  the host stage that launched it. Missing readings are represented by
-  null values or zero observations in the coverage counts.
-- Checkpoint reuse is reported separately. A current sample taken while
-  loading a checkpoint describes the load, while any historical tile GPU
-  peak comes from the run that computed that tile.
-
-To measure profiling overhead, run the same input and configuration with
-and without `--profile` in separate fresh checkpoint directories, using
-the same GPU and a prepared gsplat extension. Compare elapsed time and
-process peak RSS, and confirm that the resulting meshes agree.

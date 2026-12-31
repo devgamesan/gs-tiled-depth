@@ -10,6 +10,7 @@ import yaml.resolver  # noqa: F401 -- imported explicitly so yaml.resolver is st
 
 MIN_TSDF_TRUNCATION_VOXELS = 2.0
 MAX_TENSOR_TSDF_TRUNCATION_VOXELS = 24.0
+MAX_FVDB_TSDF_TRUNCATION_VOXELS = 15.0
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
@@ -247,6 +248,7 @@ def _validate(config: dict[str, Any]) -> None:
         {
             "method",
             "median_backend",
+            "stereo",
             "camera_layout",
             "nbv",
             "save_maps",
@@ -316,11 +318,115 @@ def _validate(config: dict[str, Any]) -> None:
             _integer(nbv["preview_resolution"], "virtual_depth.nbv.preview_resolution", 32)
     default_method = "median" if camera_layout == "nbv" else "expected"
     method = depth.setdefault("method", default_method)
-    if not isinstance(method, str) or method not in {"expected", "median"}:
-        raise ValueError("virtual_depth.method must be expected or median")
+    if not isinstance(method, str) or method not in {"expected", "median", "stereo", "hybrid"}:
+        raise ValueError("virtual_depth.method must be expected, median, stereo, or hybrid")
     median_backend = depth.setdefault("median_backend", "warp")
     if not isinstance(median_backend, str) or median_backend not in {"torch", "warp"}:
         raise ValueError("virtual_depth.median_backend must be torch or warp")
+    stereo = depth.get("stereo")
+    if stereo is not None:
+        _expect_mapping(
+            stereo,
+            "virtual_depth.stereo",
+            {
+                "model",
+                "weights_path",
+                "baseline_ratio",
+                "baseline_units",
+                "reprojection_threshold",
+                "min_disparity",
+                "min_alpha",
+                "hybrid_spread_voxels",
+                "hybrid_fill_invalid_median",
+                "hybrid_max_depth_diff_ratio",
+                "inference_max_size",
+                "hybrid_min_uncertain_ratio",
+            },
+        )
+        if "model" in stereo:
+            if not isinstance(stereo["model"], str) or stereo["model"] not in {
+                "fast_foundation_stereo",
+                "foundation_stereo_s",
+            }:
+                raise ValueError(
+                    "virtual_depth.stereo.model must be fast_foundation_stereo or foundation_stereo_s"
+                )
+        if "weights_path" in stereo and stereo["weights_path"] is not None:
+            if not isinstance(stereo["weights_path"], str) or not stereo["weights_path"].strip():
+                raise ValueError(
+                    "virtual_depth.stereo.weights_path must be a non-empty string or null"
+                )
+        if "baseline_ratio" in stereo:
+            _finite_number(
+                stereo["baseline_ratio"],
+                "virtual_depth.stereo.baseline_ratio",
+                0.0,
+                minimum_inclusive=False,
+                maximum=1.0,
+            )
+        if "baseline_units" in stereo and stereo["baseline_units"] is not None:
+            _finite_number(
+                stereo["baseline_units"],
+                "virtual_depth.stereo.baseline_units",
+                0.0,
+                minimum_inclusive=False,
+            )
+        if "reprojection_threshold" in stereo:
+            _finite_number(
+                stereo["reprojection_threshold"],
+                "virtual_depth.stereo.reprojection_threshold",
+                0.0,
+                minimum_inclusive=False,
+            )
+        if "min_disparity" in stereo:
+            _finite_number(
+                stereo["min_disparity"],
+                "virtual_depth.stereo.min_disparity",
+                0.0,
+                minimum_inclusive=False,
+            )
+        if "min_alpha" in stereo and stereo["min_alpha"] is not None:
+            _finite_number(
+                stereo["min_alpha"],
+                "virtual_depth.stereo.min_alpha",
+                0.0,
+                maximum=1.0,
+            )
+        if "hybrid_spread_voxels" in stereo:
+            _finite_number(
+                stereo["hybrid_spread_voxels"],
+                "virtual_depth.stereo.hybrid_spread_voxels",
+                0.0,
+                minimum_inclusive=False,
+            )
+        if "hybrid_fill_invalid_median" in stereo:
+            _boolean(
+                stereo["hybrid_fill_invalid_median"],
+                "virtual_depth.stereo.hybrid_fill_invalid_median",
+            )
+        if (
+            "hybrid_max_depth_diff_ratio" in stereo
+            and stereo["hybrid_max_depth_diff_ratio"] is not None
+        ):
+            _finite_number(
+                stereo["hybrid_max_depth_diff_ratio"],
+                "virtual_depth.stereo.hybrid_max_depth_diff_ratio",
+                0.0,
+                minimum_inclusive=False,
+            )
+        if "inference_max_size" in stereo and stereo["inference_max_size"] is not None:
+            _integer(
+                stereo["inference_max_size"],
+                "virtual_depth.stereo.inference_max_size",
+                32,
+            )
+        if "hybrid_min_uncertain_ratio" in stereo:
+            _finite_number(
+                stereo["hybrid_min_uncertain_ratio"],
+                "virtual_depth.stereo.hybrid_min_uncertain_ratio",
+                0.0,
+                maximum=1.0,
+            )
     tsdf = _expect_mapping(
         reconstruction.get("tsdf"),
         "tsdf",
@@ -329,12 +435,18 @@ def _validate(config: dict[str, Any]) -> None:
             "truncation_voxels",
             "backend",
             "open3d_tensor",
+            "fvdb_sparse",
         },
     )
     open3d_tensor = _expect_mapping(
         tsdf.get("open3d_tensor", {}),
         "tsdf.open3d_tensor",
         {"block_count", "weight_threshold", "vram_budget_mib"},
+    )
+    fvdb_sparse = _expect_mapping(
+        tsdf.get("fvdb_sparse", {}),
+        "tsdf.fvdb_sparse",
+        {"weight_threshold", "vram_budget_mib"},
     )
     _boolean(floater.get("enabled"), "floater_removal.enabled")
     _boolean(floater.setdefault("low_opacity_enabled", True), "floater_removal.low_opacity_enabled")
@@ -447,13 +559,23 @@ def _validate(config: dict[str, Any]) -> None:
         "open3d_scalable",
         "open3d_tensor",
         "shared_grid",
+        "fvdb_sparse",
     }:
-        raise ValueError("tsdf.backend must be open3d_scalable, open3d_tensor, or shared_grid")
+        raise ValueError(
+            "tsdf.backend must be open3d_scalable, open3d_tensor, shared_grid, or fvdb_sparse"
+        )
+    max_truncation = (
+        MAX_TENSOR_TSDF_TRUNCATION_VOXELS
+        if backend == "open3d_tensor"
+        else MAX_FVDB_TSDF_TRUNCATION_VOXELS
+        if backend == "fvdb_sparse"
+        else None
+    )
     _finite_number(
         tsdf.setdefault("truncation_voxels", 4.0),
         "tsdf.truncation_voxels",
         MIN_TSDF_TRUNCATION_VOXELS,
-        maximum=MAX_TENSOR_TSDF_TRUNCATION_VOXELS if backend == "open3d_tensor" else None,
+        maximum=max_truncation,
     )
     if "block_count" in open3d_tensor:
         _integer(open3d_tensor["block_count"], "tsdf.open3d_tensor.block_count", 1)
@@ -461,6 +583,10 @@ def _validate(config: dict[str, Any]) -> None:
         _finite_number(open3d_tensor["weight_threshold"], "tsdf.open3d_tensor.weight_threshold", 0)
     if "vram_budget_mib" in open3d_tensor:
         _integer(open3d_tensor["vram_budget_mib"], "tsdf.open3d_tensor.vram_budget_mib", 1)
+    if "weight_threshold" in fvdb_sparse:
+        _finite_number(fvdb_sparse["weight_threshold"], "tsdf.fvdb_sparse.weight_threshold", 0)
+    if "vram_budget_mib" in fvdb_sparse:
+        _integer(fvdb_sparse["vram_budget_mib"], "tsdf.fvdb_sparse.vram_budget_mib", 1)
 
     for key, allowed in {
         "cleaning": {"enabled", "min_component_area", "min_triangle_area"},

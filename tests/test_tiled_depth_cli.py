@@ -118,7 +118,9 @@ def test_invalid_virtual_depth_method_is_rejected(tmp_path, method):
     config["pipelines"]["reconstruction"]["virtual_depth"]["method"] = method
     path = tmp_path / "invalid-method.yaml"
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    with pytest.raises(ValueError, match="virtual_depth.method must be expected or median"):
+    with pytest.raises(
+        ValueError, match="virtual_depth.method must be expected, median, stereo, or hybrid"
+    ):
         load_config(path)
 
 
@@ -360,7 +362,7 @@ def test_median_depth_uses_final_opacity_for_low_alpha_and_empty_pixels(monkeypa
         (
             "backend",
             "unknown",
-            "tsdf.backend must be open3d_scalable, open3d_tensor, or shared_grid",
+            "tsdf.backend must be open3d_scalable, open3d_tensor, shared_grid, or fvdb_sparse",
         ),
         (
             "open3d_tensor.block_count",

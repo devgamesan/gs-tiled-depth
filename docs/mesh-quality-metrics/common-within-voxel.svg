@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 190" role="img" aria-labelledby="title desc">
+  <title id="title">Common pixels within one voxel</title>
+  <desc id="desc">Eight common-hit pixels are sorted by absolute depth error. Five pixels are at or below the horizontal one-voxel threshold, giving a fraction of five eighths.</desc>
+  <rect width="520" height="190" rx="14" fill="#f4f7fb"/>
+  <text x="22" y="31" font-family="sans-serif" font-size="17" font-weight="bold" fill="#172b4d">Absolute depth error per common-hit pixel</text>
+  <path d="M69 52V141H467" fill="none" stroke="#52657a"/>
+  <path d="M69 94H467" stroke="#c25739" stroke-width="2" stroke-dasharray="5 4"/>
+  <g fill="#378062">
+    <circle cx="101" cy="130" r="5"/><circle cx="145" cy="123" r="5"/><circle cx="189" cy="113" r="5"/>
+    <circle cx="233" cy="106" r="5"/><circle cx="277" cy="94" r="5"/>
+  </g>
+  <g fill="#b2533e">
+    <circle cx="321" cy="82" r="5"/><circle cx="365" cy="70" r="5"/><circle cx="409" cy="58" r="5"/>
+  </g>
+  <g font-family="sans-serif" font-size="13" fill="#172b4d">
+    <text x="463" y="86" text-anchor="end" fill="#9d2d26">1 voxel</text>
+    <text x="269" y="159" text-anchor="middle">Common pixels, ordered by error</text>
+    <text x="269" y="179" text-anchor="middle">5 / 8 common pixels are within one voxel</text>
+  </g>
+</svg>

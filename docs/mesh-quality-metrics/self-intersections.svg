@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 190" role="img" aria-labelledby="title desc">
+  <title id="title">Mesh self-intersection</title>
+  <desc id="desc">A blue triangular face and an orange triangular face occupy different planes. One part of the orange face lies on either side of the blue plane. The red segment highlights their intersection.</desc>
+  <rect width="520" height="190" rx="14" fill="#f4f7fb"/>
+  <text x="22" y="31" font-family="sans-serif" font-size="17" font-weight="bold" fill="#172b4d">Do non-adjacent faces intersect in 3D?</text>
+  <path d="M89 140L220 79L351 140z" fill="#dce9f7" stroke="#3274c8" stroke-width="2"/>
+  <path d="M182 120L158 156H282L258 120z" fill="#f8d9b9" fill-opacity=".72"
+        stroke="#bb702a" stroke-width="2" stroke-dasharray="4 3"/>
+  <path d="M182 120L220 63L258 120z" fill="#f8d9b9" stroke="#bb702a" stroke-width="2"/>
+  <path d="M182 120H258" stroke="#b92736" stroke-width="5"/>
+  <path d="M258 120L331 105" stroke="#b92736" stroke-width="1.5"/>
+  <text x="337" y="108" font-family="sans-serif" font-size="14" fill="#9d2d26">intersection</text>
+</svg>

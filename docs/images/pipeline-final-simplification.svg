@@ -10,15 +10,14 @@
   <rect width="840" height="320" rx="22" fill="#f3f6fb"/>
   <text class="title" x="36" y="44">Simplify the final mesh</text><text class="sub" x="38" y="68">Use fewer triangles while keeping borders and useful shape details.</text>
   <rect class="card" x="34" y="89" width="330" height="192" rx="15"/><text class="label" x="54" y="117">Dense triangles</text>
-  <path d="M68 231 110 154 151 231 192 154 233 231 274 154 330 231Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="2"/>
-  <path d="M68 231h262M110 154l41 77 41-77 41 77 41-77 56 77M110 154l82 0m-41 77 82-77m-41 77 82-77m-41 77 97-77" fill="none" stroke="#2563a8" stroke-width="1.2"/>
+  <path d="M68 231 106 154H292L330 231Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="2"/>
+  <path d="M68 231 150 199 106 154M106 154 199 173 292 154M150 199 199 173 248 199 292 154M68 231 199 231 150 199M199 231 248 199 330 231" fill="none" stroke="#2563a8" stroke-width="1.2"/>
   <path d="M68 231h262" stroke="#d97706" stroke-width="3" stroke-dasharray="7 4"/>
   <text class="small" x="54" y="265">Many small faces around a protected edge</text>
   <path class="arrow" d="M384 181h68"/>
   <rect class="card" x="476" y="89" width="330" height="192" rx="15"/><text class="label" x="496" y="117">Fewer triangles</text>
-  <path d="M510 231 571 154 632 231 693 154 772 231Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="2"/>
-  <path d="M510 231 632 231 571 154ZM632 231 772 231 693 154Z" fill="none" stroke="#2563a8" stroke-width="1.5"/>
+  <path d="M510 231 548 154H734L772 231Z" fill="#bfdbfe" stroke="#2563a8" stroke-width="2"/>
+  <path d="M548 154 641 231 734 154" fill="none" stroke="#2563a8" stroke-width="1.5"/>
   <path d="M510 231h262" stroke="#d97706" stroke-width="3" stroke-dasharray="7 4"/>
-  <text class="body" x="496" y="265">Larger faces cover the same broad surface.</text>
-  <text class="small" x="496" y="283">Protected borders and sharp features remain fixed.</text>
+  <text class="small" x="496" y="265">Fewer faces cover the same outline and protected edge.</text>
 </svg>

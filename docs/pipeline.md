@@ -40,11 +40,28 @@ are assigned to that tile.
 ![Several virtual camera views produce depth images for one tile](images/pipeline-virtual-depth.svg)
 
 For each selected tile, the pipeline places virtual cameras and renders the
-splats on the GPU. A virtual depth image records the distance from a camera to
-the visible surface at each pixel; an opacity image helps identify valid
-samples. Camera placement can use adaptive interior NBV or an orbit layout,
-and the depth method can be `median` or `expected` as described in the
-[configuration guide](configuration.md).
+splats on the GPU. A virtual depth image records the surface's coordinate along
+the camera's forward axis (camera Z) at each pixel. An opacity image helps
+identify valid samples. `virtual_depth.camera_layout` selects adaptive interior
+NBV (`nbv`, the default) or a fixed external orbit (`orbit`). `virtual_depth.method`
+supports four estimators; its default is `median` with `nbv` and `expected`
+with `orbit`:
+
+- `expected` uses the renderer's opacity-weighted expected depth.
+- `median` selects the front-to-back depth where accumulated opacity reaches
+  half of the pixel's final opacity.
+- `stereo` renders a rectified color pair for each view and estimates depth
+  from disparity. It rejects occluded matches, small disparities, and samples
+  below the opacity threshold.
+- `hybrid` starts with median depth and substitutes valid stereo depth where
+  median quartile spread is wide or a depth discontinuity is detected. It can
+  also fill invalid median pixels when `hybrid_fill_invalid_median` is enabled.
+  Stereo pixels that fail validity or depth-consistency checks fall back to
+  median depth.
+
+`stereo` and `hybrid` require the input PLY to contain Gaussian SH color
+properties (`f_dc_0`, `f_dc_1`, and `f_dc_2`). See the
+[configuration guide](configuration.md) for method settings and model details.
 
 ## 5. Per-tile TSDF fusion and mesh extraction
 
@@ -57,25 +74,34 @@ voxels and truncates distances outside a set band. The pipeline extracts a
 triangle mesh, a surface represented by triangles with shared corner points
 (vertices). This creates one mesh for each tile.
 
+Other backends are available: `open3d_tensor` uses an Open3D CUDA volume per
+tile, and `fvdb_sparse` uses NVIDIA fvdb-core for sparse CUDA fusion per tile.
+The experimental `shared_grid` backend integrates all tile views into one CPU
+TSDF and extracts one combined mesh. See the
+[configuration guide](configuration.md#tsdf-backends) for backend requirements
+and tradeoffs.
+
 ## 6. Clip tile meshes to their cores
 
 ![Overlap geometry is cut at tile-core planes before optional simplification](images/pipeline-tile-core-clipping.svg)
 
-The extracted mesh can extend into the overlap. Clipping cuts it at the tile
-core planes, leaving each tile responsible for its own interior and avoiding
-duplicate surfaces in the assembled result. Optional per-tile simplification
-reduces the number of triangles while keeping the clipped borders fixed by
-default.
+With per-tile backends, an extracted mesh can extend into the overlap. Clipping
+cuts it at the tile core planes, leaving each tile responsible for its own
+interior and avoiding duplicate surfaces in the assembled result. Optional
+per-tile simplification reduces the number of triangles while keeping the
+clipped borders fixed by default. `shared_grid` extracts one combined surface,
+so it does not clip separate tile meshes or support per-tile simplification.
 
 ## 7. Stitch tiles and weld seam vertices
 
 ![Neighboring tile meshes are joined and matching seam vertices are welded](images/pipeline-stitching.svg)
 
-Stitching joins the clipped tile meshes into one mesh. At a seam, vertices from
-neighboring tiles may represent the same location but have slightly different
-coordinates. Welding merges matching seam vertices within the configured
-tolerance so triangles on both sides share one boundary. The pipeline then
-restores the source axes and scale.
+For per-tile backends, stitching joins the clipped tile meshes into one mesh.
+At a seam, vertices from neighboring tiles may represent the same location but
+have slightly different coordinates. Welding merges matching seam vertices
+within the configured tolerance so triangles on both sides share one boundary.
+`shared_grid` extracts a single combined surface, so it skips tile stitching
+and seam welding. The pipeline then restores the source axes and scale.
 
 ## 8. Postprocess the assembled mesh
 
@@ -119,17 +145,20 @@ counteracts shrinkage.
 ![Surface regions receive semantic labels such as floor, wall, stair, or obstacle](images/pipeline-semantic-inference.svg)
 
 When enabled, semantic inference assigns labels and confidence values to mesh
-regions from rendered views. These labels can help veto incorrect surface
-corrections and protect stairs or other features during later stages.
+regions from rendered views. The semantic stage also performs stair-tread
+flattening when `stairs: true` uses `stairs_mode: flatten`. Semantic labels
+can help veto incorrect corrections and protect features during later stages.
 
 ### Plane flattening
 
-![Uneven supported floor and stair surfaces are corrected toward flat planes](images/pipeline-plane-flattening.svg)
+![An illustration of plane correction on uneven surfaces](images/pipeline-plane-flattening.svg)
 
-Plane flattening detects and corrects configured floors, walls, ceilings, and
-stair treads. Unsupported or unsafe candidate regions keep their original
-geometry. Ramp surfaces have a class-specific tolerance in tolerance-based
-simplification, but are not a plane-flattening target.
+Plane flattening detects and corrects configured floors, walls, and ceilings.
+The floor detector can include supported shallow slopes. With `stairs: true`
+and `stairs_mode: replace`, the stage can rebuild eligible straight stair
+flights. Unsupported or unsafe candidate regions keep their original geometry.
+Tolerance-based simplification has a separate error budget for the `ramp`
+class.
 
 ### Final simplification
 
@@ -153,8 +182,9 @@ displacement, and feature-protection limits and can keep the original patch.
 ![A bounded mesh defect is enclosed by a locally reconstructed surface](images/pipeline-local-shrinkwrap.svg)
 
 Optional local shrinkwrap rebuilds selected bounded regions to repair eligible
-gaps or openings. It checks displacement and surface error and can skip a
-region when its evidence or resource limits are insufficient.
+gaps or openings. It checks displacement, surface error, and resource limits.
+Without independent evidence, the default settings can still consider smaller
+openings and apply a diameter limit to larger unverified openings.
 
 ### Topology validation
 
