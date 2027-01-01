@@ -1059,3 +1059,188 @@ def test_indoor_freespace_cameras_chunked_matches_full_mesh(monkeypatch):
     for (c2w_c, w2c_c), (c2w_f, w2c_f) in zip(chunk_cams, full_cams, strict=True):
         np.testing.assert_allclose(c2w_c, c2w_f, rtol=1e-6, atol=1e-6)
         np.testing.assert_allclose(w2c_c, w2c_f, rtol=1e-6, atol=1e-6)
+
+
+def test_voxel_field_distinct_station_bitmask_union():
+    from gs_tiled_depth.semantic_inference import _VoxelFieldAccumulator
+
+    ctx = {
+        "voxel_size": 0.1,
+        "coordinate_transform": np.eye(3, dtype=np.float64),
+        "normalization_center": np.zeros(3, dtype=np.float64),
+        "normalization_scale": 1.0,
+    }
+    intrinsic = np.asarray(((1.0, 0.0, 0.5), (0.0, 1.0, 0.5), (0.0, 0.0, 1.0)), dtype=np.float64)
+    w2c = np.eye(4, dtype=np.float64)
+    alpha = np.ones((1, 2), dtype=np.float32)
+    valid = np.ones((1, 2), dtype=bool)
+    edge_ok = np.ones((1, 2), dtype=bool)
+    cam_normals = np.asarray([[[0.0, 0.0, -1.0], [0.0, 0.0, -1.0]]], dtype=np.float32)
+    coarse_probs = np.zeros((5, 1, 2), dtype=np.float32)
+    coarse_probs[1, :, :] = 1.0
+    conf = np.ones((1, 2), dtype=np.float32)
+
+    # Pixel 0 lands at x=-0.05 (voxel i=-1), pixel 1 lands at x=+0.05 (voxel i=0) at z=0.1.
+    depth = np.asarray([[0.1, 0.1]], dtype=np.float32)
+    intrinsic_pair = np.asarray(
+        ((1.0, 0.0, 1.0), (0.0, 1.0, 0.5), (0.0, 0.0, 1.0)), dtype=np.float64
+    )
+    # Face sits right between the two adjacent voxels.
+    face_mesh = trimesh.Trimesh(
+        vertices=np.asarray(
+            [[-0.02, -0.02, 0.1], [0.02, -0.02, 0.1], [0.0, 0.02, 0.1]], dtype=np.float64
+        ),
+        faces=np.asarray([[0, 1, 2]], dtype=np.int64),
+        process=False,
+    )
+
+    # Same station hitting both adjacent voxels -> views must be 1.
+    acc_same = _VoxelFieldAccumulator(ctx, voxel_multiplier=1.0)
+    acc_same.add_view(
+        intrinsic=intrinsic_pair,
+        w2c=w2c,
+        depth=depth,
+        alpha=alpha[:, :1],
+        valid=valid[:, :1],
+        edge_ok=edge_ok[:, :1],
+        cam_normals=cam_normals[:, :1],
+        coarse_probs=coarse_probs[:, :, :1],
+        conf=conf[:, :1],
+        station_id=0,
+    )
+    acc_same.add_view(
+        intrinsic=intrinsic,
+        w2c=w2c,
+        depth=np.asarray([[0.1]], dtype=np.float32),
+        alpha=np.ones((1, 1), dtype=np.float32),
+        valid=np.ones((1, 1), dtype=bool),
+        edge_ok=np.ones((1, 1), dtype=bool),
+        cam_normals=np.asarray([[[0.0, 0.0, -1.0]]], dtype=np.float32),
+        coarse_probs=coarse_probs[:, :, :1],
+        conf=np.ones((1, 1), dtype=np.float32),
+        station_id=0,
+    )
+    field_same = acc_same.finalize()
+    out_same = _transfer_multiview(
+        face_mesh, field_same, 0.1, radius_voxels=2.0, transfer_backend="cpu"
+    )
+    assert int(out_same["views"][0]) == 1
+
+    # Distinct stations (0 and 35, spanning two uint32 words) -> views must be 2.
+    acc_diff = _VoxelFieldAccumulator(ctx, voxel_multiplier=1.0)
+    acc_diff.add_view(
+        intrinsic=intrinsic_pair,
+        w2c=w2c,
+        depth=depth,
+        alpha=alpha[:, :1],
+        valid=valid[:, :1],
+        edge_ok=edge_ok[:, :1],
+        cam_normals=cam_normals[:, :1],
+        coarse_probs=coarse_probs[:, :, :1],
+        conf=conf[:, :1],
+        station_id=0,
+    )
+    acc_diff.add_view(
+        intrinsic=intrinsic,
+        w2c=w2c,
+        depth=np.asarray([[0.1]], dtype=np.float32),
+        alpha=np.ones((1, 1), dtype=np.float32),
+        valid=np.ones((1, 1), dtype=bool),
+        edge_ok=np.ones((1, 1), dtype=bool),
+        cam_normals=np.asarray([[[0.0, 0.0, -1.0]]], dtype=np.float32),
+        coarse_probs=coarse_probs[:, :, :1],
+        conf=np.ones((1, 1), dtype=np.float32),
+        station_id=35,
+    )
+    field_diff = acc_diff.finalize()
+    assert field_diff["view_masks"].shape[1] == 2
+    out_diff = _transfer_multiview(
+        face_mesh, field_diff, 0.1, radius_voxels=2.0, transfer_backend="cpu"
+    )
+    assert int(out_diff["views"][0]) == 2
+
+
+def test_sidecar_view_masks_round_trip_and_fov_key(tmp_path: Path, monkeypatch):
+    import gs_tiled_depth.semantic_inference.cameras as sem_cameras
+    from gs_tiled_depth.semantic_inference import _load_sidecar, _save_sidecar
+
+    mesh = _make_grid_plane(nx=3, nz=3, step=0.5)
+    ctx = {
+        "source_sha256": "abc123",
+        "up_axis": "Y",
+        "voxel_size": 0.05,
+        "vertical_fov_degrees": 60.0,
+        "min_alpha": 0.5,
+    }
+    sem = {"model": "mock-model", "camera_mode": "combined"}
+    key1 = _sidecar_cache_key(ctx, sem, mesh)
+    monkeypatch.setattr(sem_cameras, "_SEMANTIC_FOV_DEGREES", 60.0)
+    key2 = _sidecar_cache_key(ctx, sem, mesh)
+    assert key1 != key2
+
+    masks = np.asarray([[0x80000001, 0x00000004], [0x00000003, 0x00000000]], dtype=np.uint32)
+    sidecar = {
+        "labels": np.zeros(len(mesh.faces), dtype=np.int32),
+        "confidences": np.zeros(len(mesh.faces), dtype=np.float32),
+        "views": np.zeros(len(mesh.faces), dtype=np.int32),
+        "voxel_field": {
+            "centers": np.zeros((2, 3), dtype=np.float32),
+            "scores": np.zeros((2, 5), dtype=np.float32),
+            "normals": np.zeros((2, 3), dtype=np.float32),
+            "view_counts": np.asarray([3, 2], dtype=np.int32),
+            "view_masks": masks,
+            "voxel_size": 0.1,
+        },
+        "model": "mock-model",
+        "commit": "deadbeef",
+        "camera_count": 4,
+        "inference_seconds": 0.1,
+    }
+    path = tmp_path / "sidecar.npz"
+    _save_sidecar(path, key1, sidecar)
+    loaded = _load_sidecar(path, key1)
+    assert loaded is not None
+    np.testing.assert_array_equal(loaded["voxel_field"]["view_masks"], masks)
+
+
+def test_plan_visibility_cameras_closed_room_and_backend_parity():
+    import torch
+
+    from gs_tiled_depth.semantic_inference import _plan_visibility_cameras
+
+    room = _make_closed_room_mesh(width=6.0, height=3.0)
+    ctx = {
+        "up_axis": "Y",
+        "voxel_size": 0.05,
+        "normalization_scale": 1.0,
+        "normalization_center": np.zeros(3, dtype=np.float64),
+        "coordinate_transform": np.eye(3, dtype=np.float64),
+        "meters_per_unit": 1.0,
+    }
+    origin = np.zeros(3, dtype=np.float64)
+    cams_cpu, sids_cpu, focal_cpu, near_cpu, far_cpu = _plan_visibility_cameras(
+        room, origin, ctx, "indoor_freespace", (512, 512), raycast_backend="cpu"
+    )
+    assert 0 < len(cams_cpu) <= 16
+    assert len(sids_cpu) == len(cams_cpu)
+    assert len(set(sids_cpu)) >= 2
+    assert focal_cpu > 0.0 and near_cpu > 0.0 and far_cpu > near_cpu
+
+    if torch.cuda.is_available():
+        cams_gpu, sids_gpu, focal_gpu, near_gpu, far_gpu = _plan_visibility_cameras(
+            room,
+            origin,
+            ctx,
+            "indoor_freespace",
+            (512, 512),
+            device="cuda:0",
+            raycast_backend="cuda",
+        )
+        assert len(cams_gpu) == len(cams_cpu)
+        assert sids_gpu == sids_cpu
+        assert focal_gpu == pytest.approx(focal_cpu)
+        assert near_gpu == pytest.approx(near_cpu)
+        assert far_gpu == pytest.approx(far_cpu)
+        for (c2w_g, w2c_g), (c2w_c, w2c_c) in zip(cams_gpu, cams_cpu, strict=True):
+            np.testing.assert_allclose(c2w_g, c2w_c, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(w2c_g, w2c_c, rtol=1e-5, atol=1e-5)

@@ -322,3 +322,24 @@ def test_reproject_semantic_labels_warp_matches_cpu():
     np.testing.assert_array_equal(gpu["labels"], cpu["labels"])
     np.testing.assert_array_equal(gpu["views"], cpu["views"])
     np.testing.assert_allclose(gpu["confidences"], cpu["confidences"], rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for Warp parity")
+def test_warp_transfer_distinct_station_masks_parity():
+    rng = np.random.default_rng(77)
+    mesh = _make_grid_mesh(8, 8, spacing=0.05)
+    field = _make_field(rng, 250, span=0.4)
+    # Use 3 uint32 words including the sign bit (0x80000000) to verify int32 view safety.
+    masks = rng.integers(0, 1 << 32, size=(len(field["centers"]), 3), dtype=np.uint32)
+    masks[0, 0] = np.uint32(0x80000001)
+    masks[1, 2] = np.uint32(0xF000000F)
+    field["view_masks"] = masks
+
+    cpu = _transfer_multiview(mesh, field, 0.08, include_probs=True, transfer_backend="cpu")
+    gpu = _transfer_multiview(
+        mesh, field, 0.08, include_probs=True, device="cuda:0", transfer_backend="cuda"
+    )
+    np.testing.assert_array_equal(gpu["labels"], cpu["labels"])
+    np.testing.assert_array_equal(gpu["views"], cpu["views"])
+    np.testing.assert_allclose(gpu["confidences"], cpu["confidences"], rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(gpu["probs"], cpu["probs"], rtol=1e-5, atol=1e-6)
