@@ -400,3 +400,126 @@ def test_stair_replacement_preserves_large_floor_triangle_spanning_footprint() -
     assert any(np.allclose(pt, v_extra[0]) for pt in out.vertices)
     assert any(np.allclose(pt, v_extra[1]) for pt in out.vertices)
     assert any(np.allclose(pt, v_extra[2]) for pt in out.vertices)
+
+
+@pytest.mark.parametrize(
+    ("stair_mode", "expect_veto"),
+    [
+        ("unknown", True),
+        ("one_view", True),
+        ("two_view", False),
+    ],
+)
+def test_stair_semantic_veto_requires_min_views_for_stair_support(
+    stair_mode: str, expect_veto: bool
+) -> None:
+    from gs_tiled_depth.semantic_inference import STAIRS_ID, UNKNOWN_ID, WALL_ID
+
+    mesh = _make_surface_staircase(steps=6, rise=0.16, run=0.28, width=1.6)
+    normals = mesh.face_normals
+    tread_ids = np.flatnonzero(
+        (normals[:, 1] > 0.9)
+        & (mesh.triangles_center[:, 1] > 0.05)
+        & (mesh.triangles_center[:, 1] < 0.95)
+    )
+    assert len(tread_ids) >= 20
+    n_stairs = max(1, int(round(len(tread_ids) * 0.10)))
+
+    labels = np.full(len(mesh.faces), UNKNOWN_ID, dtype=np.int32)
+    confs = np.full(len(mesh.faces), 0.9, dtype=np.float32)
+    views = np.full(len(mesh.faces), 2, dtype=np.int32)
+
+    labels[tread_ids[n_stairs:]] = WALL_ID
+    if stair_mode == "unknown":
+        labels[tread_ids[:n_stairs]] = UNKNOWN_ID
+    elif stair_mode == "one_view":
+        labels[tread_ids[:n_stairs]] = STAIRS_ID
+        views[tread_ids[:n_stairs]] = 1
+    elif stair_mode == "two_view":
+        labels[tread_ids[:n_stairs]] = STAIRS_ID
+        views[tread_ids[:n_stairs]] = 2
+
+    metrics: dict = {}
+    replace_stairs_with_mesh(
+        mesh,
+        "Y",
+        0.02,
+        semantic_data={"labels": labels, "confidences": confs, "views": views},
+        semantic_settings={"enabled": True, "min_confidence": 0.5, "min_views": 2},
+        metrics=metrics,
+    )
+    if expect_veto:
+        assert metrics["flight_count"] == 0
+        assert metrics["rejection_reasons"].get("semantic_obstacle_veto", 0) >= 1
+    else:
+        assert metrics["flight_count"] == 1
+        assert metrics["rejection_reasons"].get("semantic_obstacle_veto", 0) == 0
+
+
+@pytest.mark.parametrize(("stair_count", "expect_veto"), [(4, True), (5, False)])
+def test_stair_semantic_veto_five_percent_boundary(stair_count: int, expect_veto: bool) -> None:
+    from gs_tiled_depth.semantic_inference import STAIRS_ID, UNKNOWN_ID, WALL_ID
+
+    # Build a staircase with equal-area treads and select strictly below 5% vs at least 5%
+    # stair-labeled area across all 6 treads (x in (0, 6 * 0.28)).
+    mesh = _make_surface_staircase(steps=6, rise=0.16, run=0.28, width=1.6, subdiv=4)
+    normals = mesh.face_normals
+    centers = mesh.triangles_center
+    tread_ids = np.flatnonzero(
+        (normals[:, 1] > 0.9) & (centers[:, 0] > 0.0) & (centers[:, 0] < 6 * 0.28)
+    )
+    areas = mesh.area_faces
+    selected_count = int(round(len(tread_ids) * (stair_count / 100.0)))
+    if stair_count == 5:
+        while areas[tread_ids[:selected_count]].sum() < 0.05 * areas[tread_ids].sum():
+            selected_count += 1
+    else:
+        while areas[tread_ids[:selected_count]].sum() >= 0.05 * areas[tread_ids].sum():
+            selected_count -= 1
+
+    labels = np.full(len(mesh.faces), UNKNOWN_ID, dtype=np.int32)
+    confs = np.full(len(mesh.faces), 0.9, dtype=np.float32)
+    views = np.full(len(mesh.faces), 2, dtype=np.int32)
+    labels[tread_ids[selected_count:]] = WALL_ID
+    labels[tread_ids[:selected_count]] = STAIRS_ID
+
+    metrics: dict = {}
+    replace_stairs_with_mesh(
+        mesh,
+        "Y",
+        0.02,
+        semantic_data={"labels": labels, "confidences": confs, "views": views},
+        semantic_settings={"enabled": True, "min_confidence": 0.5, "min_views": 2},
+        metrics=metrics,
+    )
+    if expect_veto:
+        assert metrics["flight_count"] == 0
+        assert metrics["rejection_reasons"].get("semantic_obstacle_veto", 0) >= 1
+    else:
+        assert metrics["flight_count"] == 1
+        assert metrics["rejection_reasons"].get("semantic_obstacle_veto", 0) == 0
+
+
+def test_stair_semantic_veto_keeps_unsupported_flight_unchanged() -> None:
+    from gs_tiled_depth.semantic_inference import UNKNOWN_ID, WALL_ID
+
+    mesh = _make_surface_staircase(steps=6, rise=0.16, run=0.28, width=1.6)
+    original_verts = mesh.vertices.copy()
+    original_faces = mesh.faces.copy()
+    labels = np.full(len(mesh.faces), UNKNOWN_ID, dtype=np.int32)
+    treads = np.flatnonzero(mesh.face_normals[:, 1] > 0.9)
+    labels[treads] = WALL_ID
+    confs = np.full(len(mesh.faces), 0.9, dtype=np.float32)
+    views = np.full(len(mesh.faces), 2, dtype=np.int32)
+    metrics: dict = {}
+    out = replace_stairs_with_mesh(
+        mesh,
+        "Y",
+        0.02,
+        semantic_data={"labels": labels, "confidences": confs, "views": views},
+        semantic_settings={"enabled": True, "min_confidence": 0.5, "min_views": 2},
+        metrics=metrics,
+    )
+    assert metrics["flight_count"] == 0
+    np.testing.assert_array_equal(out.vertices, original_verts)
+    np.testing.assert_array_equal(out.faces, original_faces)

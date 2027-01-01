@@ -554,3 +554,70 @@ def test_blend_box_perimeters_in_place_matches_copy() -> None:
     np.testing.assert_array_equal(inplace, copied)
     expected_moved = np.flatnonzero(np.any(copied != verts, axis=1))
     np.testing.assert_array_equal(np.sort(np.concatenate(moved_out)), expected_moved)
+
+
+@pytest.mark.parametrize("obstacle_side_voxels", [60, 40])
+@pytest.mark.parametrize("reuse_stage1", [True, False])
+def test_floor_box_veto_keeps_isolated_floor_group(
+    obstacle_side_voxels: int, reuse_stage1: bool
+) -> None:
+    from gs_tiled_depth.floor_box_replacement import replace_floor_with_boxes
+    from gs_tiled_depth.semantic_inference import FLOOR_ID, OBSTACLE_ID
+
+    # 20x20 voxel floor (1.0 m^2, width 20 voxels >= default min_box_width_voxels=16)
+    # paired with 60x60 (10% floor share) and 40x40 (20% floor share) obstacle patches.
+    voxel = 0.05
+    floor_patch = _make_grid_floor(size_x=20 * voxel, size_y=20 * voxel, step=voxel, up_axis="Y")
+    floor_patch.apply_translation((-4.0, 0.0, 0.0))
+    obs_patch = _make_grid_floor(
+        size_x=obstacle_side_voxels * voxel,
+        size_y=obstacle_side_voxels * voxel,
+        step=voxel,
+        up_axis="Y",
+    )
+    obs_patch.apply_translation((4.0, 0.0, 0.0))
+    mesh = trimesh.util.concatenate((floor_patch, obs_patch))
+
+    n_floor = len(floor_patch.faces)
+    labels = np.full(len(mesh.faces), OBSTACLE_ID, dtype=np.int32)
+    labels[:n_floor] = FLOOR_ID
+    sem_data = {
+        "labels": labels,
+        "confidences": np.full(len(mesh.faces), 0.9, dtype=np.float32),
+        "views": np.full(len(mesh.faces), 3, dtype=np.int32),
+    }
+    sem_settings = {"enabled": True, "floor_veto": True, "min_confidence": 0.5, "min_views": 2}
+    if reuse_stage1:
+        metrics: dict = {}
+        flatten_mesh_planes(
+            mesh,
+            {
+                "floor": True,
+                "floor_mode": "box",
+                "walls": False,
+                "ceiling": False,
+                "stairs": False,
+            },
+            "Y",
+            voxel,
+            semantic_data=sem_data,
+            semantic_settings=sem_settings,
+            metrics=metrics,
+            log=lambda _: None,
+        )
+        assert metrics["floor_replacement"]["vetoed_candidates"] == 1
+        assert metrics["floor_box_replacement"]["reused_stage1_detection"] is True
+        assert metrics["floor_box_replacement"]["slab_count"] == 1
+    else:
+        fb_metrics: dict = {}
+        replace_floor_with_boxes(
+            mesh,
+            "Y",
+            voxel,
+            semantic_data=sem_data,
+            semantic_settings=sem_settings,
+            metrics=fb_metrics,
+            log=lambda _: None,
+        )
+        assert fb_metrics["vetoed_candidates"] == 1
+        assert fb_metrics["slab_count"] == 1

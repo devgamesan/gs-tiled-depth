@@ -105,7 +105,7 @@ def _terrain_mask(faces, centers, areas, eligible, owner, best, voxel_size, vert
     """Reserve broad continuous sheets that compete for several poor plane fits."""
     ids = np.flatnonzero(eligible)
     if not len(ids):
-        return np.zeros(len(faces), bool)
+        return np.zeros(len(faces), bool), []
     pairs = _face_adjacency_pairs(faces[ids], vertex_count)
     graph = csr_matrix(
         (np.ones(len(pairs), bool), (pairs[:, 0], pairs[:, 1])), shape=(len(ids), len(ids))
@@ -113,6 +113,7 @@ def _terrain_mask(faces, centers, areas, eligible, owner, best, voxel_size, vert
     _, labels = connected_components(graph, directed=False)
     support = np.bincount(labels, weights=areas[ids])
     mask = np.zeros(len(faces), bool)
+    groups: list[np.ndarray] = []
     order = np.argsort(labels)
     bounds = np.searchsorted(labels[order], np.arange(len(support) + 1))
     for group in np.flatnonzero(support >= 400 * voxel_size**2):
@@ -129,11 +130,22 @@ def _terrain_mask(faces, centers, areas, eligible, owner, best, voxel_size, vert
         covariance = (delta.T * weights) @ delta / weights.sum()
         if np.linalg.eigvalsh(covariance)[0] >= (4 * voxel_size) ** 2:
             mask[region] = True
-    return mask
+            groups.append(region)
+    return mask, groups
 
 
-def detect_floors(vertices: np.ndarray, faces: np.ndarray, voxel_size: float):
-    """Yield disjoint floor masks with plane parameters, or None for local terrain."""
+def detect_floors(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    voxel_size: float,
+    *,
+    include_groups: bool = False,
+):
+    """Yield disjoint floor masks with plane parameters, or None for local terrain.
+
+    When ``include_groups`` is True, yield a 4-tuple whose last element is the
+    list of independent face-index groups comprising the mask.
+    """
     n_faces = len(faces)
     areas = np.empty(n_faces, dtype=np.float64)
     lengths = np.empty(n_faces, dtype=np.float64)
@@ -194,7 +206,7 @@ def detect_floors(vertices: np.ndarray, faces: np.ndarray, voxel_size: float):
         models.append(plane)
     del distance
 
-    terrain = _terrain_mask(
+    terrain, terrain_groups = _terrain_mask(
         faces,
         centers,
         areas,
@@ -207,7 +219,7 @@ def detect_floors(vertices: np.ndarray, faces: np.ndarray, voxel_size: float):
     del best, lengths
     if terrain.any():
         owner[terrain] = -1
-        yield terrain, None, None
+        yield (terrain, None, None, terrain_groups) if include_groups else (terrain, None, None)
 
     # Adjacent, nearly parallel fits at different heights on a continuous sheet
     # can split noisy ramps into artificial terraces. Keep such regions intact.
@@ -249,6 +261,7 @@ def detect_floors(vertices: np.ndarray, faces: np.ndarray, voxel_size: float):
         groups = join_fragments(faces[ids], vertices, labels, voxel_size)
         support = np.bincount(groups, weights=areas[ids])
         mask = np.zeros(len(faces), dtype=bool)
+        passing_groups: list[np.ndarray] = []
         order = np.argsort(groups)
         bounds = np.searchsorted(groups[order], np.arange(len(support) + 1))
         for group in np.flatnonzero(support >= 64 * voxel_size**2):
@@ -259,9 +272,10 @@ def detect_floors(vertices: np.ndarray, faces: np.ndarray, voxel_size: float):
             covariance = (delta.T * weights) @ delta / weights.sum()
             if np.linalg.eigvalsh(covariance)[0] >= (2 * voxel_size) ** 2:
                 mask[region] = True
+                passing_groups.append(region)
         if mask.any():
             # Use the entire accepted surface to avoid bias toward the high
             # or low points of periodic reconstruction noise.
             fitted = _fit(centers[mask], np.sqrt(areas[mask]))
             if fitted is not None:
-                yield mask, *fitted
+                yield (mask, *fitted, passing_groups) if include_groups else (mask, *fitted)

@@ -564,6 +564,8 @@ def _compute_postprocess_stage_keys(
                 "_keep_shrinkwrap_context": shrinkwrap_enabled,
                 "_validation_version": 1,
             }
+        if name == "plane_flattening":
+            key_settings = {**key_settings, "_plane_flattening_version": 2}
         if post_plane_flattening and name == "plane_flattening":
             key_settings = {**key_settings, "_tolerance_face_protection_version": 1}
         if name == "topology_validation" and stage.get("mode") == "repair":

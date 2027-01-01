@@ -975,12 +975,11 @@ def _fit_and_validate_chain(
 
     # Semantic obstacle veto (only when semantic labels are available).
     if use_semantic and sem_labels is not None and sem_confs is not None and sem_views is not None:
-        from .semantic_inference import STAIRS_ID, semantic_breakdown
+        from .semantic_inference import semantic_breakdown
 
-        t_mask = np.zeros(len(faces), dtype=bool)
-        t_mask[all_tf] = True
+        unique_tf = np.unique(all_tf)
         sem = semantic_breakdown(
-            t_mask,
+            unique_tf,
             areas,
             sem_labels,
             sem_confs,
@@ -989,12 +988,7 @@ def _fit_and_validate_chain(
             sem_min_views,
             veto_stairs=True,
         )
-        stairs_frac = float(
-            areas[all_tf][
-                (sem_labels[all_tf] == STAIRS_ID) & (sem_confs[all_tf] >= sem_min_conf)
-            ].sum()
-            / max(float(areas[all_tf].sum()), 1e-30)
-        )
+        stairs_frac = sem["stairs_frac"]
         if (
             sem["known_frac"] >= float(cfg["semantic_obstacle_veto_known_frac"])
             and sem["non_floor_frac_of_known"] >= float(cfg["semantic_obstacle_veto_frac"])

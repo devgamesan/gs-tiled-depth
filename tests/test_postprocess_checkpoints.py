@@ -485,3 +485,89 @@ def test_tolerance_simplification_seam_planes_and_final_topology(monkeypatch, tm
     assert captured["seam_planes"] is not None
     np.testing.assert_allclose(captured["seam_planes"][0], [1.0])
     assert cfg.report["mesh_topology"]["final"] == {"boundary_edges": 0, "non_manifold_edges": 0}
+
+
+def test_plane_flattening_version_reuses_earlier_stages_only(monkeypatch, tmp_path):
+    from gs_tiled_depth import meshops, semantic_inference
+
+    config = _base_config()
+    post = config["pipelines"]["mesh_postprocess"]
+    post["cleaning"]["enabled"] = False
+    post["hole_filling"]["enabled"] = False
+    post["smoothing"]["enabled"] = False
+    post["simplification"]["enabled"] = True
+    post["simplification"]["target_face_ratio"] = 0.5
+    post["plane_flattening"]["floor"] = True
+    post["plane_flattening"]["semantic"]["enabled"] = True
+
+    mesh = trimesh.creation.box(extents=(2.0, 2.0, 2.0))
+    sidecar = {
+        "labels": np.ones(len(mesh.faces), dtype=np.int32),
+        "confidences": np.full(len(mesh.faces), 0.9, dtype=np.float32),
+        "views": np.full(len(mesh.faces), 3, dtype=np.int32),
+        "voxel_field": {
+            "centers": np.zeros((1, 3), dtype=np.float32),
+            "scores": np.ones((1, 5), dtype=np.float32),
+            "normals": np.array([[0, 1, 0]], dtype=np.float32),
+            "view_counts": np.array([3], dtype=np.int32),
+            "voxel_size": 0.04,
+        },
+        "model": "dummy",
+        "commit": "abc",
+        "camera_count": 2,
+        "inference_seconds": 0.5,
+    }
+    monkeypatch.setattr(semantic_inference, "_sidecar_cache_key", lambda *a, **kw: "ver368key123")
+    monkeypatch.setattr(semantic_inference, "run_semantic_inference", lambda *a, **kw: sidecar)
+    semantic_inference._save_sidecar(
+        tmp_path / "semantic_sidecar_ver368key123.npz", "ver368key123", sidecar
+    )
+    monkeypatch.setattr(
+        semantic_inference,
+        "reproject_semantic_labels",
+        lambda s, m, v, **_kw: {
+            "labels": np.zeros(len(m.faces), dtype=np.int32),
+            "confidences": np.zeros(len(m.faces), dtype=np.float32),
+            "views": np.zeros(len(m.faces), dtype=np.int32),
+        },
+    )
+
+    real_stage_key = meshops._postprocess_stage_key
+
+    def old_stage_key(previous_key, name, settings, *args, **kwargs):
+        settings = settings.copy()
+        settings.pop("_plane_flattening_version", None)
+        return real_stage_key(previous_key, name, settings, *args, **kwargs)
+
+    ckpt_dir = tmp_path / "ckpt"
+    ctx = {
+        "work_dir": str(tmp_path),
+        "source_sha256": "abc",
+        "up_axis": "Y",
+        "voxel_size": 0.05,
+    }
+    with monkeypatch.context() as old:
+        old.setattr(meshops, "_postprocess_stage_key", old_stage_key)
+        apply_pipeline(
+            mesh.copy(),
+            config,
+            checkpoint_dir=ckpt_dir,
+            checkpoint_base_key="base-key",
+            semantic_context=ctx,
+        )
+
+    reused: list[str] = []
+    changed: list[str] = []
+    apply_pipeline(
+        mesh.copy(),
+        config,
+        checkpoint_dir=ckpt_dir,
+        checkpoint_base_key="base-key",
+        semantic_context=ctx,
+        reused_stages=reused,
+        stage_changed=changed.append,
+    )
+    assert "semantic" in reused
+    assert "simplification" in reused
+    assert "plane_flattening" not in reused
+    assert changed == ["plane_flattening"]
