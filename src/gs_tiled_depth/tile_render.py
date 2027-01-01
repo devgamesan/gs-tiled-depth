@@ -264,10 +264,17 @@ def _render_tile_mesh(
     del sh_colors
     if profiler is not None:
         profiler.record("tile_preprocessing", time.perf_counter() - tile_preprocess_started)
+        gpu_input_tensors = (
+            points_gpu,
+            scales_gpu,
+            quaternions_gpu,
+            opacity_gpu,
+            colors_gpu,
+            *((sh_colors_gpu,) if sh_colors_gpu is not None else ()),
+        )
         profiler.buffers(
             gaussian_inputs_gpu=sum(
-                tensor.numel() * tensor.element_size()
-                for tensor in (points_gpu, scales_gpu, quaternions_gpu, opacity_gpu, colors_gpu)
+                tensor.numel() * tensor.element_size() for tensor in gpu_input_tensors
             ),
             depth_image_estimate=width * height * np.dtype(np.float32).itemsize,
         )
@@ -692,6 +699,7 @@ def _render_tile_mesh(
                         alpha_threshold,
                         voxel_size,
                         target_device,
+                        full_resolution=(width, height),
                         progress=progress,
                     )
                     del uncov_probes_gpu

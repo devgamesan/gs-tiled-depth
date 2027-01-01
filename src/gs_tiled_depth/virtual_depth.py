@@ -599,12 +599,10 @@ def _build_nbv_candidate_pool(
     meter_scale = scale / meters_per_unit
     span = np.maximum(hi - lo, 1e-5)
     min_clearance = 2.0 * voxel_size
-    tree_mask = opacity >= 0.25
-    tree_pts = points[tree_mask] if int(tree_mask.sum()) >= 500 else points
-    tree = cKDTree(tree_pts)
     grid, cell_size, dims, occ_pts = _build_occupancy_grid(
         points, opacity, lo, hi, max(voxel_size * 4.0, 0.1 * meter_scale)
     )
+    tree = cKDTree(occ_pts)
     in_tile = np.all((occ_pts >= lo) & (occ_pts <= hi), axis=1)
     local_pts = occ_pts[in_tile] if int(in_tile.sum()) >= 200 else occ_pts
     z_lo, z_hi = np.percentile(local_pts[:, 2], [2, 98])
@@ -788,6 +786,27 @@ def _preview_dimensions(width: int, height: int, target_resolution: int) -> tupl
     return prev_w, prev_h
 
 
+def _preview_intrinsics(
+    full_width: int,
+    full_height: int,
+    preview_width: int,
+    preview_height: int,
+    fov_degrees: float,
+) -> np.ndarray:
+    """Return preview intrinsics scaled independently from full-frame focal length."""
+    full_focal = _focal_for_fov(full_height, fov_degrees)
+    prev_fx = full_focal * (preview_width / full_width)
+    prev_fy = full_focal * (preview_height / full_height)
+    return np.asarray(
+        (
+            (prev_fx, 0.0, preview_width / 2.0),
+            (0.0, prev_fy, preview_height / 2.0),
+            (0.0, 0.0, 1.0),
+        ),
+        dtype=np.float64,
+    )
+
+
 def _probe_hit_mask_gpu(
     probes_gpu: torch.Tensor,
     depth: torch.Tensor,
@@ -879,6 +898,7 @@ def _rerank_nbv_shortlist_preview(
     voxel_size: float,
     device: torch.device,
     *,
+    full_resolution: tuple[int, int] | None = None,
     progress: Progress | None = None,
 ) -> tuple[int, list[int], int, bool]:
     """Re-rank shortlisted NBV candidates using low-resolution expected depth previews.
@@ -890,14 +910,12 @@ def _rerank_nbv_shortlist_preview(
     n_uncov = int(uncov_probes_gpu.shape[0])
     if n_uncov == 0 or not shortlist_cids:
         return shortlist_cids[0], shortlist_dirs[0], 0, True
-    prev_focal = _focal_for_fov(preview_height, interior_fov)
-    prev_intr_np = np.asarray(
-        (
-            (prev_focal, 0.0, preview_width / 2.0),
-            (0.0, prev_focal, preview_height / 2.0),
-            (0.0, 0.0, 1.0),
-        ),
-        dtype=np.float64,
+    if full_resolution is None:
+        full_width, full_height = preview_width, preview_height
+    else:
+        full_width, full_height = int(full_resolution[0]), int(full_resolution[1])
+    prev_intr_np = _preview_intrinsics(
+        full_width, full_height, preview_width, preview_height, interior_fov
     )
     prev_intr_gpu = torch.as_tensor(prev_intr_np, dtype=torch.float32, device=device).unsqueeze(0)
     pixels_per_view = float(preview_width * preview_height)

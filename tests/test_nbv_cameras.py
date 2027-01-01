@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 from unittest.mock import patch
 
@@ -302,7 +303,7 @@ def test_nbv_checkpoint_keys_invalidate_and_preserve_orbit(tmp_path: Path):
     cfg_nbv6 = _base_config()
     gen_nbv6 = run_hash_for(cfg_nbv6)
     assert gen_nbv6["virtual_depth_camera_layout"] == "nbv"
-    assert gen_nbv6["virtual_depth_nbv_algorithm"] == 3
+    assert gen_nbv6["virtual_depth_nbv_algorithm"] == 4
     assert gen_nbv6["virtual_depth_nbv_settings"]["orbit_views"] == 24
     assert gen_nbv6["virtual_depth_nbv_settings"]["patience"] == 3
     assert gen_nbv6["virtual_depth_nbv_settings"]["preview_shortlist_size"] == 6
@@ -931,3 +932,258 @@ def test_render_tile_mesh_passes_resolution_to_nbv_visible_directions(
     expected_calls = 2 if shortlist_size > 1 else 1
     assert len(recorded_resolutions) == expected_calls
     assert recorded_resolutions == [(1024, 512)] * expected_calls
+
+
+@pytest.mark.parametrize(
+    ("full_res", "target_res", "expected_prev", "cam_probe", "expect_full_in", "expect_prev_in"),
+    [
+        # Portrait example from issue #358: 128x768 -> 32x96 at 90 deg vFOV (full fx=384, cx=64; prev fx=96, cx=16).
+        # Probe (0.25, 0, 1) -> full u=160 (outside), prev u=40 (outside).
+        ((128, 768), 96, (32, 96), (0.25, 0.0, 1.0), False, False),
+        # Probe (0.10, 0, 1) -> full u=102.4 (inside), prev u=25.6 (inside).
+        ((128, 768), 96, (32, 96), (0.10, 0.0, 1.0), True, True),
+        # Square 768x768 -> 96x96.
+        ((768, 768), 96, (96, 96), (0.8, 0.8, 1.0), True, True),
+        ((768, 768), 96, (96, 96), (1.1, 0.0, 1.0), False, False),
+        # Exact-ratio landscape 1024x512 -> 192x96.
+        ((1024, 512), 96, (192, 96), (1.8, 0.8, 1.0), True, True),
+        ((1024, 512), 96, (192, 96), (2.1, 0.0, 1.0), False, False),
+        # Non-exact-ratio landscape 1000x512 -> 188x96 (round(96 * 1000 / 512) = 188).
+        ((1000, 512), 96, (188, 96), (1.94, 0.0, 1.0), True, True),
+        ((1000, 512), 96, (188, 96), (1.96, 0.0, 1.0), False, False),
+    ],
+)
+def test_preview_intrinsics_projection_parity(
+    full_res, target_res, expected_prev, cam_probe, expect_full_in, expect_prev_in
+):
+    full_w, full_h = full_res
+    prev_w, prev_h = virtual_depth._preview_dimensions(full_w, full_h, target_res)
+    assert (prev_w, prev_h) == expected_prev
+
+    fov = 90.0
+    full_focal = virtual_depth._focal_for_fov(full_h, fov)
+    prev_intr = virtual_depth._preview_intrinsics(full_w, full_h, prev_w, prev_h, fov)
+
+    assert prev_intr[0, 0] == pytest.approx(full_focal * (prev_w / full_w))
+    assert prev_intr[1, 1] == pytest.approx(full_focal * (prev_h / full_h))
+    assert prev_intr[0, 2] == pytest.approx(prev_w / 2.0)
+    assert prev_intr[1, 2] == pytest.approx(prev_h / 2.0)
+
+    x, y, z = cam_probe
+    u_full = math.floor(full_focal * x / z + full_w / 2.0)
+    v_full = math.floor(full_focal * y / z + full_h / 2.0)
+    u_prev = math.floor(prev_intr[0, 0] * x / z + prev_intr[0, 2])
+    v_prev = math.floor(prev_intr[1, 1] * y / z + prev_intr[1, 2])
+
+    assert ((0 <= u_full < full_w) and (0 <= v_full < full_h)) is expect_full_in
+    assert ((0 <= u_prev < prev_w) and (0 <= v_prev < prev_h)) is expect_prev_in
+
+
+def test_rerank_nbv_shortlist_preview_portrait_rejects_invisible_probe(monkeypatch):
+    device = torch.device("cpu")
+    # Candidate 0 faces +x; probe at (1.0, 0.25, 0.0) in world space sits at camera-space
+    # (0.25, 0.0, 1.0) or (-0.25, 0.0, 1.0) depending on right-vector sign -> u=160 or -32 full.
+    candidates = np.array([[0.0, 0.0, 0.0], [0.0, 2.0, 0.0]], dtype=np.float64)
+    _, w2c = virtual_depth._camera_matrices(
+        candidates[0], candidates[0] + virtual_depth._AXIAL_6_DIRECTIONS[0]
+    )
+    c2w = np.linalg.inv(w2c)
+    outside_world = (c2w[:3, :3] @ np.array([0.25, 0.0, 1.0])) + c2w[:3, 3]
+    inside_world = (c2w[:3, :3] @ np.array([0.10, 0.0, 1.0])) + c2w[:3, 3]
+    probes = torch.tensor(
+        np.stack([outside_world, inside_world]), dtype=torch.float32, device=device
+    )
+    dummy = torch.zeros((1, 3), dtype=torch.float32, device=device)
+
+    seen_intrinsics: list[np.ndarray] = []
+
+    def _fake_render(_rast, _p, _q, _s, _o, _c, _cam, intr, w, h, _n, _f, _m):
+        seen_intrinsics.append(intr[0].numpy().copy())
+        return (
+            torch.full((h, w), 1.0, dtype=torch.float32, device=device),
+            torch.ones((h, w), dtype=torch.float32, device=device),
+        )
+
+    monkeypatch.setattr(virtual_depth, "_render_depth_view", _fake_render)
+    cid, dirs, n_prev, used_fb = virtual_depth._rerank_nbv_shortlist_preview(
+        shortlist_cids=[0],
+        candidates=candidates,
+        shortlist_dirs=[[0]],
+        uncov_probes_gpu=probes[:1],  # only the invisible probe
+        rasterization=None,
+        points_gpu=dummy,
+        quaternions_gpu=dummy,
+        scales_gpu=dummy,
+        opacity_gpu=dummy,
+        colors_gpu=dummy,
+        preview_width=32,
+        preview_height=96,
+        interior_fov=90.0,
+        interior_near=0.05,
+        far=10.0,
+        alpha_threshold=0.5,
+        voxel_size=0.05,
+        device=device,
+        full_resolution=(128, 768),
+    )
+    assert (cid, dirs, n_prev, used_fb) == (0, [0], 1, True)
+    expected_intr = virtual_depth._preview_intrinsics(128, 768, 32, 96, 90.0)
+    np.testing.assert_allclose(seen_intrinsics[0], expected_intr.astype(np.float32), rtol=1e-6)
+
+    # Confirm an in-frustum probe IS credited using the same preview matrix.
+    cid_in, dirs_in, n_prev_in, used_fb_in = virtual_depth._rerank_nbv_shortlist_preview(
+        shortlist_cids=[0],
+        candidates=candidates,
+        shortlist_dirs=[[0]],
+        uncov_probes_gpu=probes[1:],
+        rasterization=None,
+        points_gpu=dummy,
+        quaternions_gpu=dummy,
+        scales_gpu=dummy,
+        opacity_gpu=dummy,
+        colors_gpu=dummy,
+        preview_width=32,
+        preview_height=96,
+        interior_fov=90.0,
+        interior_near=0.05,
+        far=10.0,
+        alpha_threshold=0.5,
+        voxel_size=0.05,
+        device=device,
+        full_resolution=(128, 768),
+    )
+    assert (cid_in, dirs_in, n_prev_in, used_fb_in) == (0, [0], 1, False)
+
+
+@pytest.mark.parametrize("n_qualifying", [499, 500])
+def test_build_nbv_candidate_pool_reuses_occ_pts_at_threshold(monkeypatch, n_qualifying):
+    from scipy.spatial import cKDTree
+
+    rng = np.random.default_rng(42)
+    n_total = 700
+    points = rng.uniform(-2.0, 2.0, size=(n_total, 3)).astype(np.float32)
+    opacity = np.full(n_total, 0.1, dtype=np.float32)
+    opacity[:n_qualifying] = 0.9
+
+    lo = np.array([-2.0, -2.0, -2.0], dtype=np.float64)
+    hi = np.array([2.0, 2.0, 2.0], dtype=np.float64)
+
+    grid_calls = 0
+    orig_build_grid = virtual_depth._build_occupancy_grid
+    captured_occ_pts: list[np.ndarray] = []
+    captured_tree_pts: list[np.ndarray] = []
+
+    def _spy_build_grid(*args, **kwargs):
+        nonlocal grid_calls
+        grid_calls += 1
+        result = orig_build_grid(*args, **kwargs)
+        captured_occ_pts.append(result[3])
+        return result
+
+    class _SpyKDTree(cKDTree):
+        def __init__(self, data, *args, **kwargs):
+            captured_tree_pts.append(data)
+            super().__init__(data, *args, **kwargs)
+
+    monkeypatch.setattr(virtual_depth, "_build_occupancy_grid", _spy_build_grid)
+    monkeypatch.setattr(virtual_depth, "cKDTree", _SpyKDTree)
+
+    virtual_depth._build_nbv_candidate_pool(points, opacity, lo, hi, scale=1.0, voxel_size=0.05)
+
+    assert grid_calls == 1
+    assert len(captured_tree_pts) == 1
+    assert captured_tree_pts[0] is captured_occ_pts[0]
+    expected_len = n_qualifying if n_qualifying >= 500 else n_total
+    assert len(captured_tree_pts[0]) == expected_len
+
+
+def test_checkpoint_metadata_invalidation_by_layout_and_method():
+    base_kwargs = {
+        "source_sha256": "abc123",
+        "tile_size": 10.0,
+        "overlap": 1.0,
+        "voxel_size": 0.05,
+        "views": 24,
+        "resolution": (768, 768),
+        "fov_degrees": 60.0,
+        "alpha_threshold": 0.5,
+        "camera_margin": 1.35,
+        "clip_radius_factor": 1.15,
+        "truncation_voxels": 4.0,
+        "anchor_center": None,
+        "anchor_size": None,
+        "weld_match_tolerance_voxels": 0.25,
+        "seam_plane_tolerance_voxels": 0.0001,
+        "normalization_scale": 1.0,
+        "normalization_center": np.zeros(3, dtype=np.float64),
+        "normalized_tile_size": 10.0,
+        "normalized_overlap": 1.0,
+        "normalized_voxel_size": 0.05,
+        "nbv_settings": dict(virtual_depth.DEFAULT_NBV_SETTINGS),
+        "meters_per_unit": 1.0,
+        "tsdf_backend": "open3d_scalable",
+        "tsdf_settings": {"backend": "open3d_scalable"},
+        "use_3d_tiling": False,
+        "vertical_tile_size": None,
+        "vertical_overlap": 0.0,
+        "vertical_grid_origin": 0.0,
+        "normalized_vertical_origin": None,
+        "floater_removal": {"enabled": False},
+        "tile_simplification_enabled": False,
+        "tile_simplification_ratio": 1.0,
+        "tile_simplification_preserve_border": True,
+        "up_axis": "Y",
+        "selected_tiles": None,
+    }
+    orbit_expected = stitched._build_generation_metadata(
+        **base_kwargs, depth_method="expected", camera_layout="orbit"
+    )
+    orbit_median = stitched._build_generation_metadata(
+        **base_kwargs, depth_method="median", camera_layout="orbit"
+    )
+    orbit_stereo = stitched._build_generation_metadata(
+        **base_kwargs, depth_method="stereo", camera_layout="orbit"
+    )
+    orbit_hybrid = stitched._build_generation_metadata(
+        **base_kwargs, depth_method="hybrid", camera_layout="orbit"
+    )
+    nbv_expected = stitched._build_generation_metadata(
+        **base_kwargs, depth_method="expected", camera_layout="nbv"
+    )
+    nbv_median = stitched._build_generation_metadata(
+        **base_kwargs, depth_method="median", camera_layout="nbv"
+    )
+    nbv_stereo = stitched._build_generation_metadata(
+        **base_kwargs, depth_method="stereo", camera_layout="nbv"
+    )
+    nbv_hybrid = stitched._build_generation_metadata(
+        **base_kwargs, depth_method="hybrid", camera_layout="nbv"
+    )
+
+    for meta in (orbit_expected, orbit_median):
+        assert "virtual_depth_nbv_algorithm" not in meta
+        assert "virtual_depth_stereo_algorithm" not in meta
+    for meta in (orbit_stereo, orbit_hybrid):
+        assert "virtual_depth_nbv_algorithm" not in meta
+        assert meta["virtual_depth_stereo_algorithm"] == 3
+    for meta in (nbv_expected, nbv_median):
+        assert meta["virtual_depth_nbv_algorithm"] == 4
+        assert "virtual_depth_stereo_algorithm" not in meta
+    for meta in (nbv_stereo, nbv_hybrid):
+        assert meta["virtual_depth_nbv_algorithm"] == 4
+        assert meta["virtual_depth_stereo_algorithm"] == 3
+
+    all_hashes = {
+        hashlib.sha256(json.dumps(m, sort_keys=True).encode()).hexdigest()
+        for m in (
+            orbit_expected,
+            orbit_median,
+            orbit_stereo,
+            orbit_hybrid,
+            nbv_expected,
+            nbv_median,
+            nbv_stereo,
+            nbv_hybrid,
+        )
+    }
+    assert len(all_hashes) == 8
