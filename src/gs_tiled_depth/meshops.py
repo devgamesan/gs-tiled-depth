@@ -541,6 +541,7 @@ def _compute_postprocess_stage_keys(
     remeshing_enabled: bool,
     post_plane_flattening: bool,
     shrinkwrap_enabled: bool,
+    semantic_enabled: bool = False,
     stairs_enabled: bool,
     stairs_mode: str,
     seam_planes: dict[int, np.ndarray] | None,
@@ -564,6 +565,21 @@ def _compute_postprocess_stage_keys(
                 "_keep_shrinkwrap_context": shrinkwrap_enabled,
                 "_validation_version": 1,
             }
+        if (
+            shrinkwrap_enabled
+            and semantic_enabled
+            and name in {"semantic", "simplification", "plane_flattening"}
+        ):
+            key_settings = {**key_settings, "_shrinkwrap_context": 1}
+        if (
+            name == "simplification"
+            and (remeshing_enabled or shrinkwrap_enabled)
+            and stairs_enabled
+            and str(stage.get("mode", "ratio")) != "tolerance"
+        ):
+            key_settings = {**key_settings, "_protected_simplification_version": 1}
+        if name == "local_shrinkwrap":
+            key_settings = {**key_settings, "_local_shrinkwrap_version": 1}
         if name == "plane_flattening":
             key_settings = {**key_settings, "_plane_flattening_version": 2}
         if post_plane_flattening and name == "plane_flattening":
@@ -599,6 +615,13 @@ def _compute_postprocess_stage_keys(
     return stage_keys
 
 
+def _stage_consumes_evidence(name: str, pf_settings: dict) -> bool:
+    return name in {"hole_filling", "local_shrinkwrap"} or (
+        name == "plane_flattening"
+        and any(pf_settings.get(k, False) for k in ("floor", "walls", "ceiling"))
+    )
+
+
 def _try_resume_postprocess_checkpoint(
     enabled_stages: list[tuple[str, Callable[..., Any], dict]],
     checkpoint_root: Path,
@@ -608,6 +631,9 @@ def _try_resume_postprocess_checkpoint(
     reused_stages: list[str] | None,
     stage_metrics: dict[str, dict] | None,
     stage_topology: dict[str, dict[str, int]] | None,
+    tolerance_simplification: bool = False,
+    semantic_enabled: bool = False,
+    expect_sidecar_ref: bool = False,
     log: Callable[..., Any],
 ) -> tuple[
     int,
@@ -616,6 +642,7 @@ def _try_resume_postprocess_checkpoint(
     dict[str, dict[str, int]],
     bool,
     dict[str, str] | None,
+    dict[str, Any] | None,
     np.ndarray | None,
     np.ndarray | None,
     np.ndarray | None,
@@ -637,6 +664,44 @@ def _try_resume_postprocess_checkpoint(
         raw_ref = meta.get("semantic_sidecar_ref")
         if isinstance(raw_ref, dict) and "path" in raw_ref and "key" in raw_ref:
             semantic_sidecar_ref = {"path": str(raw_ref["path"]), "key": str(raw_ref["key"])}
+        remaining_stages = [stage_name for stage_name, _, _ in enabled_stages[index + 1 :]]
+        needs_semantic = (
+            semantic_enabled
+            and any(stage_name == "semantic" for stage_name, _, _ in enabled_stages[: index + 1])
+            and any(
+                stage_name in {"plane_flattening", "remeshing", "local_shrinkwrap"}
+                or (tolerance_simplification and stage_name == "simplification")
+                for stage_name in remaining_stages
+            )
+        )
+        semantic_sidecar: dict[str, Any] | None = None
+        if needs_semantic:
+            if semantic_sidecar_ref is None:
+                if expect_sidecar_ref:
+                    log(
+                        f"[{name}] semantic sidecar reference missing; "
+                        "falling back to earlier checkpoint"
+                    )
+                    del loaded, vertices, faces, meta, extras
+                    continue
+            else:
+                from .semantic_inference import _load_sidecar
+
+                semantic_sidecar = _load_sidecar(
+                    Path(semantic_sidecar_ref["path"]),
+                    semantic_sidecar_ref["key"],
+                    voxel_field_only=(
+                        not semantic_face_order_valid
+                        or ("simplification" in remaining_stages and not tolerance_simplification)
+                    ),
+                )
+                if semantic_sidecar is None:
+                    log(
+                        f"[{name}] semantic sidecar missing "
+                        f"({semantic_sidecar_ref['path']}); falling back to earlier checkpoint"
+                    )
+                    del loaded, vertices, faces, meta, extras
+                    continue
         tread_face_mask = (
             np.asarray(extras["tread_face_mask"], dtype=bool)
             if "tread_face_mask" in extras
@@ -678,12 +743,13 @@ def _try_resume_postprocess_checkpoint(
             saved_topology,
             semantic_face_order_valid,
             semantic_sidecar_ref,
+            semantic_sidecar,
             tread_face_mask,
             simp_protected_mask,
             remesh_protected_mask,
             shrinkwrap_protected_mask,
         )
-    return 0, None, {}, {}, False, None, None, None, None, None
+    return 0, None, {}, {}, False, None, None, None, None, None, None
 
 
 def _reproject_device(state: _PipelineState) -> str | None:
@@ -785,6 +851,9 @@ def _run_plane_flattening_stage(
         if state.post_plane_flattening
         else None
     )
+    needs_downstream_semantic = (
+        state.remeshing_enabled or state.shrinkwrap_enabled or state.post_plane_flattening
+    )
     plane_semantic = None
     if state.semantic_sidecar is not None:
         if (
@@ -816,7 +885,7 @@ def _run_plane_flattening_stage(
                 transfer_backend=str(state.semantic_settings.get("transfer_backend", "auto")),
                 log=state.log,
             )
-            if not state.remeshing_enabled and not state.post_plane_flattening:
+            if not needs_downstream_semantic:
                 state.semantic_sidecar = None
                 gc.collect()
     previous_vertices = state.result.vertices
@@ -835,8 +904,6 @@ def _run_plane_flattening_stage(
         device=_reproject_device(state),
     )
     plane_semantic = None
-    if state.shrinkwrap_enabled and state.semantic_sidecar is not None:
-        state.shrinkwrap_semantic = state.semantic_sidecar
     faces_replaced = state.result.faces is not previous_faces
     if face_protection is not None and (
         faces_replaced or state.result.vertices is not previous_vertices
@@ -861,7 +928,7 @@ def _run_plane_flattening_stage(
         if not state.post_plane_flattening:
             state.tread_face_mask = None
         state.semantic_face_order_valid = False
-    if not state.remeshing_enabled and not state.post_plane_flattening:
+    if not needs_downstream_semantic:
         state.semantic_sidecar = None
         state.semantic_sidecar_ref = None
         state.semantic_face_order_valid = False
@@ -992,80 +1059,84 @@ def _run_simplification_stage(
         if state.semantic_sidecar is not None and "voxel_field" in state.semantic_sidecar:
             for key in ("labels", "confidences", "views"):
                 state.semantic_sidecar.pop(key, None)
-    if (
-        state.shrinkwrap_enabled
-        and state.tread_face_mask is not None
-        and len(state.tread_face_mask) == len(state.result.faces)
-    ):
-        state.shrinkwrap_protected_mask = state.tread_face_mask
-    source_remesh_mask = (
-        state.remesh_protected_mask
-        if state.remesh_protected_mask is not None
-        and len(state.remesh_protected_mask) == len(previous.faces)
-        else None
+    protected_merge_tail = (
+        not is_tolerance
+        and state.result is not previous
+        and not metrics.get("kept_input")
+        and int(metrics.get("protected_faces", 0)) > 0
+        and state.remesh_protected_mask is None
     )
-    if state.tread_face_mask is not None and len(state.tread_face_mask) == len(previous.faces):
+    if protected_merge_tail:
+        # _merge appends the held-out part after the simplified part.
+        # Handle this before inspecting previous.faces, which consume_input clears.
+        tail_mask = np.zeros(len(state.result.faces), dtype=bool)
+        tail_count = min(int(metrics["protected_faces"]), len(state.result.faces))
+        if tail_count > 0:
+            tail_mask[-tail_count:] = True
+        if state.remeshing_enabled:
+            state.remesh_protected_mask = tail_mask
+        elif state.shrinkwrap_enabled:
+            state.shrinkwrap_protected_mask = tail_mask
+    else:
+        if (
+            state.shrinkwrap_enabled
+            and state.tread_face_mask is not None
+            and len(state.tread_face_mask) == len(state.result.faces)
+        ):
+            state.shrinkwrap_protected_mask = state.tread_face_mask
         source_remesh_mask = (
-            state.tread_face_mask
-            if source_remesh_mask is None
-            else (source_remesh_mask | state.tread_face_mask)
+            state.remesh_protected_mask
+            if state.remesh_protected_mask is not None
+            and len(state.remesh_protected_mask) == len(previous.faces)
+            else None
         )
-    if state.shrinkwrap_enabled and not state.remeshing_enabled:
-        sw_source_mask = source_remesh_mask
-        if sw_source_mask is None and state.shrinkwrap_protected_mask is not None:
-            if len(state.shrinkwrap_protected_mask) == len(previous.faces):
-                sw_source_mask = state.shrinkwrap_protected_mask
-        if sw_source_mask is not None:
-            if not np.any(sw_source_mask):
-                state.shrinkwrap_protected_mask = np.zeros(len(state.result.faces), dtype=bool)
+        if state.tread_face_mask is not None and len(state.tread_face_mask) == len(previous.faces):
+            source_remesh_mask = (
+                state.tread_face_mask
+                if source_remesh_mask is None
+                else (source_remesh_mask | state.tread_face_mask)
+            )
+        if state.shrinkwrap_enabled and not state.remeshing_enabled:
+            sw_source_mask = source_remesh_mask
+            if sw_source_mask is None and state.shrinkwrap_protected_mask is not None:
+                if len(state.shrinkwrap_protected_mask) == len(previous.faces):
+                    sw_source_mask = state.shrinkwrap_protected_mask
+            if sw_source_mask is not None:
+                if not np.any(sw_source_mask):
+                    state.shrinkwrap_protected_mask = np.zeros(len(state.result.faces), dtype=bool)
+                elif state.result is previous:
+                    state.shrinkwrap_protected_mask = sw_source_mask
+                else:
+                    state.shrinkwrap_protected_mask = _unchanged_faces(
+                        previous.vertices, previous.faces, state.result, ~sw_source_mask
+                    )
+            elif state.shrinkwrap_protected_mask is not None and len(
+                state.shrinkwrap_protected_mask
+            ) != len(state.result.faces):
+                state.log(
+                    "local shrinkwrap protection mask face count is stale after simplification; "
+                    f"dropping the mask ({len(state.shrinkwrap_protected_mask)} != {len(state.result.faces)})"
+                )
+                state.shrinkwrap_protected_mask = None
+        if state.remeshing_enabled and source_remesh_mask is not None:
+            if not np.any(source_remesh_mask):
+                state.remesh_protected_mask = np.zeros(len(state.result.faces), dtype=bool)
             elif state.result is previous:
-                state.shrinkwrap_protected_mask = sw_source_mask
-            elif is_tolerance:
-                state.shrinkwrap_protected_mask = _unchanged_faces(
-                    previous.vertices, previous.faces, state.result, ~sw_source_mask
-                )
-            elif metrics.get("protected_faces", 0) and state.remesh_protected_mask is None:
-                state.shrinkwrap_protected_mask = np.zeros(len(state.result.faces), dtype=bool)
-                state.shrinkwrap_protected_mask[-metrics["protected_faces"] :] = True
+                state.remesh_protected_mask = source_remesh_mask
             else:
-                state.shrinkwrap_protected_mask = _unchanged_faces(
-                    previous.vertices, previous.faces, state.result, ~sw_source_mask
+                state.remesh_protected_mask = _unchanged_faces(
+                    previous.vertices, previous.faces, state.result, ~source_remesh_mask
                 )
-        elif state.shrinkwrap_protected_mask is not None and len(
-            state.shrinkwrap_protected_mask
-        ) != len(state.result.faces):
+        elif (
+            state.remeshing_enabled
+            and state.remesh_protected_mask is not None
+            and len(state.remesh_protected_mask) != len(state.result.faces)
+        ):
             state.log(
-                "local shrinkwrap protection mask face count is stale after simplification; "
-                f"dropping the mask ({len(state.shrinkwrap_protected_mask)} != {len(state.result.faces)})"
+                "remeshing protection mask face count is stale after simplification; "
+                f"dropping the mask ({len(state.remesh_protected_mask)} != {len(state.result.faces)})"
             )
-            state.shrinkwrap_protected_mask = None
-    if state.remeshing_enabled and source_remesh_mask is not None:
-        if not np.any(source_remesh_mask):
-            state.remesh_protected_mask = np.zeros(len(state.result.faces), dtype=bool)
-        elif state.result is previous:
-            state.remesh_protected_mask = source_remesh_mask
-        elif is_tolerance:
-            state.remesh_protected_mask = _unchanged_faces(
-                previous.vertices, previous.faces, state.result, ~source_remesh_mask
-            )
-        elif metrics.get("protected_faces", 0) and state.remesh_protected_mask is None:
-            # _merge appends the held-out part after the simplified part.
-            state.remesh_protected_mask = np.zeros(len(state.result.faces), dtype=bool)
-            state.remesh_protected_mask[-metrics["protected_faces"] :] = True
-        else:
-            state.remesh_protected_mask = _unchanged_faces(
-                previous.vertices, previous.faces, state.result, ~source_remesh_mask
-            )
-    elif (
-        state.remeshing_enabled
-        and state.remesh_protected_mask is not None
-        and len(state.remesh_protected_mask) != len(state.result.faces)
-    ):
-        state.log(
-            "remeshing protection mask face count is stale after simplification; "
-            f"dropping the mask ({len(state.remesh_protected_mask)} != {len(state.result.faces)})"
-        )
-        state.remesh_protected_mask = None
+            state.remesh_protected_mask = None
     state.tread_face_mask = None
     return metrics
 
@@ -1134,38 +1205,34 @@ def _run_local_shrinkwrap_stage(
     previous = state.result
     metrics: dict = {}
     sw_semantic = None
-    if state.shrinkwrap_semantic is not None and "labels" in state.shrinkwrap_semantic:
-        if len(state.shrinkwrap_semantic["labels"]) == len(state.result.faces):
-            sw_semantic = state.shrinkwrap_semantic
-    if sw_semantic is None and state.semantic_sidecar is not None:
+    if state.semantic_sidecar is not None:
         if (
             state.semantic_face_order_valid
             and "labels" in state.semantic_sidecar
             and len(state.semantic_sidecar["labels"]) == len(state.result.faces)
         ):
             sw_semantic = state.semantic_sidecar
-        elif "voxel_field" in state.semantic_sidecar:
-            from .semantic_inference import reproject_semantic_labels
+        else:
+            from .semantic_inference import _load_sidecar, reproject_semantic_labels
 
-            sw_semantic = reproject_semantic_labels(
-                state.semantic_sidecar,
-                state.result,
-                state.config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
-                device=_reproject_device(state),
-                transfer_backend=str(state.semantic_settings.get("transfer_backend", "auto")),
-                log=state.log,
-            )
-    sw_protected = (
-        state.shrinkwrap_protected_mask
-        if state.shrinkwrap_protected_mask is not None
-        and len(state.shrinkwrap_protected_mask) == len(state.result.faces)
-        else None
-    )
-    if sw_protected is None and not state.remeshing_enabled:
-        for candidate_mask in (state.remesh_protected_mask, state.tread_face_mask):
-            if candidate_mask is not None and len(candidate_mask) == len(state.result.faces):
-                sw_protected = candidate_mask
-                break
+            source_sidecar = state.semantic_sidecar
+            if "voxel_field" not in source_sidecar and state.semantic_sidecar_ref is not None:
+                reloaded = _load_sidecar(
+                    Path(state.semantic_sidecar_ref["path"]),
+                    state.semantic_sidecar_ref["key"],
+                    voxel_field_only=True,
+                )
+                if reloaded is not None:
+                    source_sidecar = reloaded
+            if "voxel_field" in source_sidecar or "face_centroids" in source_sidecar:
+                sw_semantic = reproject_semantic_labels(
+                    source_sidecar,
+                    state.result,
+                    state.config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
+                    device=_reproject_device(state),
+                    transfer_backend=str(state.semantic_settings.get("transfer_backend", "auto")),
+                    log=state.log,
+                )
     if state.remeshing_enabled:
         sw_protected = state.remesh_protected_mask
         if sw_protected is not None and len(sw_protected) != len(state.result.faces):
@@ -1174,24 +1241,19 @@ def _run_local_shrinkwrap_stage(
                 f"({len(sw_protected)} != {len(state.result.faces)})"
             )
             sw_protected = None
-        sw_semantic = state.semantic_sidecar
-        if sw_semantic is not None and (
-            not state.semantic_face_order_valid or "labels" not in sw_semantic
-        ):
-            from .semantic_inference import reproject_semantic_labels
-
-            sw_semantic = reproject_semantic_labels(
-                sw_semantic,
-                state.result,
-                state.config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
-                device=_reproject_device(state),
-                transfer_backend=str(state.semantic_settings.get("transfer_backend", "auto")),
-                log=state.log,
+    else:
+        sw_protected = state.shrinkwrap_protected_mask
+        if sw_protected is not None and len(sw_protected) != len(state.result.faces):
+            state.log(
+                "local shrinkwrap protection mask face count is stale; dropping the mask "
+                f"({len(sw_protected)} != {len(state.result.faces)})"
             )
-        state.semantic_sidecar = None
-        state.semantic_sidecar_ref = None
-        state.semantic_face_order_valid = False
-        state.remesh_protected_mask = None
+            sw_protected = None
+        if sw_protected is None:
+            for candidate_mask in (state.remesh_protected_mask, state.tread_face_mask):
+                if candidate_mask is not None and len(candidate_mask) == len(state.result.faces):
+                    sw_protected = candidate_mask
+                    break
     state.result = operation(
         state.result,
         stage,
@@ -1203,6 +1265,10 @@ def _run_local_shrinkwrap_stage(
         log=state.log,
         metrics=metrics,
     )
+    state.semantic_sidecar = None
+    state.semantic_sidecar_ref = None
+    state.semantic_face_order_valid = False
+    state.remesh_protected_mask = None
     state.shrinkwrap_semantic = None
     state.shrinkwrap_protected_mask = None
     state.evidence = None
@@ -1261,6 +1327,7 @@ def apply_pipeline(
     mesh_source: Callable[[], trimesh.Trimesh] | None = None,
     source_origin: np.ndarray | None = None,
     evidence: dict | None = None,
+    evidence_source: Callable[[], dict | None] | None = None,
     profiler: RunProfiler | None = None,
     semantic_context: dict | None = None,
     seam_planes: dict[int, np.ndarray] | None = None,
@@ -1296,6 +1363,8 @@ def apply_pipeline(
         raise ValueError("mesh is required when mesh_source is not provided")
     if mesh_source is not None and mesh is not None:
         raise ValueError("mesh and mesh_source cannot both be provided")
+    if evidence is not None and evidence_source is not None:
+        raise ValueError("evidence and evidence_source cannot both be provided")
 
     enabled_stages = _select_enabled_stages(
         settings,
@@ -1315,6 +1384,7 @@ def apply_pipeline(
             remeshing_enabled=remeshing_enabled,
             post_plane_flattening=post_plane_flattening,
             shrinkwrap_enabled=shrinkwrap_enabled,
+            semantic_enabled=semantic_enabled,
             stairs_enabled=stairs_enabled,
             stairs_mode=stairs_mode,
             seam_planes=seam_planes,
@@ -1330,6 +1400,7 @@ def apply_pipeline(
     saved_topology: dict[str, dict[str, int]] = {}
     semantic_face_order_valid = False
     semantic_sidecar_ref: dict[str, str] | None = None
+    semantic_sidecar: dict[str, Any] | None = None
     tread_face_mask: np.ndarray | None = None
     simp_protected_mask: np.ndarray | None = None
     remesh_protected_mask: np.ndarray | None = None
@@ -1342,6 +1413,7 @@ def apply_pipeline(
             saved_topology,
             semantic_face_order_valid,
             semantic_sidecar_ref,
+            semantic_sidecar,
             tread_face_mask,
             simp_protected_mask,
             remesh_protected_mask,
@@ -1354,12 +1426,31 @@ def apply_pipeline(
             reused_stages=reused_stages,
             stage_metrics=stage_metrics,
             stage_topology=stage_topology,
+            tolerance_simplification=tolerance_simplification,
+            semantic_enabled=semantic_enabled,
+            expect_sidecar_ref=(
+                semantic_context is not None
+                and semantic_context.get("work_dir") is not None
+                and "source_sha256" in semantic_context
+                and "up_axis" in semantic_context
+                and "voxel_size" in semantic_context
+            ),
             log=log,
         )
 
     if result is None:
         result = mesh_source() if mesh_source is not None else mesh
     assert result is not None
+
+    needs_evidence = any(
+        _stage_consumes_evidence(stage_name, pf_settings)
+        for stage_name, _, _ in enabled_stages[start_index:]
+    )
+    active_evidence = (
+        (evidence_source() if evidence_source is not None else evidence) if needs_evidence else None
+    )
+    evidence = None
+    evidence_source = None
 
     state = _PipelineState(
         result=result,
@@ -1379,11 +1470,12 @@ def apply_pipeline(
         log=log,
         scratch_dir=scratch_dir,
         source_origin=source_origin,
-        evidence=evidence,
+        evidence=active_evidence,
         semantic_context=semantic_context,
         seam_planes=seam_planes,
         seam_tolerance=seam_tolerance,
         device=device,
+        semantic_sidecar=semantic_sidecar,
         semantic_sidecar_ref=semantic_sidecar_ref,
         semantic_face_order_valid=semantic_face_order_valid,
         tread_face_mask=tread_face_mask,
@@ -1391,41 +1483,16 @@ def apply_pipeline(
         simp_protected_mask=simp_protected_mask,
         shrinkwrap_protected_mask=shrinkwrap_protected_mask,
     )
-    del result
-
-    # Restore cached semantic evidence for the next geometry stage that needs it.
-    if (
-        start_index > 0
-        and state.semantic_sidecar_ref is not None
-        and any(
-            name in {"plane_flattening", "remeshing", "local_shrinkwrap"}
-            or (tolerance_simplification and name == "simplification")
-            for name, _, _ in enabled_stages[start_index:]
-        )
-    ):
-        from .semantic_inference import _load_sidecar
-
-        remaining_stages = [name for name, _, _ in enabled_stages[start_index:]]
-        state.semantic_sidecar = _load_sidecar(
-            Path(state.semantic_sidecar_ref["path"]),
-            state.semantic_sidecar_ref["key"],
-            voxel_field_only=(
-                not state.semantic_face_order_valid
-                or ("simplification" in remaining_stages and not tolerance_simplification)
-            ),
-        )
-        if state.semantic_sidecar is None:
-            raise RuntimeError(
-                "Semantic sidecar cache missing for resumed postprocessing checkpoint: "
-                f"{state.semantic_sidecar_ref['path']}"
-            )
+    del result, active_evidence, semantic_sidecar
 
     topology = (
         stage_topology.get(enabled_stages[start_index - 1][0])
         if stage_topology is not None and start_index > 0
         else (stage_topology.get("stitched") if stage_topology is not None else None)
     )
-    for name, operation, stage in enabled_stages[start_index:]:
+    for offset, (name, operation, stage) in enumerate(
+        enabled_stages[start_index:], start=start_index
+    ):
         if stage_changed is not None:
             stage_changed(name)
         if profiler is not None:
@@ -1509,10 +1576,9 @@ def apply_pipeline(
             del previous
             gc.collect()
             _trim_free_heap_pages()
-        if (
-            name == "hole_filling"
-            and not shrinkwrap_enabled
-            and not (pf_settings["floor"] or pf_settings["walls"] or pf_settings["ceiling"])
+        if state.evidence is not None and not any(
+            _stage_consumes_evidence(stage_name, pf_settings)
+            for stage_name, _, _ in enabled_stages[offset + 1 :]
         ):
             state.evidence = None
         if stage_topology is not None:
