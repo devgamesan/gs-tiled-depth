@@ -249,14 +249,14 @@ def _build_generation_metadata(
         generation["virtual_depth_method"] = depth_method
         generation["virtual_depth_algorithm"] = 2
         if depth_method in {"stereo", "hybrid"}:
-            generation["virtual_depth_stereo_algorithm"] = 2
+            generation["virtual_depth_stereo_algorithm"] = 3
             generation["virtual_depth_stereo_settings"] = stereo_settings or {}
         if depth_method in {"median", "hybrid"} and median_backend == "warp":
             generation["virtual_depth_median_backend"] = median_backend
             generation["virtual_depth_warp_algorithm"] = 1
     if camera_layout != "orbit":
         generation["virtual_depth_camera_layout"] = camera_layout
-        generation["virtual_depth_nbv_algorithm"] = 3
+        generation["virtual_depth_nbv_algorithm"] = 4
         generation["virtual_depth_nbv_settings"] = nbv_settings
         if meters_per_unit != 1.0:
             generation["meters_per_unit"] = meters_per_unit

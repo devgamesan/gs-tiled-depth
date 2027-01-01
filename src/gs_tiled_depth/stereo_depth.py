@@ -452,13 +452,14 @@ def compute_lr_occlusion_mask(
     x_proj = x_grid - disp_l2r
     x0 = torch.floor(x_proj).to(torch.long)
     x1 = x0 + 1
-    in_bounds = (x0 >= 0) & (x1 < width)
+    weight = (x_proj - x0.to(torch.float32)).clamp(0.0, 1.0)
+    exact = weight == 0.0
+    in_bounds = (x0 >= 0) & torch.where(exact, x0 < width, x1 < width)
     x0_clamped = x0.clamp(0, width - 1)
     x1_clamped = x1.clamp(0, width - 1)
-    weight = (x_proj - x0.to(torch.float32)).clamp(0.0, 1.0)
-    disp_r2l_interp = (1.0 - weight) * disp_r2l[y_grid, x0_clamped] + weight * disp_r2l[
-        y_grid, x1_clamped
-    ]
+    disp_r0 = disp_r2l[y_grid, x0_clamped]
+    disp_r1 = disp_r2l[y_grid, x1_clamped]
+    disp_r2l_interp = torch.where(exact, disp_r0, (1.0 - weight) * disp_r0 + weight * disp_r1)
     x_reproj = x_proj + disp_r2l_interp
     reproj_error = (x_grid - x_reproj).abs()
     min_disp = float(min_disparity)
