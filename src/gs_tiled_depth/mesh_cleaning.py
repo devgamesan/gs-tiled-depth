@@ -239,10 +239,19 @@ def clean_mesh(
         log(f"[cleaning] measuring areas of {component_count:,} components")
         progress = Progress("[cleaning] component face areas measured", emit=log)
         component_areas = np.zeros(component_count, dtype=np.float64)
+        use_compact_area_batches = component_count >= 40 * _FACE_BATCH_SIZE
         for start, stop, areas in _face_areas(vertices, filtered_faces):
-            component_areas += np.bincount(
-                component_ids[start:stop], weights=areas, minlength=component_count
-            )
+            batch_component_ids = component_ids[start:stop]
+            if use_compact_area_batches:
+                active_components, compact_ids = np.unique(batch_component_ids, return_inverse=True)
+                partial_areas = np.bincount(
+                    compact_ids, weights=areas, minlength=len(active_components)
+                )
+                component_areas[active_components] += partial_areas
+            else:
+                component_areas += np.bincount(
+                    batch_component_ids, weights=areas, minlength=component_count
+                )
             del areas
             progress.update(stop, len(filtered_faces))
         keep_component = component_areas >= minimum_component_area

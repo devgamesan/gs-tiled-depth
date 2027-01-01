@@ -6,6 +6,7 @@ import trimesh
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
+from gs_tiled_depth import mesh_cleaning
 from gs_tiled_depth.cli import main
 from gs_tiled_depth.mesh_topology import _face_adjacency_pairs, _unique_face_keep_mask
 from gs_tiled_depth.meshops import clean_mesh
@@ -159,6 +160,52 @@ def test_cleaning_keeps_vertex_only_contacts_separate():
     cleaned = clean_mesh(mesh, {"min_triangle_area": 0.0, "min_component_area": 0.5})
 
     np.testing.assert_array_equal(cleaned.triangles, mesh.triangles[:1])
+
+
+def test_cleaning_compacts_component_area_batches_and_preserves_order(monkeypatch):
+    batch_size = 2
+    monkeypatch.setattr(mesh_cleaning, "_FACE_BATCH_SIZE", batch_size)
+
+    vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
+    faces = []
+    for index in range(25):
+        vertices.append([0.0, float(index + 1), 0.0])
+        faces.append([0, 1, len(vertices) - 1])
+    for face_count in (2, 3):
+        start = len(vertices)
+        vertices.extend([[4, 0, 0], [5, 0, 0]])
+        for index in range(face_count):
+            height = (1, -1, 2)[index]
+            vertices.append([4, height, 0])
+            third_vertex = len(vertices) - 1
+            faces.append(
+                [start, start + 1, third_vertex] if index == 0 else [start + 1, start, third_vertex]
+            )
+    for _ in range(80):
+        start = len(vertices)
+        vertices.extend([[0, 0, 0], [1, 0, 0], [0, 1, 0]])
+        faces.append([start, start + 1, start + 2])
+
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    original_bincount = np.bincount
+    minlength_values = []
+
+    def recording_bincount(values, *, weights=None, minlength=0):
+        minlength_values.append(minlength)
+        return original_bincount(values, weights=weights, minlength=minlength)
+
+    monkeypatch.setattr(mesh_cleaning.np, "bincount", recording_bincount)
+    settings = {"min_triangle_area": 0.0, "min_component_area": 1.0}
+
+    cleaned = clean_mesh(mesh, settings)
+    assert len(minlength_values) == (len(mesh.faces) + batch_size - 1) // batch_size
+    assert max(minlength_values) <= batch_size
+    minlength_values.clear()
+    expected = _reference_clean_mesh(mesh, settings)
+
+    np.testing.assert_array_equal(cleaned.vertices, expected.vertices)
+    np.testing.assert_array_equal(cleaned.faces, expected.faces)
+    assert len(cleaned.faces) == 30
 
 
 def test_cleaning_zero_threshold_preserves_thin_faces_and_removes_collinear_faces():
