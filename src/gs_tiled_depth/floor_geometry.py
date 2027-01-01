@@ -79,19 +79,20 @@ def replace_patches(
         merged_faces=0,
         filled_faces=0,
     )
-    original_mask = mask.copy()
-    selected = faces[mask]
-    if not len(selected):
-        return vertices, selected, metrics
-    unsafe = _unsafe_faces(vertices, selected)
-    preserved = selected[unsafe]
+    original_selected = faces[mask]
+    if not len(original_selected):
+        return vertices, original_selected, metrics
+    unsafe = _unsafe_faces(vertices, original_selected)
     if unsafe.any():
+        preserved = original_selected[unsafe]
         metrics["excluded_faces"] = len(preserved)
         mask[mask] = ~unsafe
-        selected = selected[~unsafe]
+        selected = original_selected[~unsafe]
         if not len(selected):
             metrics["rejected_patches"] += 1
             return vertices, preserved, metrics
+    else:
+        selected = original_selected
     shared = np.zeros(len(vertices), dtype=bool)
     shared[faces[~mask]] = True
     # Group by shared vertices using local vertex indices so graph stays O(|selected|).
@@ -160,7 +161,7 @@ def replace_patches(
         metrics["replaced_patches"] += 1
         metrics["moved_vertices"] += int(np.count_nonzero(delta))
         metrics["replaced_area"] += float(_upward(points, local).sum() * 0.5)
-    return updated, faces[original_mask], metrics
+    return updated, original_selected, metrics
 
 
 def fit_terrain_planes(points, faces, fixed, voxel_size, origin, *, original=None, metrics=None):

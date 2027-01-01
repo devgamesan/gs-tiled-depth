@@ -1244,3 +1244,34 @@ def test_plan_visibility_cameras_closed_room_and_backend_parity():
         for (c2w_g, w2c_g), (c2w_c, w2c_c) in zip(cams_gpu, cams_cpu, strict=True):
             np.testing.assert_allclose(c2w_g, c2w_c, rtol=1e-5, atol=1e-5)
             np.testing.assert_allclose(w2c_g, w2c_c, rtol=1e-5, atol=1e-5)
+
+
+def test_semantic_breakdown_sorted_unique_indices_match_boolean_mask():
+    from gs_tiled_depth.semantic_inference import (
+        FLOOR_ID,
+        OBSTACLE_ID,
+        STAIRS_ID,
+        UNKNOWN_ID,
+        WALL_ID,
+        semantic_breakdown,
+    )
+
+    areas = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float64)
+    labels = np.array([FLOOR_ID, WALL_ID, STAIRS_ID, STAIRS_ID, OBSTACLE_ID, UNKNOWN_ID])
+    confs = np.array([0.9, 0.9, 0.9, 0.9, 0.8, 0.9], dtype=np.float32)
+    views = np.array([2, 2, 1, 3, 2, 3], dtype=np.int32)
+
+    unsorted_repeated = np.array([4, 2, 0, 2, 3, 4, 1, 0], dtype=np.int64)
+    mask = np.zeros(len(areas), dtype=bool)
+    mask[unsorted_repeated] = True
+
+    from_mask = semantic_breakdown(mask, areas, labels, confs, views, 0.5, 2, veto_stairs=True)
+    from_unique = semantic_breakdown(
+        np.unique(unsorted_repeated), areas, labels, confs, views, 0.5, 2, veto_stairs=True
+    )
+    assert from_unique == from_mask
+    # Face 2 is STAIRS_ID with views=1 (< 2) so only face 3 (area 4.0) counts.
+    assert from_unique["stairs_frac"] == pytest.approx(4.0 / 15.0)
+
+    empty = semantic_breakdown(np.array([], dtype=np.int64), areas, labels, confs, views, 0.5, 2)
+    assert empty["stairs_frac"] == 0.0

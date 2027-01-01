@@ -226,10 +226,10 @@ def replace_floor_with_boxes(
                 del mask
                 continue
             if n_world is None or d_world is None:
-                raw_iter.append((mask, None, None))
+                raw_iter.append((mask, None, None, None))
             else:
                 nw = np.asarray(n_world, dtype=np.float64)
-                raw_iter.append((mask, nw[order], float(d_world + origin @ nw)))
+                raw_iter.append((mask, nw[order], float(d_world + origin @ nw), None))
     elif used_predetected and predetected_floors is not None:
         emit(
             f"[floor_box] reusing {len(predetected_floors)} predetected floor candidates "
@@ -240,18 +240,21 @@ def replace_floor_with_boxes(
             if not np.any(mask):
                 continue
             if n_world is None or d_world is None:
-                raw_iter.append((mask, None, None))
+                raw_iter.append((mask, None, None, None))
             else:
                 nw = np.asarray(n_world, dtype=np.float64)
-                raw_iter.append((mask, nw[order], float(d_world + origin @ nw)))
+                raw_iter.append((mask, nw[order], float(d_world + origin @ nw), None))
     else:
         emit(f"[floor_box] detecting flat floors across {len(faces):,} faces")
-        raw_iter = detect_floors(vertices, faces, voxel_size)
+        raw_iter = detect_floors(vertices, faces, voxel_size, include_groups=True)
 
     cos25 = float(np.cos(np.deg2rad(25.0)))
-    raw_candidates: list[tuple[int, str, np.ndarray, np.ndarray, float]] = []
+    raw_candidates: list[
+        tuple[int, str, np.ndarray, np.ndarray, float, list[np.ndarray] | None]
+    ] = []
     smooth_terrain_comps: list[tuple[int, str, np.ndarray, float]] = []
-    for raw_idx, (mask, normal, offset) in enumerate(raw_iter, start=1):
+    pos_upward_areas = np.maximum(upward_areas, 0.0) if use_floor_veto else None
+    for raw_idx, (mask, normal, offset, groups) in enumerate(raw_iter, start=1):
         summary["detected"] = True
         if normal is None or offset is None:
             flat_mask = mask & (upward_areas > cos25 * total_areas)
@@ -278,19 +281,16 @@ def replace_floor_with_boxes(
                         },
                     )
                     continue
-                t_mask = np.zeros(len(faces), dtype=bool)
-                t_mask[t_comp_ids] = True
                 if (
                     use_floor_veto
                     and not (used_predetected and predetected_vetoed)
                     and semantic_data is not None
                     and semantic_settings is not None
+                    and pos_upward_areas is not None
                 ):
-                    from ..semantic_inference import semantic_breakdown
-
                     sem = semantic_breakdown(
-                        t_mask,
-                        np.maximum(upward_areas, 0.0),
+                        np.unique(t_comp_ids),
+                        pos_upward_areas,
                         semantic_data["labels"],
                         semantic_data["confidences"],
                         semantic_data["views"],
@@ -321,17 +321,26 @@ def replace_floor_with_boxes(
                     f_slope = float(np.degrees(np.arccos(np.clip(fn[1], -1.0, 1.0))))
                     f_res_p95 = float(np.percentile(np.abs(t_centers @ fn + fd), 95))
                     if f_slope <= max_slope_deg and f_res_p95 <= max_res_p95:
+                        t_mask = np.zeros(len(faces), dtype=bool)
+                        t_mask[t_comp_ids] = True
                         raw_candidates.append(
-                            (raw_idx, f"{raw_idx}.t{t_idx}", t_mask, fn, float(fd))
+                            (raw_idx, f"{raw_idx}.t{t_idx}", t_mask, fn, float(fd), [t_comp_ids])
                         )
                         continue
                 smooth_terrain_comps.append((raw_idx, f"{raw_idx}.s{t_idx}", t_comp_ids, t_area))
             continue
         raw_candidates.append(
-            (raw_idx, str(raw_idx), mask, np.asarray(normal, dtype=np.float64), float(offset))
+            (
+                raw_idx,
+                str(raw_idx),
+                mask,
+                np.asarray(normal, dtype=np.float64),
+                float(offset),
+                groups,
+            )
         )
 
-    for cand_idx, cand_label, mask, normal, offset in raw_candidates:
+    for cand_idx, cand_label, mask, normal, offset, groups in raw_candidates:
         use_mask = mask
         if (
             use_floor_veto
@@ -339,39 +348,57 @@ def replace_floor_with_boxes(
             and non_floor_face_mask is not None
             and semantic_data is not None
             and semantic_settings is not None
+            and pos_upward_areas is not None
         ):
-            sem = semantic_breakdown(
-                mask,
-                np.maximum(upward_areas, 0.0),
-                semantic_data["labels"],
-                semantic_data["confidences"],
-                semantic_data["views"],
-                min_conf,
-                min_views,
-                veto_stairs=True,
+            cand_groups = (
+                groups
+                if groups is not None
+                else _region_connected_components(vertices, faces, np.flatnonzero(mask))
             )
-            if (
-                sem["known_frac"] >= 0.15
-                and sem["non_floor_frac_of_known"] >= 0.5
-                and sem["floor_frac_of_known"] < 0.2
-            ):
-                summary["vetoed_candidates"] += 1
-                _record_rejection(
-                    summary,
-                    "semantic_veto",
-                    {"candidate": cand_label, "faces": int(mask.sum())},
+            surviving_groups: list[np.ndarray] = []
+            for g_idx, group_ids in enumerate(cand_groups, start=1):
+                sem = semantic_breakdown(
+                    np.unique(group_ids),
+                    pos_upward_areas,
+                    semantic_data["labels"],
+                    semantic_data["confidences"],
+                    semantic_data["views"],
+                    min_conf,
+                    min_views,
+                    veto_stairs=True,
                 )
-                emit(f"[floor_box] candidate {cand_label} rejected: semantic_veto")
+                if (
+                    sem["known_frac"] >= 0.15
+                    and sem["non_floor_frac_of_known"] >= 0.5
+                    and sem["floor_frac_of_known"] < 0.2
+                ):
+                    group_label = f"{cand_label}.{g_idx}" if len(cand_groups) > 1 else cand_label
+                    summary["vetoed_candidates"] += 1
+                    _record_rejection(
+                        summary,
+                        "semantic_veto",
+                        {"candidate": group_label, "faces": int(len(group_ids))},
+                    )
+                    emit(f"[floor_box] candidate {group_label} rejected: semantic_veto")
+                    continue
+                surviving_groups.append(group_ids)
+            if not surviving_groups:
                 continue
-            veto_faces = mask & non_floor_face_mask
+            if len(surviving_groups) == len(cand_groups):
+                surviving_mask = mask
+            else:
+                surviving_mask = np.zeros(len(faces), dtype=bool)
+                for group_ids in surviving_groups:
+                    surviving_mask[group_ids] = True
+            veto_faces = surviving_mask & non_floor_face_mask
             summary["vetoed_faces"] += int(veto_faces.sum())
-            use_mask = mask & ~veto_faces
+            use_mask = surviving_mask & ~veto_faces
             if not np.any(use_mask):
                 summary["vetoed_candidates"] += 1
                 _record_rejection(
                     summary,
                     "semantic_veto",
-                    {"candidate": cand_label, "faces": int(mask.sum())},
+                    {"candidate": cand_label, "faces": int(surviving_mask.sum())},
                 )
                 emit(f"[floor_box] candidate {cand_label} rejected: semantic_veto (all faces)")
                 continue

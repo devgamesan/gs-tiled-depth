@@ -418,7 +418,7 @@ def semantic_breakdown(
     *,
     veto_stairs: bool = False,
 ) -> dict[str, Any]:
-    """Compute trusted semantic area fractions over a boolean face mask."""
+    """Compute trusted semantic area fractions over a boolean mask or 1D face index array."""
     m_areas = areas[mask]
     total = float(m_areas.sum())
     if total <= 0:
@@ -428,6 +428,7 @@ def semantic_breakdown(
             "known_frac": 0.0,
             "non_floor_frac_of_known": 0.0,
             "floor_frac_of_known": 0.0,
+            "stairs_frac": 0.0,
         }
     trusted = (
         (labels[mask] != UNKNOWN_ID) & (confidences[mask] >= min_conf) & (views[mask] >= min_views)
@@ -449,6 +450,7 @@ def semantic_breakdown(
         "known_frac": known_area / total,
         "non_floor_frac_of_known": non_floor_known / known_area if known_area > 0 else 0.0,
         "floor_frac_of_known": floor_known / known_area if known_area > 0 else 0.0,
+        "stairs_frac": class_areas["stairs"] / total,
     }
 
 
