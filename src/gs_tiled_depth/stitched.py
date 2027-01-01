@@ -225,6 +225,8 @@ def _build_generation_metadata(
         }
     if up_axis == "Z":
         generation["up_axis"] = "Z"
+    else:
+        generation["up_y_to_z_transform_algorithm"] = 2
     if selected_tiles is not None:
         generation["selected_tiles"] = sorted(selected_tiles)
     generation["tsdf_projection_algorithm"] = 2

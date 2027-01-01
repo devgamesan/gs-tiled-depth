@@ -9,8 +9,8 @@ import numpy as np
 _UP_Y_TO_Z = np.asarray(
     (
         (1.0, 0.0, 0.0),
-        (0.0, 2.220446049250313e-16, -0.9999999999999998),
-        (0.0, 0.9999999999999998, 2.220446049250313e-16),
+        (0.0, 0.0, -1.0),
+        (0.0, 1.0, 0.0),
     ),
     dtype=np.float64,
 )
@@ -43,16 +43,27 @@ def _normalize_scene_bounds(minimum, maximum, up_axis: str):
         rotated_minimum = np.asarray((minimum[0], -maximum[2], minimum[1]), dtype=np.float64)
         rotated_maximum = np.asarray((maximum[0], -minimum[2], maximum[1]), dtype=np.float64)
     else:
-        rotated_minimum = minimum
-        rotated_maximum = maximum
-    scene_center = (rotated_minimum + rotated_maximum) / 2.0
-    scale = 2.0 / float(np.max(rotated_maximum - rotated_minimum))
-    return (
-        scene_center,
-        scale,
-        (rotated_minimum - scene_center) * scale,
-        (rotated_maximum - scene_center) * scale,
-    )
+        rotated_minimum = np.asarray(minimum, dtype=np.float64)
+        rotated_maximum = np.asarray(maximum, dtype=np.float64)
+    if not (np.isfinite(rotated_minimum).all() and np.isfinite(rotated_maximum).all()):
+        raise ValueError("scene bounds must be finite")
+    if np.any(rotated_maximum < rotated_minimum):
+        raise ValueError("scene bounds are inverted")
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        longest_span = float(np.max(rotated_maximum - rotated_minimum))
+        if not math.isfinite(longest_span) or longest_span <= 0.0:
+            raise ValueError("scene bounds have no finite positive spatial extent")
+        scene_center = (rotated_minimum + rotated_maximum) / 2.0
+        if not np.isfinite(scene_center).all():
+            raise ValueError("scene normalization center is non-finite")
+        scale = 2.0 / longest_span
+        if not math.isfinite(scale) or scale <= 0.0:
+            raise ValueError("scene normalization scale is non-finite")
+        normalized_minimum = (rotated_minimum - scene_center) * scale
+        normalized_maximum = (rotated_maximum - scene_center) * scale
+        if not (np.isfinite(normalized_minimum).all() and np.isfinite(normalized_maximum).all()):
+            raise ValueError("normalized scene bounds are non-finite")
+    return scene_center, scale, normalized_minimum, normalized_maximum
 
 
 def _selection_positions(data, indices, transform, center, scale, dimensions):
