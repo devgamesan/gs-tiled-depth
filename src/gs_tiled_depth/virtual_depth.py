@@ -263,7 +263,9 @@ def _valid_depth(depth, alpha, near, far, alpha_threshold):
     return torch.isfinite(depth) & (depth >= near) & (depth <= far) & (alpha >= alpha_threshold)
 
 
-def _mask_depth_to_tile_core(depth, intrinsic, world_to_camera, lower, upper, dimensions):
+def _mask_depth_to_tile_core(
+    depth, intrinsic, world_to_camera, lower, upper, dimensions, upper_inclusive=None
+):
     rows, columns = np.nonzero(depth)
     if not len(rows):
         return depth
@@ -279,7 +281,10 @@ def _mask_depth_to_tile_core(depth, intrinsic, world_to_camera, lower, upper, di
     world_points = camera_points @ np.linalg.inv(world_to_camera).T
     keep = np.ones(len(rows), dtype=bool)
     for axis in range(dimensions):
-        keep &= (world_points[:, axis] >= lower[axis]) & (world_points[:, axis] < upper[axis])
+        if upper_inclusive is not None and bool(upper_inclusive[axis]):
+            keep &= (world_points[:, axis] >= lower[axis]) & (world_points[:, axis] <= upper[axis])
+        else:
+            keep &= (world_points[:, axis] >= lower[axis]) & (world_points[:, axis] < upper[axis])
     masked = np.zeros_like(depth)
     masked[rows[keep], columns[keep]] = values[keep]
     return masked

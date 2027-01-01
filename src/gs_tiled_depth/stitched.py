@@ -55,13 +55,16 @@ from .tiling import (
     _shared_grid_seam_metrics,
     _tile_gaussian_buckets_2d,
     _tile_gaussian_buckets_3d,
-    _tile_grid,
-    _tile_grid_3d,
+    _tile_grid_spec,
+    _tile_grid_spec_3d,
+    _TileGridSpec,
 )
 from .tiling import _tile_core_count as _tile_core_count
 from .tiling import _tile_core_count_3d as _tile_core_count_3d
 from .tiling import _tile_gaussian_indices as _tile_gaussian_indices
 from .tiling import _tile_gaussian_indices_3d as _tile_gaussian_indices_3d
+from .tiling import _tile_grid as _tile_grid
+from .tiling import _tile_grid_3d as _tile_grid_3d
 from .virtual_depth import DEFAULT_NBV_SETTINGS, _resolve_median_backend
 from .virtual_depth import _camera_matrices as _camera_matrices
 from .virtual_depth import _fibonacci_directions as _fibonacci_directions
@@ -92,10 +95,86 @@ def _tile_cache_key(run_hash: str, key: tuple[int, ...]) -> str:
 def _stitched_cache_key(run_hash: str, tsdf_backend: str) -> str:
     return hashlib.sha256(
         json.dumps(
-            {"run": run_hash, "stitched_mesh": 2 if tsdf_backend == "shared_grid" else 1},
+            {"run": run_hash, "stitched_mesh": 3 if tsdf_backend == "shared_grid" else 1},
             sort_keys=True,
         ).encode()
     ).hexdigest()
+
+
+def _shared_grid_tile_summary(tile_report: dict[str, Any]) -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        "tile": tile_report["tile"],
+        "status": tile_report["status"],
+        "core_gaussians": int(tile_report["core_gaussians"]),
+        "rendered_gaussians": int(tile_report["rendered_gaussians"]),
+        "valid_depth_pixels": int(tile_report["valid_depth_pixels"]),
+        "faces": int(tile_report["faces"]),
+    }
+    for field in (
+        "faces_before_tile_simplification",
+        "faces_after_tile_simplification",
+        "tile_simplification_seconds",
+    ):
+        if field in tile_report:
+            summary[field] = tile_report[field]
+    gpu_peak = tile_report.get("gpu_peak_memory_bytes")
+    if gpu_peak is not None:
+        summary["historical_gpu_peak_memory_bytes"] = gpu_peak
+        summary["historical_gpu_peak_memory_scope"] = tile_report.get(
+            "gpu_peak_memory_scope", "tile"
+        )
+    return summary
+
+
+def _reused_shared_grid_tile_reports(
+    saved_summaries: list[dict[str, Any]] | None,
+    tile_keys: list[tuple[int, ...]],
+    core_counts: dict[tuple[int, ...], int],
+    candidate_indices: dict[tuple[int, ...], np.ndarray],
+) -> list[dict[str, Any]]:
+    if saved_summaries is not None:
+        reports = []
+        for entry in saved_summaries:
+            report: dict[str, Any] = {
+                "tile": entry["tile"],
+                "checkpoint_reused": True,
+                "status": entry.get("status", "integrated-into-shared-grid"),
+                "core_gaussians": int(entry.get("core_gaussians", 0)),
+                "rendered_gaussians": int(entry.get("rendered_gaussians", 0)),
+                "valid_depth_pixels": int(entry.get("valid_depth_pixels", 0)),
+                "faces": int(entry.get("faces", 0)),
+                "elapsed_seconds": 0.0,
+                "gpu_peak_memory_bytes": None,
+                "gpu_peak_memory_scope": "tile",
+                "historical_gpu_peak_memory_bytes": entry.get("historical_gpu_peak_memory_bytes"),
+                "historical_gpu_peak_memory_scope": entry.get("historical_gpu_peak_memory_scope"),
+            }
+            for field in (
+                "faces_before_tile_simplification",
+                "faces_after_tile_simplification",
+                "tile_simplification_seconds",
+            ):
+                if field in entry:
+                    report[field] = entry[field]
+            reports.append(report)
+        return reports
+    return [
+        {
+            "tile": list(key),
+            "checkpoint_reused": True,
+            "status": "integrated-into-shared-grid",
+            "core_gaussians": int(core_counts.get(key, 0)),
+            "rendered_gaussians": int(len(candidate_indices.get(key, ()))),
+            "valid_depth_pixels": 0,
+            "faces": 0,
+            "elapsed_seconds": 0.0,
+            "gpu_peak_memory_bytes": None,
+            "gpu_peak_memory_scope": "tile",
+            "historical_gpu_peak_memory_bytes": None,
+            "historical_gpu_peak_memory_scope": None,
+        }
+        for key in tile_keys
+    ]
 
 
 def _build_generation_metadata(
@@ -143,7 +222,7 @@ def _build_generation_metadata(
 ) -> dict[str, Any]:
     generation: dict[str, Any] = {
         "algorithm": 3,
-        "tile_assignment": 2,
+        "tile_assignment": 3,
         "input_sha256": source_sha256,
         "tile_size": tile_size,
         "overlap": overlap,
@@ -366,6 +445,7 @@ def _reconstruct_single_tile(
                         "shared_core_lower": lower,
                         "shared_core_upper": upper,
                         "shared_dimensions": len(key),
+                        "shared_upper_inclusive": np.isposinf(clip_upper[: len(key)]),
                     }
                     if tsdf_backend == "shared_grid"
                     else (
@@ -387,7 +467,7 @@ def _reconstruct_single_tile(
                     profiler.record("tile_clipping", time.perf_counter() - clip_started)
             rendered_count = int(len(indices))
             if tsdf_backend == "shared_grid":
-                status = "integrated-into-shared-grid"
+                status = "integrated-into-shared-grid" if valid_pixels else "empty-depth"
             elif len(faces):
                 status = "completed"
             elif not valid_pixels:
@@ -472,6 +552,8 @@ def _extract_shared_grid_mesh(
     normalized_voxel_size: float,
     seam_plane_tolerance_voxels: float,
     profiler: RunProfiler | None,
+    *,
+    grid_bounds: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any], float]:
     if profiler is not None:
         profiler.set_stage("mesh_extraction")
@@ -481,13 +563,16 @@ def _extract_shared_grid_mesh(
     shared_mesh = None
     try:
         shared_mesh = shared_volume.extract_triangle_mesh()
-        vertices = np.asarray(shared_mesh.vertices, dtype=np.float64)
-        faces = np.asarray(shared_mesh.triangles, dtype=np.int64)
+        vertices = np.array(shared_mesh.vertices, dtype=np.float64, copy=True)
+        faces = np.array(shared_mesh.triangles, dtype=np.int64, copy=True)
     except RuntimeError as exc:
         if "Tensor has shape {0}" not in str(exc):
             raise
         vertices = np.empty((0, 3), dtype=np.float64)
         faces = np.empty((0, 3), dtype=np.int64)
+    finally:
+        del shared_mesh, shared_volume
+        _trim_free_heap_pages()
     extraction_seconds = time.perf_counter() - extraction_started
     if profiler is not None:
         profiler.record("mesh_extraction", extraction_seconds)
@@ -500,6 +585,7 @@ def _extract_shared_grid_mesh(
         tiles,
         len(next(iter(tiles))) if tiles else 2,
         normalized_voxel_size * seam_plane_tolerance_voxels,
+        grid_bounds=grid_bounds,
     )
     seam_metrics: dict[str, Any] = {
         "welded_pairs": 0,
@@ -508,8 +594,6 @@ def _extract_shared_grid_mesh(
         "shared_grid": True,
         "mesh_topology": {"stitched": shared_grid_topology},
     }
-    del shared_mesh, shared_volume
-    _trim_free_heap_pages()
     return vertices, faces, seam_metrics, extraction_seconds
 
 
@@ -572,18 +656,28 @@ def _assemble_stitched_mesh(
     weld_match_tolerance_voxels: float,
     seam_plane_tolerance_voxels: float,
     profiler: RunProfiler | None,
+    grid_bounds: tuple[np.ndarray, np.ndarray] | None = None,
+    preloaded_stitched: tuple[np.ndarray, np.ndarray, dict[str, Any]] | None = None,
+    skip_stitched_lookup: bool = False,
+    shared_grid_tile_summaries: list[dict[str, Any]] | None = None,
 ) -> _AssembledStitchedMesh:
     if profiler is not None:
         profiler.set_stage("stitched_checkpoint_lookup")
     stitch_started = time.perf_counter()
     stitched_path = run_root / "stitched.npz"
     stitched_key = _stitched_cache_key(run_hash, tsdf_backend)
-    stitched = _load_tile(stitched_path, stitched_key) if stitched_path.exists() else None
+    if preloaded_stitched is not None:
+        stitched = preloaded_stitched
+    elif skip_stitched_lookup:
+        stitched = None
+    else:
+        stitched = _load_tile(stitched_path, stitched_key) if stitched_path.exists() else None
     checkpoint_reused = stitched is not None
     report_timings: dict[str, float] = {}
     stitch_topology_elapsed: dict[str, float] = {}
     if stitched is not None:
         vertices, faces, seam_metrics = stitched
+        seam_metrics.pop("shared_grid_tiles", None)
         del stitched
         shared_volume_owner.clear()
         log_message("[stitch] reusing stitched mesh checkpoint")
@@ -595,11 +689,17 @@ def _assemble_stitched_mesh(
             normalized_voxel_size,
             seam_plane_tolerance_voxels,
             profiler,
+            grid_bounds=grid_bounds,
         )
         report_timings["mesh_extraction_seconds"] = extraction_seconds
         if profiler is not None:
             profiler.set_stage("stitched_checkpoint_write")
-        _save_tile(stitched_path, stitched_key, vertices, faces, seam_metrics)
+        stored_metadata = (
+            {**seam_metrics, "shared_grid_tiles": shared_grid_tile_summaries}
+            if shared_grid_tile_summaries is not None
+            else seam_metrics
+        )
+        _save_tile(stitched_path, stitched_key, vertices, faces, stored_metadata)
     else:
         vertices, faces, seam_metrics = _stitch_tile_checkpoints(
             tile_paths,
@@ -1047,13 +1147,13 @@ def _build_tile_grid_and_metadata(
     float | None,
     np.ndarray | None,
     np.ndarray | None,
-    dict,
+    _TileGridSpec,
     dict,
     str,
     Path,
     Path | None,
 ]:
-    """Normalize scene bounds, build 2D/3D tile grid, and compute generation metadata."""
+    """Normalize scene bounds, build 2D/3D tile grid spec, and compute generation metadata."""
     normalization_started = time.perf_counter()
     log_message(f"[normalization] normalizing scene and building tile grid (up={cfg.up_axis})")
     normalization_center, normalization_scale, normalized_minimum, normalized_maximum = (
@@ -1099,7 +1199,7 @@ def _build_tile_grid_and_metadata(
                 )
                 * normalized_voxel_size
             )
-        tiles = _tile_grid_3d(
+        grid_spec = _tile_grid_spec_3d(
             normalized_minimum,
             normalized_maximum,
             normalized_tile_size,
@@ -1116,7 +1216,7 @@ def _build_tile_grid_and_metadata(
         vertical_overlap = float(cfg.tiling.get("vertical_overlap", 0.0))
         vertical_grid_origin = float(cfg.tiling.get("vertical_grid_origin", 0.0))
         normalized_vertical_origin = None
-        tiles = _tile_grid(
+        grid_spec = _tile_grid_spec(
             normalized_minimum,
             normalized_maximum,
             normalized_tile_size,
@@ -1195,7 +1295,7 @@ def _build_tile_grid_and_metadata(
         normalized_vertical_origin,
         horizontal_origin,
         normalized_overlaps,
-        tiles,
+        grid_spec,
         generation,
         run_hash,
         run_root,
@@ -1207,7 +1307,7 @@ def _select_tile_gaussians(
     cfg: _StitchedRunConfig,
     data: Any,
     active_indices: np.ndarray | None,
-    tiles: dict,
+    grid_spec: _TileGridSpec,
     coordinate_transform: np.ndarray,
     normalization_center: np.ndarray,
     normalization_scale: float,
@@ -1221,12 +1321,14 @@ def _select_tile_gaussians(
     run_root: Path,
     artifact_dir: Path | None,
     profiler: RunProfiler | None,
-) -> tuple[list[tuple[int, ...]], dict, dict]:
+) -> tuple[list[tuple[int, ...]], dict, dict, dict]:
     """Bucket active Gaussians into 2D/3D tiles and validate selected tiles / artifacts."""
     if profiler is not None:
         profiler.set_stage("tile_selection")
     tile_selection_started = time.perf_counter()
-    log_message(f"[tile selection] finding Gaussian candidates in {len(tiles):,} grid tiles")
+    log_message(
+        f"[tile selection] finding Gaussian candidates in {grid_spec.total_tiles:,} grid tiles"
+    )
     normalized_positions = _selection_positions(
         data,
         active_indices,
@@ -1240,52 +1342,40 @@ def _select_tile_gaussians(
     support_half_extents, eligible_gaussians = _gaussian_support_half_extents(
         data, active_indices, normalization_scale, cfg.up_axis
     )
-    grid_coords = np.asarray(list(tiles.keys()), dtype=np.int64)
-    grid_bounds = (grid_coords.min(axis=0), grid_coords.max(axis=0))
+    grid_bounds = (grid_spec.low, grid_spec.high)
+    selected_set = set(selected_tiles) if selected_tiles is not None else None
     if cfg.use_3d_tiling:
-        assert horizontal_origin is not None
-        assert normalized_vertical_origin is not None
-        assert vertical_tile_size is not None
         assert normalized_overlaps is not None
-        tile_origin = np.asarray((*horizontal_origin, normalized_vertical_origin), dtype=np.float64)
-        tile_sizes = np.asarray(
-            (
-                normalized_tile_size,
-                normalized_tile_size,
-                vertical_tile_size * normalization_scale,
-            ),
-            dtype=np.float64,
-        )
         core_counts, candidate_indices = _tile_gaussian_buckets_3d(
             normalized_positions,
-            tile_origin,
-            tile_sizes,
+            grid_spec.origin,
+            grid_spec.sizes,
             normalized_overlaps,
             active_indices,
             support_half_extents,
             eligible_gaussians,
             grid_bounds,
+            selected_tiles=selected_set,
         )
     else:
-        first_key = next(iter(tiles))
-        origin = tiles[first_key][0] - np.asarray(first_key) * normalized_tile_size
         core_counts, candidate_indices = _tile_gaussian_buckets_2d(
             normalized_positions[:, 0],
             normalized_positions[:, 1],
-            origin,
+            grid_spec.origin,
             normalized_tile_size,
             normalized_overlap,
             active_indices,
             support_half_extents,
             eligible_gaussians,
             grid_bounds,
+            selected_tiles=selected_set,
         )
     del normalized_positions, support_half_extents, eligible_gaussians
-    tile_keys = sorted(tiles.keys() & candidate_indices.keys())
-    if selected_tiles is not None:
-        if not selected_tiles or not set(selected_tiles).issubset(tile_keys):
+    tile_keys = sorted(key for key in candidate_indices if grid_spec.contains(key))
+    if selected_set is not None:
+        if not selected_set or not selected_set.issubset(tile_keys):
             raise ValueError("Selected tiles must have Gaussian candidates")
-        tile_keys = sorted(set(selected_tiles))
+        tile_keys = sorted(selected_set)
 
     if artifact_dir is not None:
         if (run_root / "stitched.npz").exists() or any(run_root.glob("tile-*.npz")):
@@ -1298,12 +1388,13 @@ def _select_tile_gaussians(
                 "Use a new output name for save_maps."
             ) from exc
 
+    tiles = grid_spec.materialize(tile_keys)
     if profiler is not None:
         profiler.record("tile_selection", time.perf_counter() - tile_selection_started)
         profiler.buffers(
             tile_candidate_indices=sum(indices.nbytes for indices in candidate_indices.values())
         )
-    return tile_keys, core_counts, candidate_indices
+    return tile_keys, tiles, core_counts, candidate_indices
 
 
 def _run_tile_loop(
@@ -1451,6 +1542,7 @@ def _run_postprocess_and_write_output(
     source_origin: np.ndarray,
     mesh_topology: dict,
     tiles: dict,
+    grid_spec: _TileGridSpec | None = None,
     coordinate_transform: np.ndarray,
     normalization_scale: float,
     semantic_context: dict | None,
@@ -1486,9 +1578,14 @@ def _run_postprocess_and_write_output(
         for axis in range(3 if cfg.use_3d_tiling else 2):
             column = coordinate_transform[axis]
             output_axis = int(np.argmax(np.abs(column)))
-            cuts = {float(clip_high[axis]) for _, _, _, clip_high in tiles.values()}
+            cuts = {
+                float(cut)
+                for _, _, clip_low, clip_high in tiles.values()
+                for cut in (clip_low[axis], clip_high[axis])
+                if np.isfinite(cut)
+            }
             seam_planes[output_axis] = np.sort(
-                np.asarray([cut for cut in cuts if np.isfinite(cut)])
+                np.asarray(sorted(cuts), dtype=np.float64)
                 * column[output_axis]
                 / normalization_scale
             )
@@ -1603,7 +1700,7 @@ def _run_postprocess_and_write_output(
             "status": "completed",
             "tiling_mode": "3d" if cfg.use_3d_tiling else "2d",
             "tile_count": len(tile_reports),
-            "grid_tile_count": len(tiles),
+            "grid_tile_count": grid_spec.total_tiles if grid_spec is not None else len(tiles),
             "checkpoint_reused_tiles": sum(tile["checkpoint_reused"] for tile in tile_reports),
             "tiles": tile_reports,
             "tile_cache_directory": str(run_root),
@@ -1656,7 +1753,7 @@ def _reconstruct_stitched(
         normalized_vertical_origin,
         horizontal_origin,
         normalized_overlaps,
-        tiles,
+        grid_spec,
         generation,
         run_hash,
         run_root,
@@ -1682,11 +1779,11 @@ def _reconstruct_stitched(
 
     try:
         coordinate_transform = _UP_Y_TO_Z if cfg.up_axis == "Y" else np.eye(3)
-        tile_keys, core_counts, candidate_indices = _select_tile_gaussians(
+        tile_keys, tiles, core_counts, candidate_indices = _select_tile_gaussians(
             cfg,
             data,
             active_indices,
-            tiles,
+            grid_spec,
             coordinate_transform,
             normalization_center,
             normalization_scale,
@@ -1708,24 +1805,57 @@ def _reconstruct_stitched(
             # capture_tile is only invoked when capture is set; ty cannot narrow closure variables.
             capture(stage, key, points, faces)  # ty: ignore[not-callable]
 
-        tile_reports, tile_paths, run_gpu_peak_memory_bytes, shared_volume_owner = _run_tile_loop(
-            cfg,
-            tile_keys,
-            tiles,
-            core_counts,
-            candidate_indices,
-            data=data,
-            normalized_minimum=normalized_minimum,
-            normalized_maximum=normalized_maximum,
-            normalization_center=normalization_center,
-            normalization_scale=normalization_scale,
-            normalized_voxel_size=normalized_voxel_size,
-            run_root=run_root,
-            run_hash=run_hash,
-            artifact_dir=artifact_dir,
-            capture=capture,
-            capture_tile=capture_tile,
-            profiler=profiler,
+        preloaded_stitched = None
+        checked_shared_stitched = (
+            cfg.tsdf_backend == "shared_grid" and artifact_dir is None and capture is None
+        )
+        if checked_shared_stitched:
+            stitched_path = run_root / "stitched.npz"
+            stitched_key_check = _stitched_cache_key(run_hash, cfg.tsdf_backend)
+            if stitched_path.exists():
+                preloaded_stitched = _load_tile(stitched_path, stitched_key_check)
+
+        if preloaded_stitched is not None:
+            saved_summaries = preloaded_stitched[2].get("shared_grid_tiles")
+            tile_reports = _reused_shared_grid_tile_reports(
+                saved_summaries, tile_keys, core_counts, candidate_indices
+            )
+            tile_paths = {}
+            run_gpu_peak_memory_bytes = 0
+            shared_volume_owner = []
+            cfg.report["tile_depth_generation_seconds"] = 0.0
+            if profiler is not None:
+                profiler.record("tile_depth_generation", 0.0)
+            del candidate_indices, core_counts
+            log_message(
+                f"[tiles] skipping {len(tile_keys):,} shared_grid tiles (stitched checkpoint hit)"
+            )
+        else:
+            tile_reports, tile_paths, run_gpu_peak_memory_bytes, shared_volume_owner = (
+                _run_tile_loop(
+                    cfg,
+                    tile_keys,
+                    tiles,
+                    core_counts,
+                    candidate_indices,
+                    data=data,
+                    normalized_minimum=normalized_minimum,
+                    normalized_maximum=normalized_maximum,
+                    normalization_center=normalization_center,
+                    normalization_scale=normalization_scale,
+                    normalized_voxel_size=normalized_voxel_size,
+                    run_root=run_root,
+                    run_hash=run_hash,
+                    artifact_dir=artifact_dir,
+                    capture=capture,
+                    capture_tile=capture_tile,
+                    profiler=profiler,
+                )
+            )
+        shared_grid_tile_summaries = (
+            [_shared_grid_tile_summary(report) for report in tile_reports]
+            if cfg.tsdf_backend == "shared_grid" and preloaded_stitched is None
+            else None
         )
         assembled = _assemble_stitched_mesh(
             run_root=run_root,
@@ -1741,6 +1871,10 @@ def _reconstruct_stitched(
             weld_match_tolerance_voxels=cfg.weld_match_tolerance_voxels,
             seam_plane_tolerance_voxels=cfg.seam_plane_tolerance_voxels,
             profiler=profiler,
+            grid_bounds=(grid_spec.low, grid_spec.high),
+            preloaded_stitched=preloaded_stitched,
+            skip_stitched_lookup=checked_shared_stitched,
+            shared_grid_tile_summaries=shared_grid_tile_summaries,
         )
         cfg.report["stitched_checkpoint_reused"] = assembled.checkpoint_reused
         cfg.report.update(assembled.report_timings)
@@ -1792,6 +1926,7 @@ def _reconstruct_stitched(
             source_origin=source_origin,
             mesh_topology=mesh_topology,
             tiles=tiles,
+            grid_spec=grid_spec,
             coordinate_transform=coordinate_transform,
             normalization_scale=normalization_scale,
             semantic_context=semantic_context,

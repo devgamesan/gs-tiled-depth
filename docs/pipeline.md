@@ -33,7 +33,9 @@ The normalized scene is divided into horizontal 2D tiles or XYZ 3D tiles.
 Neighboring tiles overlap so both can reconstruct geometry near their shared
 edge. Each tile has a core, the central region it owns in the final assembly.
 Gaussians whose opacity-aware 3D support intersects a tile's expanded region
-are assigned to that tile.
+are assigned to that tile. Assignment tests each Gaussian's axis-aligned support
+bounding box against the expanded tile bounds, which is a conservative
+approximation of the oriented ellipsoid.
 
 ## 4. Per-tile virtual depth rendering (GPU)
 

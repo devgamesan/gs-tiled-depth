@@ -295,14 +295,23 @@ def test_shared_grid_releases_volume_before_checkpoint_write(tmp_path: Path) -> 
 
     owner = [FakeVolume()]
     owner_lengths_at_save: list[int] = []
+    owner_lengths_at_topology: list[int] = []
     real_save_tile = stitched._save_tile
+    real_edge_topology_counts = stitched.edge_topology_counts
 
     def spy_save_tile(path, key, vertices, faces, metrics):
         owner_lengths_at_save.append(len(owner))
         real_save_tile(path, key, vertices, faces, metrics)
 
+    def spy_topology(faces, vertex_count):
+        owner_lengths_at_topology.append(len(owner))
+        return real_edge_topology_counts(faces, vertex_count)
+
     profiler = _RecordingProfiler()
-    with patch.object(stitched, "_save_tile", side_effect=spy_save_tile):
+    with (
+        patch.object(stitched, "_save_tile", side_effect=spy_save_tile),
+        patch.object(stitched, "edge_topology_counts", side_effect=spy_topology),
+    ):
         assembled = stitched._assemble_stitched_mesh(
             run_root=run_root,
             run_hash=run_hash,
@@ -319,6 +328,7 @@ def test_shared_grid_releases_volume_before_checkpoint_write(tmp_path: Path) -> 
             profiler=profiler,  # type: ignore[arg-type]
         )
 
+    assert owner_lengths_at_topology == [0]
     assert owner_lengths_at_save == [0]
     assert assembled.checkpoint_reused is False
     assert "mesh_extraction_seconds" in assembled.report_timings

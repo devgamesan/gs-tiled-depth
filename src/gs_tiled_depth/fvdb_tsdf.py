@@ -320,9 +320,14 @@ class FvdbSparseTsdfVolume:
 
         vertices = vertices_t.cpu().numpy().astype(np.float64, copy=False)
         # fVDB marching_cubes emits opposite winding relative to Open3D ScalableTSDFVolume;
-        # swap the last two indices so outward normals face the camera consistently.
-        faces = faces_t.cpu().numpy().astype(np.int64, copy=False)[:, [0, 2, 1]].copy()
-        del vertices_t, faces_t
+        # swap the last two indices directly into one C-contiguous int64 output so outward
+        # normals face the camera consistently.
+        faces_src = faces_t.cpu().numpy()
+        faces = np.empty(faces_src.shape, dtype=np.int64, order="C")
+        faces[:, 0] = faces_src[:, 0]
+        faces[:, 1] = faces_src[:, 2]
+        faces[:, 2] = faces_src[:, 1]
+        del faces_src, vertices_t, faces_t
         return vertices, faces
 
     def release(self) -> None:
