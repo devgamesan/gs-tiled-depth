@@ -699,6 +699,9 @@ def _run_patch_pass(
             local_global = orig_v_ids[surv_local]
             mapped_shared = _shared_remap[local_global]
             is_priv = mapped_shared < 0
+            shared_errors = part_verr_list[0]
+            assert shared_errors is not None
+            np.maximum.at(shared_errors, mapped_shared[~is_priv], out_verr[~is_priv])
             n_priv = int(np.count_nonzero(is_priv))
             out_map = np.empty(len(surv_local), dtype=np.int64)
             out_map[~is_priv] = mapped_shared[~is_priv]

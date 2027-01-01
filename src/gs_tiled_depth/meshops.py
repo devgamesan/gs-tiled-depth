@@ -589,6 +589,7 @@ def _compute_postprocess_stage_keys(
         if name == "simplification" and str(stage.get("mode", "ratio")) == "tolerance":
             key_settings = {
                 **key_settings,
+                "_tolerance_simplification_version": 1,
                 "_meters_per_unit": float(config["scene"]["meters_per_unit"]),
                 "_up_axis": config["scene"]["up_axis"],
                 **(

@@ -1079,3 +1079,41 @@ def test_evidence_lazy_skip_on_full_reuse_and_released_after_last_consumer(monke
     )
     assert reused == ["cleaning", "hole_filling", "smoothing"]
     assert built["n"] == 0
+
+
+def test_tolerance_simplification_key_invalidates_previous_geometry():
+    from gs_tiled_depth import meshops
+
+    config = _base_config()
+    simplification = config["pipelines"]["mesh_postprocess"]["simplification"]
+    simplification.update(
+        enabled=True,
+        mode="tolerance",
+        target_face_ratio=0.5,
+        target_face_count=None,
+        preserve_border=True,
+        partitioned=False,
+    )
+    enabled = [("simplification", meshops.simplify_mesh, simplification)]
+    current = meshops._compute_postprocess_stage_keys(
+        enabled,
+        "base",
+        config,
+        remeshing_enabled=False,
+        post_plane_flattening=False,
+        shrinkwrap_enabled=False,
+        stairs_enabled=False,
+        stairs_mode="flatten",
+        seam_planes=None,
+        seam_tolerance=0.0,
+    )["simplification"]
+    legacy_settings = {
+        **simplification,
+        "_meters_per_unit": float(config["scene"]["meters_per_unit"]),
+        "_up_axis": config["scene"]["up_axis"],
+    }
+    legacy = meshops._postprocess_stage_key(
+        "base", "simplification", legacy_settings, config, stairs_enabled=False
+    )
+
+    assert current != legacy
