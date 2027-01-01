@@ -804,20 +804,33 @@ def _build_postprocess_inputs(
         or post.get("local_shrinkwrap", {}).get("enabled", False)
         or any(pf.get(k, False) for k in ("floor", "walls", "ceiling"))
     ):
-        # Fill the centered evidence in batches without retaining a second
-        # full copy of the Gaussian positions through postprocessing.
-        count = data.count if active_indices is None else len(active_indices)
-        hole_positions = np.empty((count, 3), dtype=np.float32)
-        for start in range(0, count, 250_000):
-            batch = slice(start, start + 250_000)
-            rows = batch if active_indices is None else active_indices[batch]
-            hole_positions[batch] = data.positions_at(rows)
-        hole_positions -= np.asarray(source_origin, dtype=np.float32)
-        hole_evidence = {
-            "positions": hole_positions,
-            "tolerance": HOLE_EVIDENCE_TOLERANCE_VOXELS * voxel_size,
-        }
-        del hole_positions
+        data_owner: list[Any] = [data, active_indices]
+        origin_f32 = np.asarray(source_origin, dtype=np.float32)
+        tolerance = HOLE_EVIDENCE_TOLERANCE_VOXELS * voxel_size
+
+        def _build_evidence() -> dict[str, Any] | None:
+            if not data_owner:
+                return None
+            owned_data, owned_indices = data_owner
+            data_owner.clear()
+            try:
+                # Fill the centered evidence in batches without retaining a second
+                # full copy of the Gaussian positions through postprocessing.
+                count = owned_data.count if owned_indices is None else len(owned_indices)
+                hole_positions = np.empty((count, 3), dtype=np.float32)
+                for start in range(0, count, 250_000):
+                    batch = slice(start, start + 250_000)
+                    rows = batch if owned_indices is None else owned_indices[batch]
+                    hole_positions[batch] = owned_data.positions_at(rows)
+                hole_positions -= origin_f32
+                return {
+                    "positions": hole_positions,
+                    "tolerance": tolerance,
+                }
+            finally:
+                del owned_data, owned_indices
+
+        hole_evidence = {"_source_owner": [_build_evidence]}
     return semantic_context, hole_evidence
 
 
@@ -1546,7 +1559,8 @@ def _run_postprocess_and_write_output(
     coordinate_transform: np.ndarray,
     normalization_scale: float,
     semantic_context: dict | None,
-    hole_evidence: dict | None,
+    hole_evidence: dict | None = None,
+    evidence_source_owner: list[Callable[[], dict | None]] | None = None,
     capture: Callable[[str, tuple[int, ...] | None, np.ndarray, np.ndarray], None] | None,
     capture_mesh: Callable[[str, Any], None],
     tile_reports: list[dict],
@@ -1589,6 +1603,17 @@ def _run_postprocess_and_write_output(
                 * column[output_axis]
                 / normalization_scale
             )
+    evidence_source: Callable[[], dict | None] | None = None
+    if evidence_source_owner:
+        evidence_source = evidence_source_owner.pop()
+    elif hole_evidence is not None:
+        owned_evidence = [hole_evidence]
+        hole_evidence = None
+
+        def _take_evidence() -> dict | None:
+            return owned_evidence.pop() if owned_evidence else None
+
+        evidence_source = _take_evidence
     mesh = apply_pipeline(
         None,
         config,
@@ -1604,13 +1629,14 @@ def _run_postprocess_and_write_output(
         profiler=profiler,
         mesh_source=lambda: mesh_owner.pop(),
         source_origin=source_origin,
-        evidence=hole_evidence,
+        evidence_source=evidence_source,
         stage_completed=capture_mesh if capture is not None else None,
         semantic_context=semantic_context,
         seam_planes=seam_planes,
         seam_tolerance=cfg.voxel_size * cfg.seam_plane_tolerance_voxels,
         device=str(cfg.device),
     )
+    evidence_source = None
     cfg.report["postprocess_checkpoint_reused_stages"] = postprocess_reused_stages
     if profiler is not None:
         for stage_name, elapsed in stage_elapsed.items():
@@ -1910,6 +1936,10 @@ def _reconstruct_stitched(
             source_origin=source_origin,
             device=cfg.device,
         )
+        evidence_source_owner = (
+            hole_evidence.pop("_source_owner", None) if hole_evidence is not None else None
+        )
+        hole_evidence = None
         del data, active_indices
         _trim_free_heap_pages()
 
@@ -1930,7 +1960,8 @@ def _reconstruct_stitched(
             coordinate_transform=coordinate_transform,
             normalization_scale=normalization_scale,
             semantic_context=semantic_context,
-            hole_evidence=hole_evidence,
+            hole_evidence=None,
+            evidence_source_owner=evidence_source_owner,
             capture=capture,
             capture_mesh=capture_mesh,
             tile_reports=tile_reports,

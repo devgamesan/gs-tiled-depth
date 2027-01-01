@@ -638,3 +638,449 @@ def test_check_vetos_requires_local_evidence_for_large_opening():
         **common,
     )
     assert veto_near is None
+
+
+@pytest.mark.parametrize("method", ["occupancy_closing", "local_sdf"])
+@pytest.mark.parametrize("sign_rule", ["consensus", "flood_fill", "normal", "raycast"])
+def test_methods_and_sign_rules_on_closed_and_open_meshes(method: str, sign_rule: str) -> None:
+    # Off-grid extents avoid placing cube faces at exact ud == 0.0 voxel planes
+    # where local_sdf (normal/raycast) yields -0.0 corners in Marching Cubes.
+    cube = _subdivided_box((0.77, 0.77, 0.77), subdivisions=2)
+    cfg = default_local_shrinkwrap_settings()
+    cfg.update(
+        {
+            "enabled": True,
+            "method": method,
+            "sign_rule": sign_rule,
+            "auto_propose_candidates": False,
+            "component_ids": [0],
+            "closing_radius_voxels": 0,
+            "max_surface_error": 0.08,
+        }
+    )
+    m_closed: dict = {}
+    out_closed = shrinkwrap_mesh(cube, cfg, voxel_size=0.04, metrics=m_closed, log=lambda _: None)
+    assert m_closed["accepted_regions"] == 1
+    assert out_closed.is_watertight
+    assert "sign_comparison" in m_closed["regions"][0]
+
+    sheet = _make_open_sheet()
+    m_open: dict = {}
+    out_open = shrinkwrap_mesh(sheet, cfg, voxel_size=0.04, metrics=m_open, log=lambda _: None)
+    if sign_rule in {"consensus", "flood_fill"}:
+        assert out_open is sheet
+        assert m_open["skipped_regions"] == 1
+        assert m_open["regions"][0]["reason"] == "ambiguous_sign_open_sheet"
+    else:
+        assert "sign_comparison" in m_open["regions"][0]
+
+
+def test_local_sdf_zero_closing_cube_interior_has_no_positive_sign_flip(monkeypatch) -> None:
+    from gs_tiled_depth import local_shrinkwrap as lsw
+
+    cube = _subdivided_box((0.8, 0.8, 0.8), subdivisions=2)
+    orig_extract = lsw._extract_vbg_mesh
+    captured_interior_positive: list[int] = []
+
+    def spy_extract(sdf, origin, local_voxel, trunc_voxels=3.0):
+        # Points well inside the closed cube (|x|,|y|,|z| <= 0.30 < 0.40 - 2.5*0.04)
+        # must never be positive inside the extraction band.
+        nx, ny, nz = sdf.shape
+        xs = origin[0] + np.arange(nx) * local_voxel
+        ys = origin[1] + np.arange(ny) * local_voxel
+        zs = origin[2] + np.arange(nz) * local_voxel
+        gx, gy, gz = np.meshgrid(xs, ys, zs, indexing="ij")
+        deep_inside = (np.abs(gx) <= 0.29) & (np.abs(gy) <= 0.29) & (np.abs(gz) <= 0.29)
+        captured_interior_positive.append(int(np.count_nonzero(deep_inside & (sdf > 0.0))))
+        return orig_extract(sdf, origin, local_voxel, trunc_voxels=trunc_voxels)
+
+    monkeypatch.setattr(lsw, "_extract_vbg_mesh", spy_extract)
+    for sign_rule in ("normal", "raycast", "flood_fill", "consensus"):
+        captured_interior_positive.clear()
+        res = lsw._evaluate_region_field(
+            np.asarray(cube.vertices, dtype=np.float64),
+            np.asarray(cube.faces, dtype=np.int64),
+            np.array([-0.4, -0.4, -0.4]),
+            np.array([0.4, 0.4, 0.4]),
+            local_voxel=0.04,
+            overlap_voxels=3,
+            closing_radius_voxels=0,
+            method="local_sdf",
+            sign_rule=sign_rule,
+            min_sign_agreement=0.7,
+            max_active_voxels=2_000_000,
+            max_region_extent=2.0,
+            remove_internal_faces=True,
+        )
+        assert res["status"] == "extracted"
+        assert captured_interior_positive == [0]
+
+
+def test_propose_candidates_deduplicates_clusters_and_reports_omissions(monkeypatch) -> None:
+    from gs_tiled_depth import local_shrinkwrap as lsw
+
+    mesh = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+
+    # 65 clustered duplicates at origin + 1 isolated far-away duplicate.
+    centers_clustered = np.vstack((np.zeros((65, 3)), np.array([[50.0, 0.0, 0.0]])))
+    monkeypatch.setattr(
+        lsw,
+        "validate_mesh_topology",
+        lambda *_a, **_kw: {
+            "is_valid_open_manifold": False,
+            "counts": {"degenerate_faces": 0},
+            "_details": {
+                "boundary_loops": [],
+                "face_centers": centers_clustered,
+                "non_manifold_edges": [],
+                "self_intersection_pairs": [],
+                "duplicate_face_ids": np.arange(len(centers_clustered), dtype=np.int64),
+                "t_junctions": [],
+            },
+        },
+    )
+    prop = lsw.propose_shrinkwrap_candidates(
+        mesh, {"auto_propose_candidates": True}, voxel_size=0.05
+    )
+    assert prop["proposed_total"] == 2
+    assert prop["truncated"] is False
+    assert prop["incomplete"] is False
+    assert prop["omitted_defect_count"] == 0
+
+    # 70 distinct far-away duplicates -> 64 kept, 6 omitted, incomplete + truncated marked True.
+    centers_distinct = np.column_stack(
+        (np.arange(70, dtype=np.float64) * 5.0, np.zeros(70), np.zeros(70))
+    )
+    monkeypatch.setattr(
+        lsw,
+        "validate_mesh_topology",
+        lambda *_a, **_kw: {
+            "is_valid_open_manifold": False,
+            "counts": {"degenerate_faces": 0},
+            "_details": {
+                "boundary_loops": [],
+                "face_centers": centers_distinct,
+                "non_manifold_edges": [],
+                "self_intersection_pairs": [],
+                "duplicate_face_ids": np.arange(len(centers_distinct), dtype=np.int64),
+                "t_junctions": [],
+            },
+        },
+    )
+    prop2 = lsw.propose_shrinkwrap_candidates(
+        mesh, {"auto_propose_candidates": True, "max_regions": 80}, voxel_size=0.05
+    )
+    assert prop2["proposed_total"] == 64
+    assert prop2["omitted_defect_count"] == 6
+    assert prop2["omitted_defects"] == {"duplicate_face": 6}
+    assert prop2["incomplete"] is True
+    assert prop2["truncated"] is True
+
+
+def test_component_identity_persists_and_tainted_component_is_skipped(monkeypatch) -> None:
+    from gs_tiled_depth import local_shrinkwrap as lsw
+
+    comp0 = _subdivided_box((0.5, 0.5, 0.5), subdivisions=1)  # 48 faces (rank 0)
+    comp1 = trimesh.creation.box(extents=(0.5, 0.5, 0.5))  # 12 faces (rank 1)
+    comp1.apply_translation([5.0, 0.0, 0.0])
+    combined = trimesh.Trimesh(
+        vertices=np.vstack((comp0.vertices, comp1.vertices)),
+        faces=np.vstack((comp0.faces, comp1.faces + len(comp0.vertices))),
+        process=False,
+    )
+
+    seen_targets: list[tuple[str, float]] = []
+
+    def fake_eval(cand, work_v, work_f, **kwargs):
+        labels = kwargs["orig_comp_labels"]
+        cid = int(cand["component_id"])
+        in_roi = labels == cid
+        mean_x = float(work_v[work_f[in_roi]].mean())
+        seen_targets.append((cand["id"], mean_x))
+        # Replace comp0 (48 faces) with a tiny 4-face tetrahedron so comp1 becomes larger.
+        if cid == 0:
+            small_v = np.array(
+                [[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 0.1]],
+                dtype=np.float64,
+            )
+            small_f = np.array([[0, 1, 2], [0, 1, 3], [1, 2, 3], [2, 0, 3]], dtype=np.int64)
+            return {
+                "entry": {"id": cand["id"], "status": "accepted"},
+                "status": "accepted",
+                "cand_v": small_v,
+                "cand_f": small_f,
+                "in_roi_mask": in_roi,
+                "box_min": cand["min"],
+                "box_max": cand["max"],
+                "pad_world": 0.1,
+                "shift_max": 0.0,
+                "internal_faces_removed": 0,
+                "elapsed": 0.0,
+            }
+        return {
+            "entry": {"id": cand["id"], "status": "skipped", "reason": "checked"},
+            "status": "skipped",
+            "box_min": cand["min"],
+            "box_max": cand["max"],
+            "pad_world": 0.1,
+            "elapsed": 0.0,
+        }
+
+    monkeypatch.setattr(lsw, "_evaluate_candidate_on_snapshot", fake_eval)
+    cfg = default_local_shrinkwrap_settings()
+    cfg.update({"enabled": True, "auto_propose_candidates": False, "component_ids": [0, 1]})
+    lsw.shrinkwrap_mesh(combined, cfg, max_workers=1, log=lambda _: None)
+    # comp1 must still target its original geometry near x=5.0, NOT replaced comp0 near x=0.
+    assert seen_targets[0][0] == "component_0"
+    assert seen_targets[1][0] == "component_1"
+    assert seen_targets[1][1] > 1.0
+
+    # When an explicit region edit overlaps comp1, comp1 must be skipped as modified.
+    def fake_eval_overlap(cand, work_v, work_f, **kwargs):
+        if cand["kind"] == "explicit_region":
+            in_roi = lsw._faces_in_aabb(work_v, work_f, cand["min"], cand["max"])
+            return {
+                "entry": {"id": cand["id"], "status": "accepted"},
+                "status": "accepted",
+                "cand_v": work_v[work_f[in_roi][0]].copy(),
+                "cand_f": np.array([[0, 1, 2]], dtype=np.int64),
+                "in_roi_mask": in_roi,
+                "box_min": cand["min"],
+                "box_max": cand["max"],
+                "pad_world": 0.1,
+                "shift_max": 0.0,
+                "internal_faces_removed": 0,
+                "elapsed": 0.0,
+            }
+        raise AssertionError("tainted component must not be evaluated")
+
+    monkeypatch.setattr(lsw, "_evaluate_candidate_on_snapshot", fake_eval_overlap)
+    monkeypatch.setattr(
+        lsw,
+        "_clip_and_weld_roi_patch",
+        lambda wv, outer_f, cv, cf, _bmin, _bmax, _wt: (
+            np.vstack((wv, cv)),
+            np.vstack((outer_f, cf + len(wv))),
+            0,
+        ),
+    )
+    cfg2 = default_local_shrinkwrap_settings()
+    cfg2.update(
+        {
+            "enabled": True,
+            "auto_propose_candidates": False,
+            "regions": [{"min": [4.5, -0.5, -0.5], "max": [5.5, 0.5, 0.5]}],
+            "component_ids": [1],
+        }
+    )
+    metrics2: dict = {}
+    lsw.shrinkwrap_mesh(combined, cfg2, max_workers=1, metrics=metrics2, log=lambda _: None)
+    assert metrics2["regions"][1]["status"] == "skipped"
+    assert metrics2["regions"][1]["reason"] == "component_modified_by_earlier_edit"
+
+
+def test_distant_or_zero_length_free_space_does_not_bypass_opening_guard() -> None:
+    from gs_tiled_depth import local_shrinkwrap as lsw
+
+    verts = np.array(
+        [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [0.0, 2.0, 0.0]],
+        dtype=np.float64,
+    )
+    faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+    cfg = lsw._resolve_settings({})
+    common = dict(
+        cfg=cfg,
+        cand={"kind": "explicit_region"},
+        orig_local_vertices=verts,
+        orig_local_faces=faces,
+        cand_vertices=verts,
+        cand_faces=faces,
+        orig_scene=None,
+        in_roi_mask=np.ones(2, dtype=bool),
+        protected_face_mask=None,
+        semantic_data=None,
+        evidence=None,
+        local_voxel=0.03,
+    )
+    # Distant free-space point must NOT bypass veto.
+    veto_pt = lsw._check_vetos(
+        free_space_points=np.array([[100.0, 100.0, 100.0]], dtype=np.float64),
+        free_space_rays=None,
+        **common,
+    )
+    assert veto_pt is not None and veto_pt.startswith("unverified_large_opening:")
+
+    # Zero-length segment inside box must NOT bypass veto.
+    veto_zero = lsw._check_vetos(
+        free_space_points=None,
+        free_space_rays=np.array([[[1.0, 1.0, 0.0], [1.0, 1.0, 0.0]]], dtype=np.float64),
+        **common,
+    )
+    assert veto_zero is not None and veto_zero.startswith("unverified_large_opening:")
+
+    # Distant ray must NOT bypass veto.
+    veto_far_ray = lsw._check_vetos(
+        free_space_points=None,
+        free_space_rays=np.array([[[50.0, 50.0, 50.0], [51.0, 50.0, 50.0]]], dtype=np.float64),
+        **common,
+    )
+    assert veto_far_ray is not None and veto_far_ray.startswith("unverified_large_opening:")
+
+    # Local valid segment intersecting the box bypasses the unverified opening guard.
+    # (No new closure triangles are added here, so clearance/ray block passes.)
+    class _ZeroDistScene:
+        def compute_distance(self, pts):
+            import open3d as o3d
+
+            return o3d.core.Tensor(np.zeros(len(pts), dtype=np.float32), o3d.core.Dtype.Float32)
+
+    local_common = {**common, "orig_scene": _ZeroDistScene()}
+    veto_local = lsw._check_vetos(
+        free_space_points=None,
+        free_space_rays=np.array([[[1.0, 1.0, -1.0], [1.0, 1.0, 1.0]]], dtype=np.float64),
+        **local_common,
+    )
+    assert veto_local is None
+
+
+def test_voxel_budget_int64_overflow_stops_before_meshgrid(monkeypatch) -> None:
+    from gs_tiled_depth import local_shrinkwrap as lsw
+
+    cube = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+
+    def fail_meshgrid(*_a, **_kw):
+        raise AssertionError("np.meshgrid must not be called on voxel budget overflow")
+
+    monkeypatch.setattr(lsw.np, "meshgrid", fail_meshgrid)
+    # 2,097,152^3 == 2^63, which wraps negative in signed int64!
+    res = lsw._evaluate_region_field(
+        np.asarray(cube.vertices, dtype=np.float64),
+        np.asarray(cube.faces, dtype=np.int64),
+        np.array([-1.0, -1.0, -1.0]),
+        np.array([1.0, 1.0, 1.0]),
+        local_voxel=2.0 / 2_097_152.0,
+        overlap_voxels=3,
+        closing_radius_voxels=1,
+        method="occupancy_closing",
+        sign_rule="consensus",
+        min_sign_agreement=0.7,
+        max_active_voxels=2_000_000,
+        max_region_extent=10.0,
+        remove_internal_faces=True,
+    )
+    assert res["status"] == "skipped"
+    assert res["reason"] == "budget_exhausted_voxels"
+    assert res["required_voxels"] is None or res["required_voxels"] > 2_000_000
+
+
+def test_occupancy_closing_skips_full_grid_sign_buffers(monkeypatch) -> None:
+    from gs_tiled_depth import local_shrinkwrap as lsw
+
+    cube = _subdivided_box((0.8, 0.8, 0.8), subdivisions=2)
+    orig_ones = lsw.np.ones
+    orig_zeros = lsw.np.zeros
+    large_sign_allocs: list[tuple[str, tuple[int, ...], str]] = []
+
+    def spy_ones(shape, dtype=None, **kw):
+        sz = int(np.prod(shape)) if isinstance(shape, tuple) else int(shape)
+        dt = np.dtype(dtype) if dtype is not None else np.dtype(np.float64)
+        if sz >= 10_000 and dt == np.float64 and (not isinstance(shape, tuple) or len(shape) == 1):
+            large_sign_allocs.append(("ones", (sz,), str(dt)))
+        return orig_ones(shape, dtype=dtype, **kw)
+
+    def spy_zeros(shape, dtype=None, **kw):
+        sz = int(np.prod(shape)) if isinstance(shape, tuple) else int(shape)
+        dt = np.dtype(dtype) if dtype is not None else np.dtype(np.float64)
+        if sz >= 10_000 and dt == np.bool_ and (not isinstance(shape, tuple) or len(shape) == 1):
+            large_sign_allocs.append(("zeros", (sz,), str(dt)))
+        return orig_zeros(shape, dtype=dtype, **kw)
+
+    monkeypatch.setattr(lsw.np, "ones", spy_ones)
+    monkeypatch.setattr(lsw.np, "zeros", spy_zeros)
+    res = lsw._evaluate_region_field(
+        np.asarray(cube.vertices, dtype=np.float64),
+        np.asarray(cube.faces, dtype=np.int64),
+        np.array([-0.4, -0.4, -0.4]),
+        np.array([0.4, 0.4, 0.4]),
+        local_voxel=0.04,
+        overlap_voxels=3,
+        closing_radius_voxels=1,
+        method="occupancy_closing",
+        sign_rule="consensus",
+        min_sign_agreement=0.7,
+        max_active_voxels=2_000_000,
+        max_region_extent=2.0,
+        remove_internal_faces=True,
+    )
+    assert res["status"] == "extracted"
+    assert large_sign_allocs == []
+
+
+def test_serial_16_candidates_evaluated_once_and_commit_timer_excludes_eval(monkeypatch) -> None:
+    import time
+
+    from gs_tiled_depth import local_shrinkwrap as lsw
+
+    mesh = trimesh.creation.box(extents=(2.0, 2.0, 2.0))
+    n_cands = 16
+    candidates = [
+        {
+            "id": f"r_{i}",
+            "kind": "explicit_region",
+            "source": "explicit_region",
+            "min": np.array([-1.0, -1.0, -1.0]),
+            "max": np.array([1.0, 1.0, 1.0]),
+        }
+        for i in range(n_cands)
+    ]
+    monkeypatch.setattr(
+        lsw,
+        "propose_shrinkwrap_candidates",
+        lambda *_a, **_kw: {
+            "candidates": candidates,
+            "proposed_total": n_cands,
+            "truncated": False,
+            "incomplete": False,
+            "omitted_defects": {},
+            "omitted_defect_count": 0,
+            "topology_report": {},
+        },
+    )
+    eval_calls = {"n": 0}
+
+    def fake_eval(cand, work_v, work_f, **_kw):
+        eval_calls["n"] += 1
+        time.sleep(0.005)
+        in_roi = np.zeros(len(work_f), dtype=bool)
+        in_roi[0] = True
+        return {
+            "entry": {"id": cand["id"], "status": "accepted"},
+            "status": "accepted",
+            "cand_v": work_v[work_f[0]].copy(),
+            "cand_f": np.array([[0, 1, 2]], dtype=np.int64),
+            "in_roi_mask": in_roi,
+            "box_min": cand["min"],
+            "box_max": cand["max"],
+            "pad_world": 0.1,
+            "shift_max": 0.0,
+            "internal_faces_removed": 0,
+            "elapsed": 0.005,
+        }
+
+    monkeypatch.setattr(lsw, "_evaluate_candidate_on_snapshot", fake_eval)
+    monkeypatch.setattr(
+        lsw,
+        "_clip_and_weld_roi_patch",
+        lambda wv, outer_f, cv, cf, _bmin, _bmax, _wt: (
+            np.vstack((wv, cv)),
+            np.vstack((outer_f, cf + len(wv))),
+            0,
+        ),
+    )
+
+    metrics: dict = {}
+    lsw.shrinkwrap_mesh(mesh, {"enabled": True}, max_workers=1, metrics=metrics, log=lambda _: None)
+    assert eval_calls["n"] == 16
+    assert metrics["accepted_regions"] == 16
+    assert metrics["phase_timings"]["region_eval_seconds"] >= 0.05
+    assert metrics["phase_timings"]["commit_seconds"] < 0.05

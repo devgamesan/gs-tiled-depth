@@ -251,7 +251,7 @@ def _run_stage(args, config: dict) -> None:
     mesh = load_mesh(source)
     _log(f"[{stage_name}] started vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
     source_path: Path | None = None
-    source_ply = None
+    source_ply_meta: dict[str, Any] | None = None
     if args.command in ("fill-holes", "flatten-planes"):
         evidence = None
         if getattr(args, "source", None) is not None:
@@ -265,6 +265,13 @@ def _run_stage(args, config: dict) -> None:
                 "positions": np.asarray(source_ply.positions, dtype=np.float32),
                 "tolerance": HOLE_EVIDENCE_TOLERANCE_VOXELS * voxel_size,
             }
+            if args.command == "flatten-planes" and semantic_enabled:
+                source_ply_meta = {
+                    "minimum": np.asarray(source_ply.minimum, dtype=np.float64).copy(),
+                    "maximum": np.asarray(source_ply.maximum, dtype=np.float64).copy(),
+                    "source_sha256": source_ply.source_sha256,
+                }
+            del source_ply
         elif args.command == "fill-holes":
             _log("[hole_filling] no source PLY given: surface evidence checks are skipped")
     if args.command == "fill-holes":
@@ -277,15 +284,15 @@ def _run_stage(args, config: dict) -> None:
             from .gaussian_geometry import _UP_Y_TO_Z, _normalize_scene_bounds
             from .semantic_inference import reproject_semantic_labels, run_semantic_inference
 
-            assert source_path is not None and source_ply is not None
+            assert source_path is not None and source_ply_meta is not None
             normalization_center, normalization_scale, _, _ = _normalize_scene_bounds(
-                source_ply.minimum, source_ply.maximum, scene_up_axis
+                source_ply_meta["minimum"], source_ply_meta["maximum"], scene_up_axis
             )
             coordinate_transform = _UP_Y_TO_Z if scene_up_axis == "Y" else np.eye(3)
             vdepth = config["pipelines"]["reconstruction"]["virtual_depth"]
             semantic_context = {
                 "ply_path": source_path,
-                "source_sha256": source_ply.source_sha256,
+                "source_sha256": source_ply_meta["source_sha256"],
                 "active_indices": None,
                 "normalization_center": normalization_center,
                 "normalization_scale": normalization_scale,
@@ -300,6 +307,7 @@ def _run_stage(args, config: dict) -> None:
                 "source_origin": np.zeros(3, dtype=np.float64),
                 "device": args.device,
             }
+            del source_ply_meta
             semantic_sidecar = run_semantic_inference(
                 mesh, semantic_settings, semantic_context, log=_log
             )
@@ -421,6 +429,7 @@ def _run_shrinkwrap(args, config: dict) -> None:
             "positions": np.asarray(source_ply.positions, dtype=np.float32),
             "tolerance": HOLE_EVIDENCE_TOLERANCE_VOXELS * voxel_size,
         }
+        del source_ply
 
     _log(f"[input] loading {source}")
     mesh = load_mesh(source)
