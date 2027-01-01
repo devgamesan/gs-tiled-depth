@@ -436,6 +436,9 @@ def _postprocess_stage_key(
         "voxel_size": float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"]),
     }
     if stage_name == "semantic":
+        from .semantic_inference.sidecar import _SIDECAR_SCHEMA_VERSION
+
+        payload["semantic_schema_version"] = _SIDECAR_SCHEMA_VERSION
         payload["stairs_enabled"] = bool(stairs_enabled)
         if stairs_mode != "flatten":
             payload["stairs_mode"] = stairs_mode

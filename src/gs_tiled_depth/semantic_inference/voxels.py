@@ -38,6 +38,24 @@ def _depth_edge_weight(
     return (valid & (max_jump <= thresh)).astype(np.float32)
 
 
+def _popcount_u32(arr: np.ndarray) -> np.ndarray:
+    """Count set bits per row across a uint32 array of shape (..., W) -> int32 (...)."""
+    x = np.asarray(arr, dtype=np.uint32)
+    x = x - ((x >> np.uint32(1)) & np.uint32(0x55555555))
+    x = (x & np.uint32(0x33333333)) + ((x >> np.uint32(2)) & np.uint32(0x33333333))
+    x = (x + (x >> np.uint32(4))) & np.uint32(0x0F0F0F0F)
+    counts = (x * np.uint32(0x01010101)) >> np.uint32(24)
+    return counts.sum(axis=-1, dtype=np.int32)
+
+
+def _pad_mask_width(masks: np.ndarray, width: int) -> np.ndarray:
+    if masks.shape[1] == width:
+        return masks
+    out = np.zeros((masks.shape[0], width), dtype=np.uint32)
+    out[:, : masks.shape[1]] = masks
+    return out
+
+
 class _VoxelFieldAccumulator:
     """Incrementally aggregate per-view semantic predictions into a sparse voxel grid."""
 
@@ -61,12 +79,14 @@ class _VoxelFieldAccumulator:
         self._weights: np.ndarray | None = None
         self._normals: np.ndarray | None = None
         self._counts: np.ndarray | None = None
+        self._masks: np.ndarray | None = None
         self._pending_keys: list[np.ndarray] = []
         self._pending_scores: list[np.ndarray] = []
         self._pending_weights: list[np.ndarray] = []
         self._pending_normals: list[np.ndarray] = []
-        self._pending_counts: list[np.ndarray] = []
+        self._pending_masks: list[np.ndarray] = []
         self._pending_voxel_count = 0
+        self._next_station_id = 0
 
     def add_view(
         self,
@@ -80,7 +100,18 @@ class _VoxelFieldAccumulator:
         cam_normals: np.ndarray,
         coarse_probs: np.ndarray,
         conf: np.ndarray,
+        station_id: int | None = None,
     ) -> None:
+        if station_id is None:
+            sid = self._next_station_id
+            self._next_station_id += 1
+        else:
+            sid = int(station_id)
+            if sid < 0:
+                raise ValueError(f"station_id must be >= 0 (got {sid})")
+            if sid >= self._next_station_id:
+                self._next_station_id = sid + 1
+
         mask = valid & edge_ok
         if self.stride > 1:
             sub = np.zeros_like(mask, dtype=bool)
@@ -123,7 +154,7 @@ class _VoxelFieldAccumulator:
         wt = w[keep]
         nr = n_src[keep].astype(np.float32) * w[keep, None]
 
-        # Deduplicate voxels within each view to bound CPU RAM and count unique views directly.
+        # Deduplicate voxels within each view to bound CPU RAM and track station bitmasks.
         order_v = (
             np.ascontiguousarray(ijk, dtype=np.int32)
             .view([("i", np.int32), ("j", np.int32), ("k", np.int32)])
@@ -143,12 +174,15 @@ class _VoxelFieldAccumulator:
         v_weights = np.bincount(vid, weights=wt[perm_v], minlength=nv).astype(np.float32)
         v_normals = np.zeros((nv, 3), dtype=np.float32)
         np.add.at(v_normals, vid, nr[perm_v])
+        word_idx = sid >> 5
+        v_masks = np.zeros((nv, word_idx + 1), dtype=np.uint32)
+        v_masks[:, word_idx] = np.uint32(1) << np.uint32(sid & 31)
 
         self._pending_keys.append(ijk_s[new_v])
         self._pending_scores.append(v_scores)
         self._pending_weights.append(v_weights)
         self._pending_normals.append(v_normals)
-        self._pending_counts.append(np.ones(nv, dtype=np.int32))
+        self._pending_masks.append(v_masks)
         self._pending_voxel_count += nv
         if self._pending_voxel_count >= self.compact_threshold:
             self._compact()
@@ -170,21 +204,24 @@ class _VoxelFieldAccumulator:
             if self._normals is None
             else [self._normals, *self._pending_normals]
         )
-        counts_parts = (
-            self._pending_counts if self._counts is None else [self._counts, *self._pending_counts]
+        masks_parts = (
+            self._pending_masks if self._masks is None else [self._masks, *self._pending_masks]
         )
+        max_width = max(part.shape[1] for part in masks_parts)
         keys_arr = np.concatenate(keys_parts, axis=0)
         scores_arr = np.concatenate(scores_parts, axis=0)
         weights_arr = np.concatenate(weights_parts, axis=0)
         normals_arr = np.concatenate(normals_parts, axis=0)
-        counts_arr = np.concatenate(counts_parts, axis=0)
+        masks_arr = np.concatenate(
+            [_pad_mask_width(part, max_width) for part in masks_parts], axis=0
+        )
         self._pending_keys.clear()
         self._pending_scores.clear()
         self._pending_weights.clear()
         self._pending_normals.clear()
-        self._pending_counts.clear()
+        self._pending_masks.clear()
         self._pending_voxel_count = 0
-        del keys_parts, scores_parts, weights_parts, normals_parts, counts_parts
+        del keys_parts, scores_parts, weights_parts, normals_parts, masks_parts
 
         order_all = (
             np.ascontiguousarray(keys_arr, dtype=np.int32)
@@ -211,9 +248,10 @@ class _VoxelFieldAccumulator:
         agg_normals = np.zeros((num_vox, 3), dtype=np.float32)
         np.add.at(agg_normals, vox_id, normals_arr[perm])
         self._normals = agg_normals
-        agg_counts = np.zeros(num_vox, dtype=np.int32)
-        np.add.at(agg_counts, vox_id, counts_arr[perm])
-        self._counts = agg_counts
+        agg_masks = np.zeros((num_vox, max_width), dtype=np.uint32)
+        np.bitwise_or.at(agg_masks, vox_id, masks_arr[perm])
+        self._masks = agg_masks
+        self._counts = _popcount_u32(agg_masks)
 
     def finalize(self, *, source_origin: np.ndarray | None = None) -> dict[str, np.ndarray]:
         self._compact()
@@ -224,11 +262,13 @@ class _VoxelFieldAccumulator:
                 "weights": np.empty(0, dtype=np.float32),
                 "normals": np.empty((0, 3), dtype=np.float32),
                 "view_counts": np.empty(0, dtype=np.int32),
+                "view_masks": np.empty((0, 1), dtype=np.uint32),
             }
         assert self._scores is not None
         assert self._weights is not None
         assert self._normals is not None
         assert self._counts is not None
+        assert self._masks is not None
         nlen = np.linalg.norm(self._normals, axis=1, keepdims=True)
         agg_normals = np.where(nlen > 1e-6, self._normals / np.maximum(nlen, 1e-6), 0.0).astype(
             np.float32
@@ -242,6 +282,7 @@ class _VoxelFieldAccumulator:
             "weights": self._weights,
             "normals": agg_normals,
             "view_counts": self._counts,
+            "view_masks": self._masks,
         }
 
 
@@ -270,6 +311,7 @@ def _aggregate_multiview_voxel_field(
             cam_normals=rec["cam_normals"],
             coarse_probs=rec["coarse_probs"],
             conf=rec["conf"],
+            station_id=rec.get("station_id"),
         )
     return accumulator.finalize(source_origin=None)
 
@@ -364,6 +406,14 @@ def _transfer_multiview(
     f_normals_field = field["normals"]
     f_scores = field["scores"]
     f_view_counts = field["view_counts"]
+    f_view_masks = field.get("view_masks")
+    use_masks = (
+        f_view_masks is not None
+        and f_view_masks.ndim == 2
+        and f_view_masks.shape[1] >= 1
+        and len(f_view_masks) == n_vox
+    )
+    masks_u32 = np.asarray(f_view_masks, dtype=np.uint32) if use_masks else None
     inv_voxel = 1.0 / max(voxel_size, 1e-6)
 
     for start, end, c_batch, n_batch in _iter_face_geometry(
@@ -395,9 +445,14 @@ def _transfer_multiview(
         dist_w *= use.astype(np.float32)
 
         face_scores = np.einsum("fk,fkc->fc", dist_w, f_scores[safe_idx])
-        views[start:end] = np.max(np.where(use, f_view_counts[safe_idx], 0), axis=1).astype(
-            np.int32
-        )
+        if masks_u32 is not None:
+            nbr_masks = np.where(use[:, :, None], masks_u32[safe_idx], np.uint32(0))
+            union_masks = np.bitwise_or.reduce(nbr_masks, axis=1)
+            views[start:end] = _popcount_u32(union_masks)
+        else:
+            views[start:end] = np.max(np.where(use, f_view_counts[safe_idx], 0), axis=1).astype(
+                np.int32
+            )
 
         total = face_scores.sum(axis=1)
         has_score = total > 1e-6
