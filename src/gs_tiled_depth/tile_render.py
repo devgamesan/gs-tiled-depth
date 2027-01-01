@@ -99,6 +99,7 @@ def _render_tile_mesh(
     shared_core_lower=None,
     shared_core_upper=None,
     shared_dimensions=2,
+    shared_upper_inclusive=None,
     depth_method="expected",
     artifact_dir=None,
     tile_key=(),
@@ -536,6 +537,7 @@ def _render_tile_mesh(
                     mask_lower,
                     mask_upper,
                     mask_dimensions,
+                    upper_inclusive=(shared_upper_inclusive if shared_grid_backend else None),
                 )
                 if profiler is not None:
                     profiler.record("depth_masking_tile_core", time.perf_counter() - mask_started)

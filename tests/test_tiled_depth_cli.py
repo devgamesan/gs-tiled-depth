@@ -988,7 +988,7 @@ def test_shared_grid_seam_length_uses_source_units_and_bumps_cache_key(tmp_path,
     assert second["seam_boundary_edges"] == 3
     assert second["seam_boundary_length"] == pytest.approx(norm_length / scale)
 
-    # A subsequent run with the same config reuses the stitched_mesh=2 checkpoint.
+    # A subsequent run with the same config reuses the stitched_mesh=3 checkpoint.
     with (
         patch.object(torch.cuda, "is_available", return_value=True),
         patch.object(torch.cuda, "device_count", return_value=1),
@@ -3960,7 +3960,7 @@ def test_tile_buckets_clamp_to_grid_bounds_and_no_zero_width_tiles():
     positions = np.array([[0.5, 0.5, 0.5], [2.0, 2.0, 2.0]], dtype=np.float64)
     support = np.array([[1000.0, 1000.0, 1000.0], [0.0, 0.0, 0.0]], dtype=np.float64)
     grid_bounds_2d = (np.array([0, 0]), np.array([1, 1]))
-    _, buckets_2d = stitched._tile_gaussian_buckets_2d(
+    core_2d, buckets_2d = stitched._tile_gaussian_buckets_2d(
         positions[:, 0],
         positions[:, 1],
         np.array([0.0, 0.0]),
@@ -3971,11 +3971,13 @@ def test_tile_buckets_clamp_to_grid_bounds_and_no_zero_width_tiles():
         None,
         grid_bounds_2d,
     )
+    assert sum(core_2d.values()) == len(positions)
+    assert core_2d[(1, 1)] == 1
     assert set(buckets_2d.keys()) == {(0, 0), (0, 1), (1, 0), (1, 1)}
     assert 1 in buckets_2d[(1, 1)]
 
     grid_bounds_3d = (np.array([0, 0, 0]), np.array([1, 1, 1]))
-    _, buckets_3d = stitched._tile_gaussian_buckets_3d(
+    core_3d, buckets_3d = stitched._tile_gaussian_buckets_3d(
         positions,
         np.array([0.0, 0.0, 0.0]),
         np.array([1.0, 1.0, 1.0]),
@@ -3985,6 +3987,8 @@ def test_tile_buckets_clamp_to_grid_bounds_and_no_zero_width_tiles():
         None,
         grid_bounds_3d,
     )
+    assert sum(core_3d.values()) == len(positions)
+    assert core_3d[(1, 1, 1)] == 1
     assert set(buckets_3d.keys()).issubset(set(tiles_3d.keys()))
     assert 1 in buckets_3d[(1, 1, 1)]
 

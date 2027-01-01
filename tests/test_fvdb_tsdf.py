@@ -206,6 +206,7 @@ def test_fvdb_volume_masks_invalid_depth_and_filters_weights(monkeypatch):
     assert {"op": "marching_cubes", "field_len": 1, "level": 0.0} in calls
     assert verts.dtype == np.float64
     assert faces.dtype == np.int64
+    assert faces.flags["C_CONTIGUOUS"]
     # Winding is flipped from [0, 1, 2] to [0, 2, 1].
     np.testing.assert_array_equal(faces, np.array([[0, 2, 1]], dtype=np.int64))
     vol.release()
