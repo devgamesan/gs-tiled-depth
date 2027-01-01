@@ -555,13 +555,13 @@ def test_checkpoint_version_bump_and_other_backend_compatibility():
     assert (
         stitched._stitched_cache_key(run_hash, "open3d_scalable")
         == hashlib.sha256(
-            json.dumps({"run": run_hash, "stitched_mesh": 1}, sort_keys=True).encode()
+            json.dumps({"run": run_hash, "stitched_mesh": 2}, sort_keys=True).encode()
         ).hexdigest()
     )
     assert (
         stitched._stitched_cache_key(run_hash, "fvdb_sparse")
         == hashlib.sha256(
-            json.dumps({"run": run_hash, "stitched_mesh": 1}, sort_keys=True).encode()
+            json.dumps({"run": run_hash, "stitched_mesh": 2}, sort_keys=True).encode()
         ).hexdigest()
     )
     assert (

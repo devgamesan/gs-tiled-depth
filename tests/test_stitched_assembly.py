@@ -385,7 +385,7 @@ def test_open3d_scalable_fresh_profiler_stage_ordering(tmp_path: Path) -> None:
     assert (
         assembled.stitched_key
         == hashlib.sha256(
-            json.dumps({"run": run_hash, "stitched_mesh": 1}, sort_keys=True).encode()
+            json.dumps({"run": run_hash, "stitched_mesh": 2}, sort_keys=True).encode()
         ).hexdigest()
     )
     assert "stitching_seconds" in assembled.report_timings
@@ -443,3 +443,123 @@ def test_shared_grid_checkpoint_reuse_clears_volume_owner(tmp_path: Path) -> Non
         ("stage", "stitched_checkpoint_lookup"),
         ("stage", "scene_transform"),
     ]
+
+
+def test_per_tile_checkpoint_rejects_stale_stitched_and_preserves_large_origin(
+    tmp_path: Path,
+) -> None:
+    ply = tmp_path / "scene.ply"
+    origin = np.array([100000.0, 200000.0, 300000.0], dtype=np.float64)
+    header = (
+        "ply\nformat binary_little_endian 1.0\nelement vertex 4\n"
+        + "\n".join(
+            f"property float {name}"
+            for name in (
+                "x",
+                "y",
+                "z",
+                "scale_0",
+                "scale_1",
+                "scale_2",
+                "rot_0",
+                "rot_1",
+                "rot_2",
+                "rot_3",
+                "opacity",
+            )
+        )
+        + "\nend_header\n"
+    ).encode("ascii")
+    rows = b"".join(
+        struct.pack(
+            "<11f",
+            float(origin[0] + dx),
+            float(origin[1] + dy),
+            float(origin[2] + dz),
+            -3.0,
+            -3.0,
+            -3.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            2.0,
+        )
+        for dx, dy, dz in ((0, 0, 0), (10, 0, 0), (0, 10, 0), (10, 10, 10))
+    )
+    ply.write_bytes(header + rows)
+
+    cfg = _minimal_config("open3d_scalable")
+    cfg["scene"]["up_axis"] = "Z"
+    work_dir = tmp_path / "work"
+    render_calls = 0
+
+    def fake_render(*args, **kwargs):
+        nonlocal render_calls
+        render_calls += 1
+        lower = kwargs["tile_lower"]
+        upper = kwargs["tile_upper"]
+        center = (lower + upper) * 0.5
+        half = (upper - lower) * 0.25
+        verts = np.array(
+            [
+                [center[0] - half[0], center[1] - half[1], 0.0],
+                [center[0] + half[0], center[1] - half[1], 0.0],
+                [center[0], center[1] + half[1], 0.0],
+            ],
+            dtype=np.float64,
+        )
+        return verts, np.array([[0, 1, 2]], dtype=np.int64), 10
+
+    def run(output: Path) -> dict:
+        p1, p2, p3, p4, p5, p6, p7 = _cuda_patches()
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            p5,
+            p6,
+            p7,
+            patch.object(stitched, "_render_tile_mesh", fake_render),
+            patch.object(stitched, "clip_tile", lambda v, f, lo, hi: (v, f)),
+        ):
+            return stitched.reconstruct_stitched(
+                ply, output, cfg, device_name="cuda:0", work_dir=work_dir, overwrite=True
+            )
+
+    cold = run(tmp_path / "cold.usdc")
+    assert cold["reconstruction_settings"]["seam_algorithm"] == 7
+    assert cold["stitched_checkpoint_reused"] is False
+    cold_render_calls = render_calls
+    assert cold_render_calls > 0
+
+    # Replace stitched.npz with a stale v1 key; tiles must still be reused while stitched reruns.
+    run_hash = hashlib.sha256(
+        json.dumps(cold["reconstruction_settings"], sort_keys=True).encode()
+    ).hexdigest()
+    run_root = work_dir / run_hash
+    stale_key = hashlib.sha256(
+        json.dumps({"run": run_hash, "stitched_mesh": 1}, sort_keys=True).encode()
+    ).hexdigest()
+    stitched._save_tile(
+        run_root / "stitched.npz",
+        stale_key,
+        np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64),
+        np.array([[0, 1, 2]], dtype=np.int64),
+        {"welded_pairs": 999, "seam_boundary_edges": 0, "seam_boundary_length": 0.0},
+    )
+
+    resumed = run(tmp_path / "resumed.usdc")
+    assert render_calls == cold_render_calls
+    assert resumed["checkpoint_reused_tiles"] == resumed["tile_count"]
+    assert resumed["stitched_checkpoint_reused"] is False
+    assert resumed["welded_pairs"] == cold["welded_pairs"]
+
+    # Source-frame coordinates with large origin must remain accurately placed.
+    cold_mesh = load_mesh(tmp_path / "cold.usdc")
+    resumed_mesh = load_mesh(tmp_path / "resumed.usdc")
+    np.testing.assert_allclose(resumed_mesh.vertices, cold_mesh.vertices, rtol=0.0, atol=1e-6)
+    assert np.all(cold_mesh.vertices[:, 0] > 99000.0)
+    assert np.all(cold_mesh.vertices[:, 1] > 199000.0)
+    assert np.all(cold_mesh.vertices[:, 2] > 299000.0)

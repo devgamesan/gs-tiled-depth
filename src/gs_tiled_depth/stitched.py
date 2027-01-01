@@ -95,7 +95,7 @@ def _tile_cache_key(run_hash: str, key: tuple[int, ...]) -> str:
 def _stitched_cache_key(run_hash: str, tsdf_backend: str) -> str:
     return hashlib.sha256(
         json.dumps(
-            {"run": run_hash, "stitched_mesh": 3 if tsdf_backend == "shared_grid" else 1},
+            {"run": run_hash, "stitched_mesh": 3 if tsdf_backend == "shared_grid" else 2},
             sort_keys=True,
         ).encode()
     ).hexdigest()
@@ -313,7 +313,7 @@ def _build_generation_metadata(
         generation["tsdf_core_depth_masking"] = 1
     if tsdf_backend != "shared_grid":
         # Version 3 also changed tile simplification in the experimental branch.
-        generation["seam_algorithm"] = 6
+        generation["seam_algorithm"] = 7
     if ascii_double_coordinates:
         generation["ply_ascii_double_coordinates"] = 1
     return generation
