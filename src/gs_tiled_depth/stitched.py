@@ -139,6 +139,7 @@ def _build_generation_metadata(
     selected_tiles: list[tuple[int, ...]] | None,
     median_backend: str = "torch",
     stereo_settings: dict[str, Any] | None = None,
+    ascii_double_coordinates: bool = False,
 ) -> dict[str, Any]:
     generation: dict[str, Any] = {
         "algorithm": 3,
@@ -232,6 +233,8 @@ def _build_generation_metadata(
     if tsdf_backend != "shared_grid":
         # Version 3 also changed tile simplification in the experimental branch.
         generation["seam_algorithm"] = 6
+    if ascii_double_coordinates:
+        generation["ply_ascii_double_coordinates"] = 1
     return generation
 
 
@@ -1029,6 +1032,7 @@ def _build_tile_grid_and_metadata(
     work_dir: str | Path | None,
     selected_tiles: list[tuple[int, ...]] | None,
     profiler: RunProfiler | None,
+    ascii_double_coordinates: bool = False,
 ) -> tuple[
     np.ndarray,
     float,
@@ -1158,6 +1162,7 @@ def _build_tile_grid_and_metadata(
         tile_simplification_preserve_border=cfg.tile_simplification_preserve_border,
         up_axis=cfg.up_axis,
         selected_tiles=selected_tiles,
+        ascii_double_coordinates=ascii_double_coordinates,
     )
     if cfg.camera_layout != "orbit":
         cfg.report["virtual_depth_nbv_settings"] = cfg.nbv_settings
@@ -1663,6 +1668,7 @@ def _reconstruct_stitched(
         work_dir,
         selected_tiles,
         profiler,
+        ascii_double_coordinates=data.ascii_double_coordinates,
     )
     lock_path = run_root / ".lock"
     descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
