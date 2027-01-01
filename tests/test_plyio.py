@@ -192,10 +192,18 @@ def test_read_gaussian_ply_rejects_nonempty_preceding_element(tmp_path: Path, bi
         read_gaussian_ply(path)
 
 
+def _mock_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(stitched.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(stitched.torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(stitched.torch.cuda, "set_device", lambda _device: None)
+    monkeypatch.setattr(stitched.torch.cuda, "get_device_capability", lambda _device=None: (8, 6))
+
+
 def test_reconstruct_stitched_rejects_preceding_element_before_checkpoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _mock_cuda(monkeypatch)
     prefix_header = "element camera 1\nproperty float id\n"
     prefix_body = np.asarray([7.0], dtype="<f4").tobytes()
     source = _write_ply(
@@ -328,9 +336,11 @@ def test_read_gaussian_ply_keeps_ordinary_ascii_float_as_float32(tmp_path: Path)
 def test_cli_reports_malformed_ply_header_without_traceback(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
     header: str,
     expected_tokens: tuple[str, ...],
 ) -> None:
+    _mock_cuda(monkeypatch)
     ply_path = tmp_path / "malformed.ply"
     ply_path.write_text(header, encoding="ascii")
     output_path = tmp_path / "out.usdc"
