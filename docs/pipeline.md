@@ -178,6 +178,8 @@ triangles.
 Optional adaptive remeshing rebuilds bounded areas to improve triangle shape
 and edge-length consistency. It checks the result against surface-error,
 displacement, and feature-protection limits and can keep the original patch.
+Surface-error checks gate on bidirectional P95 (`symmetric_p95` and
+`edited_symmetric_p95`), while maximum distances are recorded in the run report.
 
 ### Local shrinkwrap
 

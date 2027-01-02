@@ -560,7 +560,7 @@ are unitless. This mapping is used with simplification.mode tolerance.
 | **max_edge_length** | Maximum target edge length; finite number >= min_edge_length. | 0.10 |
 | **feature_angle_degrees** | Dihedral-angle threshold for protecting sharp edges; finite number in (0, 180]. | 45.0 |
 | **max_displacement** | Maximum vertex displacement; finite number >= 0 in input-coordinate units. | 0.01 |
-| **max_surface_error** | Maximum bidirectional surface-distance P95; finite number >= 0 in input-coordinate units. | 0.01 |
+| **max_surface_error** | Maximum bidirectional surface-distance P95 (`symmetric_p95` and `edited_symmetric_p95`); finite number >= 0 in input-coordinate units. Maximum distances (`*_max`) are recorded in reports, and a single outlier above the threshold does not veto a patch when P95 stays within it. | 0.01 |
 | **max_triangle_growth_ratio** | Maximum output-to-input face-count ratio; finite number >= 1. | 1.20 |
 | **iterations** | Number of remeshing iterations; integer >= 1. | 2 |
 

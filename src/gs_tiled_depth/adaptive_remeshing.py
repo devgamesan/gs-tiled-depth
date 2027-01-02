@@ -97,6 +97,9 @@ class _Patch:
         self.feature_cosine = np.cos(self.feature_angle)
         self.edits: Counter[str] = Counter()
         self.max_displacement = 0.0
+        self.original_face_ids = np.arange(len(faces), dtype=np.int64)
+        self.touched_original = np.zeros(len(faces), dtype=bool)
+        self.modified = np.zeros(len(faces), dtype=bool)
         self.feature_edges = set()
         _, _, _, _, self.feature_edges, self.locked, _ = self.adjacency()
 
@@ -229,6 +232,8 @@ class _Patch:
                 removed = pair
                 sources = pair
             keep[removed] = False
+            orig = self.original_face_ids[removed]
+            self.touched_original[orig[orig >= 0]] = True
             added_faces.extend(replacement)
             occupied.update(touched)
             if self.labels is not None:
@@ -242,6 +247,10 @@ class _Patch:
             self.locked = np.append(self.locked, np.zeros(len(added_vertices), dtype=bool))
         self.faces = np.vstack((self.faces[keep], added_faces))
         self.editable = np.append(self.editable[keep], np.ones(len(added_faces), dtype=bool))
+        self.original_face_ids = np.append(
+            self.original_face_ids[keep], np.full(len(added_faces), -1, dtype=np.int64)
+        )
+        self.modified = np.append(self.modified[keep], np.ones(len(added_faces), dtype=bool))
         if self.labels is not None:
             self.labels = np.append(self.labels[keep], added_labels)
 
@@ -299,6 +308,10 @@ class _Patch:
             else:
                 self.max_displacement = max(self.max_displacement, float(displacement[row]))
                 self.edits["relax"] += 1
+                inc = sorted(incidents[i])
+                self.modified[inc] = True
+                orig = self.original_face_ids[inc]
+                self.touched_original[orig[orig >= 0]] = True
 
 
 def _thin_surface_vertices(vertices, faces, editable, distance):
@@ -335,12 +348,12 @@ def _thin_surface_vertices(vertices, faces, editable, distance):
     return locked
 
 
-def _bounded_patches(vertices, faces, max_length, displacement, guard):
+def _bounded_patches(vertices, faces, max_length, displacement, guard, protected_face_mask=None):
     """Yield a cell and its complete intersection neighborhood using a face AABB index."""
     cell_size = max(max_length * 16, 4 * displacement)
     centers = np.empty((len(faces), 3))
     radii = np.empty(len(faces))
-    priority = np.empty(len(faces))
+    priority = np.empty(len(faces), dtype=bool)
     for start in range(0, len(faces), _GEOMETRY_SAMPLE_SIZE):
         end = min(start + _GEOMETRY_SAMPLE_SIZE, len(faces))
         triangles = vertices[faces[start:end]]
@@ -349,7 +362,10 @@ def _bounded_patches(vertices, faces, max_length, displacement, guard):
         centers[start:end] = (lo + hi) * 0.5
         radii[start:end] = (hi - lo).max(axis=1) * 0.5
         length, _, _, angle, _ = _triangle_geometry(triangles)
-        priority[start:end] = (angle < 30) | (length.max(axis=1) > 4 * max_length / 3)
+        face_priority = (angle < 30) | (length.max(axis=1) > 4 * max_length / 3)
+        if protected_face_mask is not None:
+            face_priority &= ~protected_face_mask[start:end]
+        priority[start:end] = face_priority
     origin = vertices.min(axis=0) - cell_size * 0.5
     cells = np.floor((centers - origin) / cell_size).astype(np.int64)
     order = np.lexsort(cells.T[::-1])
@@ -358,6 +374,8 @@ def _bounded_patches(vertices, faces, max_length, displacement, guard):
     ranks = np.add.reduceat(priority[order], starts)
     # Favor cells containing several candidate defects and bound trials on dense scenes.
     eligible = np.flatnonzero(ranks > 0)
+    if not len(eligible):
+        return
     ranking = eligible[np.argsort(-ranks[eligible], kind="stable")]
     powers = np.ceil(np.log2(np.maximum(1, radii / (cell_size * 0.25)))).astype(np.int64)
     indices = []
@@ -365,21 +383,25 @@ def _bounded_patches(vertices, faces, max_length, displacement, guard):
         ids = np.flatnonzero(powers == power)
         indices.append((ids, cKDTree(centers[ids]), float(radii[ids].max())))
     pending = deque(
-        (origin + cells[order[starts[index]]] * cell_size, cell_size, 0)
+        (
+            origin + cells[order[starts[index]]] * cell_size,
+            np.full(3, cell_size, dtype=np.float64),
+            0,
+        )
         for index in ranking[:_MAX_PATCH_TRIALS]
     )
-    offsets = np.asarray(list(product((0, 1), repeat=3)))
     trials = 0
     queries = 0
     while pending and trials < _MAX_PATCH_TRIALS and queries < _MAX_PATCH_TRIALS * 4:
-        lower, width, depth = pending.popleft()
+        lower, extent, depth = pending.popleft()
         queries += 1
-        upper = lower + width
-        middle = lower + width * 0.5
+        upper = lower + extent
+        middle = lower + extent * 0.5
+        half_span = float(extent.max()) * 0.5
         candidates = []
         for ids, tree, radius in indices:
             nearby = np.asarray(
-                tree.query_ball_point(middle, width * 0.5 + radius + guard, p=np.inf),
+                tree.query_ball_point(middle, half_span + radius + guard, p=np.inf),
                 dtype=np.int64,
             )
             if len(nearby):
@@ -393,27 +415,47 @@ def _bounded_patches(vertices, faces, max_length, displacement, guard):
         )
         local_ids = ids[overlap]
         if len(local_ids) > _MAX_PATCH_FACES and depth < 3:
-            half = width * 0.5
-            pending.extendleft((lower + offset * half, half, depth + 1) for offset in offsets[::-1])
+            local_triangles = triangles[overlap]
+            local_span = local_triangles.max(axis=(0, 1)) - local_triangles.min(axis=(0, 1))
+            split_axes = (local_span > 2 * guard) & (extent * 0.5 > 2 * guard)
+            if np.any(split_axes):
+                child_extent = np.where(split_axes, extent * 0.5, extent)
+                axis_choices = [(0, 1) if split else (0,) for split in split_axes]
+                child_offsets = np.asarray(list(product(*axis_choices)), dtype=np.float64)
+                pending.extendleft(
+                    (lower + offset * child_extent, child_extent, depth + 1)
+                    for offset in child_offsets[::-1]
+                )
+            else:
+                trials += 1
+                yield lower, upper, None
         elif len(local_ids):
             trials += 1
             yield lower, upper, local_ids if len(local_ids) <= _MAX_PATCH_FACES else None
 
 
-def _quality_improved(old, new):
+def _quality_not_regressed(old, new):
     # Use both tails so improvement in ordinary faces does not conceal worse slivers.
     old_angle, new_angle = old["min_angle_degrees"], new["min_angle_degrees"]
     old_aspect, new_aspect = old["aspect_ratio"], new["aspect_ratio"]
     return (
-        new_angle["p05"] >= old_angle["p05"] - 0.1
-        and new_aspect["p95"] <= old_aspect["p95"] * 1.01
-        and (
-            new_angle["p05"] > old_angle["p05"] + 0.1
-            or new_angle["median"] > old_angle["median"] + 0.1
-            or new_aspect["p95"] < old_aspect["p95"] * 0.99
-            or new_aspect["median"] < old_aspect["median"] * 0.99
-        )
+        new_angle["p05"] >= old_angle["p05"] - 0.1 and new_aspect["p95"] <= old_aspect["p95"] * 1.01
     )
+
+
+def _quality_strictly_improved(old, new):
+    old_angle, new_angle = old["min_angle_degrees"], new["min_angle_degrees"]
+    old_aspect, new_aspect = old["aspect_ratio"], new["aspect_ratio"]
+    return (
+        new_angle["p05"] > old_angle["p05"] + 0.1
+        or new_angle["median"] > old_angle["median"] + 0.1
+        or new_aspect["p95"] < old_aspect["p95"] * 0.99
+        or new_aspect["median"] < old_aspect["median"] * 0.99
+    )
+
+
+def _quality_improved(old, new):
+    return _quality_not_regressed(old, new) and _quality_strictly_improved(old, new)
 
 
 def _patch_quality_gate(before, after, editable_before, editable_after, settings, voxel):
@@ -464,6 +506,9 @@ def _patch_quality_gate(before, after, editable_before, editable_after, settings
         edited_normal_degrees_p95=float(np.percentile(normals, 95)),
         edited_normal_degrees_max=float(normals.max()),
     )
+    # Surface checks gate on bidirectional P95 (symmetric_p95 and edited_symmetric_p95).
+    # Maximum distances (*_max) are recorded for reporting and do not veto a patch
+    # on their own when P95 stays within max_surface_error.
     if error["edited_symmetric_p95"] > settings["max_surface_error"]:
         reasons.append("edited_surface_error_exceeded")
     return reasons, error
@@ -556,7 +601,12 @@ def adaptive_remesh(
     # of a voxel. Keep edits this far from other cells and include nearby faces.
     guard = 0.1 * voxel + 1e-8
     for lower, upper, ids in _bounded_patches(
-        vertices, faces, settings["max_edge_length"], settings["max_displacement"], guard
+        vertices,
+        faces,
+        settings["max_edge_length"],
+        settings["max_displacement"],
+        guard,
+        protected_face_mask=protected_face_mask,
     ):
         if ids is None:
             skipped["patch_face_budget"] += 1
@@ -606,7 +656,14 @@ def adaptive_remesh(
             continue
         original = _quality(points, local_faces[editable])
         candidate = _quality(patch.vertices, patch.faces[patch.editable])
-        if not candidate or not _quality_improved(original, candidate):
+        improved = bool(candidate) and _quality_not_regressed(original, candidate)
+        if improved and not _quality_strictly_improved(original, candidate):
+            replaced_before = _quality(points, local_faces[editable & patch.touched_original])
+            replaced_after = _quality(patch.vertices, patch.faces[patch.editable & patch.modified])
+            improved = bool(replaced_before and replaced_after) and _quality_improved(
+                replaced_before, replaced_after
+            )
+        if not improved:
             rejected["quality_not_improved"] += 1
             rolled_back += 1
             continue
