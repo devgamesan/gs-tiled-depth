@@ -22,18 +22,22 @@ from .checkpoints import (
     _load_tile,
     _save_tile,
 )
+from .config import output_up_axis as configured_output_up_axis
 from .console import Progress
 from .console import log as log_message
 from .floater_filter import _filter_floater_gaussians
-from .gaussian_geometry import (
-    _UP_Y_TO_Z,
-    _gaussian_support_half_extents,
-    _normalize_scene_bounds,
-    _selection_positions,
-)
+from .gaussian_geometry import _UP_Y_TO_Z as _UP_Y_TO_Z
 from .gaussian_geometry import _UP_Y_TO_Z_QUATERNION as _UP_Y_TO_Z_QUATERNION
 from .gaussian_geometry import _activated_opacity as _activated_opacity
 from .gaussian_geometry import _covariance_support_half_extents as _covariance_support_half_extents
+from .gaussian_geometry import (
+    _gaussian_support_half_extents,
+    _normalize_scene_bounds,
+    _selection_positions,
+    axis_rotation_matrix,
+    positive_up_axis,
+    up_axis_to_z_matrix,
+)
 from .gaussian_geometry import _sigmoid as _sigmoid
 from .gaussian_geometry import _transformed_quaternions as _transformed_quaternions
 from .mesh_simplification import _trim_free_heap_pages
@@ -42,6 +46,7 @@ from .meshio import (
     MESH_EXTENSIONS,
     mesh_from_arrays,
     paths_alias,
+    rotate_mesh_in_place,
     save_mesh_atomic,
     validate_report_path,
     write_json_atomic,
@@ -311,8 +316,11 @@ def _build_generation_metadata(
         }
     if up_axis == "Z":
         generation["up_axis"] = "Z"
-    else:
+    elif up_axis == "Y":
         generation["up_y_to_z_transform_algorithm"] = 2
+    else:
+        generation["up_axis"] = up_axis
+        generation["signed_up_axis_transform_algorithm"] = 1
     if selected_tiles is not None:
         generation["selected_tiles"] = sorted(selected_tiles)
     generation["tsdf_projection_algorithm"] = 2
@@ -776,7 +784,9 @@ def _build_postprocess_inputs(
     normalization_center: np.ndarray,
     normalization_scale: float,
     coordinate_transform: np.ndarray,
+    ply_coordinate_transform: np.ndarray | None = None,
     up_axis: str,
+    ply_up_axis: str | None = None,
     meters_per_unit: float,
     voxel_size: float,
     run_root: Path,
@@ -787,6 +797,12 @@ def _build_postprocess_inputs(
     semantic_context = None
     post = config["pipelines"]["mesh_postprocess"]
     pf = post["plane_flattening"]
+    effective_ply_up_axis = up_axis if ply_up_axis is None else ply_up_axis
+    effective_ply_transform = (
+        coordinate_transform if ply_coordinate_transform is None else ply_coordinate_transform
+    )
+    ply_to_working = coordinate_transform.T @ effective_ply_transform
+    rotate_evidence = not np.array_equal(ply_to_working, np.eye(3, dtype=np.float64))
     if pf.get("semantic", {}).get("enabled", False):
         vdepth = reconstruction["virtual_depth"]
         semantic_context = {
@@ -796,7 +812,9 @@ def _build_postprocess_inputs(
             "normalization_center": normalization_center,
             "normalization_scale": normalization_scale,
             "coordinate_transform": coordinate_transform,
+            "ply_coordinate_transform": effective_ply_transform,
             "up_axis": up_axis,
+            "ply_up_axis": effective_ply_up_axis,
             "meters_per_unit": meters_per_unit,
             "voxel_size": voxel_size,
             "resolution": list(vdepth["resolution"]),
@@ -828,7 +846,10 @@ def _build_postprocess_inputs(
                 for start in range(0, count, 250_000):
                     batch = slice(start, start + 250_000)
                     rows = batch if owned_indices is None else owned_indices[batch]
-                    hole_positions[batch] = owned_data.positions_at(rows)
+                    positions = owned_data.positions_at(rows)
+                    if rotate_evidence:
+                        positions = positions.astype(np.float64, copy=False) @ ply_to_working.T
+                    hole_positions[batch] = positions
                 hole_positions -= origin_f32
                 return {
                     "positions": hole_positions,
@@ -875,6 +896,8 @@ def reconstruct_stitched(
 class _StitchedRunConfig:
     source: Path
     up_axis: str
+    working_up_axis: str
+    output_up_axis: str
     meters_per_unit: float
     device: torch.device
     reconstruction: dict
@@ -927,6 +950,8 @@ def _prepare_stitched_run(
     if output.suffix.lower() not in MESH_EXTENSIONS:
         raise ValueError(f"unsupported output format: {output.suffix}")
     up_axis = config["scene"]["up_axis"]
+    working_up_axis = positive_up_axis(up_axis)
+    out_up_axis = configured_output_up_axis(config)
     meters_per_unit = float(config["scene"]["meters_per_unit"])
     if output.exists() and not overwrite:
         raise FileExistsError(f"output exists (pass --overwrite): {output}")
@@ -1022,6 +1047,7 @@ def _prepare_stitched_run(
         "tsdf_backend": tsdf_backend,
         "tsdf_settings": tsdf_settings,
         "scene_settings": config["scene"],
+        "output_settings": {"up_axis": out_up_axis},
         "tile_simplification_settings": {
             "enabled": tile_simplification_enabled,
             "target_face_ratio": tile_simplification_ratio,
@@ -1038,6 +1064,8 @@ def _prepare_stitched_run(
     return _StitchedRunConfig(
         source=source,
         up_axis=up_axis,
+        working_up_axis=working_up_axis,
+        output_up_axis=out_up_axis,
         meters_per_unit=meters_per_unit,
         device=device,
         reconstruction=reconstruction,
@@ -1182,7 +1210,7 @@ def _build_tile_grid_and_metadata(
     normalized_overlap = cfg.overlap * normalization_scale
     normalized_voxel_size = cfg.voxel_size * normalization_scale
     if cfg.anchor_center is not None:
-        coordinate_transform = _UP_Y_TO_Z if cfg.up_axis == "Y" else np.eye(3)
+        coordinate_transform = up_axis_to_z_matrix(cfg.up_axis)
         normalized_anchor_center = (
             coordinate_transform @ np.asarray(cfg.anchor_center, dtype=np.float64)
             - normalization_center
@@ -1199,8 +1227,9 @@ def _build_tile_grid_and_metadata(
         vertical_tile_size = float(cfg.tiling["vertical_tile_size"])
         vertical_overlap = float(cfg.tiling.get("vertical_overlap", 0.0))
         vertical_grid_origin = float(cfg.tiling.get("vertical_grid_origin", 0.0))
+        vertical_sign = -1.0 if cfg.up_axis.startswith("-") else 1.0
         normalized_vertical_origin: float | None = (
-            vertical_grid_origin - normalization_center[2]
+            vertical_sign * vertical_grid_origin - normalization_center[2]
         ) * normalization_scale
         if normalized_anchor_center is None or normalized_anchor_size is None:
             horizontal_origin = (
@@ -1701,9 +1730,11 @@ def _run_postprocess_and_write_output(
         profiler.set_stage("output")
         profiler.buffers(vertices=mesh.vertices.nbytes, faces=mesh.faces.nbytes)
     output_started = time.perf_counter()
-    log_message(f"[output] writing {output}")
+    log_message(f"[output] writing {output} (up={cfg.output_up_axis})")
     mesh.vertices += source_origin
-    save_mesh_atomic(mesh, output, config, overwrite=overwrite)
+    export_rotation = axis_rotation_matrix(cfg.working_up_axis, cfg.output_up_axis)
+    rotate_mesh_in_place(mesh, export_rotation)
+    save_mesh_atomic(mesh, output, config, overwrite=overwrite, up_axis=cfg.output_up_axis)
     output_elapsed_seconds = time.perf_counter() - output_started
     output_file_bytes = int(output.stat().st_size) if output.is_file() else 0
     if profiler is not None:
@@ -1727,7 +1758,7 @@ def _run_postprocess_and_write_output(
             mesh,
             voxel_size=cfg.voxel_size,
             settings=tv_settings,
-            expected_up_axis=str(config["scene"]["up_axis"]),
+            expected_up_axis=cfg.output_up_axis,
             expected_meters_per_unit=float(config["scene"]["meters_per_unit"]),
         )
         usd_readback_elapsed_seconds = time.perf_counter() - readback_started
@@ -1823,13 +1854,14 @@ def _reconstruct_stitched(
         raise RuntimeError(f"tile checkpoint is already in use: {run_root}") from exc
 
     try:
-        coordinate_transform = _UP_Y_TO_Z if cfg.up_axis == "Y" else np.eye(3)
+        ply_to_z = up_axis_to_z_matrix(cfg.up_axis)
+        working_to_z = up_axis_to_z_matrix(cfg.working_up_axis)
         tile_keys, tiles, core_counts, candidate_indices = _select_tile_gaussians(
             cfg,
             data,
             active_indices,
             grid_spec,
-            coordinate_transform,
+            ply_to_z,
             normalization_center,
             normalization_scale,
             normalized_tile_size,
@@ -1845,8 +1877,8 @@ def _reconstruct_stitched(
         )
 
         def capture_tile(stage, key, vertices, faces):
-            # Tiles are normalized Z-up. Postprocessing uses centered source units instead.
-            points = (vertices / normalization_scale + normalization_center) @ coordinate_transform
+            # Tiles are normalized Z-up. Postprocessing uses centered positive-up working units.
+            points = (vertices / normalization_scale + normalization_center) @ working_to_z
             # capture_tile is only invoked when capture is set; ty cannot narrow closure variables.
             capture(stage, key, points, faces)  # ty: ignore[not-callable]
 
@@ -1911,7 +1943,7 @@ def _reconstruct_stitched(
             tiles=tiles,
             normalization_center=normalization_center,
             normalization_scale=normalization_scale,
-            coordinate_transform=coordinate_transform,
+            coordinate_transform=working_to_z,
             normalized_voxel_size=normalized_voxel_size,
             weld_match_tolerance_voxels=cfg.weld_match_tolerance_voxels,
             seam_plane_tolerance_voxels=cfg.seam_plane_tolerance_voxels,
@@ -1947,8 +1979,10 @@ def _reconstruct_stitched(
             source=cfg.source,
             normalization_center=normalization_center,
             normalization_scale=normalization_scale,
-            coordinate_transform=coordinate_transform,
-            up_axis=cfg.up_axis,
+            coordinate_transform=working_to_z,
+            ply_coordinate_transform=ply_to_z,
+            up_axis=cfg.working_up_axis,
+            ply_up_axis=cfg.up_axis,
             meters_per_unit=cfg.meters_per_unit,
             voxel_size=cfg.voxel_size,
             run_root=run_root,
@@ -1976,7 +2010,7 @@ def _reconstruct_stitched(
             mesh_topology=mesh_topology,
             tiles=tiles,
             grid_spec=grid_spec,
-            coordinate_transform=coordinate_transform,
+            coordinate_transform=working_to_z,
             normalization_scale=normalization_scale,
             semantic_context=semantic_context,
             hole_evidence=None,

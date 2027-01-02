@@ -16,6 +16,7 @@ import trimesh
 
 from .checkpoints import _load_postprocess_stage, _save_postprocess_stage
 from .console import log as log_message
+from .gaussian_geometry import positive_up_axis
 from .local_shrinkwrap import shrinkwrap_mesh as shrinkwrap_mesh
 from .mesh_cleaning import clean_mesh as clean_mesh
 from .mesh_hole_filling import HOLE_EVIDENCE_TOLERANCE_VOXELS as HOLE_EVIDENCE_TOLERANCE_VOXELS
@@ -814,7 +815,7 @@ def _run_semantic_stage(state: _PipelineState) -> dict:
             state.result,
             state.semantic_sidecar["labels"],
             state.semantic_sidecar["confidences"],
-            state.config["scene"]["up_axis"],
+            positive_up_axis(state.config["scene"]["up_axis"]),
             source_origin=state.source_origin,
             in_place=state.consume_input,
             log=state.log,
@@ -897,7 +898,7 @@ def _run_plane_flattening_stage(
     state.result = operation(
         state.result,
         stage,
-        state.config["scene"]["up_axis"],
+        positive_up_axis(state.config["scene"]["up_axis"]),
         state.config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"],
         log=state.log,
         metrics=metrics,
@@ -1026,7 +1027,7 @@ def _run_simplification_stage(
             log=state.log,
             metrics=metrics,
             meters_per_unit=float(state.config["scene"]["meters_per_unit"]),
-            up_axis=state.config["scene"]["up_axis"],
+            up_axis=positive_up_axis(state.config["scene"]["up_axis"]),
             voxel_size=float(state.config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"]),
             semantic_data=simp_semantic,
             protected_face_mask=active_protected_mask,

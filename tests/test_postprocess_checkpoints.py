@@ -413,6 +413,8 @@ def test_tolerance_simplification_seam_planes_and_final_topology(monkeypatch, tm
     cfg = stitched._StitchedRunConfig(
         source=tmp_path / "in.ply",
         up_axis="Z",
+        working_up_axis="Z",
+        output_up_axis="Z",
         meters_per_unit=1.0,
         device=stitched.torch.device("cpu"),
         reconstruction=config["pipelines"]["reconstruction"],

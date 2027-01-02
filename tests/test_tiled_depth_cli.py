@@ -2512,7 +2512,9 @@ def test_cli_flattens_existing_usd_mesh_and_records_surface_metrics(tmp_path):
         for column in range(14):
             first = row * 15 + column
             faces.extend(([first, first + 15, first + 1], [first + 1, first + 15, first + 16]))
-    save_mesh(trimesh.Trimesh(vertices=vertices, faces=faces, process=False), source, config)
+    save_mesh(
+        trimesh.Trimesh(vertices=vertices, faces=faces, process=False), source, config, up_axis="Y"
+    )
     output = tmp_path / "flat.usdc"
     assert (
         main(["flatten-planes", str(source), "--config", str(config_path), "--output", str(output)])
@@ -2614,6 +2616,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     config = sample_config()
     config["pipelines"]["reconstruction"]["virtual_depth"]["median_backend"] = "torch"
     config["scene"].update({"up_axis": up_axis, "meters_per_unit": 0.01})
+    config["output"]["up_axis"] = up_axis
     reconstruction = config["pipelines"]["reconstruction"]
     reconstruction["floater_removal"]["enabled"] = False
     reconstruction["tiling"].update({"tile_size": 100.0, "overlap": 0.0})
@@ -2919,9 +2922,16 @@ def test_merge_cli_combines_splats_and_mesh_into_self_contained_usdc(tmp_path):
     ply_path = tmp_path / "scene.ply"
     write_gaussian_ply(ply_path)
     mesh_path = tmp_path / "scene.usdc"
-    save_mesh(trimesh.creation.box(), mesh_path, config)
+    save_mesh(trimesh.creation.box(), mesh_path, config, up_axis="Y")
 
-    argv = ["merge", str(ply_path), str(mesh_path), "--output", str(tmp_path / "merged")]
+    argv = [
+        "merge",
+        str(ply_path),
+        str(mesh_path),
+        "--ply-up-axis=Y",
+        "--output",
+        str(tmp_path / "merged"),
+    ]
     assert main(argv) == 0
     output = tmp_path / "merged.usdc"
     assert output.is_file()
@@ -2952,13 +2962,14 @@ def test_merge_cli_preserves_up_axis_and_skips_rotation_when_axes_match(tmp_path
     ply_path = tmp_path / "scene.ply"
     write_gaussian_ply(ply_path)
     mesh_path = tmp_path / "scene.usdc"
-    save_mesh(trimesh.creation.box(), mesh_path, config)
+    save_mesh(trimesh.creation.box(), mesh_path, config, up_axis="Y")
     output = tmp_path / "merged.usdc"
 
     argv = [
         "merge",
         str(ply_path),
         str(mesh_path),
+        "--ply-up-axis=Y",
         "--output",
         str(output),
         "--output-up-axis",
@@ -2984,10 +2995,17 @@ def test_merge_cli_rejects_invalid_arguments(tmp_path, case):
     ply_path = tmp_path / "scene.ply"
     write_gaussian_ply(ply_path)
     mesh_path = tmp_path / "scene.usdc"
-    save_mesh(trimesh.creation.box(), mesh_path, config)
+    save_mesh(trimesh.creation.box(), mesh_path, config, up_axis="Y")
     output = tmp_path / "merged.usdc"
 
-    argv = ["merge", str(ply_path), str(mesh_path), "--output", str(output)]
+    argv = [
+        "merge",
+        str(ply_path),
+        str(mesh_path),
+        "--ply-up-axis=Y",
+        "--output",
+        str(output),
+    ]
     if case == "output-usdz":
         argv[-1] = str(tmp_path / "merged.usdz")
     elif case == "output-equals-mesh":
@@ -3010,9 +3028,16 @@ def test_merge_cli_refuses_existing_output_and_overwrites_with_flag(tmp_path):
     ply_path = tmp_path / "scene.ply"
     write_gaussian_ply(ply_path)
     mesh_path = tmp_path / "scene.usdc"
-    save_mesh(trimesh.creation.box(), mesh_path, config)
+    save_mesh(trimesh.creation.box(), mesh_path, config, up_axis="Y")
     output = tmp_path / "merged.usdc"
-    argv = ["merge", str(ply_path), str(mesh_path), "--output", str(output)]
+    argv = [
+        "merge",
+        str(ply_path),
+        str(mesh_path),
+        "--ply-up-axis=Y",
+        "--output",
+        str(output),
+    ]
 
     assert main(argv) == 0
     original = output.read_bytes()
@@ -3034,7 +3059,7 @@ def test_merge_rejects_mesh_usd_without_stage_metadata(tmp_path):
     stage.GetRootLayer().Save()
 
     with pytest.raises(ValueError, match="metadata is missing upAxis"):
-        merge_splat_mesh(ply_path, mesh_path, tmp_path / "merged.usdc")
+        merge_splat_mesh(ply_path, mesh_path, tmp_path / "merged.usdc", ply_up_axis="Y")
 
 
 @pytest.mark.parametrize("layout", ["sibling_only", "empty_xform"])
@@ -3070,7 +3095,14 @@ def test_merge_cli_rejects_meshless_selected_prim_before_conversion(
     monkeypatch.setattr(usd_convert_gsplat, "convertPlyUSD", fail_if_called)
 
     output = tmp_path / "merged.usdc"
-    argv = ["merge", str(ply_path), str(mesh_path), "--output", str(output)]
+    argv = [
+        "merge",
+        str(ply_path),
+        str(mesh_path),
+        "--ply-up-axis=Y",
+        "--output",
+        str(output),
+    ]
     assert main(argv) == 2
     err = capsys.readouterr().err
     assert str(mesh_path) in err
@@ -3105,7 +3137,19 @@ def test_merge_cli_accepts_mesh_as_default_prim(tmp_path):
     stage.GetRootLayer().Save()
 
     output = tmp_path / "merged.usdc"
-    assert main(["merge", str(ply_path), str(mesh_path), "--output", str(output)]) == 0
+    assert (
+        main(
+            [
+                "merge",
+                str(ply_path),
+                str(mesh_path),
+                "--ply-up-axis=Y",
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
     reopened = Usd.Stage.Open(str(output))
     assert reopened.GetPrimAtPath("/World/Mesh").IsA(UsdGeom.Mesh)
     assert reopened.GetPrimAtPath("/World/GaussianSplats").IsValid()

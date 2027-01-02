@@ -12,7 +12,21 @@ from typing import Any
 import numpy as np
 import trimesh
 
+from .config import output_up_axis as configured_output_up_axis
+
 MESH_EXTENSIONS = {".ply", ".obj", ".stl", ".glb", ".usd", ".usda", ".usdc"}
+
+
+def rotate_mesh_in_place(mesh: trimesh.Trimesh, rotation: np.ndarray) -> trimesh.Trimesh:
+    """Rotate mesh vertices in place by a 3x3 proper rotation matrix and refresh cached normals."""
+    matrix = np.asarray(rotation, dtype=np.float64)
+    if np.array_equal(matrix, np.eye(3, dtype=np.float64)):
+        return mesh
+    vertices = np.asarray(mesh.vertices, dtype=np.float64)
+    # Reassigning mesh.vertices clears trimesh's cached vertex/face normals so
+    # every export format recomputes them in the rotated coordinate frame.
+    mesh.vertices = vertices @ matrix.T
+    return mesh
 
 
 def paths_alias(path_a: str | Path, path_b: str | Path) -> bool:
@@ -143,16 +157,18 @@ def usd_scene_settings(path: str | Path) -> dict[str, float | str]:
     return settings
 
 
-def _write_usd(mesh: trimesh.Trimesh, target: Path, config: dict) -> None:
+def _write_usd(
+    mesh: trimesh.Trimesh, target: Path, config: dict, *, up_axis: str | None = None
+) -> None:
     from pxr import Gf, Usd, UsdGeom, Vt
 
     stage = Usd.Stage.CreateNew(str(target))
     if stage is None:
         raise OSError(f"could not create USD output: {target}")
-    up_axis = config["scene"]["up_axis"]
-    if up_axis not in {"Y", "Z"}:
-        raise ValueError("scene.up_axis for USD output must be Y or Z")
-    UsdGeom.SetStageUpAxis(stage, up_axis)
+    resolved_up_axis = configured_output_up_axis(config) if up_axis is None else up_axis
+    if resolved_up_axis not in {"Y", "Z"}:
+        raise ValueError("output.up_axis for USD output must be Y or Z")
+    UsdGeom.SetStageUpAxis(stage, resolved_up_axis)
     UsdGeom.SetStageMetersPerUnit(stage, float(config["scene"]["meters_per_unit"]))
     root = UsdGeom.Xform.Define(stage, "/MeshAsset")
     vertices = np.asarray(mesh.vertices)
@@ -197,14 +213,16 @@ def _write_usd(mesh: trimesh.Trimesh, target: Path, config: dict) -> None:
     stage.GetRootLayer().Save()
 
 
-def save_mesh(mesh: trimesh.Trimesh, path: str | Path, config: dict) -> None:
+def save_mesh(
+    mesh: trimesh.Trimesh, path: str | Path, config: dict, *, up_axis: str | None = None
+) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     extension = target.suffix.lower()
     if extension not in MESH_EXTENSIONS:
         raise ValueError(f"unsupported output extension: {extension}")
     if extension in {".usd", ".usda", ".usdc"}:
-        _write_usd(mesh, target, config)
+        _write_usd(mesh, target, config, up_axis=up_axis)
         return
     color = np.asarray(config["pipelines"]["mesh_postprocess"]["appearance"]["color_srgb"])
     rgba = np.rint(np.append(color, 1.0) * 255).astype(np.uint8)
@@ -219,13 +237,18 @@ def save_mesh(mesh: trimesh.Trimesh, path: str | Path, config: dict) -> None:
 
 
 def save_mesh_atomic(
-    mesh: trimesh.Trimesh, path: str | Path, config: dict, *, overwrite: bool = False
+    mesh: trimesh.Trimesh,
+    path: str | Path,
+    config: dict,
+    *,
+    overwrite: bool = False,
+    up_axis: str | None = None,
 ) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".{target.stem}.{uuid.uuid4().hex}.tmp{target.suffix}")
     try:
-        save_mesh(mesh, temporary, config)
+        save_mesh(mesh, temporary, config, up_axis=up_axis)
         if overwrite:
             os.replace(temporary, target)
         else:

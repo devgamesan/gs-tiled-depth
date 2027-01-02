@@ -509,9 +509,55 @@ def flatten_mesh_planes(
     device: str | None = None,
 ) -> trimesh.Trimesh:
     """Correct surfaces, reconcile their junctions and retriangulate planar interiors."""
+    from .gaussian_geometry import axis_rotation_matrix, positive_up_axis
     from .intersections import align_intersections
     from .planar_remesh import rebuild_planes
     from .surface_gaps import fill_observed_gaps
+
+    working_up_axis = positive_up_axis(up_axis)
+    if up_axis != working_up_axis:
+        rotation = axis_rotation_matrix(up_axis, working_up_axis)
+        rotated_mesh = trimesh.Trimesh(
+            vertices=np.asarray(mesh.vertices, dtype=np.float64) @ rotation.T,
+            faces=np.asarray(mesh.faces, dtype=np.int64).copy(),
+            process=False,
+        )
+        rotated_evidence = None
+        if evidence is not None:
+            rotated_evidence = {
+                **evidence,
+                "positions": np.asarray(evidence["positions"], dtype=np.float64) @ rotation.T,
+            }
+        rotated_origin = (
+            rotation @ np.asarray(source_origin, dtype=np.float64)
+            if source_origin is not None
+            else None
+        )
+        if metrics is None:
+            metrics = {}
+        result = flatten_mesh_planes(
+            rotated_mesh,
+            settings,
+            working_up_axis,
+            voxel_size,
+            log=log,
+            metrics=metrics,
+            evidence=rotated_evidence,
+            source_origin=rotated_origin,
+            semantic_data=semantic_data,
+            semantic_settings=semantic_settings,
+            face_protection=face_protection,
+            device=device,
+        )
+        result.vertices = np.asarray(result.vertices, dtype=np.float64) @ rotation
+        floor_metrics = metrics.get("floor_replacement")
+        if isinstance(floor_metrics, dict):
+            for plane in floor_metrics.get("planes", ()):
+                if "normal" in plane:
+                    plane["normal"] = (
+                        rotation.T @ np.asarray(plane["normal"], dtype=np.float64)
+                    ).tolist()
+        return result
 
     if metrics is None:
         metrics = {}

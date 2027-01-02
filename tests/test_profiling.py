@@ -172,6 +172,8 @@ def test_output_and_usd_readback_profiling_are_separate(tmp_path, monkeypatch):
     cfg = stitched._StitchedRunConfig(
         source=tmp_path / "in.ply",
         up_axis="Y",
+        working_up_axis="Y",
+        output_up_axis="Y",
         meters_per_unit=1.0,
         device=torch.device("cpu"),
         reconstruction=cfg_data["pipelines"]["reconstruction"],

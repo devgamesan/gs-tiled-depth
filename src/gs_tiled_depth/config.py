@@ -8,6 +8,8 @@ from typing import Any
 import yaml
 import yaml.resolver  # noqa: F401 -- imported explicitly so yaml.resolver is statically visible
 
+from .gaussian_geometry import INPUT_UP_AXES, OUTPUT_UP_AXES
+
 MIN_TSDF_TRUNCATION_VOXELS = 2.0
 MAX_TENSOR_TSDF_TRUNCATION_VOXELS = 24.0
 MAX_FVDB_TSDF_TRUNCATION_VOXELS = 15.0
@@ -88,14 +90,33 @@ def load_config(path: str | Path) -> dict[str, Any]:
     return config
 
 
+def output_up_axis(config: dict[str, Any]) -> str:
+    """Return the configured mesh output up axis ('Y' or 'Z'), defaulting to 'Z'."""
+    output = config.get("output")
+    if output is None:
+        return "Z"
+    if not isinstance(output, dict):
+        raise ValueError("output must be a mapping")
+    value = output.get("up_axis", "Z")
+    if value not in OUTPUT_UP_AXES:
+        raise ValueError("output.up_axis must be Y or Z")
+    return str(value)
+
+
 def _validate(config: dict[str, Any]) -> None:
-    root = _expect_mapping(config, "config", {"scene", "pipelines"})
+    root = _expect_mapping(config, "config", {"scene", "output", "pipelines"})
     scene = _expect_mapping(root.get("scene"), "scene", {"up_axis", "meters_per_unit"})
-    if scene.get("up_axis") not in {"Y", "Z"}:
-        raise ValueError("scene.up_axis must be Y or Z")
+    if scene.get("up_axis") not in INPUT_UP_AXES:
+        raise ValueError("scene.up_axis must be Y, Z, -Y, or -Z")
     _finite_number(
         scene.get("meters_per_unit"), "scene.meters_per_unit", 0.0, minimum_inclusive=False
     )
+
+    output = root.setdefault("output", {})
+    _expect_mapping(output, "output", {"up_axis"})
+    output.setdefault("up_axis", "Z")
+    if output["up_axis"] not in OUTPUT_UP_AXES:
+        raise ValueError("output.up_axis must be Y or Z")
 
     pipelines = _expect_mapping(
         root.get("pipelines"), "pipelines", {"reconstruction", "mesh_postprocess"}
