@@ -58,6 +58,17 @@ def _stage_scene_settings(mesh_stage, path: Path) -> tuple[str, float]:
     return up_axis, meters_per_unit
 
 
+def _validate_mesh_source(Usd, UsdGeom, mesh_stage, mesh_path: Path) -> None:
+    """Confirm the selected mesh subtree contains at least one UsdGeom.Mesh."""
+    source_prim = _default_prim(mesh_stage, mesh_path)
+    for prim in Usd.PrimRange(source_prim):
+        if prim.IsA(UsdGeom.Mesh):
+            return
+    raise ValueError(
+        f"selected mesh USD prim {source_prim.GetPath()} contains no UsdGeom.Mesh: {mesh_path}"
+    )
+
+
 def merge_splat_mesh(
     ply_path: str | Path,
     mesh_path: str | Path,
@@ -100,6 +111,7 @@ def merge_splat_mesh(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     mesh_stage = _open_stage(Usd, mesh_path)
     input_up_axis, meters_per_unit = _stage_scene_settings(mesh_stage, mesh_path)
+    _validate_mesh_source(Usd, UsdGeom, mesh_stage, mesh_path)
 
     with tempfile.TemporaryDirectory(prefix="merge-3dgs-") as temp_dir:
         splat_path = Path(temp_dir) / "gaussian_splats.usdc"

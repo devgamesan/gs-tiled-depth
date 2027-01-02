@@ -20,7 +20,15 @@ if sys.platform == "linux":
 from . import __version__
 from .config import load_config
 from .console import log
-from .meshio import MESH_EXTENSIONS, load_mesh, save_mesh_atomic, usd_scene_settings
+from .meshio import (
+    MESH_EXTENSIONS,
+    load_mesh,
+    paths_alias,
+    save_mesh_atomic,
+    usd_scene_settings,
+    validate_report_path,
+    write_json_atomic,
+)
 from .meshops import (
     HOLE_EVIDENCE_TOLERANCE_VOXELS,
     clean_mesh,
@@ -215,7 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _run_stage(args, config: dict) -> None:
     source = args.input.resolve()
     output = args.output.resolve()
-    if source == output:
+    if paths_alias(source, output):
         raise ValueError("input and output paths must differ")
     if not source.is_file():
         raise FileNotFoundError(source)
@@ -391,8 +399,10 @@ def _run_shrinkwrap(args, config: dict) -> None:
 
     source = args.input.resolve()
     output = args.output.resolve()
-    if source == output:
+    if paths_alias(source, output):
         raise ValueError("input and output paths must differ")
+    source_ply_path = getattr(args, "source", None)
+    validate_report_path(args.report, (source, output, source_ply_path))
     if not source.is_file():
         raise FileNotFoundError(source)
     if output.exists() and not args.overwrite:
@@ -449,10 +459,7 @@ def _run_shrinkwrap(args, config: dict) -> None:
     _log(f"[output] writing {output}")
     save_mesh_atomic(result, output, save_config, overwrite=args.overwrite)
     if args.report is not None:
-        args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text(
-            json.dumps(metrics, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
+        write_json_atomic(args.report, metrics)
         _log(f"[report] wrote {args.report}")
     else:
         print(json.dumps(metrics, indent=2, ensure_ascii=False))
@@ -470,10 +477,11 @@ def _run_validate_topology(args, config: dict) -> None:
         settings["mode"] = args.mode
     mode = str(settings["mode"])
     output = args.output.resolve() if args.output is not None else None
+    validate_report_path(args.report, (source, output))
     if mode == "repair" and output is None:
         raise ValueError("validate-topology requires --output when mode is repair")
     if output is not None:
-        if source == output:
+        if paths_alias(source, output):
             raise ValueError("input and output paths must differ")
         if output.exists() and not args.overwrite:
             raise FileExistsError(f"output exists (pass --overwrite): {output}")
@@ -509,18 +517,21 @@ def _run_validate_topology(args, config: dict) -> None:
             from .mesh_validation import validate_usd_readback
 
             metrics["usd_readback_validation"] = validate_usd_readback(
-                output, result, voxel_size=voxel_size, settings=settings
+                output,
+                result,
+                voxel_size=voxel_size,
+                settings=settings,
+                expected_up_axis=str(save_config["scene"]["up_axis"]),
+                expected_meters_per_unit=float(save_config["scene"]["meters_per_unit"]),
             )
             if not metrics["usd_readback_validation"]["passed"]:
                 _log(
                     "[topology_validation] warning: USD readback validation failed: "
-                    f"{metrics['usd_readback_validation']['topology_regressions']}"
+                    f"checks={metrics['usd_readback_validation']['failed_checks']} "
+                    f"regressions={metrics['usd_readback_validation']['topology_regressions']}"
                 )
     if args.report is not None:
-        args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text(
-            json.dumps(metrics, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
+        write_json_atomic(args.report, metrics)
         _log(f"[report] wrote {args.report}")
     else:
         print(json.dumps(metrics, indent=2, ensure_ascii=False))

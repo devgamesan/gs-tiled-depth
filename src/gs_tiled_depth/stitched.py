@@ -38,7 +38,14 @@ from .gaussian_geometry import _sigmoid as _sigmoid
 from .gaussian_geometry import _transformed_quaternions as _transformed_quaternions
 from .mesh_simplification import _trim_free_heap_pages
 from .mesh_topology import _FACE_BATCH_SIZE
-from .meshio import MESH_EXTENSIONS, mesh_from_arrays, save_mesh_atomic
+from .meshio import (
+    MESH_EXTENSIONS,
+    mesh_from_arrays,
+    paths_alias,
+    save_mesh_atomic,
+    validate_report_path,
+    write_json_atomic,
+)
 from .meshops import (
     HOLE_EVIDENCE_TOLERANCE_VOXELS,
     apply_pipeline,
@@ -856,10 +863,7 @@ def reconstruct_stitched(
     if report_path is not None:
         report_target = Path(report_path)
         log_message(f"[report] writing {report_target}")
-        report_target.parent.mkdir(parents=True, exist_ok=True)
-        report_target.write_text(
-            json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
+        write_json_atomic(report_target, report)
     log_message(
         f"[done] {output} vertices={report['output_vertices']:,} "
         f"faces={report['output_faces']:,} time={report['elapsed_seconds']:.1f}s"
@@ -917,8 +921,9 @@ def _prepare_stitched_run(
 ) -> _StitchedRunConfig:
     """Validate paths/device, resolve reconstruction settings, and initialize the report."""
     source = Path(input_path).resolve()
-    if source == output:
+    if paths_alias(source, output):
         raise ValueError("input and output paths must differ")
+    validate_report_path(report_path, (source, output))
     if output.suffix.lower() not in MESH_EXTENSIONS:
         raise ValueError(f"unsupported output format: {output.suffix}")
     up_axis = config["scene"]["up_axis"]
@@ -1699,8 +1704,12 @@ def _run_postprocess_and_write_output(
     log_message(f"[output] writing {output}")
     mesh.vertices += source_origin
     save_mesh_atomic(mesh, output, config, overwrite=overwrite)
+    output_elapsed_seconds = time.perf_counter() - output_started
+    output_file_bytes = int(output.stat().st_size) if output.is_file() else 0
     if profiler is not None:
-        profiler.record("output", time.perf_counter() - output_started)
+        profiler.record("output", output_elapsed_seconds)
+    cfg.report["output_elapsed_seconds"] = output_elapsed_seconds
+    cfg.report["output_file_bytes"] = output_file_bytes
     tv_settings = config["pipelines"]["mesh_postprocess"].get("topology_validation", {})
     if (
         tv_settings.get("enabled")
@@ -1709,17 +1718,27 @@ def _run_postprocess_and_write_output(
     ):
         from .mesh_validation import validate_usd_readback
 
+        if profiler is not None:
+            profiler.set_stage("usd_readback_validation")
+        readback_started = time.perf_counter()
         log_message(f"[topology_validation] validating USD readback {output}")
-        cfg.report["usd_readback_validation"] = validate_usd_readback(
+        readback = validate_usd_readback(
             output,
             mesh,
             voxel_size=cfg.voxel_size,
             settings=tv_settings,
+            expected_up_axis=str(config["scene"]["up_axis"]),
+            expected_meters_per_unit=float(config["scene"]["meters_per_unit"]),
         )
-        if not cfg.report["usd_readback_validation"]["passed"]:
+        usd_readback_elapsed_seconds = time.perf_counter() - readback_started
+        if profiler is not None:
+            profiler.record("usd_readback_validation", usd_readback_elapsed_seconds)
+        cfg.report["usd_readback_elapsed_seconds"] = usd_readback_elapsed_seconds
+        cfg.report["usd_readback_validation"] = readback
+        if not readback["passed"]:
             log_message(
                 "[topology_validation] warning: USD readback validation failed: "
-                f"{cfg.report['usd_readback_validation']['topology_regressions']}"
+                f"checks={readback['failed_checks']} regressions={readback['topology_regressions']}"
             )
     cfg.report.update(
         {

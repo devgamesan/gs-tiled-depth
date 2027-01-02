@@ -2,14 +2,59 @@
 
 from __future__ import annotations
 
+import json
 import os
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import trimesh
 
 MESH_EXTENSIONS = {".ply", ".obj", ".stl", ".glb", ".usd", ".usda", ".usdc"}
+
+
+def paths_alias(path_a: str | Path, path_b: str | Path) -> bool:
+    """Return True when two paths resolve to the same name or refer to the same file."""
+    first = Path(path_a).expanduser()
+    second = Path(path_b).expanduser()
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return first.exists() and second.exists() and os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def validate_report_path(
+    report_path: str | Path | None, protected_paths: Iterable[str | Path | None]
+) -> Path | None:
+    """Validate that a JSON report path does not point to a directory or alias a protected file."""
+    if report_path is None:
+        return None
+    target = Path(report_path).expanduser()
+    if target.is_dir():
+        raise ValueError(f"report path must be a file, not a directory: {report_path}")
+    for protected in protected_paths:
+        if protected is not None and paths_alias(target, protected):
+            raise ValueError(f"report path must differ from input and output paths: {report_path}")
+    return target
+
+
+def write_json_atomic(path: str | Path, payload: Any) -> Path:
+    """Write a JSON document via a sibling temporary file and replace atomically."""
+    target = Path(path).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".{target.stem}.{uuid.uuid4().hex}.tmp{target.suffix}")
+    try:
+        temporary.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return target
 
 
 def _mesh_from_usd(path: Path) -> trimesh.Trimesh:
@@ -25,21 +70,31 @@ def _mesh_from_usd(path: Path) -> trimesh.Trimesh:
             continue
         schema = UsdGeom.Mesh(prim)
         points = np.asarray(schema.GetPointsAttr().Get(), dtype=np.float64)
-        counts = list(schema.GetFaceVertexCountsAttr().Get() or [])
-        indices = list(schema.GetFaceVertexIndicesAttr().Get() or [])
-        faces = []
-        offset = 0
-        for count in counts:
-            if count == 3:
-                faces.append(indices[offset : offset + 3])
-            elif count > 3:
-                for index in range(1, count - 1):
-                    faces.append(
-                        [indices[offset], indices[offset + index], indices[offset + index + 1]]
-                    )
-            offset += count
-        if faces:
-            face_arr = np.asarray(faces, dtype=np.int64)
+        raw_counts = schema.GetFaceVertexCountsAttr().Get()
+        raw_indices = schema.GetFaceVertexIndicesAttr().Get()
+        if raw_counts is None or raw_indices is None:
+            continue
+        counts = np.asarray(raw_counts, dtype=np.int64)
+        indices = np.asarray(raw_indices, dtype=np.int64)
+        face_arr: np.ndarray | None = None
+        if counts.size > 0 and bool(np.all(counts == 3)) and indices.size == counts.size * 3:
+            face_arr = indices.reshape(-1, 3)
+        elif counts.size > 0:
+            faces = []
+            offset = 0
+            for count in counts.tolist():
+                if count == 3:
+                    faces.append(indices[offset : offset + 3].tolist())
+                elif count > 3:
+                    anchor = int(indices[offset])
+                    for index in range(1, count - 1):
+                        faces.append(
+                            [anchor, int(indices[offset + index]), int(indices[offset + index + 1])]
+                        )
+                offset += count
+            if faces:
+                face_arr = np.asarray(faces, dtype=np.int64)
+        if face_arr is not None and len(face_arr):
             if schema.GetOrientationAttr().Get() == UsdGeom.Tokens.leftHanded:
                 face_arr = face_arr[:, ::-1]
             transform = np.asarray(cache.GetLocalToWorldTransform(prim), dtype=np.float64).T

@@ -152,7 +152,9 @@ def test_t_junction_rejects_a_new_junction_on_the_split_interior_edge():
         [1, 0.6, 1],
     ]
     faces = [[0, 1, 2], [0, 4, 3], [3, 4, 1], [5, 6, 7]]
-    repaired, metrics = _repair(vertices, faces, repair_non_manifold=False)
+    repaired, metrics = _repair(
+        vertices, faces, repair_non_manifold=False, max_t_junction_face_growth_ratio=1.0
+    )
 
     np.testing.assert_array_equal(repaired.faces, faces)
     assert metrics["before"]["counts"]["t_junctions"] == 1
@@ -206,3 +208,43 @@ def test_local_edit_rejects_shared_edge_fold_and_shared_vertex_pierce():
         junction_tolerance=0.0,
     )
     assert pierce_edits._intersection_regresses({1: (0, 4, 5)}, {}) is True
+
+
+def test_local_edit_coplanar_single_vertex_and_distance_t_junction():
+    # 1-shared-vertex coplanar positive-area overlap must be caught.
+    verts = np.array(
+        [
+            [0.0, 0.0, 0.0],  # 0 shared
+            [2.0, 0.0, 0.0],  # 1
+            [0.0, 2.0, 0.0],  # 2
+            [1.5, 0.5, 0.0],  # 3
+            [0.5, 1.5, 0.0],  # 4
+            [-1.0, 0.0, 0.0],  # 5
+            [0.0, -1.0, 0.0],  # 6
+        ],
+        dtype=np.float64,
+    )
+    faces = np.array([[0, 1, 2], [0, 5, 6]], dtype=np.int64)
+    edits = LocalTopologyEdits(
+        verts, faces, displacement=3.0, check_intersections=True, junction_tolerance=0.0
+    )
+    assert edits._intersection_regresses({1: (0, 3, 4)}, {}) is True
+
+    # Distance-based T-junction endpoint exclusion in LocalTopologyEdits.
+    tj_verts = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [5.0, 2.0, 0.0],
+            [0.05, 0.0, 0.0],
+            [0.05, -0.5, 0.0],
+            [0.2, -0.5, 0.0],
+            [0.05, 0.0, 0.1],
+        ],
+        dtype=np.float64,
+    )
+    tj_faces = np.array([[0, 1, 2], [6, 4, 5]], dtype=np.int64)
+    tj_edits = LocalTopologyEdits(
+        tj_verts, tj_faces, displacement=0.2, check_intersections=False, junction_tolerance=0.003
+    )
+    assert tj_edits.rejection({1: (3, 4, 5)}, {}) == "would_create_t_junction"

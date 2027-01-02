@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 
 import numpy as np
 from scipy.spatial import cKDTree
 
-from .mesh_validation import _DEGENERATE_AREA_EPS, _T_JUNCTION_PARAM_EPS, _triangles_intersect
+from .mesh_validation import _DEGENERATE_AREA_EPS, _triangles_intersect
 from .mesh_validation.intersections import _shared_triangles_intersect
 
 type Face = tuple[int, int, int]
@@ -270,8 +271,9 @@ class LocalTopologyEdits:
             length_sq = float(np.dot(vector, vector))
             if length_sq <= (2.0 * tolerance) ** 2:
                 continue
+            edge_len = math.sqrt(length_sq)
             t = float(np.dot(point - pa, vector)) / length_sq
-            if not _T_JUNCTION_PARAM_EPS < t < 1.0 - _T_JUNCTION_PARAM_EPS:
+            if t * edge_len <= tolerance or (1.0 - t) * edge_len <= tolerance:
                 continue
             delta = point - (pa + t * vector)
             if float(np.dot(delta, delta)) > tolerance * tolerance:
