@@ -19,7 +19,7 @@ from .fvdb_tsdf import (
     DEFAULT_FVDB_WEIGHT_THRESHOLD,
     FvdbSparseTsdfVolume,
 )
-from .gaussian_geometry import _UP_Y_TO_Z, _activated_opacity, _transformed_quaternions
+from .gaussian_geometry import _activated_opacity, _transformed_quaternions, up_axis_to_z_matrix
 from .mesh_simplification import _trim_free_heap_pages
 from .virtual_depth import (
     _AXIAL_6_DIRECTIONS,
@@ -99,6 +99,7 @@ def _render_tile_mesh(
     shared_core_lower=None,
     shared_core_upper=None,
     shared_dimensions=2,
+    shared_upper_inclusive=None,
     depth_method="expected",
     artifact_dir=None,
     tile_key=(),
@@ -123,7 +124,7 @@ def _render_tile_mesh(
     tile_preprocess_started = time.perf_counter()
     progress = Progress(progress_label, emit=log_message)
     source_points = data.positions_at(indices).astype(np.float64, copy=False)
-    coordinate_transform = _UP_Y_TO_Z if up_axis == "Y" else np.eye(3)
+    coordinate_transform = up_axis_to_z_matrix(up_axis)
     rotated_points = source_points @ coordinate_transform.T
     points = ((rotated_points - normalization_center) * normalization_scale).astype(np.float32)
     del source_points, rotated_points
@@ -263,10 +264,17 @@ def _render_tile_mesh(
     del sh_colors
     if profiler is not None:
         profiler.record("tile_preprocessing", time.perf_counter() - tile_preprocess_started)
+        gpu_input_tensors = (
+            points_gpu,
+            scales_gpu,
+            quaternions_gpu,
+            opacity_gpu,
+            colors_gpu,
+            *((sh_colors_gpu,) if sh_colors_gpu is not None else ()),
+        )
         profiler.buffers(
             gaussian_inputs_gpu=sum(
-                tensor.numel() * tensor.element_size()
-                for tensor in (points_gpu, scales_gpu, quaternions_gpu, opacity_gpu, colors_gpu)
+                tensor.numel() * tensor.element_size() for tensor in gpu_input_tensors
             ),
             depth_image_estimate=width * height * np.dtype(np.float32).itemsize,
         )
@@ -536,6 +544,7 @@ def _render_tile_mesh(
                     mask_lower,
                     mask_upper,
                     mask_dimensions,
+                    upper_inclusive=(shared_upper_inclusive if shared_grid_backend else None),
                 )
                 if profiler is not None:
                     profiler.record("depth_masking_tile_core", time.perf_counter() - mask_started)
@@ -690,6 +699,7 @@ def _render_tile_mesh(
                         alpha_threshold,
                         voxel_size,
                         target_device,
+                        full_resolution=(width, height),
                         progress=progress,
                     )
                     del uncov_probes_gpu

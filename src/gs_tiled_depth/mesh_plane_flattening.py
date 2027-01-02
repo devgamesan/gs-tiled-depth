@@ -58,9 +58,12 @@ def _plane_hypotheses(
                         break
                     first_bin = max(0, int(index) - 1)
                     last_boundary = min(len(side_histogram), int(index) + 2)
-                    supported = (
-                        side_mask & (heights >= bins[first_bin]) & (heights < bins[last_boundary])
+                    upper_bound = (
+                        heights <= bins[last_boundary]
+                        if last_boundary == len(side_histogram)
+                        else heights < bins[last_boundary]
                     )
+                    supported = side_mask & (heights >= bins[first_bin]) & upper_bound
                     if not np.any(supported):
                         continue
                     height = float(np.average(heights[supported], weights=areas[supported]))
@@ -253,10 +256,8 @@ def _detect_plane_regions(
                 continue
             if kind == "ceiling":
                 if use_ceiling_veto and semantic_data is not None and semantic_settings is not None:
-                    patch_mask = np.zeros(len(faces), dtype=bool)
-                    patch_mask[patch] = True
                     sem = semantic_breakdown(
-                        patch_mask,
+                        np.unique(patch),
                         areas,
                         semantic_data["labels"],
                         semantic_data["confidences"],
@@ -364,32 +365,43 @@ def _correct_floor(
         )
     log(f"[plane_flattening] detecting floors across {len(faces):,} faces")
     progress = Progress("[plane_flattening] processing floor candidates", emit=log)
-    for index, (mask, normal, offset) in enumerate(
-        detect_floors(vertices, faces, voxel_size), start=1
+    for index, (mask, normal, offset, groups) in enumerate(
+        detect_floors(vertices, faces, voxel_size, include_groups=True), start=1
     ):
         progress.heartbeat(f"candidate {index:,}")
         use_mask = mask
         if use_floor_veto and areas is not None and non_floor_face_mask is not None:
-            sem = semantic_breakdown(
-                mask,
-                areas,
-                semantic_data["labels"],
-                semantic_data["confidences"],
-                semantic_data["views"],
-                min_conf,
-                min_views,
-                veto_stairs=True,
-            )
-            if (
-                sem["known_frac"] >= 0.15
-                and sem["non_floor_frac_of_known"] >= 0.5
-                and sem["floor_frac_of_known"] < 0.2
-            ):
-                metrics["vetoed_candidates"] += 1
+            surviving_groups: list[np.ndarray] = []
+            for group_ids in groups:
+                sem = semantic_breakdown(
+                    np.unique(group_ids),
+                    areas,
+                    semantic_data["labels"],
+                    semantic_data["confidences"],
+                    semantic_data["views"],
+                    min_conf,
+                    min_views,
+                    veto_stairs=True,
+                )
+                if (
+                    sem["known_frac"] >= 0.15
+                    and sem["non_floor_frac_of_known"] >= 0.5
+                    and sem["floor_frac_of_known"] < 0.2
+                ):
+                    metrics["vetoed_candidates"] += 1
+                    continue
+                surviving_groups.append(group_ids)
+            if not surviving_groups:
                 continue
-            veto_faces = mask & non_floor_face_mask
+            if len(surviving_groups) == len(groups):
+                surviving_mask = mask
+            else:
+                surviving_mask = np.zeros(len(faces), dtype=bool)
+                for group_ids in surviving_groups:
+                    surviving_mask[group_ids] = True
+            veto_faces = surviving_mask & non_floor_face_mask
             metrics["vetoed_faces"] += int(veto_faces.sum())
-            use_mask = mask & ~veto_faces
+            use_mask = surviving_mask & ~veto_faces
             if not np.any(use_mask):
                 metrics["vetoed_candidates"] += 1
                 continue
@@ -442,18 +454,27 @@ def _reproject_semantic_safe(
     src_mesh: trimesh.Trimesh | None,
     dst_mesh: trimesh.Trimesh,
     voxel_size: float,
+    *,
+    device: str | None = None,
+    transfer_backend: str = "auto",
 ) -> dict | None:
     if semantic_data is None:
         return None
     n_src = len(semantic_data["labels"])
-    if len(dst_mesh.faces) == n_src:
+    if src_mesh is not None and dst_mesh.faces is src_mesh.faces and len(dst_mesh.faces) == n_src:
         return semantic_data
     if "voxel_field" in semantic_data or (
         "face_centroids" in semantic_data and "probs" in semantic_data
     ):
         from .semantic_inference import reproject_semantic_labels
 
-        return reproject_semantic_labels(semantic_data, dst_mesh, voxel_size)
+        return reproject_semantic_labels(
+            semantic_data,
+            dst_mesh,
+            voxel_size,
+            device=device,
+            transfer_backend=transfer_backend,
+        )
     if src_mesh is not None and len(src_mesh.faces) == n_src and len(dst_mesh.faces):
         from scipy.spatial import cKDTree
 
@@ -485,11 +506,58 @@ def flatten_mesh_planes(
     semantic_data: dict | None = None,
     semantic_settings: dict | None = None,
     face_protection: _FaceProtection | None = None,
+    device: str | None = None,
 ) -> trimesh.Trimesh:
     """Correct surfaces, reconcile their junctions and retriangulate planar interiors."""
+    from .gaussian_geometry import axis_rotation_matrix, positive_up_axis
     from .intersections import align_intersections
     from .planar_remesh import rebuild_planes
     from .surface_gaps import fill_observed_gaps
+
+    working_up_axis = positive_up_axis(up_axis)
+    if up_axis != working_up_axis:
+        rotation = axis_rotation_matrix(up_axis, working_up_axis)
+        rotated_mesh = trimesh.Trimesh(
+            vertices=np.asarray(mesh.vertices, dtype=np.float64) @ rotation.T,
+            faces=np.asarray(mesh.faces, dtype=np.int64).copy(),
+            process=False,
+        )
+        rotated_evidence = None
+        if evidence is not None:
+            rotated_evidence = {
+                **evidence,
+                "positions": np.asarray(evidence["positions"], dtype=np.float64) @ rotation.T,
+            }
+        rotated_origin = (
+            rotation @ np.asarray(source_origin, dtype=np.float64)
+            if source_origin is not None
+            else None
+        )
+        if metrics is None:
+            metrics = {}
+        result = flatten_mesh_planes(
+            rotated_mesh,
+            settings,
+            working_up_axis,
+            voxel_size,
+            log=log,
+            metrics=metrics,
+            evidence=rotated_evidence,
+            source_origin=rotated_origin,
+            semantic_data=semantic_data,
+            semantic_settings=semantic_settings,
+            face_protection=face_protection,
+            device=device,
+        )
+        result.vertices = np.asarray(result.vertices, dtype=np.float64) @ rotation
+        floor_metrics = metrics.get("floor_replacement")
+        if isinstance(floor_metrics, dict):
+            for plane in floor_metrics.get("planes", ()):
+                if "normal" in plane:
+                    plane["normal"] = (
+                        rotation.T @ np.asarray(plane["normal"], dtype=np.float64)
+                    ).tolist()
+        return result
 
     if metrics is None:
         metrics = {}
@@ -635,7 +703,15 @@ def flatten_mesh_planes(
 
         gc.collect()
         _trim_free_heap_pages()
-        box_semantic = _reproject_semantic_safe(semantic_data, semantic_src_mesh, mesh, voxel_size)
+        transfer_backend = str((semantic_settings or {}).get("transfer_backend", "auto"))
+        box_semantic = _reproject_semantic_safe(
+            semantic_data,
+            semantic_src_mesh,
+            mesh,
+            voxel_size,
+            device=device,
+            transfer_backend=transfer_backend,
+        )
         if not use_stair_replace:
             del semantic_src_mesh
             semantic_src_mesh = None
@@ -687,8 +763,14 @@ def flatten_mesh_planes(
         from .mesh_simplification import _trim_free_heap_pages
         from .stair_mesh_replacement import replace_stairs_with_mesh
 
+        transfer_backend = str((semantic_settings or {}).get("transfer_backend", "auto"))
         stair_semantic = _reproject_semantic_safe(
-            semantic_data, semantic_src_mesh, mesh, voxel_size
+            semantic_data,
+            semantic_src_mesh,
+            mesh,
+            voxel_size,
+            device=device,
+            transfer_backend=transfer_backend,
         )
         del semantic_src_mesh
         semantic_src_mesh = None

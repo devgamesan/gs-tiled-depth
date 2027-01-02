@@ -5,16 +5,20 @@
 # -> select overlapping 2D or 3D tiles
 # -> render virtual depth (adaptive interior NBV by default, or external Fibonacci orbit)
 # -> fuse each tile into its own TSDF -> clip tile meshes to their cores -> weld seams
-# -> restore the input coordinate frame -> clean -> fill holes
+# -> restore the positive-up working frame -> clean -> fill holes
 # -> smooth -> simplify -> correct enabled surfaces -> adaptive remeshing (optional)
-# -> local shrinkwrap (optional) -> topology validation (optional) -> set appearance and export
+# -> local shrinkwrap (optional) -> topology validation (optional)
+# -> rotate to output.up_axis, set appearance, and export
 # All numbers must be finite. Distances use input-coordinate units; areas use squared units.
 # Values measured in voxels are relative to tsdf.voxel_size.
 # Input path, output path, and output format are command-line arguments, not YAML settings.
 
 scene:
-  up_axis: Y                       # Required: Y or Z. Set the input scene's up direction; output remains in the input coordinate frame.
+  up_axis: Y                       # Required: Y, Z, "-Y", or "-Z". Quote negative values in YAML (e.g., "-Y" for SuperSplat PLYs).
   meters_per_unit: 1.0             # Must be > 0. Records how many meters one input-coordinate unit represents in USD; does not change vertices.
+
+output:
+  up_axis: Z                       # Optional: Y or Z (default: Z). Set Y explicitly to keep Y-up output for Y-up inputs.
 
 pipelines:
   reconstruction:

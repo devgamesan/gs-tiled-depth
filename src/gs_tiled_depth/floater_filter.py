@@ -51,7 +51,10 @@ def _filter_floater_gaussians(data, settings, voxel_size):
     large_scale_indices = (
         np.concatenate(large_scale_chunks) if large_scale_chunks else np.empty(0, dtype=np.int64)
     )
-    if not len(low_opacity_indices) and not len(large_scale_indices):
+    del low_opacity_chunks, large_scale_chunks
+    low_opacity_count = len(low_opacity_indices)
+    large_scale_count = len(large_scale_indices)
+    if not low_opacity_count and not large_scale_count:
         if not np.any(input_maximum > input_minimum):
             raise ValueError("floater removal left Gaussians with no spatial extent")
         return None, input_minimum, input_maximum, 0, 0, 0
@@ -64,10 +67,10 @@ def _filter_floater_gaussians(data, settings, voxel_size):
     radius = floater["neighbor_radius_voxels"] * voxel_size
     keep = np.ones(data.count, dtype=bool)
     min_neighbors = floater["min_neighbors"]
-    if len(low_opacity_indices):
+    if low_opacity_count:
         tree = cKDTree(positions)
-        for start in range(0, len(low_opacity_indices), 250_000):
-            stop = min(start + 250_000, len(low_opacity_indices))
+        for start in range(0, low_opacity_count, 250_000):
+            stop = min(start + 250_000, low_opacity_count)
             neighbor_counts = (
                 tree.query_ball_point(
                     positions[low_opacity_indices[start:stop]],
@@ -79,17 +82,22 @@ def _filter_floater_gaussians(data, settings, voxel_size):
             )
             keep[low_opacity_indices[start:stop][neighbor_counts < min_neighbors]] = False
         del tree
+    del low_opacity_indices
 
     scale_radius = floater.get("isolated_scale_neighbor_radius_voxels", 12.0) * voxel_size
     scale_min_neighbors = floater.get("isolated_scale_min_neighbors", 1)
-    if len(large_scale_indices):
-        large_scale_mask = np.zeros(data.count, dtype=bool)
-        large_scale_mask[large_scale_indices] = True
-        support_positions = positions[~large_scale_mask]
-        if len(support_positions):
+    if large_scale_count:
+        if large_scale_count == data.count:
+            if scale_min_neighbors > 0:
+                keep[large_scale_indices] = False
+        else:
+            large_scale_mask = np.zeros(data.count, dtype=bool)
+            large_scale_mask[large_scale_indices] = True
+            support_positions = positions[~large_scale_mask]
+            del large_scale_mask
             scale_tree = cKDTree(support_positions)
-            for start in range(0, len(large_scale_indices), 250_000):
-                stop = min(start + 250_000, len(large_scale_indices))
+            for start in range(0, large_scale_count, 250_000):
+                stop = min(start + 250_000, large_scale_count)
                 neighbor_counts = scale_tree.query_ball_point(
                     positions[large_scale_indices[start:stop]],
                     r=np.nextafter(scale_radius, np.inf),
@@ -97,7 +105,21 @@ def _filter_floater_gaussians(data, settings, voxel_size):
                     workers=-1,
                 )
                 keep[large_scale_indices[start:stop][neighbor_counts < scale_min_neighbors]] = False
+            del scale_tree, support_positions
+    del large_scale_indices
+    if keep.all():
+        if not np.any(input_maximum > input_minimum):
+            raise ValueError("floater removal left Gaussians with no spatial extent")
+        return (
+            None,
+            input_minimum,
+            input_maximum,
+            0,
+            low_opacity_count,
+            large_scale_count,
+        )
     retained_indices = np.flatnonzero(keep)
+    del keep
     if not len(retained_indices):
         raise ValueError("floater removal removed every Gaussian")
 
@@ -111,20 +133,11 @@ def _filter_floater_gaussians(data, settings, voxel_size):
         raise ValueError("floater removal left Gaussians with no spatial extent")
 
     removed_count = data.count - len(retained_indices)
-    if not removed_count:
-        return (
-            None,
-            input_minimum,
-            input_maximum,
-            0,
-            len(low_opacity_indices),
-            len(large_scale_indices),
-        )
     return (
         retained_indices,
         minimum,
         maximum,
         removed_count,
-        len(low_opacity_indices),
-        len(large_scale_indices),
+        low_opacity_count,
+        large_scale_count,
     )

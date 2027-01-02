@@ -489,7 +489,7 @@ def _blend_box_perimeters(
         b_n = np.cross(b_tris[:, 1] - b_tris[:, 0], b_tris[:, 2] - b_tris[:, 0])
         b_area = np.linalg.norm(b_n, axis=1) * 0.5
         del b_tris
-        for _ in range(3):
+        while True:
             a_tris = blended_verts[affected_faces]
             a_n = np.cross(a_tris[:, 1] - a_tris[:, 0], a_tris[:, 2] - a_tris[:, 0])
             a_area = np.linalg.norm(a_n, axis=1) * 0.5

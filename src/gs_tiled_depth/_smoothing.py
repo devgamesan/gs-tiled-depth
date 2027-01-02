@@ -367,14 +367,18 @@ def _smoothing_fill_csr(first, second, records, state, deg, offsets, vertex_coun
                 highs[count] = c
                 count += 1
             i = records[i, 2]
-        # Insertion sort is fast for small vertex degrees and avoids allocations.
-        for idx in range(1, count):
-            key = highs[idx]
-            pos = idx - 1
-            while pos >= 0 and highs[pos] > key:
-                highs[pos + 1] = highs[pos]
-                pos -= 1
-            highs[pos + 1] = key
+        # Insertion sort is fast for small vertex degrees and avoids allocations;
+        # use sort() for long rows to avoid quadratic behavior on high-degree fans.
+        if count <= 32:
+            for idx in range(1, count):
+                key = highs[idx]
+                pos = idx - 1
+                while pos >= 0 and highs[pos] > key:
+                    highs[pos + 1] = highs[pos]
+                    pos -= 1
+                highs[pos + 1] = key
+        else:
+            highs[:count].sort()
         write_low = cursor[low]
         for idx in range(count):
             h = highs[idx]
@@ -389,7 +393,7 @@ def _smoothing_fill_csr(first, second, records, state, deg, offsets, vertex_coun
 
 
 def build_smoothing_graph_linear(vertices, faces, vertex_count, fixed, preserve_boundary):
-    """Build sorted CSR neighbors and pin boundary/crease vertices in O(F + V)."""
+    """Build sorted CSR neighbors and pin boundary/crease vertices in O(F + V + sum(d log d))."""
     first, second, records, state, deg = _smoothing_build_buckets_and_degrees(
         vertices, faces, vertex_count, fixed, preserve_boundary
     )
@@ -397,6 +401,31 @@ def build_smoothing_graph_linear(vertices, faces, vertex_count, fixed, preserve_
     offset_dtype = np.int32 if total <= np.iinfo(np.int32).max else np.int64
     offsets = np.zeros(vertex_count + 1, dtype=offset_dtype)
     return _smoothing_fill_csr(first, second, records, state, deg, offsets, vertex_count)
+
+
+@njit(cache=True)
+def pin_packed_boundaries(keys, order, face_count, fixed):
+    """Pin endpoints of non-self edges incident to a single distinct face."""
+    n = len(keys)
+    i = 0
+    while i < n:
+        key = keys[i]
+        first_face = order[i] % face_count
+        distinct_faces = 1
+        j = i + 1
+        while j < n and keys[j] == key:
+            if distinct_faces == 1 and order[j] % face_count != first_face:
+                distinct_faces = 2
+            j += 1
+        if distinct_faces == 1:
+            a = np.int64(key >> 32)
+            b = np.int64(key & 0xFFFFFFFF)
+            if a >= len(fixed) or b >= len(fixed):
+                raise IndexError("Face vertex index out of range")
+            if a != b:
+                fixed[a] = True
+                fixed[b] = True
+        i = j
 
 
 @njit(cache=True)

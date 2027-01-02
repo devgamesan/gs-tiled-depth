@@ -418,3 +418,223 @@ def test_batched_face_geometry_matches_unbatched():
     np.testing.assert_allclose(c_areas, expected_areas)
     np.testing.assert_allclose(c_normals, expected_normals)
     np.testing.assert_allclose(centers, verts[faces].mean(axis=1))
+
+
+def test_reproject_semantic_safe_reprojects_when_faces_replaced_with_same_count(monkeypatch):
+    from gs_tiled_depth import mesh_plane_flattening, semantic_inference
+
+    src_mesh = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+    dst_mesh = trimesh.Trimesh(
+        vertices=src_mesh.vertices.copy(),
+        faces=src_mesh.faces.copy(),  # distinct array, same face count
+        process=False,
+    )
+    sem = {
+        "labels": np.ones(len(src_mesh.faces), dtype=np.int32),
+        "confidences": np.ones(len(src_mesh.faces), dtype=np.float32),
+        "views": np.ones(len(src_mesh.faces), dtype=np.int32),
+        "voxel_field": {"centers": np.zeros((1, 3), dtype=np.float32)},
+    }
+    captured: dict = {}
+
+    def fake_reproject(data, _dst, _voxel, *, device=None, transfer_backend="auto"):
+        captured["device"] = device
+        captured["transfer_backend"] = transfer_backend
+        return {"labels": np.full(len(dst_mesh.faces), 2, dtype=np.int32)}
+
+    monkeypatch.setattr(semantic_inference, "reproject_semantic_labels", fake_reproject)
+    out = mesh_plane_flattening._reproject_semantic_safe(
+        sem, src_mesh, dst_mesh, 0.05, device="cpu", transfer_backend="cpu"
+    )
+    assert out is not sem
+    assert captured == {"device": "cpu", "transfer_backend": "cpu"}
+    assert np.all(out["labels"] == 2)
+
+
+def _horizontal_grid(center_h, side, cells_x, cells_y, *, up_axis="Y", downward=False):
+    xs = np.linspace(-side / 2, side / 2, cells_x + 1)
+    ys = np.linspace(-side / 2, side / 2, cells_y + 1)
+    gx, gy = np.meshgrid(xs, ys, indexing="xy")
+    gz = np.full_like(gx, center_h)
+    verts = np.column_stack((gx.ravel(), gy.ravel(), gz.ravel()))
+    nx = cells_x + 1
+    cells = np.arange(gx.size).reshape(gx.shape)[:-1, :-1]
+    faces = cells.reshape(-1, 1, 1) + np.array([[0, 1, nx], [1, nx + 1, nx]])
+    faces = faces.reshape(-1, 3)
+    if downward:
+        faces = faces[:, ::-1]
+    if up_axis == "Y":
+        verts = verts[:, [0, 2, 1]]
+        faces = faces[:, ::-1]
+    return trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+
+
+@pytest.mark.parametrize("up_axis", ["Y", "Z"])
+def test_ceiling_detection_includes_final_histogram_edge(up_axis):
+    from gs_tiled_depth.mesh_plane_flattening import flatten_mesh_planes
+
+    lower = _horizontal_grid(-0.5, 2.0, 10, 10, up_axis=up_axis, downward=False)
+    upper = _horizontal_grid(0.5, 2.0, 10, 10, up_axis=up_axis, downward=True)
+    mesh = trimesh.util.concatenate((lower, upper))
+    assert len(lower.faces) == 200 and len(upper.faces) == 200
+
+    metrics = {}
+    flatten_mesh_planes(
+        mesh,
+        {"floor": False, "walls": False, "ceiling": True, "stairs": False},
+        up_axis,
+        0.125,
+        metrics=metrics,
+        log=lambda _: None,
+    )
+    assert metrics["planes"]["ceiling"] == 1
+
+    # Negative control: upward-facing upper grid must not be accepted as a ceiling.
+    upper_up = _horizontal_grid(0.5, 2.0, 10, 10, up_axis=up_axis, downward=False)
+    neg_metrics = {}
+    flatten_mesh_planes(
+        trimesh.util.concatenate((lower, upper_up)),
+        {"floor": False, "walls": False, "ceiling": True, "stairs": False},
+        up_axis,
+        0.125,
+        metrics=neg_metrics,
+        log=lambda _: None,
+    )
+    assert neg_metrics["planes"]["ceiling"] == 0
+
+
+def test_ceiling_hypothesis_keeps_interior_bin_upper_bound_strict():
+    from gs_tiled_depth.mesh_plane_flattening import _plane_hypotheses
+
+    # Histogram spans [-0.5, 0.5] in 8 bins of width 0.125:
+    # bins = [-0.5, -0.375, -0.25, -0.125, 0.0, 0.125, 0.25, 0.375, 0.5].
+    # Keep 8 tiny-area anchors at +0.5 so q85 >= 0.0 and the first band includes
+    # both -0.125 and 0.0. Peak at bin 2 has score 2+20+2=24 (strict max over 22.1
+    # and 23.0) and support window [bins[1], bins[4]) = [-0.375, 0.0). The face at
+    # interior edge 0.0 must be excluded (mean = -0.25, not -0.24).
+    centers = np.array(
+        [[0.0, -0.5, 0.0]] * 2
+        + [[0.0, -0.375, 0.0]] * 2
+        + [[0.0, -0.25, 0.0]] * 20
+        + [[0.0, -0.125, 0.0]] * 2
+        + [[0.0, 0.0, 0.0]] * 1
+        + [[0.0, 0.5, 0.0]] * 8,
+        dtype=np.float64,
+    )
+    normals = np.tile([0.0, -1.0, 0.0], (len(centers), 1))
+    areas = np.array([0.05] * 2 + [1.0] * 25 + [0.01] * 8, dtype=np.float64)
+    hyps = _plane_hypotheses(centers, normals, areas, np.array([0.0, 1.0, 0.0]), ["ceiling"], 0.125)
+    heights = sorted(-offset for kind, _, offset in hyps if kind == "ceiling")
+    assert any(np.isclose(h, -0.25, atol=1e-9) for h in heights)
+    assert not any(np.isclose(h, -0.24, atol=1e-6) for h in heights)
+
+
+@pytest.mark.parametrize("obstacle_side_voxels", [30, 20])
+def test_floor_veto_keeps_isolated_floor_group_across_obstacle_sizes(obstacle_side_voxels):
+    from gs_tiled_depth.mesh_plane_flattening import flatten_mesh_planes
+    from gs_tiled_depth.semantic_inference import FLOOR_ID, OBSTACLE_ID
+
+    voxel = 0.05
+    floor_patch = _horizontal_grid(0.0, 10 * voxel, 10, 10, up_axis="Y", downward=False)
+    floor_patch.apply_translation((-3.0, 0.0, 0.0))
+    obs_patch = _horizontal_grid(
+        0.0,
+        obstacle_side_voxels * voxel,
+        obstacle_side_voxels,
+        obstacle_side_voxels,
+        up_axis="Y",
+        downward=False,
+    )
+    obs_patch.apply_translation((3.0, 0.0, 0.0))
+    mesh = trimesh.util.concatenate((floor_patch, obs_patch))
+
+    n_floor = len(floor_patch.faces)
+    labels = np.full(len(mesh.faces), OBSTACLE_ID, dtype=np.int32)
+    labels[:n_floor] = FLOOR_ID
+    sem_data = {
+        "labels": labels,
+        "confidences": np.full(len(mesh.faces), 0.9, dtype=np.float32),
+        "views": np.full(len(mesh.faces), 3, dtype=np.int32),
+    }
+    sem_settings = {"enabled": True, "floor_veto": True, "min_confidence": 0.5, "min_views": 2}
+    metrics = {}
+    flatten_mesh_planes(
+        mesh,
+        {"floor": True, "floor_mode": "planar", "walls": False, "ceiling": False, "stairs": False},
+        "Y",
+        voxel,
+        metrics=metrics,
+        semantic_data=sem_data,
+        semantic_settings=sem_settings,
+        log=lambda _: None,
+    )
+    fr = metrics["floor_replacement"]
+    assert fr["vetoed_candidates"] == 1
+    assert fr["replaced_area"] == pytest.approx((10 * voxel) ** 2, abs=1e-4)
+
+
+def test_terrain_veto_votes_disconnected_components_separately(monkeypatch):
+    from gs_tiled_depth import floor_detection
+    from gs_tiled_depth.mesh_plane_flattening import flatten_mesh_planes
+    from gs_tiled_depth.semantic_inference import FLOOR_ID, OBSTACLE_ID
+
+    voxel = 0.05
+    floor_comp = _horizontal_grid(0.0, 1.0, 10, 10, up_axis="Y", downward=False)
+    floor_comp.apply_translation((-3.0, 0.0, 0.0))
+    obs_comp = _horizontal_grid(0.0, 2.0, 20, 20, up_axis="Y", downward=False)
+    obs_comp.apply_translation((3.0, 0.0, 0.0))
+    mesh = trimesh.util.concatenate((floor_comp, obs_comp))
+    n_floor = len(floor_comp.faces)
+
+    def fake_detect(_verts, faces, _voxel, *, include_groups=False):
+        mask = np.ones(len(faces), dtype=bool)
+        groups = [np.arange(n_floor), np.arange(n_floor, len(faces))]
+        yield (mask, None, None, groups) if include_groups else (mask, None, None)
+
+    monkeypatch.setattr(floor_detection, "detect_floors", fake_detect)
+    labels = np.full(len(mesh.faces), OBSTACLE_ID, dtype=np.int32)
+    labels[:n_floor] = FLOOR_ID
+    sem_data = {
+        "labels": labels,
+        "confidences": np.full(len(mesh.faces), 0.9, dtype=np.float32),
+        "views": np.full(len(mesh.faces), 3, dtype=np.int32),
+    }
+    sem_settings = {"enabled": True, "floor_veto": True, "min_confidence": 0.5, "min_views": 2}
+    metrics = {}
+    flatten_mesh_planes(
+        mesh,
+        {"floor": True, "floor_mode": "planar", "walls": False, "ceiling": False, "stairs": False},
+        "Y",
+        voxel,
+        metrics=metrics,
+        semantic_data=sem_data,
+        semantic_settings=sem_settings,
+        log=lambda _: None,
+    )
+    fr = metrics["floor_replacement"]
+    assert fr["vetoed_candidates"] == 1
+    assert fr["terrain"]["candidate_faces"] == n_floor
+
+
+def test_replace_patches_returns_original_selection_for_safe_and_excluded():
+    from gs_tiled_depth.floor_geometry import replace_patches
+
+    mesh = _floor("Y")
+    # All-safe selection
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    mask_safe = np.ones(len(faces), dtype=bool)
+    _, returned_safe, metrics_safe = replace_patches(
+        verts, faces, mask_safe, np.array([0.0, 1.0, 0.0]), -LEVEL, 0.05
+    )
+    np.testing.assert_array_equal(returned_safe, faces)
+    assert "excluded_faces" not in metrics_safe
+
+    # Partially excluded selection
+    faces_dup = np.vstack([faces, faces[0]])
+    mask_dup = np.ones(len(faces_dup), dtype=bool)
+    _, returned_dup, metrics_dup = replace_patches(
+        verts, faces_dup, mask_dup, np.array([0.0, 1.0, 0.0]), -LEVEL, 0.05
+    )
+    np.testing.assert_array_equal(returned_dup, faces_dup)
+    assert metrics_dup["excluded_faces"] >= 3

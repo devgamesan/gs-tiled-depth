@@ -508,7 +508,7 @@ def test_checkpoint_metadata_stability_and_stereo_keys():
     stereo_a = _build_generation_metadata(
         **_metadata_kwargs(depth_method="stereo", stereo_settings=dict(DEFAULT_STEREO_SETTINGS))
     )
-    assert stereo_a["virtual_depth_stereo_algorithm"] == 2
+    assert stereo_a["virtual_depth_stereo_algorithm"] == 3
     stereo_b = _build_generation_metadata(
         **_metadata_kwargs(
             depth_method="stereo",
@@ -721,3 +721,283 @@ def test_ensure_session_skips_trt_when_disabled_or_missing_and_cpu(monkeypatch):
     est_cpu._ensure_session()
     assert calls[-1] == ["CPUExecutionProvider"]
     assert est_cpu._use_cuda_iobinding is False
+
+
+def test_hybrid_fill_invalid_median_does_not_skip_when_median_invalid(monkeypatch):
+    def fake_raster(**kwargs):
+        height, width = kwargs["height"], kwargs["width"]
+        if kwargs["render_mode"] == "ED":
+            return (
+                torch.full((1, height, width, 1), 4.0, dtype=torch.float32),
+                torch.ones((1, height, width, 1), dtype=torch.float32),
+                {},
+            )
+        return (
+            torch.zeros((2, height, width, 3), dtype=torch.float32),
+            torch.ones((2, height, width, 1), dtype=torch.float32),
+            {},
+        )
+
+    def fake_median(meta, alpha, *, quartiles=None):
+        del meta, alpha
+        med = torch.zeros((64, 64), dtype=torch.float32)
+        if quartiles is not None:
+            quartiles["d25"] = torch.zeros((64, 64), dtype=torch.float32)
+            quartiles["d75"] = torch.zeros((64, 64), dtype=torch.float32)
+        return med
+
+    import gs_tiled_depth.stereo_depth as mod
+
+    monkeypatch.setattr(mod, "_render_opacity_median", fake_median)
+    sess = _FakeSession(output_value=10.0)
+    estimator = StereoDepthEstimator(device="cpu", session_factory=lambda *_: sess)
+    render_stereo_depth_view(
+        fake_raster,
+        torch.zeros((1, 3)),
+        torch.zeros((1, 4)),
+        torch.ones((1, 3)),
+        torch.ones((1,)),
+        torch.zeros((1, 3)),
+        torch.zeros((1, 1, 3)),
+        torch.eye(4),
+        torch.eye(3).unsqueeze(0),
+        64,
+        64,
+        0.1,
+        20.0,
+        0.5,
+        0.05,
+        1.0,
+        "hybrid",
+        estimator,
+        {
+            **DEFAULT_STEREO_SETTINGS,
+            "hybrid_min_uncertain_ratio": 0.02,
+            "hybrid_fill_invalid_median": True,
+        },
+        median_backend="torch",
+    )
+    assert sess.calls > 0
+
+
+@pytest.mark.parametrize("bad_neighbor", [float("nan"), float("inf"), float("-inf")])
+def test_lr_occlusion_mask_exact_integer_ignores_nonfinite_zero_weight_neighbor(bad_neighbor):
+    # Issue #358 repro: width=16, x=8, disp_l2r=3.0 -> exact x_proj=5.0.
+    # disp_r2l[0, 5] = 3.0 and disp_r2l[0, 6] = NaN/Inf must still pass.
+    disp_l2r = torch.full((1, 16), 3.0, dtype=torch.float32)
+    disp_r2l = torch.full((1, 16), 3.0, dtype=torch.float32)
+    disp_r2l[0, 6] = bad_neighbor
+
+    mask_exact = compute_lr_occlusion_mask(
+        disp_l2r, disp_r2l, reprojection_threshold=1.0, min_disparity=2.0
+    )
+    assert bool(mask_exact[0, 8])
+
+    # Non-finite target sample itself must still be rejected.
+    disp_r2l_bad_target = disp_r2l.clone()
+    disp_r2l_bad_target[0, 5] = bad_neighbor
+    mask_bad_target = compute_lr_occlusion_mask(
+        disp_l2r, disp_r2l_bad_target, reprojection_threshold=1.0, min_disparity=2.0
+    )
+    assert not bool(mask_bad_target[0, 8])
+
+    # Fractional coordinate touching non-finite neighbor must still be rejected.
+    disp_l2r_frac = torch.full((1, 16), 2.5, dtype=torch.float32)  # x=8 -> x_proj=5.5
+    mask_frac = compute_lr_occlusion_mask(
+        disp_l2r_frac, disp_r2l, reprojection_threshold=1.0, min_disparity=2.0
+    )
+    assert not bool(mask_frac[0, 8])
+
+
+def test_exact_stereo_match_beside_nan_and_hybrid_fallback():
+    # Issue #358 values: fx=120, baseline=0.1, alpha=1, near=0.1, far=20 -> depth = 12 / 3 = 4.0.
+    disp_l2r = torch.full((1, 16), 3.0, dtype=torch.float32)
+    disp_r2l = torch.full((1, 16), 3.0, dtype=torch.float32)
+    disp_r2l[0, 6] = float("nan")
+
+    lr_valid = compute_lr_occlusion_mask(
+        disp_l2r, disp_r2l, reprojection_threshold=1.0, min_disparity=2.0
+    )
+    stereo_depth = disparity_to_depth(disp_l2r, fx=120.0, baseline=0.1, min_disparity=2.0)
+    alpha = torch.ones_like(stereo_depth)
+    stereo_valid = lr_valid & (stereo_depth >= 0.1) & (stereo_depth <= 20.0) & (alpha >= 0.5)
+    masked_stereo = torch.where(stereo_valid, stereo_depth, torch.zeros_like(stereo_depth))
+    assert masked_stereo[0, 8].item() == pytest.approx(4.0)
+
+    # Opacity gate below threshold still rejects stereo match.
+    low_alpha = torch.full_like(alpha, 0.4)
+    stereo_valid_low_alpha = (
+        lr_valid & (stereo_depth >= 0.1) & (stereo_depth <= 20.0) & (low_alpha >= 0.5)
+    )
+    masked_low_alpha = torch.where(
+        stereo_valid_low_alpha, stereo_depth, torch.zeros_like(stereo_depth)
+    )
+    assert masked_low_alpha[0, 8].item() == 0.0
+
+    # Hybrid with uncertain valid median 4.5 and 25% gate replaces 4.5 with 4.0.
+    median = torch.full((1, 16), 4.5, dtype=torch.float32)
+    d25 = torch.full((1, 16), 4.0, dtype=torch.float32)
+    d75 = torch.full((1, 16), 5.0, dtype=torch.float32)
+    merged = merge_hybrid_depth(
+        median,
+        stereo_depth,
+        alpha,
+        d25,
+        d75,
+        stereo_valid,
+        near=0.1,
+        far=20.0,
+        alpha_threshold=0.5,
+        voxel_size=0.05,
+        hybrid_spread_voxels=2.0,
+        max_depth_diff_ratio=0.25,
+    )
+    assert merged[0, 8].item() == pytest.approx(4.0)
+
+    # Invalid stereo match falls back to median 4.5.
+    merged_fallback = merge_hybrid_depth(
+        median,
+        stereo_depth,
+        alpha,
+        d25,
+        d75,
+        torch.zeros_like(stereo_valid),
+        near=0.1,
+        far=20.0,
+        alpha_threshold=0.5,
+        voxel_size=0.05,
+        hybrid_spread_voxels=2.0,
+        max_depth_diff_ratio=0.25,
+    )
+    assert merged_fallback[0, 8].item() == pytest.approx(4.5)
+
+
+@pytest.mark.parametrize("method", ["expected", "median", "stereo", "hybrid"])
+def test_gaussian_inputs_gpu_profiler_includes_sh_for_stereo_only(monkeypatch, method):
+    import sys
+    import types
+
+    from gs_tiled_depth import stereo_depth, tile_render
+
+    n = 10
+
+    class _FakeData:
+        def __init__(self):
+            self.columns = {
+                "scale_0": np.zeros(n, dtype=np.float32),
+                "scale_1": np.zeros(n, dtype=np.float32),
+                "scale_2": np.zeros(n, dtype=np.float32),
+                "rot_0": np.ones(n, dtype=np.float32),
+                "rot_1": np.zeros(n, dtype=np.float32),
+                "rot_2": np.zeros(n, dtype=np.float32),
+                "rot_3": np.zeros(n, dtype=np.float32),
+                "opacity": np.full(n, 2.0, dtype=np.float32),
+                "f_dc_0": np.zeros(n, dtype=np.float32),
+                "f_dc_1": np.zeros(n, dtype=np.float32),
+                "f_dc_2": np.zeros(n, dtype=np.float32),
+            }
+            self._pts = np.zeros((n, 3), dtype=np.float32)
+
+        def positions_at(self, idx):
+            return self._pts[idx]
+
+    class _FakeVolume:
+        def integrate(self, *args, **kwargs):
+            pass
+
+        def extract_triangle_mesh(self):
+            return types.SimpleNamespace(
+                has_triangles=lambda: False,
+                vertices=np.empty((0, 3)),
+                triangles=np.empty((0, 3), dtype=np.int64),
+            )
+
+    class _FakeProfiler:
+        def __init__(self):
+            self.buffer_bytes: dict[str, int] = {}
+
+        def set_stage(self, _name: str):
+            pass
+
+        def record(self, _name: str, _seconds: float):
+            pass
+
+        def buffers(self, **kwargs):
+            self.buffer_bytes.update(kwargs)
+
+    fake_o3d = types.SimpleNamespace(
+        pipelines=types.SimpleNamespace(
+            integration=types.SimpleNamespace(
+                ScalableTSDFVolume=lambda **kwargs: _FakeVolume(),
+                TSDFVolumeColorType=types.SimpleNamespace(NoColor=0),
+            )
+        ),
+        geometry=types.SimpleNamespace(
+            Image=lambda arr: arr,
+            RGBDImage=types.SimpleNamespace(create_from_color_and_depth=lambda *a, **k: object()),
+        ),
+        camera=types.SimpleNamespace(PinholeCameraIntrinsic=lambda *a, **k: object()),
+    )
+    fake_gsplat = types.SimpleNamespace(rasterization=lambda *a, **k: None)
+    monkeypatch.setitem(sys.modules, "open3d", fake_o3d)
+    monkeypatch.setitem(sys.modules, "gsplat", fake_gsplat)
+    monkeypatch.setattr(
+        tile_render,
+        "_render_depth_view",
+        lambda *_a, **_k: (
+            torch.zeros((64, 64), dtype=torch.float32),
+            torch.zeros((64, 64), dtype=torch.float32),
+        ),
+    )
+
+    class _FakeCudaEvent:
+        def __init__(self, enable_timing: bool = False):
+            self.enable_timing = enable_timing
+
+        def record(self, _stream=None):
+            pass
+
+        def elapsed_time(self, _end):
+            return 0.0
+
+    class _FakeCudaStream:
+        def synchronize(self):
+            pass
+
+    monkeypatch.setattr(torch.cuda, "Event", _FakeCudaEvent)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _device=None: _FakeCudaStream())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _device=None: None)
+    monkeypatch.setattr(
+        stereo_depth,
+        "render_stereo_depth_view",
+        lambda *_a, **_k: (
+            torch.zeros((64, 64), dtype=torch.float32),
+            torch.zeros((64, 64), dtype=torch.float32),
+        ),
+    )
+
+    profiler = _FakeProfiler()
+    tile_render._render_tile_mesh(
+        _FakeData(),
+        np.arange(n),
+        np.zeros(3),
+        1.0,
+        0.05,
+        4.0,
+        4,
+        (64, 64),
+        60.0,
+        0.5,
+        1.35,
+        1.15,
+        "cpu",
+        "Z",
+        depth_method=method,
+        profiler=profiler,
+        stereo_estimator=object() if method in {"stereo", "hybrid"} else None,
+        stereo_settings=dict(DEFAULT_STEREO_SETTINGS) if method in {"stereo", "hybrid"} else None,
+    )
+    # points(12) + scales(12) + quaternions(16) + opacity(4) + zero_colors(12) = 56 bytes/Gaussian.
+    expected_base = n * (3 + 3 + 4 + 1 + 3) * 4
+    expected_sh = n * 3 * 4 if method in {"stereo", "hybrid"} else 0
+    assert profiler.buffer_bytes["gaussian_inputs_gpu"] == expected_base + expected_sh

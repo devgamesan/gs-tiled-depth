@@ -19,6 +19,7 @@ from ..virtual_depth import _gsplat_first_use, _valid_depth
 from .cameras import (
     _FACE_BATCH_SIZE,
     _FREESPACE_RAYCAST_CHUNK_FACES,
+    _SEMANTIC_FOV_DEGREES,
     _auto_surface_cameras,
     _chunked_raycast_queries,
     _estimate_camera_normals,
@@ -26,6 +27,7 @@ from .cameras import (
     _iter_face_geometry,
     _normalized_to_source,
     _occupied_surface_cells,
+    _plan_visibility_cameras,
     _select_fps_indices,
     _source_to_normalized,
 )
@@ -98,38 +100,39 @@ def run_semantic_inference(
     model_id = semantic_settings["model"]
     camera_mode = semantic_settings["camera_mode"]
     width, height = 512, 512
-    fov_degrees = float(context.get("vertical_fov_degrees", 60.0))
+    fov_degrees = float(_SEMANTIC_FOV_DEGREES)
     alpha_threshold = float(context.get("min_alpha", 0.5))
     voxel_size = float(context["voxel_size"])
     norm_voxel = voxel_size * float(context["normalization_scale"])
 
-    # Compute mesh-based regions and indoor freespace cameras before loading PLY/EoMT
-    # so the Embree BVH is released prior to Gaussian and model allocations.
+    # Compute mesh-based regions and visibility-driven cameras before loading PLY/EoMT
+    # so the BVH is released prior to Gaussian and model allocations.
     log(f"[semantic] planning cameras mode={camera_mode} faces={len(mesh.faces):,}")
     camera_progress = Progress("[semantic]", emit=log)
     occupied_cells = _occupied_surface_cells(mesh, source_origin, context, progress=camera_progress)
     n_cells = max(1, len(occupied_cells))
-    cameras_groups: list[tuple[list[tuple[np.ndarray, np.ndarray]], float, float, float]] = []
-    if camera_mode in ("indoor_freespace", "combined"):
-        cams_f, focal_f, near_f, far_f = _indoor_freespace_cameras(
-            mesh,
-            source_origin,
-            context,
-            16,
-            (width, height),
-            fov_degrees,
-            n_occupied_cells=n_cells,
-            progress=camera_progress,
-            device=device,
-            raycast_backend=str(semantic_settings.get("raycast_backend", "auto")),
-            memory_budget_bytes=context.get("semantic_raycast_memory_budget_bytes"),
-            log=log,
-        )
-        if cams_f:
-            cameras_groups.append((cams_f, focal_f, near_f, far_f))
-        from ..mesh_simplification import _trim_free_heap_pages
+    cameras_groups: list[
+        tuple[list[tuple[np.ndarray, np.ndarray]], list[int], float, float, float]
+    ] = []
+    cams_v, station_ids_v, focal_v, near_v, far_v = _plan_visibility_cameras(
+        mesh,
+        source_origin,
+        context,
+        camera_mode,
+        (width, height),
+        fov_degrees,
+        occupied_cells=occupied_cells,
+        progress=camera_progress,
+        device=device,
+        raycast_backend=str(semantic_settings.get("raycast_backend", "auto")),
+        memory_budget_bytes=context.get("semantic_raycast_memory_budget_bytes"),
+        log=log,
+    )
+    if cams_v:
+        cameras_groups.append((cams_v, station_ids_v, focal_v, near_v, far_v))
+    from ..mesh_simplification import _trim_free_heap_pages
 
-        _trim_free_heap_pages()
+    _trim_free_heap_pages()
 
     log(f"[semantic] loading model={model_id} on {device} (first use may download model files)")
     with Progress("[semantic]", emit=log).waiting("loading model files"):
@@ -147,12 +150,17 @@ def run_semantic_inference(
     active = context.get("active_indices")
     indices = np.arange(data.count, dtype=np.int64) if active is None else np.asarray(active)
     src_pts = data.positions_at(indices).astype(np.float64, copy=False)
-    pts_norm = _source_to_normalized(src_pts, context).astype(np.float32)
+    ply_transform = context.get("ply_coordinate_transform", context["coordinate_transform"])
+    ply_up_axis = context.get("ply_up_axis", context["up_axis"])
+    pts_norm = (
+        (src_pts @ ply_transform.T - context["normalization_center"])
+        * context["normalization_scale"]
+    ).astype(np.float32)
     scales_log = np.column_stack(
         [data.columns[f"scale_{axis}"][indices] for axis in range(3)]
     ).astype(np.float64)
     scales = (np.exp(scales_log) * float(context["normalization_scale"])).astype(np.float32)
-    quats = _transformed_quaternions(data, indices, context["up_axis"])
+    quats = _transformed_quaternions(data, indices, ply_up_axis)
     opacity = _activated_opacity(data.columns, indices).astype(np.float32)
     sh_dc = np.column_stack([data.columns[f"f_dc_{c}"][indices] for c in range(3)]).astype(
         np.float32
@@ -164,11 +172,9 @@ def run_semantic_inference(
     opacities_gpu = torch.as_tensor(opacity, device=device)
     colors_gpu = torch.as_tensor(sh_dc, device=device)
 
-    core_lower = pts_norm.min(axis=0)
-    core_upper = pts_norm.max(axis=0)
-    del data, indices, src_pts, scales_log, scales, quats, opacity, sh_dc
-
-    if camera_mode in ("auto_surface", "combined"):
+    if not cameras_groups:
+        core_lower = pts_norm.min(axis=0)
+        core_upper = pts_norm.max(axis=0)
         cams_a, focal_a, near_a, far_a = _auto_surface_cameras(
             pts_norm,
             core_lower,
@@ -179,26 +185,22 @@ def run_semantic_inference(
             fov_degrees,
             occupied_cells=occupied_cells,
         )
-        if cams_a:
-            cameras_groups.insert(0, (cams_a, focal_a, near_a, far_a))
-    if not cameras_groups:
-        cams_a, focal_a, near_a, far_a = _auto_surface_cameras(
-            pts_norm, core_lower, core_upper, context, 16, (width, height), fov_degrees
-        )
-        cameras_groups.append((cams_a, focal_a, near_a, far_a))
-    del pts_norm
+        cameras_groups.append((cams_a, list(range(len(cams_a))), focal_a, near_a, far_a))
+    del data, indices, src_pts, scales_log, scales, quats, opacity, sh_dc, pts_norm
 
     accumulator = _VoxelFieldAccumulator(context, pixel_offset=0.5, stride=1, voxel_multiplier=2.0)
     infer_seconds = 0.0
     total_cams = sum(len(group[0]) for group in cameras_groups)
+    total_stations = len({sid for group in cameras_groups for sid in group[1]})
     log(
         f"[semantic] rendering and inferring {total_cams} views "
-        f"(regions={n_cells}, resolution={width}x{height})"
+        f"(stations={total_stations}, regions={n_cells}, resolution={width}x{height}, "
+        f"fov={fov_degrees:.0f})"
     )
     view_progress = Progress("[semantic]", emit=log)
     rendered_views = 0
 
-    for cameras, focal, near, far in cameras_groups:
+    for cameras, station_ids, focal, near, far in cameras_groups:
         intrinsic_matrix = np.asarray(
             ((focal, 0.0, width / 2.0), (0.0, focal, height / 2.0), (0.0, 0.0, 1.0)),
             dtype=np.float64,
@@ -207,7 +209,7 @@ def run_semantic_inference(
             intrinsic_matrix, dtype=torch.float32, device=device
         ).unsqueeze(0)
 
-        for _, w2c in cameras:
+        for (_, w2c), station_id in zip(cameras, station_ids, strict=True):
             camera_tensor = torch.as_tensor(w2c, dtype=torch.float32, device=device).unsqueeze(0)
             with _gsplat_first_use(device, log), torch.inference_mode():
                 rendered, alpha, _ = rasterization(
@@ -261,6 +263,7 @@ def run_semantic_inference(
                 cam_normals=cam_normals,
                 coarse_probs=coarse_probs,
                 conf=conf,
+                station_id=station_id,
             )
             rendered_views += 1
             view_progress.update(rendered_views, total_cams, detail="views inferred")
@@ -296,6 +299,7 @@ def run_semantic_inference(
         "scores": field["scores"],
         "normals": field["normals"],
         "view_counts": field["view_counts"],
+        "view_masks": field["view_masks"],
         "voxel_size": semantic_voxel_size,
     }
     del field
@@ -305,15 +309,29 @@ def run_semantic_inference(
         "model": model_id,
         "commit": commit,
         "camera_count": total_cams,
+        "station_count": total_stations,
         "inference_seconds": infer_seconds,
         "cache_reused": False,
     }
     if cache_path is not None:
         _save_sidecar(cache_path, cache_key, sidecar)
+    min_conf = float(semantic_settings.get("min_confidence", 0.5))
+    min_views = int(semantic_settings.get("min_views", 2))
+    raw_labeled = int(np.count_nonzero(sidecar["labels"] > UNKNOWN_ID))
+    trusted_labeled = int(
+        np.count_nonzero(
+            (sidecar["labels"] > UNKNOWN_ID)
+            & (sidecar["confidences"] >= min_conf)
+            & (sidecar["views"] >= min_views)
+        )
+    )
     log(
-        f"[semantic] completed views={total_cams} inference_seconds={infer_seconds:.2f} "
+        f"[semantic] completed views={total_cams} stations={total_stations} "
+        f"inference_seconds={infer_seconds:.2f} "
         f"voxels={len(voxel_field['centers']):,} "
-        f"labeled_faces={int(np.count_nonzero(sidecar['labels'] > UNKNOWN_ID)):,}/{len(mesh.faces):,}"
+        f"labeled_faces={raw_labeled:,}/{len(mesh.faces):,} "
+        f"trusted_faces={trusted_labeled:,}/{len(mesh.faces):,} "
+        f"(min_conf={min_conf}, min_views={min_views})"
     )
     return sidecar
 
@@ -405,7 +423,7 @@ def semantic_breakdown(
     *,
     veto_stairs: bool = False,
 ) -> dict[str, Any]:
-    """Compute trusted semantic area fractions over a boolean face mask."""
+    """Compute trusted semantic area fractions over a boolean mask or 1D face index array."""
     m_areas = areas[mask]
     total = float(m_areas.sum())
     if total <= 0:
@@ -415,6 +433,7 @@ def semantic_breakdown(
             "known_frac": 0.0,
             "non_floor_frac_of_known": 0.0,
             "floor_frac_of_known": 0.0,
+            "stairs_frac": 0.0,
         }
     trusted = (
         (labels[mask] != UNKNOWN_ID) & (confidences[mask] >= min_conf) & (views[mask] >= min_views)
@@ -436,6 +455,7 @@ def semantic_breakdown(
         "known_frac": known_area / total,
         "non_floor_frac_of_known": non_floor_known / known_area if known_area > 0 else 0.0,
         "floor_frac_of_known": floor_known / known_area if known_area > 0 else 0.0,
+        "stairs_frac": class_areas["stairs"] / total,
     }
 
 
@@ -450,6 +470,7 @@ __all__ = [
     "_FLOOR_EXACT_OR_TOKENS",
     "_FLOOR_EXCLUDE",
     "_FREESPACE_RAYCAST_CHUNK_FACES",
+    "_SEMANTIC_FOV_DEGREES",
     "_STAIRS_TOKENS",
     "_UNKNOWN_TOKENS",
     "_VoxelFieldAccumulator",
@@ -467,6 +488,7 @@ __all__ = [
     "_load_sidecar",
     "_normalized_to_source",
     "_occupied_surface_cells",
+    "_plan_visibility_cameras",
     "_save_sidecar",
     "_select_fps_indices",
     "_sidecar_cache_key",

@@ -16,7 +16,7 @@ from .mesh_topology import (
     _edge_records,
     _sorted_edge_keys,
 )
-from .surface_gaps import _clearance
+from .surface_gaps import _clearance_with_rim
 
 HOLE_EVIDENCE_TOLERANCE_VOXELS = 2.0
 HOLE_OVERLAP_NORMAL_DOT_THRESHOLD = -0.5
@@ -331,12 +331,9 @@ def fill_holes(
     del incident_faces
     extra_edge_counts: dict[int, int] = {}
     accepted_face_triples: set[tuple[int, int, int]] = set()
+    has_evidence = evidence is not None
     evidence_tree = None
-    evidence_tolerance = 0.0
-    if evidence is not None:
-        log("[hole_filling] indexing Gaussian surface evidence")
-        evidence_tree = cKDTree(np.asarray(evidence["positions"], dtype=np.float32))
-        evidence_tolerance = float(evidence["tolerance"])
+    evidence_tolerance = float(evidence["tolerance"]) if has_evidence else 0.0
     log(f"[hole_filling] checking {len(candidate_loops):,} candidate loops")
     progress = Progress("[hole_filling] checking candidate loops", emit=log)
     for index, (loop, record) in enumerate(candidate_loops):
@@ -443,7 +440,11 @@ def fill_holes(
             record["reason"] = "overlapping_surface"
             _hole_reject(summary, record["reason"])
             continue
-        if evidence_tree is not None:
+        if has_evidence:
+            assert evidence is not None
+            if evidence_tree is None:
+                log("[hole_filling] indexing Gaussian surface evidence")
+                evidence_tree = cKDTree(np.asarray(evidence["positions"], dtype=np.float32))
             centroids = patch_points.mean(axis=1)
             distances, _ = evidence_tree.query(np.vstack((centroids, loop_points)))
             distances, rim_distances = np.split(distances, [len(centroids)])
@@ -452,9 +453,11 @@ def fill_holes(
                 record["evidence_distance_median"] = float(np.median(rim_distances))
                 record["centroid_distance_max"] = float(distances.max())
             # A point on the rim alone cannot establish support inside the hole.
-            clearance = _clearance(centroids, points)
-            # Gaussian coordinates are stored in float32. Treat roundoff at the rim as a tie.
-            margin = np.finfo(np.float32).eps * np.abs(points).max()
+            clearance, nearest_rim, unit_dirs = _clearance_with_rim(centroids, points)
+            # Gaussian coordinates are stored in float32. Bound roundoff along centroid-to-rim.
+            margin = np.sum(
+                np.abs(unit_dirs) * (np.finfo(np.float32).eps * np.abs(nearest_rim)), axis=1
+            )
             unsupported = (distances > evidence_tolerance) | (distances + margin >= clearance)
             record["evidence_tolerance"] = evidence_tolerance
             record["unsupported_centroids"] = int(unsupported.sum())

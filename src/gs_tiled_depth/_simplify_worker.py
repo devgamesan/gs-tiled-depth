@@ -8,10 +8,11 @@ without re-importing __main__ or heavy parent libraries.
 from __future__ import annotations
 
 import os
-import queue
 import struct
 import subprocess
 import sys
+import threading
+from collections import deque
 from typing import IO
 
 import numpy as np
@@ -109,7 +110,8 @@ class SimplifyWorkerPool:
             raise ValueError(f"max_workers must be >= 1, got {max_workers}")
         self.max_workers = int(max_workers)
         self._procs: list[subprocess.Popen[bytes]] = []
-        self._idle: queue.Queue[subprocess.Popen[bytes]] = queue.Queue()
+        self._idle: deque[subprocess.Popen[bytes]] = deque()
+        self._condition = threading.Condition()
         self._closed = False
         try:
             for _ in range(self.max_workers):
@@ -119,7 +121,7 @@ class SimplifyWorkerPool:
                     stdout=subprocess.PIPE,
                 )
                 self._procs.append(proc)
-                self._idle.put(proc)
+                self._idle.append(proc)
         except Exception:
             self.close()
             raise
@@ -138,11 +140,16 @@ class SimplifyWorkerPool:
         preserve_border: bool,
         agg: float = 7.0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        if self._closed:
-            raise RuntimeError("SimplifyWorkerPool is closed")
         pts = np.ascontiguousarray(points, dtype=np.float64).reshape(-1, 3)
         tris = np.ascontiguousarray(triangles, dtype=np.int32).reshape(-1, 3)
-        proc = self._idle.get()
+        with self._condition:
+            while not self._idle and self._procs and not self._closed:
+                self._condition.wait()
+            if self._closed:
+                raise RuntimeError("SimplifyWorkerPool is closed")
+            if not self._procs:
+                raise RuntimeError("Simplify worker pool has no live workers")
+            proc = self._idle.popleft()
         broken = False
         try:
             stdin = proc.stdin
@@ -192,18 +199,30 @@ class SimplifyWorkerPool:
             broken = True
             raise
         finally:
-            if broken or self._closed:
+            with self._condition:
+                terminate = broken and not self._closed
+                if terminate:
+                    self._procs.remove(proc)
+                    self._condition.notify_all()
+                elif not self._closed:
+                    self._idle.append(proc)
+                    self._condition.notify()
+            if terminate:
                 _terminate_proc(proc)
-            else:
-                self._idle.put(proc)
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        for proc in self._procs:
+        with self._condition:
+            if self._closed:
+                return
+            self._closed = True
+            processes = self._procs
+            self._procs = []
+            idle, self._idle = self._idle, deque()
+            self._condition.notify_all()
+        for proc in processes:
+            if proc not in idle and proc.poll() is None:
+                proc.kill()
             _terminate_proc(proc)
-        self._procs.clear()
 
 
 if __name__ == "__main__":

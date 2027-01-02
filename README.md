@@ -35,8 +35,11 @@ uv sync --locked
 cp pipeline_config.outdoor.sample.yaml scene-config.yaml
 ```
 
-Set `scene.up_axis` to `Y` or `Z` and `scene.meters_per_unit` to match the
-input scene. Then run the reconstruction.
+Set `scene.up_axis` to `Y`, `Z`, `"-Y"`, or `"-Z"` and `scene.meters_per_unit`
+to match the input scene. Quote negative values in YAML so they are parsed as
+strings (for example, `up_axis: "-Y"` for a SuperSplat PLY exported with `-Y`
+up). Reconstructed meshes default to Z-up (`output.up_axis: Z`). To keep a
+Y-up output frame, set `output.up_axis: Y`. Then run the reconstruction.
 
 ```bash
 uv run gs-tiled-depth reconstruct /path/to/scene.ply \
@@ -81,9 +84,11 @@ docker run --rm --gpus all -v "$PWD:/work" -v "$PWD/trt-cache:/opt/trt_cache" gs
 
 The output extension selects USD (`.usd`, `.usda`, `.usdc`), PLY, GLB, OBJ,
 or STL. A path without an extension gets `.usdc`. Pass `--overwrite` to
-replace an existing mesh. The mesh uses the input coordinate frame and a
-uniform display color where supported. USD records `scene.up_axis` and
-`scene.meters_per_unit` as stage metadata.
+replace an existing mesh. Reconstructed meshes are rotated into
+`output.up_axis` (default `Z`; accepts `Y` or `Z`) and use a uniform display
+color where supported. USD records `output.up_axis` and `scene.meters_per_unit`
+as stage metadata. Changing only `output.up_axis` reuses reconstruction
+checkpoints and re-exports in the requested frame.
 
 To resume, use the same input, reconstruction settings, and checkpoint
 directory. Checkpoints are saved beside the output by default. Use
@@ -143,7 +148,9 @@ uv run gs-tiled-depth validate-topology mesh.usdc --config scene-config.yaml \
 
 For `flatten-planes`, pass `--source <gaussian.ply>` when semantic inference
 or stair flattening (`stairs_mode: flatten`) is enabled. `fill-holes` and
-`shrinkwrap` also accept `--source` as optional surface evidence.
+`shrinkwrap` also accept `--source` as optional surface evidence. USD inputs
+supply their authored `upAxis` metadata; for formats without up-axis metadata
+(such as PLY or OBJ), set `scene.up_axis` to match the mesh's up direction.
 [Postprocessing settings](docs/configuration.md#adjust-reconstruction-and-postprocessing)
 
 ## Merge splats and a mesh into one USD file
@@ -153,12 +160,25 @@ self-contained `.usdc` for viewers that support the
 `ParticleField3DGaussianSplat` schema, such as Isaac Sim 6 and Omniverse.
 
 ```bash
-uv run gs-tiled-depth merge scene.ply scene.usdc --output scene-merged.usdc
+uv run gs-tiled-depth merge scene.ply scene.usdc \
+  --ply-up-axis=Y \
+  --output scene-merged.usdc
 ```
 
-The input mesh's USD metadata supplies the up axis and unit scale.
-`--output-up-axis` defaults to `Z`. Use a distinct `.usdc` output path and
-pass `--overwrite` to replace an existing output.
+`--ply-up-axis` is required (`Y`, `Z`, `-Y`, or `-Z`); for a PLY used in
+reconstruction, pass the same value as `scene.up_axis`. For a SuperSplat PLY
+whose up direction is `-Y`, reconstruct with `scene.up_axis: "-Y"` and merge
+the original PLY with the exported USD using `--ply-up-axis=-Y`:
+
+```bash
+uv run gs-tiled-depth merge scene.ply scene.usdc \
+  --ply-up-axis=-Y \
+  --output scene-merged.usdc
+```
+
+The input mesh's USD metadata supplies the mesh up axis and unit scale.
+`--output-up-axis` accepts `Y` or `Z` and defaults to `Z`. Use a distinct
+`.usdc` output path and pass `--overwrite` to replace an existing output.
 
 ## Development
 

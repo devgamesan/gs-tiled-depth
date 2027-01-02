@@ -202,10 +202,12 @@ def smooth_mesh(
     else:
         keys, order = _sorted_edge_keys_and_indices(faces)
         _pin_packed_creases(source, faces, keys, order, fixed)
-        del order
-        from ._smoothing import packed_neighbors
+        from ._smoothing import packed_neighbors, pin_packed_boundaries
 
-        indptr, indices = packed_neighbors(keys, vertex_count, fixed, settings["preserve_boundary"])
+        if settings["preserve_boundary"]:
+            pin_packed_boundaries(keys, order, len(faces), fixed)
+        del order
+        indptr, indices = packed_neighbors(keys, vertex_count, fixed, False)
         del keys
         _trim_free_heap_pages()
     isolated = indptr[1:] == indptr[:-1]
@@ -267,47 +269,68 @@ def smooth_mesh(
     step_scale = np.empty(vertex_count, dtype=np.float32)
     buf_a = np.empty_like(source)
     buf_b: np.ndarray | None = None
+    buf_c: np.ndarray | None = None
+    last_digest: tuple[np.uint64, np.uint64] | None = None
     log(f"[smoothing] running up to {iterations:,} iterations")
     progress = Progress("[smoothing] iterations completed", emit=log)
     for completed in range(iterations):
         progress.update(completed, iterations)
-        before_is_source = vertices is source
-        before_digest = None if before_is_source else _vertex_digest(vertices)
-        # Pick a writable candidate buffer distinct from both source and vertices.
+        prev_vertices = vertices
+        before_is_source = prev_vertices is source
+        if before_is_source:
+            before_digest = None
+        elif last_digest is not None:
+            before_digest = last_digest
+        else:
+            before_digest = _vertex_digest(prev_vertices)
+        # Pick writable candidate buffers distinct from source and prev_vertices.
         if before_is_source:
             lam_buf = buf_a
-        elif vertices is buf_a:
+        elif prev_vertices is buf_a:
             if buf_b is None:
                 buf_b = np.empty_like(source)
             lam_buf = buf_b
         else:
             lam_buf = buf_a
-        propose_into(vertices, lam_buf, indptr, indices, fixed, lam, step_scale, False)
+        propose_into(prev_vertices, lam_buf, indptr, indices, fixed, lam, step_scale, False)
         lam_out = _limit_smoothing_step(
-            lam_buf, vertices, source, faces, source_origin, referenced, step_scale
+            lam_buf, prev_vertices, source, faces, source_origin, referenced, step_scale
         )
         if lam_out is not lam_buf:
             # A globally rejected forward pass would repeat from the same vertices.
             break
-        vertices = lam_out
 
-        # For mu, reuse whichever scratch buffer is not currently holding vertices.
-        if vertices is buf_a:
-            if buf_b is None:
-                buf_b = np.empty_like(source)
+        # Pick mu_buf distinct from both prev_vertices and lam_out so a full mu
+        # rollback can restore prev_vertices without copying or aliasing.
+        if buf_a is not prev_vertices and buf_a is not lam_out:
+            mu_buf = buf_a
+        elif buf_b is not None and buf_b is not prev_vertices and buf_b is not lam_out:
+            mu_buf = buf_b
+        elif buf_b is None:
+            buf_b = np.empty_like(source)
             mu_buf = buf_b
         else:
-            mu_buf = buf_a
-        propose_into(vertices, mu_buf, indptr, indices, fixed, mu, step_scale, True)
-        vertices = _limit_smoothing_step(
-            mu_buf, vertices, source, faces, source_origin, referenced, step_scale
+            if buf_c is None:
+                buf_c = np.empty_like(source)
+            mu_buf = buf_c
+        propose_into(lam_out, mu_buf, indptr, indices, fixed, mu, step_scale, True)
+        mu_out = _limit_smoothing_step(
+            mu_buf, lam_out, source, faces, source_origin, referenced, step_scale
         )
+        if mu_out is not mu_buf:
+            vertices = prev_vertices
+            break
+        vertices = mu_out
         if before_is_source:
             if np.array_equal(source, vertices):
                 break
-        elif _vertex_digest(vertices) == before_digest:
-            break
-    del indptr, indices, buf_a, buf_b
+            last_digest = None
+        else:
+            after_digest = _vertex_digest(vertices)
+            if after_digest == before_digest:
+                break
+            last_digest = after_digest
+    del indptr, indices, buf_a, buf_b, buf_c
     if consume_input and vertices is not source:
         mesh.vertices = None
         del source

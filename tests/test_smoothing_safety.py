@@ -276,3 +276,112 @@ def test_packed_neighbors_checks_both_endpoints():
 
     with pytest.raises(IndexError):
         packed_neighbors(np.array([5 << 32], dtype=np.uint64), 3, np.zeros(3, dtype=bool), True)
+
+
+def test_taubin_mu_global_rollback_reverts_lambda_shrink(monkeypatch):
+    from gs_tiled_depth import mesh_smoothing
+
+    mesh = trimesh.creation.icosphere(subdivisions=1)
+    original = np.asarray(mesh.vertices, dtype=np.float64).copy()
+    calls = {"n": 0}
+    orig_limit = mesh_smoothing._limit_smoothing_step
+
+    def limit_reject_mu(candidate, previous, *args, **kwargs):
+        calls["n"] += 1
+        # Accept lambda (call 1), globally reject mu (call 2).
+        if calls["n"] == 2:
+            return previous
+        return orig_limit(candidate, previous, *args, **kwargs)
+
+    monkeypatch.setattr(mesh_smoothing, "_limit_smoothing_step", limit_reject_mu)
+    result = mesh_smoothing.smooth_mesh(
+        mesh.copy(),
+        {
+            "enabled": True,
+            "backend": "cpu",
+            "iterations": 3,
+            "lambda": 0.5,
+            "mu": -0.53,
+            "preserve_boundary": True,
+        },
+    )
+    assert calls["n"] == 2
+    np.testing.assert_array_equal(result.vertices, original)
+
+
+def test_smoothing_pins_boundary_vertices_on_degenerate_repeated_index_face():
+    vertices = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+    faces = np.array([[0, 1, 1]], dtype=np.int32)
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+
+    smoothed = smooth_mesh(mesh, {**_SETTINGS, "backend": "cpu"})
+
+    np.testing.assert_array_equal(smoothed.faces, faces)
+    np.testing.assert_array_equal(smoothed.vertices, vertices)
+
+    # Mixed mesh: non-degenerate triangle + degenerate repeated-index face + self-edge face.
+    mixed_vertices = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [2.0, 0.0, 0.0]],
+        dtype=np.float64,
+    )
+    mixed_faces = np.array([[0, 1, 2], [0, 3, 3], [2, 2, 2]], dtype=np.int32)
+    mixed = trimesh.Trimesh(vertices=mixed_vertices, faces=mixed_faces, process=False)
+    mixed_smoothed = smooth_mesh(mixed, {**_SETTINGS, "backend": "cpu"})
+    np.testing.assert_array_equal(mixed_smoothed.faces, mixed_faces)
+    np.testing.assert_array_equal(mixed_smoothed.vertices, mixed_vertices)
+
+
+def test_build_smoothing_graph_linear_sorts_high_degree_open_fan():
+    from gs_tiled_depth._smoothing import build_smoothing_graph_linear
+
+    degree = 10_000
+    angles = np.linspace(0.0, np.pi, degree, endpoint=True)
+    ring = np.column_stack((np.cos(angles), np.sin(angles), np.zeros(degree)))
+    vertices = np.vstack(([0.0, 0.0, 0.0], ring))
+    faces = np.column_stack(
+        (
+            np.zeros(degree - 1, dtype=np.int32),
+            np.arange(1, degree, dtype=np.int32),
+            np.arange(2, degree + 1, dtype=np.int32),
+        )
+    )
+    fixed = np.zeros(len(vertices), dtype=bool)
+    offsets, neighbors = build_smoothing_graph_linear(vertices, faces, len(vertices), fixed, True)
+
+    np.testing.assert_array_equal(
+        neighbors[offsets[0] : offsets[1]], np.arange(1, degree + 1, dtype=np.uint32)
+    )
+    assert fixed.all()
+
+
+def test_smoothing_reuses_vertex_digest_across_fifteen_pairs(monkeypatch):
+    from gs_tiled_depth import _smoothing, mesh_smoothing
+
+    mesh = _profile_mesh([(x, 0) for x in range(5)])
+    x, _, z = mesh.vertices.T
+    interior = (x > 0) & (x < 4) & (z > 0) & (z < 4)
+    mesh.vertices[interior, 1] = np.where((x[interior] + z[interior]) % 2 == 0, 0.06, -0.06)
+
+    digest_calls = 0
+    orig_digest = _smoothing._vertex_digest
+
+    def counted_digest(vertices):
+        nonlocal digest_calls
+        digest_calls += 1
+        return orig_digest(vertices)
+
+    limit_calls = 0
+    orig_limit = mesh_smoothing._limit_smoothing_step
+
+    def counted_limit(*args, **kwargs):
+        nonlocal limit_calls
+        limit_calls += 1
+        return orig_limit(*args, **kwargs)
+
+    monkeypatch.setattr(_smoothing, "_vertex_digest", counted_digest)
+    monkeypatch.setattr(mesh_smoothing, "_limit_smoothing_step", counted_limit)
+
+    smooth_mesh(mesh, {**_SETTINGS, "backend": "cpu", "iterations": 15})
+
+    assert limit_calls == 30
+    assert digest_calls == 15

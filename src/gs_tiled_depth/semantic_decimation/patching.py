@@ -344,6 +344,11 @@ def _decimate_single_patch(
             intra_pass2_accepted = True
 
     final_v_err_m = _query_closest_distances(scene_orig, chosen["vertices"])
+    if len(chosen["faces"]):
+        chosen_face_centers = chosen["vertices"][chosen["faces"]].mean(axis=1)
+        face_err_m = _query_closest_distances(scene_orig, chosen_face_centers)
+        for corner in range(3):
+            np.maximum.at(final_v_err_m, chosen["faces"][:, corner], face_err_m)
     if has_base_err:
         final_v_err_m = final_v_err_m + chosen["cand_max_init_err"]
 
@@ -694,6 +699,9 @@ def _run_patch_pass(
             local_global = orig_v_ids[surv_local]
             mapped_shared = _shared_remap[local_global]
             is_priv = mapped_shared < 0
+            shared_errors = part_verr_list[0]
+            assert shared_errors is not None
+            np.maximum.at(shared_errors, mapped_shared[~is_priv], out_verr[~is_priv])
             n_priv = int(np.count_nonzero(is_priv))
             out_map = np.empty(len(surv_local), dtype=np.int64)
             out_map[~is_priv] = mapped_shared[~is_priv]

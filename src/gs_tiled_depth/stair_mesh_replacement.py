@@ -730,25 +730,31 @@ def _blend_seam_vertices(
     orig_tris = vertices[touch_faces].copy()
 
     out = vertices if in_place else vertices.copy()
-    out[active_ids, 1] = orig_active_y + delta_y
+    out[moved_vids, 1] = orig_active_y[moved_local] + delta_y[moved_local]
 
     n_orig = np.cross(orig_tris[:, 1] - orig_tris[:, 0], orig_tris[:, 2] - orig_tris[:, 0])
     a_orig = np.linalg.norm(n_orig, axis=1)
-    new_tris = out[touch_faces]
-    n_new = np.cross(new_tris[:, 1] - new_tris[:, 0], new_tris[:, 2] - new_tris[:, 0])
-    a_new = np.linalg.norm(n_new, axis=1)
-    dots = np.sum(n_orig * n_new, axis=1)
-    bad = (a_orig > 1e-12) & ((a_new <= 1e-12) | (dots <= 0.05 * a_orig * a_new))
     rollbacks = 0
-    if np.any(bad):
+    moved_pos = {int(v): i for i, v in enumerate(active_ids.tolist())}
+    while True:
+        new_tris = out[touch_faces]
+        n_new = np.cross(new_tris[:, 1] - new_tris[:, 0], new_tris[:, 2] - new_tris[:, 0])
+        a_new = np.linalg.norm(n_new, axis=1)
+        dots = np.sum(n_orig * n_new, axis=1)
+        bad = (a_orig > 1e-12) & ((a_new <= 1e-12) | (dots <= 0.05 * a_orig * a_new))
+        if not np.any(bad):
+            break
         bad_verts = np.unique(touch_faces[bad].ravel())
-        moved_pos = {int(v): i for i, v in enumerate(active_ids.tolist())}
+        reverted = 0
         for vi in bad_verts.tolist():
             pos = moved_pos.get(vi)
             if pos is not None and moved_local[pos]:
                 out[vi, 1] = orig_active_y[pos]
                 moved_local[pos] = False
-                rollbacks += 1
+                reverted += 1
+        if reverted == 0:
+            break
+        rollbacks += reverted
     final_moved_ids = active_ids[moved_local]
     if moved_vertices_out is not None and len(final_moved_ids):
         moved_vertices_out.append(final_moved_ids)
@@ -969,12 +975,11 @@ def _fit_and_validate_chain(
 
     # Semantic obstacle veto (only when semantic labels are available).
     if use_semantic and sem_labels is not None and sem_confs is not None and sem_views is not None:
-        from .semantic_inference import STAIRS_ID, semantic_breakdown
+        from .semantic_inference import semantic_breakdown
 
-        t_mask = np.zeros(len(faces), dtype=bool)
-        t_mask[all_tf] = True
+        unique_tf = np.unique(all_tf)
         sem = semantic_breakdown(
-            t_mask,
+            unique_tf,
             areas,
             sem_labels,
             sem_confs,
@@ -983,12 +988,7 @@ def _fit_and_validate_chain(
             sem_min_views,
             veto_stairs=True,
         )
-        stairs_frac = float(
-            areas[all_tf][
-                (sem_labels[all_tf] == STAIRS_ID) & (sem_confs[all_tf] >= sem_min_conf)
-            ].sum()
-            / max(float(areas[all_tf].sum()), 1e-30)
-        )
+        stairs_frac = sem["stairs_frac"]
         if (
             sem["known_frac"] >= float(cfg["semantic_obstacle_veto_known_frac"])
             and sem["non_floor_frac_of_known"] >= float(cfg["semantic_obstacle_veto_frac"])
@@ -1126,6 +1126,23 @@ def _fit_and_validate_chain(
     on_stair = (ey >= y_sof_at - 0.5 * voxel_size) & (ey <= y_top_at + removal_tol)
     if use_semantic:
         on_stair &= ~(obstacle_mask[env_ids] & (ey > y_top_at + 0.5 * removal_tol))
+    # Do not delete large surrounding floor/landing triangles whose centroid falls
+    # inside the stair footprint while their vertices extend well outside it.
+    if np.any(on_stair):
+        vert_margin = 2.0 * voxel_size
+        cand_tris = vertices[faces[env_ids[on_stair]]]
+        tri_xz = cand_tris[:, :, [0, 2]]
+        tri_u = tri_xz @ u_hat
+        tri_v = tri_xz @ v_hat
+        verts_inside = np.all(
+            (tri_u >= u_lo - vert_margin)
+            & (tri_u <= u_hi + vert_margin)
+            & (tri_v >= v_lo - vert_margin)
+            & (tri_v <= v_hi + vert_margin),
+            axis=1,
+        )
+        on_stair_ids = np.flatnonzero(on_stair)
+        on_stair[on_stair_ids[~verts_inside]] = False
     cand_remove = env_ids[on_stair]
     if len(cand_remove) == 0:
         _record_rejection(summary, "empty_cutout", {"chain": chain_idx})

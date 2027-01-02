@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import io
+import queue
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -411,6 +414,65 @@ def test_multipatch_direct_shared_vertex_merge_preserves_seams():
     )
     dists, _ = cKDTree(np.asarray(mesh.vertices)[before_b]).query(np.asarray(out.vertices)[after_b])
     assert float(dists.max()) <= 1e-3
+
+
+@pytest.mark.parametrize("patch_errors", [(0.005, 0.002, None), (None, 0.002, 0.005)])
+def test_shifted_pass_keeps_maximum_shared_error_with_rolled_back_neighbor(
+    monkeypatch, patch_errors
+):
+    from gs_tiled_depth.semantic_decimation import patching
+
+    angles = np.arange(6) * np.pi / 3
+    vertices = np.vstack(
+        (np.zeros(3), np.column_stack((np.cos(angles), np.sin(angles), np.zeros(6))))
+    )
+    rim = np.arange(1, 7)
+    faces = np.column_stack((np.zeros(6, dtype=np.int64), rim, np.roll(rim, -1)))
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    monkeypatch.setattr(
+        patching, "_assign_partitions", lambda *_args, **_kwargs: np.repeat(np.arange(3), 2)
+    )
+    monkeypatch.setattr(patching, "_default_patch_workers", lambda: 1)
+    shifted_errors = []
+
+    def decimate_patch(local_vertices, local_faces, *_args, seed, local_base_err, **_kwargs):
+        center = np.flatnonzero(np.all(local_vertices == 0.0, axis=1)).item()
+        if local_base_err is not None:
+            shifted_errors.append(local_base_err[center])
+            return {"accepted": False, "reason": "no_valid_collapses", "collapse_stats": {}}
+        error = patch_errors[(seed - 42) // 17]
+        if error is None:
+            return {"accepted": False, "reason": "no_valid_collapses", "collapse_stats": {}}
+        vertex_error = np.zeros(len(local_vertices))
+        vertex_error[center] = error
+        empty_samples = np.empty(0)
+        return {
+            "accepted": True,
+            "intra_pass2_accepted": False,
+            "collapse_stats": {},
+            "conservative_bound_units": error,
+            "class_bounds_units": {},
+            "d_ab": empty_samples,
+            "c_ab": empty_samples,
+            "d_ba": empty_samples,
+            "c_ba": empty_samples,
+            "surv_orig_ids": np.arange(len(local_faces)),
+            "vertices": local_vertices,
+            "faces": local_faces,
+            "vertex_err_units": vertex_error,
+            "comp_order": np.arange(len(local_vertices)),
+        }
+
+    monkeypatch.setattr(patching, "_decimate_single_patch", decimate_patch)
+    metrics = {}
+    decimate_mesh_tolerance(
+        mesh,
+        {"patch_target_faces": 2, "thin_obstacle_thickness_m": 0.0},
+        meters_per_unit=1.0,
+        metrics=metrics,
+    )
+    assert metrics["rolled_back_patches"] == 1
+    assert shifted_errors == [0.005, 0.005, 0.005]
 
 
 def test_sample_configs_have_issue276_tolerance_defaults():
@@ -838,6 +900,78 @@ def test_effective_simplify_pool_workers_respects_budget():
     assert _effective_simplify_pool_workers(150_000, 1) == 0
 
 
+@pytest.mark.parametrize("survives", [False, True])
+def test_worker_loss_releases_pending_requests_and_keeps_live_worker(monkeypatch, survives):
+    from gs_tiled_depth import _simplify_worker as worker
+
+    class ControlledStdout(io.BytesIO):
+        def __init__(self, data):
+            super().__init__(data)
+            self.reading = threading.Event()
+            self.ready = threading.Event()
+
+        def read(self, size):
+            self.reading.set()
+            assert self.ready.wait(5)
+            return super().read(size)
+
+    class FakeWorker:
+        def __init__(self, output):
+            self.stdin = io.BytesIO()
+            self.stdout = ControlledStdout(output)
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+            return self.returncode
+
+    reply = worker._OK_HEADER.pack(worker._STATUS_OK, 0, 0, 0)
+    broken_worker = FakeWorker(b"")
+    other_worker = FakeWorker(reply * 3 if survives else b"")
+    workers = iter((broken_worker, other_worker))
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *_args, **_kwargs: next(workers))
+
+    completed = queue.Queue()
+    points = np.zeros((3, 3))
+    triangles = np.array([[0, 1, 2]])
+
+    def request(pool):
+        try:
+            pool.simplify(points, triangles, 1, True)
+        except (EOFError, RuntimeError) as exc:
+            completed.put(exc)
+        else:
+            completed.put(None)
+
+    with worker.SimplifyWorkerPool(2) as pool:
+        for _ in range(2):
+            threading.Thread(target=request, args=(pool,), daemon=True).start()
+        assert broken_worker.stdout.reading.wait(5)
+        assert other_worker.stdout.reading.wait(5)
+        threading.Thread(target=request, args=(pool,), daemon=True).start()
+
+        broken_worker.stdout.ready.set()
+        assert isinstance(completed.get(timeout=5), EOFError)
+        other_worker.stdout.ready.set()
+        remaining = [completed.get(timeout=5) for _ in range(2)]
+
+        threading.Thread(target=request, args=(pool,), daemon=True).start()
+        later = completed.get(timeout=5)
+        if survives:
+            assert remaining == [None, None]
+            assert later is None
+        else:
+            assert sum(isinstance(value, EOFError) for value in remaining) == 1
+            assert sum(isinstance(value, RuntimeError) for value in remaining) == 1
+            assert isinstance(later, RuntimeError)
+            assert "no live workers" in str(later)
+
+    assert all(process.poll() is not None for process in (broken_worker, other_worker))
+
+
 def test_patch_pass_falls_back_to_lock_when_simplify_monkeypatched(monkeypatch):
     import fast_simplification
 
@@ -891,3 +1025,82 @@ def test_patch_pass_falls_back_to_lock_when_simplify_monkeypatched(monkeypatch):
     assert res["patch_count"] > 1
     assert calls > 0
     assert any("simplify_pool=0" in line for line in logs)
+
+
+def test_validate_patch_boundary_rejects_disappeared_boundary_without_error():
+    from gs_tiled_depth.semantic_decimation.validation import _validate_patch_boundary
+
+    # Closed tetrahedron (4 verts, 4 faces) has zero boundary edges after edit,
+    # while before_boundary had all 4 vertices marked True.
+    verts = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    faces = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]], dtype=np.int64)
+    before_boundary = np.ones(4, dtype=bool)
+    empty_e = np.empty(0, dtype=np.int32)
+    reason = _validate_patch_boundary(
+        before_boundary,
+        empty_e,
+        empty_e,
+        before_keys_len=3,
+        before_nm=0,
+        before_v=verts,
+        local_shared=np.zeros(4, dtype=bool),
+        after_v=verts,
+        after_f=faces,
+        comp_order=np.arange(4, dtype=np.int32),
+        preserve_border=True,
+    )
+    assert reason == "boundary_changed"
+
+
+def test_decimate_single_patch_carries_face_centroid_error_in_vertex_err():
+    import open3d as o3d
+
+    from gs_tiled_depth.semantic_decimation import CLASS_NAMES_DECIMATION
+    from gs_tiled_depth.semantic_decimation.patching import _decimate_single_patch
+
+    # Create a small curved ridge where simplifying a center vertex leaves surviving
+    # vertices on the original mesh while the new face centroid deviates from it.
+    mesh = _bumpy_grid(12, 12, spacing=0.08, bump_amplitude=0.015)
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    class_ids = np.full(len(faces), CLASS_TO_ID["wall"], dtype=np.int8)
+    vtol = np.full(len(verts), 0.05, dtype=np.float64)
+    hard = np.zeros(len(verts), dtype=bool)
+    class_tols = np.full(len(CLASS_NAMES_DECIMATION), 0.05, dtype=np.float64)
+
+    res = _decimate_single_patch(
+        verts,
+        faces,
+        class_ids,
+        vtol,
+        hard,
+        local_shared=np.zeros(len(verts), dtype=bool),
+        preserve_border=True,
+        feature_angle=60.0,
+        class_tols_units=class_tols,
+        global_tol_units=0.05,
+        scale_m=1.0,
+        cos_max_dev=float(np.cos(np.deg2rad(45.0))),
+        voxel_size=0.03,
+        validation_samples=512,
+        check_self_intersections=False,
+        min_face_count=4,
+        seed=42,
+        local_base_err=None,
+        enable_intra_pass2=False,
+    )
+    assert res["accepted"] is True
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(
+        o3d.core.Tensor(verts.astype(np.float32), dtype=o3d.core.Dtype.Float32),
+        o3d.core.Tensor(faces.astype(np.uint32), dtype=o3d.core.Dtype.UInt32),
+    )
+    centers = res["vertices"][res["faces"]].mean(axis=1).astype(np.float32)
+    closest = scene.compute_closest_points(o3d.core.Tensor(centers, dtype=o3d.core.Dtype.Float32))
+    face_err = np.linalg.norm(centers - closest["points"].numpy(), axis=1)
+    assert float(face_err.max()) > 0.0
+    for corner in range(3):
+        assert np.all(res["vertex_err_units"][res["faces"][:, corner]] >= face_err - 1e-6)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from .intersections import (
     _DEGENERATE_AREA_EPS,
     _cross3,
     _detect_self_intersections_chunked,
+    _detect_self_intersections_summary,
     _load_triangle,
     _lower_bound,
     _pack_cell_entries,
@@ -299,14 +301,28 @@ def validate_mesh_topology(
 
     # 10. Triangle self-intersections.
     self_intersections: list[tuple[int, int]] = []
+    si_sample_pairs: list[tuple[int, int]] = []
+    si_total = 0
     if cfg["check_self_intersections"]:
-        self_intersections = _detect_self_intersections_chunked(
-            vertices,
-            faces,
-            valid_face_mask & ~duplicate_mask,
-            voxel_size=float(voxel_size),
-            chunk_face_budget=chunk_budget,
-        )
+        if return_details:
+            self_intersections = _detect_self_intersections_chunked(
+                vertices,
+                faces,
+                valid_face_mask & ~duplicate_mask,
+                voxel_size=float(voxel_size),
+                chunk_face_budget=chunk_budget,
+            )
+            si_total = len(self_intersections)
+            si_sample_pairs = self_intersections[:max_locs]
+        else:
+            si_total, si_sample_pairs = _detect_self_intersections_summary(
+                vertices,
+                faces,
+                valid_face_mask & ~duplicate_mask,
+                voxel_size=float(voxel_size),
+                chunk_face_budget=chunk_budget,
+                max_sample_pairs=max_locs,
+            )
 
     # 11. T-junctions.
     t_junctions: list[dict[str, Any]] = []
@@ -338,9 +354,7 @@ def validate_mesh_topology(
     winding_points = [
         (0.5 * (vertices[u] + vertices[v])).tolist() for u, v, _, _ in winding_bad[:max_locs]
     ]
-    si_points = [
-        (0.5 * (centers[fa] + centers[fb])).tolist() for fa, fb in self_intersections[:max_locs]
-    ]
+    si_points = [(0.5 * (centers[fa] + centers[fb])).tolist() for fa, fb in si_sample_pairs]
     tj_points = [item["point"] for item in t_junctions[:max_locs]]
 
     counts = {
@@ -359,7 +373,7 @@ def validate_mesh_topology(
         "small_boundary_loop_candidates": int(small_loop_total),
         "connected_components": int(comp_count),
         "small_component_candidates": int(small_comp_total),
-        "self_intersections": int(len(self_intersections)),
+        "self_intersections": int(si_total),
         "t_junctions": int(len(t_junctions)),
     }
     is_valid_open_manifold = all(counts[k] == 0 for k in _TRACKED_DEFECT_KEYS)
@@ -381,7 +395,7 @@ def validate_mesh_topology(
             "non_manifold_edges": _loc_from_sample(nm_edge_points, len(nm_edges)),
             "non_manifold_vertices": _loc_from_sample(nm_vert_points, len(nm_vertex_ids)),
             "winding_inconsistencies": _loc_from_sample(winding_points, len(winding_bad)),
-            "self_intersections": _loc_from_sample(si_points, len(self_intersections)),
+            "self_intersections": _loc_from_sample(si_points, si_total),
             "t_junctions": _loc_from_sample(tj_points, len(t_junctions)),
         },
         "candidates": {
@@ -550,9 +564,11 @@ def validate_usd_readback(
     *,
     voxel_size: float = 0.03,
     settings: dict[str, Any] | None = None,
+    expected_up_axis: str | None = None,
+    expected_meters_per_unit: float | None = None,
 ) -> dict[str, Any]:
-    """Read back an exported USD mesh and verify topology and coordinate fidelity."""
-    from ..meshio import load_mesh
+    """Read back an exported USD mesh and verify topology, metadata, and coordinate fidelity."""
+    from ..meshio import load_mesh, usd_scene_settings
 
     path = Path(usd_path)
     loaded = load_mesh(path)
@@ -568,25 +584,85 @@ def validate_usd_readback(
         max_coord_error = float(np.max(np.abs(expected_v - loaded_v)))
     face_exact_match = bool(face_match and np.array_equal(expected_f, loaded_f))
 
-    # USD stores local float32 coordinates shifted by bounding-box center.
-    bounds_scale = float(np.max(np.abs(expected_v))) if len(expected_v) else 1.0
-    float32_tol = max(1e-5, bounds_scale * 2e-6)
-    readback_report = validate_mesh_topology(loaded, voxel_size=voxel_size, settings=settings)
+    # USD stores local float32 coordinates shifted by the bounding-box center,
+    # with a double-precision root translation.
+    if len(expected_v):
+        origin = 0.5 * (expected_v.min(axis=0) + expected_v.max(axis=0))
+        centered_scale = float(np.max(np.abs(expected_v - origin)))
+        abs_scale = float(np.max(np.abs(expected_v)))
+        float32_tol = max(1e-5, centered_scale * 2e-6 + abs_scale * 1e-14)
+    else:
+        float32_tol = 1e-5
 
-    passed = (
-        vertex_match
-        and face_match
-        and face_exact_match
-        and (max_coord_error is None or max_coord_error <= float32_tol)
+    failed_checks: list[str] = []
+    if not vertex_match:
+        failed_checks.append("vertex_count_mismatch")
+    if not face_match:
+        failed_checks.append("face_count_mismatch")
+    if not face_exact_match:
+        failed_checks.append("face_indices_mismatch")
+    if max_coord_error is not None and max_coord_error > float32_tol:
+        failed_checks.append("coordinate_error_exceeded")
+
+    actual_scene = usd_scene_settings(path)
+    expected_scene: dict[str, float | str] = {}
+    if expected_up_axis is not None:
+        expected_scene["up_axis"] = str(expected_up_axis)
+        if "up_axis" not in actual_scene:
+            failed_checks.append("missing_up_axis")
+        elif str(actual_scene["up_axis"]) != str(expected_up_axis):
+            failed_checks.append("up_axis_mismatch")
+    if expected_meters_per_unit is not None:
+        expected_scene["meters_per_unit"] = float(expected_meters_per_unit)
+        if "meters_per_unit" not in actual_scene:
+            failed_checks.append("missing_meters_per_unit")
+        elif not math.isclose(
+            float(actual_scene["meters_per_unit"]),
+            float(expected_meters_per_unit),
+            rel_tol=1e-6,
+            abs_tol=1e-9,
+        ):
+            failed_checks.append("meters_per_unit_mismatch")
+    metadata_match = not any(
+        check in failed_checks
+        for check in (
+            "missing_up_axis",
+            "up_axis_mismatch",
+            "missing_meters_per_unit",
+            "meters_per_unit_mismatch",
+        )
     )
+
+    expected_report = validate_mesh_topology(
+        expected_mesh, voxel_size=voxel_size, settings=settings
+    )
+    readback_report = validate_mesh_topology(loaded, voxel_size=voxel_size, settings=settings)
+    expected_counts = expected_report["counts"]
+    readback_counts = readback_report["counts"]
+    topology_regressions = {
+        key: {"before": int(expected_counts[key]), "after": int(readback_counts[key])}
+        for key in _TRACKED_DEFECT_KEYS
+        if readback_counts[key] > expected_counts[key]
+    }
+    topology_preserved = len(topology_regressions) == 0
+    if not topology_preserved:
+        failed_checks.append("topology_regression")
+
+    passed = len(failed_checks) == 0
     return {
         "passed": bool(passed),
+        "failed_checks": failed_checks,
         "path": str(path),
         "vertex_count_match": bool(vertex_match),
         "face_count_match": bool(face_match),
         "face_indices_exact_match": bool(face_exact_match),
         "max_coordinate_error": max_coord_error,
         "coordinate_tolerance": float32_tol,
+        "metadata_match": bool(metadata_match),
+        "expected_scene": expected_scene,
+        "actual_scene": actual_scene,
+        "topology_preserved": bool(topology_preserved),
+        "topology_regressions": topology_regressions,
         "topology": readback_report,
     }
 
@@ -601,6 +677,7 @@ __all__ = [
     "_default_validation_workers",
     "_detect_duplicate_vertices",
     "_detect_self_intersections_chunked",
+    "_detect_self_intersections_summary",
     "_detect_t_junctions_chunked",
     "_edge_incidence_analysis",
     "_flag_non_manifold_vertices",

@@ -11,9 +11,12 @@ first reconstruction command.
 
 Start with the [indoor](../pipeline_config.indoor.sample.yaml) or
 [outdoor](../pipeline_config.outdoor.sample.yaml) sample. Set `scene.up_axis`
-and `scene.meters_per_unit` to match the input before tuning. For a scene
-measured in centimeters, set `meters_per_unit: 0.01`. A 3 cm voxel then
-requires `voxel_size: 3.0` because voxel size uses input units.
+(`Y`, `Z`, `"-Y"`, or `"-Z"`) and `scene.meters_per_unit` to match the input
+before tuning. For a SuperSplat PLY exported with `-Y` up, set
+`scene.up_axis: "-Y"`. Reconstructed meshes default to Z-up regardless of the
+input frame; set `output.up_axis: Y` explicitly to keep a Y-up output frame.
+For a scene measured in centimeters, set `meters_per_unit: 0.01`. A 3 cm voxel
+then requires `voxel_size: 3.0` because voxel size uses input units.
 
 Apply the examples below to the matching fields in your existing YAML. Keep
 the other keys and edit each mapping in place. The loader rejects duplicate
@@ -285,6 +288,7 @@ at that path. With no report path, it logs progress and a completion summary.
 | Stitching | Remaining seam boundary counts and lengths. These cover tile seams. |
 | Changes during postprocessing | `mesh_topology` for edge counts and `postprocess_stage_metrics` for stage outcomes. Boundary edges can be intentional. Use topology validation to check self-intersections. |
 | Total resources | `elapsed_seconds`, `cpu_peak_rss_bytes`, and `gpu_peak_memory_bytes`. The GPU value is the largest PyTorch allocation peak among newly computed tiles and is zero when all tiles are reused. |
+| Output and USD readback | `output_elapsed_seconds` for writing the mesh, `output_file_bytes` for the saved file size, and `usd_readback_elapsed_seconds` plus `usd_readback_validation` (including `failed_checks`) when USD readback validation runs. |
 | Reused work | `checkpoint_reused_tiles`, `stitched_checkpoint_reused`, and `postprocess_checkpoint_reused_stages`. Historical GPU measurements are in `tiles[].historical_gpu_peak_memory_bytes` when available. |
 
 Common tile statuses:
@@ -332,8 +336,14 @@ tolerance mode.
 
 | Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **up_axis** | Input scene up direction: Y or Z. Output stays in the input coordinate frame. | Required; template Y |
+| **up_axis** | Input scene up direction: `Y`, `Z`, `"-Y"`, or `"-Z"`. Quote negative values in YAML. Changing the sign invalidates incompatible checkpoints. | Required; template Y |
 | **meters_per_unit** | Meters represented by one input-coordinate unit; finite number > 0. | Required; template 1.0 |
+
+### output
+
+| Setting | Purpose and accepted value | Default / template |
+| --- | --- | --- |
+| **up_axis** | Exported mesh up direction: `Y` or `Z` (unsigned). All formats are rotated into this frame and USD records matching `upAxis` metadata. Changing only `output.up_axis` reuses reconstruction checkpoints. | Default Z; template Z |
 
 ### pipelines.reconstruction.floater_removal
 
@@ -560,7 +570,7 @@ are unitless. This mapping is used with simplification.mode tolerance.
 | **max_edge_length** | Maximum target edge length; finite number >= min_edge_length. | 0.10 |
 | **feature_angle_degrees** | Dihedral-angle threshold for protecting sharp edges; finite number in (0, 180]. | 45.0 |
 | **max_displacement** | Maximum vertex displacement; finite number >= 0 in input-coordinate units. | 0.01 |
-| **max_surface_error** | Maximum bidirectional surface-distance P95; finite number >= 0 in input-coordinate units. | 0.01 |
+| **max_surface_error** | Maximum bidirectional surface-distance P95 (`symmetric_p95` and `edited_symmetric_p95`); finite number >= 0 in input-coordinate units. Maximum distances (`*_max`) are recorded in reports, and a single outlier above the threshold does not veto a patch when P95 stays within it. | 0.01 |
 | **max_triangle_growth_ratio** | Maximum output-to-input face-count ratio; finite number >= 1. | 1.20 |
 | **iterations** | Number of remeshing iterations; integer >= 1. | 2 |
 

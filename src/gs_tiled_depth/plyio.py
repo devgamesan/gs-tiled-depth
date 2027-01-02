@@ -37,6 +37,7 @@ class GaussianPly:
     source_sha256: str
     minimum: np.ndarray
     maximum: np.ndarray
+    ascii_double_coordinates: bool = False
 
     @property
     def positions(self) -> np.ndarray:
@@ -55,26 +56,69 @@ def _header(path: Path):
     format_name = None
     offset = 0
     in_vertex = False
+    seen_vertex = False
+    line_number = 0
     with path.open("rb") as stream:
         while True:
             line = stream.readline()
             if not line:
                 raise ValueError("PLY header ended before end_header")
+            line_number += 1
             offset += len(line)
             decoded = line.decode("ascii").strip()
             parts = decoded.split()
             if not parts:
                 continue
             if parts[0] == "format":
+                if len(parts) < 2:
+                    raise ValueError(
+                        f"PLY header line {line_number}: malformed 'format' declaration: {decoded!r}"
+                    )
                 format_name = parts[1]
-            elif parts[:2] == ["element", "vertex"]:
-                count = int(parts[2])
-                in_vertex = True
             elif parts[0] == "element":
-                in_vertex = False
+                if len(parts) != 3:
+                    raise ValueError(
+                        f"PLY header line {line_number}: malformed 'element' declaration: "
+                        f"{decoded!r}"
+                    )
+                try:
+                    elem_count = int(parts[2])
+                except ValueError as exc:
+                    raise ValueError(
+                        f"PLY header line {line_number}: invalid element count in declaration: "
+                        f"{decoded!r}"
+                    ) from exc
+                if elem_count < 0:
+                    raise ValueError(
+                        f"PLY header line {line_number}: invalid element count in declaration: "
+                        f"{decoded!r}"
+                    )
+                if parts[1] == "vertex":
+                    if seen_vertex:
+                        raise ValueError(
+                            f"PLY header line {line_number}: duplicate 'vertex' element declaration"
+                        )
+                    count = elem_count
+                    in_vertex = True
+                    seen_vertex = True
+                else:
+                    in_vertex = False
+                    if not seen_vertex and elem_count > 0:
+                        raise ValueError(
+                            f"PLY header line {line_number}: unsupported non-empty element "
+                            f"'{parts[1]}' preceding 'vertex'"
+                        )
             elif parts[0] == "property" and in_vertex:
                 if len(parts) != 3 or parts[1] == "list":
-                    raise ValueError("Gaussian PLY vertex properties must be scalar values")
+                    raise ValueError(
+                        f"PLY header line {line_number}: Gaussian PLY vertex properties must be "
+                        f"scalar values: {decoded!r}"
+                    )
+                if parts[1] not in PLY_TYPES:
+                    raise ValueError(
+                        f"PLY header line {line_number}: unsupported PLY property type "
+                        f"'{parts[1]}' in declaration: {decoded!r}"
+                    )
                 properties.append((parts[2], parts[1]))
             elif parts[0] == "end_header":
                 break
@@ -118,29 +162,68 @@ def _file_sha256(path: Path) -> str:
 def read_gaussian_ply(path: str | Path) -> GaussianPly:
     source = Path(path).resolve()
     count, properties, format_name, body_offset = _header(source)
+    ascii_double_coordinates = format_name == "ascii" and any(
+        name in {"x", "y", "z"} and PLY_TYPES[kind] == "f8" for name, kind in properties
+    )
     byte_order = "<" if format_name == "binary_little_endian" else ">"
     dtype = np.dtype([(name, byte_order + PLY_TYPES[kind]) for name, kind in properties])
     if format_name == "ascii":
         with source.open("rb") as stream:
-            for _ in _header_lines(source):
-                stream.readline()
+            stream.seek(body_offset)
             rows = [stream.readline().split() for _ in range(count)]
-        values = np.asarray(rows, dtype=np.float32)
-        if values.shape != (count, len(properties)):
+        if len(rows) != count or any(len(row) != len(properties) for row in rows):
             raise ValueError("ASCII PLY vertex data does not match its header")
-        columns = {name: values[:, index] for index, (name, _) in enumerate(properties)}
+        if ascii_double_coordinates:
+            columns = {
+                name: np.asarray(
+                    [row[index] for row in rows],
+                    dtype=(
+                        np.float64
+                        if name in {"x", "y", "z"} and PLY_TYPES[kind] == "f8"
+                        else np.float32
+                    ),
+                )
+                for index, (name, kind) in enumerate(properties)
+            }
+        else:
+            values = np.asarray(rows, dtype=np.float32)
+            if values.shape != (count, len(properties)):
+                raise ValueError("ASCII PLY vertex data does not match its header")
+            columns = {name: values[:, index] for index, (name, _) in enumerate(properties)}
     else:
         records = np.memmap(source, dtype=dtype, mode="r", offset=body_offset, shape=(count,))
         columns = {name: records[name] for name, _ in properties}
     minimum = np.full(3, np.inf, dtype=np.float64)
     maximum = np.full(3, -np.inf, dtype=np.float64)
     axes = tuple(np.asarray(columns[name]) for name in ("x", "y", "z"))
+    checked_attributes = tuple(
+        np.asarray(columns[name])
+        for name in (
+            "scale_0",
+            "scale_1",
+            "scale_2",
+            "rot_0",
+            "rot_1",
+            "rot_2",
+            "rot_3",
+            "opacity_linear",
+        )
+        if name in columns
+    )
+    logit_opacity = np.asarray(columns["opacity"]) if "opacity" in columns else None
     chunk_size = 1_000_000
     for start in range(0, count, chunk_size):
         stop = min(start + chunk_size, count)
         positions = np.column_stack([axis[start:stop] for axis in axes])
         if not np.isfinite(positions).all():
             raise ValueError("PLY positions contain non-finite values")
+        for attr in checked_attributes:
+            if not np.isfinite(attr[start:stop]).all():
+                raise ValueError("PLY attributes contain non-finite values")
+        if logit_opacity is not None:
+            opacity_chunk = logit_opacity[start:stop]
+            if not (np.isfinite(opacity_chunk) | np.isposinf(opacity_chunk)).all():
+                raise ValueError("PLY attributes contain non-finite values")
         minimum = np.minimum(minimum, positions.min(axis=0))
         maximum = np.maximum(maximum, positions.max(axis=0))
     return GaussianPly(
@@ -150,12 +233,5 @@ def read_gaussian_ply(path: str | Path) -> GaussianPly:
         source_sha256=_file_sha256(source),
         minimum=minimum,
         maximum=maximum,
+        ascii_double_coordinates=ascii_double_coordinates,
     )
-
-
-def _header_lines(path: Path):
-    with path.open("rb") as stream:
-        for line in stream:
-            yield line
-            if line.strip() == b"end_header":
-                break

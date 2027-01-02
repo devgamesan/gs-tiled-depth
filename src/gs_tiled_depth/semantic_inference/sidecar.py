@@ -11,17 +11,21 @@ from typing import Any
 import numpy as np
 import trimesh
 
+_SIDECAR_SCHEMA_VERSION = 5
+
 
 def _sidecar_cache_key(
     context: dict[str, Any],
     semantic_settings: dict[str, Any],
     mesh: trimesh.Trimesh,
 ) -> str:
+    from .cameras import _SEMANTIC_FOV_DEGREES
+
     bounds = (
         np.round(np.asarray(mesh.bounds, dtype=np.float64), 6).tolist() if len(mesh.faces) else []
     )
     payload = {
-        "schema_version": 4,
+        "schema_version": _SIDECAR_SCHEMA_VERSION,
         "source_sha256": context["source_sha256"],
         "model": semantic_settings["model"],
         "camera_mode": semantic_settings["camera_mode"],
@@ -30,6 +34,7 @@ def _sidecar_cache_key(
         "semantic_resolution": [512, 512],
         "semantic_voxel_multiplier": 2.0,
         "pixel_stride": 1,
+        "semantic_fov_degrees": float(_SEMANTIC_FOV_DEGREES),
         "vertical_fov_degrees": float(context.get("vertical_fov_degrees", 60.0)),
         "min_alpha": float(context.get("min_alpha", 0.5)),
         "mesh_vertices": int(len(mesh.vertices)),
@@ -39,6 +44,9 @@ def _sidecar_cache_key(
     meters_per_unit = float(context.get("meters_per_unit", 1.0))
     if meters_per_unit != 1.0:
         payload["meters_per_unit"] = meters_per_unit
+    ply_up_axis = context.get("ply_up_axis")
+    if ply_up_axis is not None and ply_up_axis != context["up_axis"]:
+        payload["ply_up_axis"] = ply_up_axis
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -55,19 +63,23 @@ def _save_sidecar(path: Path, key: str, sidecar: dict[str, Any]) -> None:
     try:
         with temporary.open("wb") as stream:
             if voxel_field is not None:
-                np.savez(
-                    stream,
-                    cache_key=np.asarray(key),
-                    labels=np.asarray(sidecar["labels"], dtype=np.int32),
-                    confidences=np.asarray(sidecar["confidences"], dtype=np.float32),
-                    views=np.asarray(sidecar["views"], dtype=np.int32),
-                    voxel_centers=np.asarray(voxel_field["centers"], dtype=np.float32),
-                    voxel_scores=np.asarray(voxel_field["scores"], dtype=np.float32),
-                    voxel_normals=np.asarray(voxel_field["normals"], dtype=np.float32),
-                    voxel_view_counts=np.asarray(voxel_field["view_counts"], dtype=np.int32),
-                    voxel_size=np.asarray(float(voxel_field["voxel_size"]), dtype=np.float64),
-                    metadata=np.asarray(json.dumps(metadata, ensure_ascii=False)),
-                )
+                save_arrays: dict[str, np.ndarray] = {
+                    "cache_key": np.asarray(key),
+                    "labels": np.asarray(sidecar["labels"], dtype=np.int32),
+                    "confidences": np.asarray(sidecar["confidences"], dtype=np.float32),
+                    "views": np.asarray(sidecar["views"], dtype=np.int32),
+                    "voxel_centers": np.asarray(voxel_field["centers"], dtype=np.float32),
+                    "voxel_scores": np.asarray(voxel_field["scores"], dtype=np.float32),
+                    "voxel_normals": np.asarray(voxel_field["normals"], dtype=np.float32),
+                    "voxel_view_counts": np.asarray(voxel_field["view_counts"], dtype=np.int32),
+                    "voxel_size": np.asarray(float(voxel_field["voxel_size"]), dtype=np.float64),
+                    "metadata": np.asarray(json.dumps(metadata, ensure_ascii=False)),
+                }
+                if "view_masks" in voxel_field and voxel_field["view_masks"] is not None:
+                    save_arrays["voxel_view_masks"] = np.asarray(
+                        voxel_field["view_masks"], dtype=np.uint32
+                    )
+                np.savez(stream, **save_arrays)  # ty: ignore[invalid-argument-type]
             elif "probs" in sidecar and "face_centroids" in sidecar:
                 np.savez(
                     stream,
@@ -114,13 +126,16 @@ def _load_sidecar(path: Path, key: str, *, voxel_field_only: bool = False) -> di
                 result["confidences"] = np.asarray(archive["confidences"], dtype=np.float32)
                 result["views"] = np.asarray(archive["views"], dtype=np.int32)
             if has_voxel:
-                result["voxel_field"] = {
+                vf: dict[str, Any] = {
                     "centers": np.asarray(archive["voxel_centers"], dtype=np.float32),
                     "scores": np.asarray(archive["voxel_scores"], dtype=np.float32),
                     "normals": np.asarray(archive["voxel_normals"], dtype=np.float32),
                     "view_counts": np.asarray(archive["voxel_view_counts"], dtype=np.int32),
                     "voxel_size": float(archive["voxel_size"].item()),
                 }
+                if "voxel_view_masks" in archive.files:
+                    vf["view_masks"] = np.asarray(archive["voxel_view_masks"], dtype=np.uint32)
+                result["voxel_field"] = vf
             elif "probs" in archive.files and "face_centroids" in archive.files:
                 result["probs"] = np.asarray(archive["probs"], dtype=np.float32)
                 result["face_centroids"] = np.asarray(archive["face_centroids"], dtype=np.float32)

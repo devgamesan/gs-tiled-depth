@@ -7,6 +7,8 @@ import tempfile
 import uuid
 from pathlib import Path
 
+from .gaussian_geometry import INPUT_UP_AXES, OUTPUT_UP_AXES, axis_rotation_x_degrees
+
 _MESH_USD_EXTENSIONS = {".usd", ".usda", ".usdc"}
 
 
@@ -58,21 +60,36 @@ def _stage_scene_settings(mesh_stage, path: Path) -> tuple[str, float]:
     return up_axis, meters_per_unit
 
 
+def _validate_mesh_source(Usd, UsdGeom, mesh_stage, mesh_path: Path) -> None:
+    """Confirm the selected mesh subtree contains at least one UsdGeom.Mesh."""
+    source_prim = _default_prim(mesh_stage, mesh_path)
+    for prim in Usd.PrimRange(source_prim):
+        if prim.IsA(UsdGeom.Mesh):
+            return
+    raise ValueError(
+        f"selected mesh USD prim {source_prim.GetPath()} contains no UsdGeom.Mesh: {mesh_path}"
+    )
+
+
 def merge_splat_mesh(
     ply_path: str | Path,
     mesh_path: str | Path,
     output_path: str | Path,
     *,
+    ply_up_axis: str,
     output_up_axis: str = "Z",
     overwrite: bool = False,
 ) -> Path:
     """Combine a 3DGS PLY and a mesh USD file into one flattened USDC.
 
-    The input up axis and unit scale are read from the mesh USD stage metadata.
-    When ``output_up_axis`` differs from the input up axis, the merged content
-    is rotated 90 degrees around X on ``/World``. The flattened output contains
-    ``/World/GaussianSplats`` and ``/World/Mesh`` and does not depend on the
-    input files after it has been written. Returns the resolved output path.
+    The mesh up axis and unit scale are read from the mesh USD stage metadata.
+    The Gaussian PLY is rotated from ``ply_up_axis`` into the mesh frame on
+    ``/World/GaussianSplats`` so positions, orientations, and spherical
+    harmonics stay aligned. When ``output_up_axis`` differs from the mesh up
+    axis, the merged content is rotated around X on ``/World``. The flattened
+    output contains ``/World/GaussianSplats`` and ``/World/Mesh`` and does not
+    depend on the input files after it has been written. Returns the resolved
+    output path.
     """
     from pxr import Sdf, Usd, UsdGeom
 
@@ -92,14 +109,19 @@ def merge_splat_mesh(
         raise ValueError(f"output must have a .usdc extension: {output_path}")
     if output_path in {ply_path, mesh_path}:
         raise ValueError("output path must differ from both input paths")
-    if output_up_axis not in {"Y", "Z"}:
+    if ply_up_axis not in INPUT_UP_AXES:
+        raise ValueError(f"PLY up axis must be Y, Z, -Y, or -Z, got {ply_up_axis!r}")
+    if output_up_axis not in OUTPUT_UP_AXES:
         raise ValueError(f"output up axis must be Y or Z, got {output_up_axis!r}")
     if output_path.exists() and not overwrite:
         raise FileExistsError(f"output exists (pass --overwrite): {output_path}")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     mesh_stage = _open_stage(Usd, mesh_path)
-    input_up_axis, meters_per_unit = _stage_scene_settings(mesh_stage, mesh_path)
+    mesh_up_axis, meters_per_unit = _stage_scene_settings(mesh_stage, mesh_path)
+    _validate_mesh_source(Usd, UsdGeom, mesh_stage, mesh_path)
+    splat_to_mesh_rx = axis_rotation_x_degrees(ply_up_axis, mesh_up_axis)
+    mesh_to_output_rx = axis_rotation_x_degrees(mesh_up_axis, output_up_axis)
 
     with tempfile.TemporaryDirectory(prefix="merge-3dgs-") as temp_dir:
         splat_path = Path(temp_dir) / "gaussian_splats.usdc"
@@ -114,7 +136,8 @@ def merge_splat_mesh(
             str(ply_path),
             str(splat_path),
             prim_name="GaussianSplats",
-            up_axis=input_up_axis,
+            up_axis=mesh_up_axis,
+            rotation_degrees=(splat_to_mesh_rx, 0.0, 0.0),
         )
 
         splat_stage = _open_stage(Usd, splat_path)
@@ -126,9 +149,8 @@ def merge_splat_mesh(
         UsdGeom.SetStageUpAxis(combined_stage, output_axis_token)
         UsdGeom.SetStageMetersPerUnit(combined_stage, meters_per_unit)
         world = UsdGeom.Xform.Define(combined_stage, "/World")
-        if input_up_axis != output_up_axis:
-            rotation_x = 90.0 if input_up_axis == "Y" else -90.0
-            world.AddRotateXOp().Set(rotation_x)
+        if mesh_to_output_rx != 0.0:
+            world.AddRotateXOp().Set(mesh_to_output_rx)
         combined_stage.SetDefaultPrim(world.GetPrim())
 
         _add_reference(combined_stage, Sdf, mesh_stage, mesh_path, "/World/Mesh")

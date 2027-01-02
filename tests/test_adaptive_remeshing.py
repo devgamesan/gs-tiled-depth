@@ -599,3 +599,275 @@ def test_unchanged_faces_matches_remapped_and_perturbed_vertices() -> None:
         verts, faces, trimesh.Trimesh(moved_verts, cur_faces, process=False), None
     )
     np.testing.assert_array_equal(after_move, [True, False])
+
+
+def test_dense_planar_grid_reaches_editing_without_cutting_constant_axis() -> None:
+    nx, ny = 96, 22
+    xs = np.arange(nx + 1, dtype=np.float64) / 16.0
+    ys = np.arange(ny + 1, dtype=np.float64) / 4.0
+    x, y = np.meshgrid(xs, ys)
+    vertices = np.column_stack((x.ravel(), y.ravel(), np.zeros(x.size)))
+    row = np.arange(ny)[:, None]
+    col = np.arange(nx)[None, :]
+    lo = (row * (nx + 1) + col).ravel()
+    faces = np.vstack(
+        (
+            np.column_stack((lo, lo + 1, lo + nx + 2)),
+            np.column_stack((lo, lo + nx + 2, lo + nx + 1)),
+        )
+    )
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    assert len(mesh.faces) == 4224
+    settings = {
+        **SETTINGS,
+        "min_edge_length": 0.05,
+        "max_edge_length": 1.0,
+        "max_displacement": 0.1,
+        "max_surface_error": 0.05,
+    }
+    metrics: dict = {}
+    result = adaptive_remesh(
+        mesh, settings, metrics=metrics, validation_voxel_size=0.1, log=lambda _: None
+    )
+    assert metrics["skipped_reasons"].get("fully_protected", 0) < 14
+    assert metrics["accepted_patches"] > 0
+    assert np.all(result.face_normals[:, 2] > 0)
+    assert _edges(result, boundary_only=True) == _edges(mesh, boundary_only=True)
+
+
+def _rhombus(origin: tuple[float, float, float], side: float, acute_deg: float) -> trimesh.Trimesh:
+    half = np.deg2rad(acute_deg * 0.5)
+    dx = side * np.cos(half)
+    dy = side * np.sin(half)
+    ox, oy, oz = origin
+    # Long diagonal along x between (ox, oy) and (ox + 2*dx, oy).
+    vertices = np.array(
+        [
+            [ox, oy, oz],
+            [ox + dx, oy - dy, oz],
+            [ox + 2 * dx, oy, oz],
+            [ox + dx, oy + dy, oz],
+        ],
+        dtype=np.float64,
+    )
+    faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+    return trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+
+
+def test_protected_cells_do_not_exhaust_trial_budget() -> None:
+    cell_size = 0.10 * 16.0  # matches _bounded_patches
+    meshes = []
+    protected_flags = []
+    for i in range(128):
+        ox = (i + 1) * cell_size * 2.0
+        verts = np.array(
+            [
+                [ox, 0.0, 0.0],
+                [ox + 0.05, 0.0, 0.0],
+                [ox + 0.025, 0.005, 0.0],
+                [ox + 0.05, 0.005, 0.0],
+                [ox + 0.025, 0.01, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        faces = np.array([[0, 1, 2], [1, 3, 2], [2, 3, 4]], dtype=np.int64)
+        meshes.append(trimesh.Trimesh(vertices=verts, faces=faces, process=False))
+        protected_flags.append(np.ones(len(faces), dtype=bool))
+    unmasked = _rhombus((0.0, 0.0, 0.0), side=0.05, acute_deg=40.0)
+    meshes.append(unmasked)
+    protected_flags.append(np.zeros(len(unmasked.faces), dtype=bool))
+    mesh = trimesh.util.concatenate(meshes)
+    protected = np.concatenate(protected_flags)
+    settings = {
+        **SETTINGS,
+        "min_edge_length": 0.02,
+        "max_edge_length": 0.10,
+        "max_displacement": 0.0,
+        "iterations": 1,
+    }
+    metrics: dict = {}
+    result = adaptive_remesh(
+        mesh, settings, metrics=metrics, protected_face_mask=protected, log=lambda _: None
+    )
+    assert metrics["accepted_patches"] == 1
+    assert metrics["edits"].get("flip", 0) == 1
+    assert metrics["skipped_reasons"].get("fully_protected", 0) == 0
+    assert _faces(mesh, protected) <= _faces(result)
+    assert _edges(result, boundary_only=True) == _edges(mesh, boundary_only=True)
+
+
+def test_isolated_planar_flip_survives_flat_patch_statistics() -> None:
+    side = 0.05
+    height = side * np.sqrt(3.0) * 0.5
+    meshes = []
+    for i in range(40):
+        ox = (i % 10) * 0.08
+        oy = (i // 10) * 0.08
+        verts = np.array(
+            [[ox, oy, 0.0], [ox + side, oy, 0.0], [ox + side * 0.5, oy + height, 0.0]],
+            dtype=np.float64,
+        )
+        meshes.append(trimesh.Trimesh(vertices=verts, faces=[[0, 1, 2]], process=False))
+    rhombus = _rhombus((0.0, 0.5, 0.0), side=side, acute_deg=40.0)
+    meshes.append(rhombus)
+    mesh = trimesh.util.concatenate(meshes)
+    assert len(mesh.faces) == 42
+    settings = {
+        **SETTINGS,
+        "min_edge_length": 0.02,
+        "max_edge_length": 0.10,
+        "max_displacement": 0.0,
+        "iterations": 1,
+    }
+    metrics: dict = {}
+    result = adaptive_remesh(mesh, settings, metrics=metrics, log=lambda _: None)
+    assert metrics["accepted_patches"] == 1
+    assert metrics["edits"].get("flip", 0) == 1
+    assert "quality_not_improved" not in metrics["rollback_reasons"]
+    # Rhombus faces had min angle 20 deg before flip and 40 deg after flip.
+    rhombus_before = np.rad2deg(mesh.face_angles[-2:].min(axis=1))
+    np.testing.assert_allclose(rhombus_before, 20.0, atol=1e-6)
+    after_centers = result.triangles_center
+    rhombus_after_mask = after_centers[:, 1] > 0.4
+    assert np.count_nonzero(rhombus_after_mask) == 2
+    rhombus_after = np.rad2deg(result.face_angles[rhombus_after_mask].min(axis=1))
+    np.testing.assert_allclose(rhombus_after, 40.0, atol=1e-6)
+    assert _edges(result, boundary_only=True) == _edges(mesh, boundary_only=True)
+
+
+def test_zero_candidate_mesh_builds_zero_kdtrees(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = importlib.import_module("gs_tiled_depth.adaptive_remeshing")
+    side = 0.05
+    height = side * np.sqrt(3.0) * 0.5
+    meshes = []
+    for i in range(16):
+        ox = i * 0.1
+        verts = np.array(
+            [[ox, 0.0, 0.0], [ox + side, 0.0, 0.0], [ox + side * 0.5, height, 0.0]],
+            dtype=np.float64,
+        )
+        meshes.append(trimesh.Trimesh(vertices=verts, faces=[[0, 1, 2]], process=False))
+    mesh = trimesh.util.concatenate(meshes)
+    calls = 0
+    real_tree = module.cKDTree
+
+    def counting_tree(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_tree(*args, **kwargs)
+
+    monkeypatch.setattr(module, "cKDTree", counting_tree)
+    settings = {**SETTINGS, "min_edge_length": 0.02, "max_edge_length": 0.10}
+    metrics: dict = {}
+    result = adaptive_remesh(mesh, settings, metrics=metrics, log=lambda _: None)
+    assert calls == 0
+    assert metrics["accepted_patches"] == 0
+    np.testing.assert_array_equal(result.vertices, mesh.vertices)
+    np.testing.assert_array_equal(result.faces, mesh.faces)
+
+
+def test_patch_quality_gate_p95_vs_max_surface_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = importlib.import_module("gs_tiled_depth.adaptive_remeshing")
+    mesh = _rhombus((0.0, 0.0, 0.0), side=0.05, acute_deg=40.0)
+    edited = np.ones(len(mesh.faces), dtype=bool)
+    settings = {**SETTINGS, "max_surface_error": 0.01}
+
+    # Single outlier above max_surface_error with p95 == 0.0 is accepted and max is recorded.
+    outlier = np.zeros(50, dtype=np.float64)
+    outlier[-1] = 0.05
+    monkeypatch.setattr(
+        module, "_patch_surface_error", lambda *_args: (outlier, np.zeros_like(outlier))
+    )
+    reasons, error = module._patch_quality_gate(mesh, mesh, edited, edited, settings, 0.03)
+    assert reasons == []
+    assert error["edited_symmetric_p95"] == 0.0
+    assert error["edited_symmetric_max"] == 0.05
+
+    # When p95 exceeds max_surface_error, the patch is rejected.
+    exceeded = np.zeros(50, dtype=np.float64)
+    exceeded[-5:] = 0.05
+    monkeypatch.setattr(
+        module, "_patch_surface_error", lambda *_args: (exceeded, np.zeros_like(exceeded))
+    )
+    reasons, error = module._patch_quality_gate(mesh, mesh, edited, edited, settings, 0.03)
+    assert reasons == ["edited_surface_error_exceeded"]
+    assert error["edited_symmetric_p95"] == 0.05
+
+
+def test_remeshing_validation_version_reuses_upstream_and_invalidates_downstream(
+    tmp_path: Path,
+) -> None:
+    meshops = importlib.import_module("gs_tiled_depth.meshops")
+    config = _pipeline_config()
+    post = config["pipelines"]["mesh_postprocess"]
+    post["smoothing"]["enabled"] = True
+    post["remeshing"].update(SETTINGS)
+    post["topology_validation"] = {"enabled": True, "mode": "validate"}
+    mesh = _grid()
+
+    enabled_stages = meshops._select_enabled_stages(
+        post,
+        post["plane_flattening"]["semantic"],
+        semantic_enabled=False,
+        post_plane_flattening=False,
+    )
+    current_keys = meshops._compute_postprocess_stage_keys(
+        enabled_stages,
+        "base",
+        config,
+        remeshing_enabled=True,
+        post_plane_flattening=False,
+        shrinkwrap_enabled=False,
+        stairs_enabled=False,
+        stairs_mode="flatten",
+        seam_planes=None,
+        seam_tolerance=1e-6,
+    )
+
+    opts = {"checkpoint_dir": tmp_path, "checkpoint_base_key": "base", "log": lambda _: None}
+    apply_pipeline(mesh.copy(), config, **opts)
+
+    # Simulate older chained checkpoint keys (_validation_version=1) and confirm
+    # upstream stages stay reusable while remeshing and downstream are invalidated.
+    remesh_ckpt = tmp_path / "postprocess-remeshing.npz"
+    topo_ckpt = tmp_path / "postprocess-topology_validation.npz"
+    with np.load(remesh_ckpt, allow_pickle=False) as data:
+        remesh_arrays = {k: data[k] for k in data.files}
+    with np.load(topo_ckpt, allow_pickle=False) as data:
+        topo_arrays = {k: data[k] for k in data.files}
+    old_remesh_key = meshops._postprocess_stage_key(
+        current_keys["smoothing"],
+        "remeshing",
+        {
+            **post["remeshing"],
+            "_seam_planes": {},
+            "_seam_tolerance": 1e-6,
+            "_keep_shrinkwrap_context": False,
+            "_validation_version": 1,
+        },
+        config,
+        stairs_enabled=False,
+        stairs_mode="flatten",
+    )
+    old_topo_key = meshops._postprocess_stage_key(
+        old_remesh_key,
+        "topology_validation",
+        post["topology_validation"],
+        config,
+        stairs_enabled=False,
+        stairs_mode="flatten",
+    )
+    assert old_remesh_key != current_keys["remeshing"]
+    assert old_topo_key != current_keys["topology_validation"]
+    remesh_arrays["cache_key"] = np.array(old_remesh_key)
+    topo_arrays["cache_key"] = np.array(old_topo_key)
+    np.savez(remesh_ckpt, **remesh_arrays)
+    np.savez(topo_ckpt, **topo_arrays)
+
+    reused: list[str] = []
+    apply_pipeline(mesh.copy(), config, reused_stages=reused, **opts)
+    assert reused == ["smoothing"]
+
+    reused.clear()
+    apply_pipeline(mesh.copy(), config, reused_stages=reused, **opts)
+    assert reused == ["smoothing", "remeshing", "topology_validation"]

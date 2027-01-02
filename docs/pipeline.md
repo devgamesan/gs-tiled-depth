@@ -33,7 +33,9 @@ The normalized scene is divided into horizontal 2D tiles or XYZ 3D tiles.
 Neighboring tiles overlap so both can reconstruct geometry near their shared
 edge. Each tile has a core, the central region it owns in the final assembly.
 Gaussians whose opacity-aware 3D support intersects a tile's expanded region
-are assigned to that tile.
+are assigned to that tile. Assignment tests each Gaussian's axis-aligned support
+bounding box against the expanded tile bounds, which is a conservative
+approximation of the oriented ellipsoid.
 
 ## 4. Per-tile virtual depth rendering (GPU)
 
@@ -176,6 +178,8 @@ triangles.
 Optional adaptive remeshing rebuilds bounded areas to improve triangle shape
 and edge-length consistency. It checks the result against surface-error,
 displacement, and feature-protection limits and can keep the original patch.
+Surface-error checks gate on bidirectional P95 (`symmetric_p95` and
+`edited_symmetric_p95`), while maximum distances are recorded in the run report.
 
 ### Local shrinkwrap
 
@@ -203,9 +207,11 @@ validation details.
 ![The reconstructed mesh is saved in a selected format with an optional JSON report](images/pipeline-output-reporting.svg)
 
 The output extension selects USD (`.usd`, `.usda`, `.usdc`), PLY, GLB, OBJ, or
-STL. USD records `scene.up_axis` and `scene.meters_per_unit` as stage metadata;
-these values describe the source coordinate frame and unit scale. The mesh
-uses a uniform display color where supported and does not inherit the 3DGS
-colors or textures. Pass `--report run.json` to write a JSON report with tile,
-seam, mesh, and timing information. See [Output formats and reporting](../README.md#output-formats-and-reporting)
+STL. Reconstructed meshes are rotated into `output.up_axis` (default `Z`;
+accepts `Y` or `Z`) for every format. USD records `output.up_axis` and
+`scene.meters_per_unit` as stage metadata; these values describe the exported
+coordinate frame and unit scale. The mesh uses a uniform display color where
+supported and does not inherit the 3DGS colors or textures. Pass
+`--report run.json` to write a JSON report with tile, seam, mesh, and timing
+information. See [Output formats and reporting](../README.md#output-formats-and-reporting)
 and the [report field reference](configuration.md#json-run-report).

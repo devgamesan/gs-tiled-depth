@@ -149,3 +149,92 @@ def test_failure_keeps_timeline_and_next_run_uses_new_file(tmp_path, monkeypatch
     assert events[-1]["error_type"] == "OutOfMemoryError"
     with profiling.RunProfiler(output) as next_run:
         assert next_run._timeline.name != profiler._timeline.name
+
+
+def test_output_and_usd_readback_profiling_are_separate(tmp_path, monkeypatch):
+    import numpy as np
+    import trimesh
+
+    from gs_tiled_depth import stitched
+    from gs_tiled_depth.config import load_config
+
+    monkeypatch.setattr(profiling.RunProfiler, "_sample", lambda self: None)
+    cfg_data = load_config(Path(__file__).parents[1] / "pipeline_config.outdoor.sample.yaml")
+    post = cfg_data["pipelines"]["mesh_postprocess"]
+    for stage in ("cleaning", "hole_filling", "smoothing", "simplification"):
+        post[stage]["enabled"] = False
+    post["plane_flattening"].update(floor=False, walls=False, ceiling=False, stairs=False)
+    post["plane_flattening"]["semantic"]["enabled"] = False
+    post["topology_validation"].update(enabled=True, mode="validate", validate_usd_readback=True)
+
+    mesh = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+    output = tmp_path / "out.usdc"
+    cfg = stitched._StitchedRunConfig(
+        source=tmp_path / "in.ply",
+        up_axis="Y",
+        working_up_axis="Y",
+        output_up_axis="Y",
+        meters_per_unit=1.0,
+        device=torch.device("cpu"),
+        reconstruction=cfg_data["pipelines"]["reconstruction"],
+        tiling=cfg_data["pipelines"]["reconstruction"]["tiling"],
+        depth=cfg_data["pipelines"]["reconstruction"]["virtual_depth"],
+        tsdf=cfg_data["pipelines"]["reconstruction"]["tsdf"],
+        tile_simplification_enabled=False,
+        tile_simplification_ratio=1.0,
+        tile_simplification_preserve_border=True,
+        use_3d_tiling=False,
+        camera_layout="orbit",
+        nbv_settings={},
+        depth_method="expected",
+        median_backend=None,
+        stereo_settings=None,
+        anchor_center=None,
+        anchor_size=None,
+        tile_size=1.0,
+        overlap=0.1,
+        voxel_size=0.05,
+        views=4,
+        resolution=(64, 64),
+        fov_degrees=60.0,
+        alpha_threshold=0.5,
+        camera_margin=1.1,
+        clip_radius_factor=2.0,
+        truncation_voxels=4.0,
+        tsdf_backend="open3d_scalable",
+        tsdf_settings={},
+        weld_match_tolerance_voxels=0.5,
+        seam_plane_tolerance_voxels=0.5,
+        report={"stitched_checkpoint_reused": False},
+    )
+    with profiling.RunProfiler(output) as profiler:
+        stitched._run_postprocess_and_write_output(
+            cfg,
+            cfg_data,
+            [mesh],
+            output=output,
+            overwrite=True,
+            run_root=tmp_path,
+            stitched_key="stitched",
+            source_origin=np.zeros(3),
+            mesh_topology={"stitched": {"boundary_edges": 0, "non_manifold_edges": 0}},
+            tiles={},
+            coordinate_transform=np.eye(3),
+            normalization_scale=1.0,
+            semantic_context=None,
+            hole_evidence=None,
+            capture=None,
+            capture_mesh=lambda *_a: None,
+            tile_reports=[],
+            generation={},
+            run_gpu_peak_memory_bytes=0,
+            started=0.0,
+            profiler=profiler,
+        )
+
+    assert cfg.report["output_file_bytes"] == output.stat().st_size > 0
+    assert cfg.report["output_elapsed_seconds"] >= 0.0
+    assert cfg.report["usd_readback_elapsed_seconds"] >= 0.0
+    assert cfg.report["usd_readback_validation"]["passed"] is True
+    assert "output" in cfg.report["profile"]["stage_metrics"]
+    assert "usd_readback_validation" in cfg.report["profile"]["stage_metrics"]

@@ -26,6 +26,15 @@ _MAX_GRID_AXIS = 256
 _MAX_GRID_CELLS = 4_194_304
 
 
+@wp.func
+def _popcount_u32_wp(x: wp.uint32) -> wp.int32:
+    x = x - ((x >> wp.uint32(1)) & wp.uint32(0x55555555))
+    x = (x & wp.uint32(0x33333333)) + ((x >> wp.uint32(2)) & wp.uint32(0x33333333))
+    x = (x + (x >> wp.uint32(4))) & wp.uint32(0x0F0F0F0F)
+    x = x * wp.uint32(0x01010101)
+    return wp.int32(x >> wp.uint32(24))
+
+
 @wp.kernel
 def _transfer_multiview_kernel(
     grid_id: wp.uint64,
@@ -33,6 +42,8 @@ def _transfer_multiview_kernel(
     voxel_normals: wp.array[wp.vec3f],
     voxel_scores: wp.array2d[wp.float32],
     voxel_view_counts: wp.array[wp.int32],
+    voxel_view_masks: wp.array2d[wp.int32],
+    num_mask_words: int,
     face_centroids: wp.array[wp.vec3f],
     face_normals: wp.array[wp.vec3f],
     query_radius_f32: wp.float32,
@@ -129,6 +140,7 @@ def _transfer_multiview_kernel(
     s3 = wp.float32(0.0)
     s4 = wp.float32(0.0)
     max_views = wp.int32(0)
+    elig = wp.vector(0, 0, 0, 0, 0, 0, 0, 0)
 
     for k in range(count):
         n_idx = top_idx[k]
@@ -138,6 +150,7 @@ def _transfer_multiview_kernel(
         low_normal = n_len < wp.float32(0.2)
         if not (low_normal or dot >= normal_dot_min):
             continue
+        elig[k] = 1
         scaled = wp.sqrt(top_d2[k]) * inv_voxel_f64
         dist_w = wp.float32(wp.exp(wp.float64(-0.5) * scaled * scaled))
         if normal_weight_power > wp.float32(0.0) and not low_normal:
@@ -151,6 +164,18 @@ def _transfer_multiview_kernel(
         v_count = voxel_view_counts[n_idx]
         if v_count > max_views:
             max_views = v_count
+
+    if num_mask_words > 0:
+        distinct_views = wp.int32(0)
+        for w in range(num_mask_words):
+            u = wp.uint32(0)
+            for k in range(count):
+                if elig[k] != 0:
+                    u = u | wp.uint32(voxel_view_masks[top_idx[k], w])
+            distinct_views += _popcount_u32_wp(u)
+        out_views_val = distinct_views
+    else:
+        out_views_val = max_views
 
     total = s0 + s1 + s2 + s3 + s4
     has_score = total > wp.float32(1e-6)
@@ -194,7 +219,7 @@ def _transfer_multiview_kernel(
         out_confs[i] = wp.float32(0.0)
 
     out_labels[i] = best_cls if (has_score and has_valid) else wp.int32(0)
-    out_views[i] = max_views
+    out_views[i] = out_views_val
 
 
 def choose_hash_grid_dims(
@@ -227,10 +252,11 @@ def estimate_semantic_transfer_gpu_bytes(
     grid_cells: int,
     *,
     include_probs: bool = False,
+    num_mask_words: int = 0,
 ) -> int:
     """Estimate GPU VRAM required for field, HashGrid, face batch, and headroom."""
-    # centers (3*f32), normals (3*f32), scores (5*f32), view_counts (i32)
-    field_bytes = num_voxels * (12 + 12 + _NUM_CLASSES * 4 + 4)
+    # centers (3*f32), normals (3*f32), scores (5*f32), view_counts (i32), optional masks (W*u32)
+    field_bytes = num_voxels * (12 + 12 + _NUM_CLASSES * 4 + 4 + max(0, int(num_mask_words)) * 4)
     # cell_start + cell_end (2*i32 per cell) + point cell/id sort buffers (~32 bytes/voxel)
     grid_bytes = grid_cells * 8 + num_voxels * 32
     # centroids (3*f32), normals (3*f32), labels (i32), confs (f32), views (i32)
@@ -285,7 +311,15 @@ def transfer_multiview_warp(
     scores = field["scores"]
     normals_field = field["normals"]
     view_counts = field["view_counts"]
+    view_masks = field.get("view_masks")
     n_vox = len(centers)
+    use_masks = (
+        view_masks is not None
+        and view_masks.ndim == 2
+        and view_masks.shape[1] >= 1
+        and len(view_masks) == n_vox
+    )
+    num_mask_words = int(view_masks.shape[1]) if use_masks and view_masks is not None else 0
     n_faces = len(mesh_faces)
     int32_max = np.iinfo(np.int32).max
 
@@ -317,12 +351,20 @@ def transfer_multiview_warp(
 
     effective_batch = min(n_faces, max(1, int(batch_size)))
     required = estimate_semantic_transfer_gpu_bytes(
-        n_vox, effective_batch, grid_cells, include_probs=include_probs
+        n_vox,
+        effective_batch,
+        grid_cells,
+        include_probs=include_probs,
+        num_mask_words=num_mask_words,
     )
     while required > budget and effective_batch > _MIN_FACE_BATCH_SIZE:
         effective_batch = max(_MIN_FACE_BATCH_SIZE, effective_batch // 2)
         required = estimate_semantic_transfer_gpu_bytes(
-            n_vox, effective_batch, grid_cells, include_probs=include_probs
+            n_vox,
+            effective_batch,
+            grid_cells,
+            include_probs=include_probs,
+            num_mask_words=num_mask_words,
         )
 
     if stats is not None:
@@ -362,6 +404,7 @@ def transfer_multiview_warp(
             normals_field,
             scores,
             view_counts,
+            view_masks if use_masks else None,
             voxel_size,
             radius,
             grid_dims,
@@ -393,6 +436,7 @@ def _run_transfer_multiview_warp(
     normals_field: np.ndarray,
     scores: np.ndarray,
     view_counts: np.ndarray,
+    view_masks: np.ndarray | None,
     voxel_size: float,
     radius: float,
     grid_dims: tuple[int, int, int],
@@ -427,6 +471,7 @@ def _run_transfer_multiview_warp(
     normals_t: torch.Tensor | None = None
     scores_t: torch.Tensor | None = None
     view_counts_t: torch.Tensor | None = None
+    view_masks_t: torch.Tensor | None = None
     fc_t: torch.Tensor | None = None
     fn_t: torch.Tensor | None = None
     out_labels_t: torch.Tensor | None = None
@@ -444,11 +489,19 @@ def _run_transfer_multiview_warp(
             normals_c = np.ascontiguousarray(normals_field, dtype=np.float32)
             scores_c = np.ascontiguousarray(scores, dtype=np.float32)
             views_c = np.ascontiguousarray(view_counts, dtype=np.int32)
+            if view_masks is not None:
+                masks_u32_c = np.ascontiguousarray(view_masks, dtype=np.uint32)
+                masks_c = np.ascontiguousarray(masks_u32_c.view(np.int32))
+                num_mask_words = int(masks_c.shape[1])
+            else:
+                masks_c = np.zeros((1, 1), dtype=np.int32)
+                num_mask_words = 0
 
             centers_t = torch.from_numpy(centers_c).to(device=torch_device, dtype=torch.float32)
             normals_t = torch.from_numpy(normals_c).to(device=torch_device, dtype=torch.float32)
             scores_t = torch.from_numpy(scores_c).to(device=torch_device, dtype=torch.float32)
             view_counts_t = torch.from_numpy(views_c).to(device=torch_device, dtype=torch.int32)
+            view_masks_t = torch.from_numpy(masks_c).to(device=torch_device, dtype=torch.int32)
             cuda_stream.synchronize()
             if stats is not None:
                 stats["upload_seconds"] += time.perf_counter() - t0
@@ -457,6 +510,7 @@ def _run_transfer_multiview_warp(
             normals_wp = wp.from_torch(normals_t, dtype=wp.vec3f, requires_grad=False)
             scores_wp = wp.from_torch(scores_t, requires_grad=False)
             view_counts_wp = wp.from_torch(view_counts_t, requires_grad=False)
+            view_masks_wp = wp.from_torch(view_masks_t, requires_grad=False)
 
             t0 = time.perf_counter()
             grid = wp.HashGrid(
@@ -514,6 +568,8 @@ def _run_transfer_multiview_warp(
                         normals_wp,
                         scores_wp,
                         view_counts_wp,
+                        view_masks_wp,
+                        num_mask_words,
                         wp.from_torch(fc_t, dtype=wp.vec3f, requires_grad=False),
                         wp.from_torch(fn_t, dtype=wp.vec3f, requires_grad=False),
                         wp.float32(query_radius_f32),
@@ -546,7 +602,7 @@ def _run_transfer_multiview_warp(
                 fn_t = None
     finally:
         del grid
-        del centers_t, normals_t, scores_t, view_counts_t
+        del centers_t, normals_t, scores_t, view_counts_t, view_masks_t
         del fc_t, fn_t, out_labels_t, out_confs_t, out_views_t, out_probs_t
 
     result: dict[str, np.ndarray] = {

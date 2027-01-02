@@ -2,15 +2,33 @@
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 
 import numpy as np
 from scipy.spatial import cKDTree
 
-from .mesh_validation import _DEGENERATE_AREA_EPS, _T_JUNCTION_PARAM_EPS, _triangles_intersect
+from .mesh_validation import _DEGENERATE_AREA_EPS, _triangles_intersect
+from .mesh_validation.intersections import _shared_triangles_intersect
 
 type Face = tuple[int, int, int]
 type Edge = tuple[int, int]
+
+
+def _faces_intersect(vertices: np.ndarray, face_a: Face, face_b: Face) -> bool:
+    if set(face_a).intersection(face_b):
+        return bool(
+            _shared_triangles_intersect(
+                vertices,
+                face_a[0],
+                face_a[1],
+                face_a[2],
+                face_b[0],
+                face_b[1],
+                face_b[2],
+            )
+        )
+    return bool(_triangles_intersect(vertices[list(face_a)], vertices[list(face_b)]))
 
 
 def directed_edges(face: Face) -> tuple[Edge, Edge, Edge]:
@@ -163,9 +181,7 @@ class LocalTopologyEdits:
                     continue
                 seen.add(pair)
                 other = replacements[other_id] if other_id in replacements else self.face(other_id)
-                if set(face).intersection(other):
-                    continue
-                if not _triangles_intersect(triangle, self.vertices[list(other)]):
+                if not _faces_intersect(self.vertices, face, other):
                     continue
                 before_a = parents.get(face_id, face_id)
                 before_b = parents.get(other_id, other_id)
@@ -176,9 +192,7 @@ class LocalTopologyEdits:
                     return True
                 left = self.face(before_a)
                 right = self.face(before_b)
-                if set(left).intersection(right) or not _triangles_intersect(
-                    self.vertices[list(left)], self.vertices[list(right)]
-                ):
+                if not _faces_intersect(self.vertices, left, right):
                     return True
                 existing.add(before_pair)
         return False
@@ -257,8 +271,9 @@ class LocalTopologyEdits:
             length_sq = float(np.dot(vector, vector))
             if length_sq <= (2.0 * tolerance) ** 2:
                 continue
+            edge_len = math.sqrt(length_sq)
             t = float(np.dot(point - pa, vector)) / length_sq
-            if not _T_JUNCTION_PARAM_EPS < t < 1.0 - _T_JUNCTION_PARAM_EPS:
+            if t * edge_len <= tolerance or (1.0 - t) * edge_len <= tolerance:
                 continue
             delta = point - (pa + t * vector)
             if float(np.dot(delta, delta)) > tolerance * tolerance:

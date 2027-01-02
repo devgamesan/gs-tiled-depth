@@ -19,8 +19,24 @@ if sys.platform == "linux":
 
 from . import __version__
 from .config import load_config
+from .config import output_up_axis as configured_output_up_axis
 from .console import log
-from .meshio import MESH_EXTENSIONS, load_mesh, save_mesh_atomic, usd_scene_settings
+from .gaussian_geometry import (
+    INPUT_UP_AXES,
+    axis_rotation_matrix,
+    positive_up_axis,
+    up_axis_to_z_matrix,
+)
+from .meshio import (
+    MESH_EXTENSIONS,
+    load_mesh,
+    paths_alias,
+    rotate_mesh_in_place,
+    save_mesh_atomic,
+    usd_scene_settings,
+    validate_report_path,
+    write_json_atomic,
+)
 from .meshops import (
     HOLE_EVIDENCE_TOLERANCE_VOXELS,
     clean_mesh,
@@ -134,6 +150,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--overwrite", action="store_true", help="replace an existing output file"
     )
     merge_parser.add_argument(
+        "--ply-up-axis",
+        required=True,
+        choices=INPUT_UP_AXES,
+        help="up-axis of the input Gaussian PLY (Y, Z, -Y, or -Z; match scene.up_axis)",
+    )
+    merge_parser.add_argument(
         "--output-up-axis",
         choices=("Y", "Z"),
         default="Z",
@@ -215,7 +237,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _run_stage(args, config: dict) -> None:
     source = args.input.resolve()
     output = args.output.resolve()
-    if source == output:
+    if paths_alias(source, output):
         raise ValueError("input and output paths must differ")
     if not source.is_file():
         raise FileNotFoundError(source)
@@ -243,15 +265,19 @@ def _run_stage(args, config: dict) -> None:
     usd_metadata = (
         usd_scene_settings(source) if source.suffix.lower() in {".usd", ".usda", ".usdc"} else {}
     )
-    scene_up_axis = str(usd_metadata.get("up_axis", config["scene"]["up_axis"]))
+    mesh_up_axis = str(usd_metadata.get("up_axis", config["scene"]["up_axis"]))
+    working_up_axis = positive_up_axis(mesh_up_axis)
+    ply_up_axis = str(config["scene"]["up_axis"])
     scene_meters_per_unit = float(
         usd_metadata.get("meters_per_unit", config["scene"]["meters_per_unit"])
     )
     _log(f"[input] loading {source}")
     mesh = load_mesh(source)
+    if mesh_up_axis != working_up_axis:
+        rotate_mesh_in_place(mesh, axis_rotation_matrix(mesh_up_axis, working_up_axis))
     _log(f"[{stage_name}] started vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
     source_path: Path | None = None
-    source_ply = None
+    source_ply_meta: dict[str, Any] | None = None
     if args.command in ("fill-holes", "flatten-planes"):
         evidence = None
         if getattr(args, "source", None) is not None:
@@ -261,10 +287,23 @@ def _run_stage(args, config: dict) -> None:
             _log(f"[{stage_name}] loading Gaussian evidence from {source_path}")
             source_ply = read_gaussian_ply(source_path)
             voxel_size = float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"])
+            evidence_positions = np.asarray(source_ply.positions, dtype=np.float32)
+            ply_to_working = axis_rotation_matrix(ply_up_axis, working_up_axis)
+            if not np.array_equal(ply_to_working, np.eye(3, dtype=np.float64)):
+                evidence_positions = (
+                    evidence_positions.astype(np.float64, copy=False) @ ply_to_working.T
+                ).astype(np.float32)
             evidence = {
-                "positions": np.asarray(source_ply.positions, dtype=np.float32),
+                "positions": evidence_positions,
                 "tolerance": HOLE_EVIDENCE_TOLERANCE_VOXELS * voxel_size,
             }
+            if args.command == "flatten-planes" and semantic_enabled:
+                source_ply_meta = {
+                    "minimum": np.asarray(source_ply.minimum, dtype=np.float64).copy(),
+                    "maximum": np.asarray(source_ply.maximum, dtype=np.float64).copy(),
+                    "source_sha256": source_ply.source_sha256,
+                }
+            del source_ply
         elif args.command == "fill-holes":
             _log("[hole_filling] no source PLY given: surface evidence checks are skipped")
     if args.command == "fill-holes":
@@ -274,23 +313,26 @@ def _run_stage(args, config: dict) -> None:
         semantic_sidecar = None
         reproject_semantic_labels = None
         if semantic_enabled:
-            from .gaussian_geometry import _UP_Y_TO_Z, _normalize_scene_bounds
+            from .gaussian_geometry import _normalize_scene_bounds
             from .semantic_inference import reproject_semantic_labels, run_semantic_inference
 
-            assert source_path is not None and source_ply is not None
+            assert source_path is not None and source_ply_meta is not None
             normalization_center, normalization_scale, _, _ = _normalize_scene_bounds(
-                source_ply.minimum, source_ply.maximum, scene_up_axis
+                source_ply_meta["minimum"], source_ply_meta["maximum"], ply_up_axis
             )
-            coordinate_transform = _UP_Y_TO_Z if scene_up_axis == "Y" else np.eye(3)
+            working_to_z = up_axis_to_z_matrix(working_up_axis)
+            ply_to_z = up_axis_to_z_matrix(ply_up_axis)
             vdepth = config["pipelines"]["reconstruction"]["virtual_depth"]
             semantic_context = {
                 "ply_path": source_path,
-                "source_sha256": source_ply.source_sha256,
+                "source_sha256": source_ply_meta["source_sha256"],
                 "active_indices": None,
                 "normalization_center": normalization_center,
                 "normalization_scale": normalization_scale,
-                "coordinate_transform": coordinate_transform,
-                "up_axis": scene_up_axis,
+                "coordinate_transform": working_to_z,
+                "ply_coordinate_transform": ply_to_z,
+                "up_axis": working_up_axis,
+                "ply_up_axis": ply_up_axis,
                 "meters_per_unit": scene_meters_per_unit,
                 "voxel_size": voxel_size,
                 "resolution": list(vdepth["resolution"]),
@@ -300,6 +342,7 @@ def _run_stage(args, config: dict) -> None:
                 "source_origin": np.zeros(3, dtype=np.float64),
                 "device": args.device,
             }
+            del source_ply_meta
             semantic_sidecar = run_semantic_inference(
                 mesh, semantic_settings, semantic_context, log=_log
             )
@@ -310,7 +353,7 @@ def _run_stage(args, config: dict) -> None:
                     mesh,
                     semantic_sidecar["labels"],
                     semantic_sidecar["confidences"],
-                    scene_up_axis,
+                    working_up_axis,
                     log=_log,
                 )
         if settings["floor"] or settings["walls"] or settings["ceiling"] or stair_replace_enabled:
@@ -331,7 +374,7 @@ def _run_stage(args, config: dict) -> None:
             mesh = operation(
                 mesh,
                 settings,
-                scene_up_axis,
+                working_up_axis,
                 voxel_size,
                 evidence=evidence,
                 log=_log,
@@ -349,7 +392,7 @@ def _run_stage(args, config: dict) -> None:
                 scratch_dir=scratch_dir,
                 log=_log,
                 meters_per_unit=scene_meters_per_unit,
-                up_axis=scene_up_axis,
+                up_axis=working_up_axis,
                 voxel_size=float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"]),
             )
     elif args.command == "smooth":
@@ -358,11 +401,23 @@ def _run_stage(args, config: dict) -> None:
         mesh = operation(mesh, settings)
     _log(f"[{stage_name}] completed vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
     save_config = config
-    if usd_metadata and output.suffix.lower() in {".usd", ".usda", ".usdc"}:
-        save_config = copy.deepcopy(config)
-        save_config["scene"].update(usd_metadata)
+    output_is_usd = output.suffix.lower() in {".usd", ".usda", ".usdc"}
+    target_up_axis: str | None = None
+    if output_is_usd:
+        if "up_axis" in usd_metadata:
+            target_up_axis = str(usd_metadata["up_axis"])
+        elif mesh_up_axis in {"Y", "Z"}:
+            target_up_axis = mesh_up_axis
+        else:
+            target_up_axis = configured_output_up_axis(config)
+        rotate_mesh_in_place(mesh, axis_rotation_matrix(working_up_axis, target_up_axis))
+        if usd_metadata:
+            save_config = copy.deepcopy(config)
+            save_config["scene"].update(usd_metadata)
+    elif mesh_up_axis != working_up_axis:
+        rotate_mesh_in_place(mesh, axis_rotation_matrix(working_up_axis, mesh_up_axis))
     _log(f"[output] writing {output}")
-    save_mesh_atomic(mesh, output, save_config, overwrite=args.overwrite)
+    save_mesh_atomic(mesh, output, save_config, overwrite=args.overwrite, up_axis=target_up_axis)
     _log(f"[done] {output}")
 
 
@@ -383,8 +438,10 @@ def _run_shrinkwrap(args, config: dict) -> None:
 
     source = args.input.resolve()
     output = args.output.resolve()
-    if source == output:
+    if paths_alias(source, output):
         raise ValueError("input and output paths must differ")
+    source_ply_path = getattr(args, "source", None)
+    validate_report_path(args.report, (source, output, source_ply_path))
     if not source.is_file():
         raise FileNotFoundError(source)
     if output.exists() and not args.overwrite:
@@ -409,6 +466,9 @@ def _run_shrinkwrap(args, config: dict) -> None:
     usd_metadata = (
         usd_scene_settings(source) if source.suffix.lower() in {".usd", ".usda", ".usdc"} else {}
     )
+    mesh_up_axis = str(usd_metadata.get("up_axis", config["scene"]["up_axis"]))
+    working_up_axis = positive_up_axis(mesh_up_axis)
+    ply_up_axis = str(config["scene"]["up_axis"])
     voxel_size = float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"])
     evidence = None
     if getattr(args, "source", None) is not None:
@@ -417,13 +477,22 @@ def _run_shrinkwrap(args, config: dict) -> None:
             raise FileNotFoundError(source_path)
         _log(f"[local_shrinkwrap] loading Gaussian evidence from {source_path}")
         source_ply = read_gaussian_ply(source_path)
+        evidence_positions = np.asarray(source_ply.positions, dtype=np.float32)
+        ply_to_working = axis_rotation_matrix(ply_up_axis, working_up_axis)
+        if not np.array_equal(ply_to_working, np.eye(3, dtype=np.float64)):
+            evidence_positions = (
+                evidence_positions.astype(np.float64, copy=False) @ ply_to_working.T
+            ).astype(np.float32)
         evidence = {
-            "positions": np.asarray(source_ply.positions, dtype=np.float32),
+            "positions": evidence_positions,
             "tolerance": HOLE_EVIDENCE_TOLERANCE_VOXELS * voxel_size,
         }
+        del source_ply
 
     _log(f"[input] loading {source}")
     mesh = load_mesh(source)
+    if mesh_up_axis != working_up_axis:
+        rotate_mesh_in_place(mesh, axis_rotation_matrix(mesh_up_axis, working_up_axis))
     metrics: dict[str, Any] = {}
     result = shrinkwrap_mesh(
         mesh,
@@ -434,16 +503,25 @@ def _run_shrinkwrap(args, config: dict) -> None:
         metrics=metrics,
     )
     save_config = config
-    if usd_metadata and output.suffix.lower() in {".usd", ".usda", ".usdc"}:
-        save_config = copy.deepcopy(config)
-        save_config["scene"].update(usd_metadata)
+    output_is_usd = output.suffix.lower() in {".usd", ".usda", ".usdc"}
+    target_up_axis: str | None = None
+    if output_is_usd:
+        if "up_axis" in usd_metadata:
+            target_up_axis = str(usd_metadata["up_axis"])
+        elif mesh_up_axis in {"Y", "Z"}:
+            target_up_axis = mesh_up_axis
+        else:
+            target_up_axis = configured_output_up_axis(config)
+        rotate_mesh_in_place(result, axis_rotation_matrix(working_up_axis, target_up_axis))
+        if usd_metadata:
+            save_config = copy.deepcopy(config)
+            save_config["scene"].update(usd_metadata)
+    elif mesh_up_axis != working_up_axis:
+        rotate_mesh_in_place(result, axis_rotation_matrix(working_up_axis, mesh_up_axis))
     _log(f"[output] writing {output}")
-    save_mesh_atomic(result, output, save_config, overwrite=args.overwrite)
+    save_mesh_atomic(result, output, save_config, overwrite=args.overwrite, up_axis=target_up_axis)
     if args.report is not None:
-        args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text(
-            json.dumps(metrics, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
+        write_json_atomic(args.report, metrics)
         _log(f"[report] wrote {args.report}")
     else:
         print(json.dumps(metrics, indent=2, ensure_ascii=False))
@@ -461,10 +539,11 @@ def _run_validate_topology(args, config: dict) -> None:
         settings["mode"] = args.mode
     mode = str(settings["mode"])
     output = args.output.resolve() if args.output is not None else None
+    validate_report_path(args.report, (source, output))
     if mode == "repair" and output is None:
         raise ValueError("validate-topology requires --output when mode is repair")
     if output is not None:
-        if source == output:
+        if paths_alias(source, output):
             raise ValueError("input and output paths must differ")
         if output.exists() and not args.overwrite:
             raise FileExistsError(f"output exists (pass --overwrite): {output}")
@@ -474,9 +553,13 @@ def _run_validate_topology(args, config: dict) -> None:
     usd_metadata = (
         usd_scene_settings(source) if source.suffix.lower() in {".usd", ".usda", ".usdc"} else {}
     )
+    mesh_up_axis = str(usd_metadata.get("up_axis", config["scene"]["up_axis"]))
+    working_up_axis = positive_up_axis(mesh_up_axis)
     voxel_size = float(config["pipelines"]["reconstruction"]["tsdf"]["voxel_size"])
     _log(f"[input] loading {source}")
     mesh = load_mesh(source)
+    if mesh_up_axis != working_up_axis:
+        rotate_mesh_in_place(mesh, axis_rotation_matrix(mesh_up_axis, working_up_axis))
     metrics: dict[str, Any] = {}
     result = repair_mesh_topology(
         mesh,
@@ -487,26 +570,45 @@ def _run_validate_topology(args, config: dict) -> None:
     )
     if output is not None:
         save_config = config
-        if usd_metadata and output.suffix.lower() in {".usd", ".usda", ".usdc"}:
-            save_config = copy.deepcopy(config)
-            save_config["scene"].update(usd_metadata)
+        output_is_usd = output.suffix.lower() in {".usd", ".usda", ".usdc"}
+        target_up_axis: str | None = None
+        if output_is_usd:
+            if "up_axis" in usd_metadata:
+                target_up_axis = str(usd_metadata["up_axis"])
+            elif mesh_up_axis in {"Y", "Z"}:
+                target_up_axis = mesh_up_axis
+            else:
+                target_up_axis = configured_output_up_axis(config)
+            rotate_mesh_in_place(result, axis_rotation_matrix(working_up_axis, target_up_axis))
+            if usd_metadata:
+                save_config = copy.deepcopy(config)
+                save_config["scene"].update(usd_metadata)
+        elif mesh_up_axis != working_up_axis:
+            rotate_mesh_in_place(result, axis_rotation_matrix(working_up_axis, mesh_up_axis))
         _log(f"[output] writing {output}")
-        save_mesh_atomic(result, output, save_config, overwrite=args.overwrite)
-        if settings.get("validate_usd_readback") and output.suffix.lower() in {
-            ".usd",
-            ".usda",
-            ".usdc",
-        }:
+        save_mesh_atomic(
+            result, output, save_config, overwrite=args.overwrite, up_axis=target_up_axis
+        )
+        if settings.get("validate_usd_readback") and output_is_usd:
             from .mesh_validation import validate_usd_readback
 
+            assert target_up_axis is not None
             metrics["usd_readback_validation"] = validate_usd_readback(
-                output, result, voxel_size=voxel_size, settings=settings
+                output,
+                result,
+                voxel_size=voxel_size,
+                settings=settings,
+                expected_up_axis=target_up_axis,
+                expected_meters_per_unit=float(save_config["scene"]["meters_per_unit"]),
             )
+            if not metrics["usd_readback_validation"]["passed"]:
+                _log(
+                    "[topology_validation] warning: USD readback validation failed: "
+                    f"checks={metrics['usd_readback_validation']['failed_checks']} "
+                    f"regressions={metrics['usd_readback_validation']['topology_regressions']}"
+                )
     if args.report is not None:
-        args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text(
-            json.dumps(metrics, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
+        write_json_atomic(args.report, metrics)
         _log(f"[report] wrote {args.report}")
     else:
         print(json.dumps(metrics, indent=2, ensure_ascii=False))
@@ -527,6 +629,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.input,
                 args.mesh_usd,
                 args.output,
+                ply_up_axis=args.ply_up_axis,
                 output_up_axis=args.output_up_axis,
                 overwrite=args.overwrite,
             )

@@ -988,7 +988,7 @@ def test_shared_grid_seam_length_uses_source_units_and_bumps_cache_key(tmp_path,
     assert second["seam_boundary_edges"] == 3
     assert second["seam_boundary_length"] == pytest.approx(norm_length / scale)
 
-    # A subsequent run with the same config reuses the stitched_mesh=2 checkpoint.
+    # A subsequent run with the same config reuses the stitched_mesh=3 checkpoint.
     with (
         patch.object(torch.cuda, "is_available", return_value=True),
         patch.object(torch.cuda, "device_count", return_value=1),
@@ -2512,7 +2512,9 @@ def test_cli_flattens_existing_usd_mesh_and_records_surface_metrics(tmp_path):
         for column in range(14):
             first = row * 15 + column
             faces.extend(([first, first + 15, first + 1], [first + 1, first + 15, first + 16]))
-    save_mesh(trimesh.Trimesh(vertices=vertices, faces=faces, process=False), source, config)
+    save_mesh(
+        trimesh.Trimesh(vertices=vertices, faces=faces, process=False), source, config, up_axis="Y"
+    )
     output = tmp_path / "flat.usdc"
     assert (
         main(["flatten-planes", str(source), "--config", str(config_path), "--output", str(output)])
@@ -2614,6 +2616,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
     config = sample_config()
     config["pipelines"]["reconstruction"]["virtual_depth"]["median_backend"] = "torch"
     config["scene"].update({"up_axis": up_axis, "meters_per_unit": 0.01})
+    config["output"]["up_axis"] = up_axis
     reconstruction = config["pipelines"]["reconstruction"]
     reconstruction["floater_removal"]["enabled"] = False
     reconstruction["tiling"].update({"tile_size": 100.0, "overlap": 0.0})
@@ -2795,7 +2798,7 @@ def test_stitched_cli_restores_input_up_axis_and_separates_checkpoints(
         assert report["retained_gaussians"] == count
         assert report["reconstruction_settings"]["floater_removal"]["algorithm"] == 6
         assert report["reconstruction_settings"]["tsdf_projection_algorithm"] == 2
-        assert report["reconstruction_settings"]["seam_algorithm"] == 6
+        assert report["reconstruction_settings"]["seam_algorithm"] == 7
         settings = json.dumps(report["reconstruction_settings"], sort_keys=True).encode()
         assert (checkpoint_dir / hashlib.sha256(settings).hexdigest() / "stitched.npz").is_file()
     assert len(render_calls) > floater_call_count
@@ -2919,9 +2922,16 @@ def test_merge_cli_combines_splats_and_mesh_into_self_contained_usdc(tmp_path):
     ply_path = tmp_path / "scene.ply"
     write_gaussian_ply(ply_path)
     mesh_path = tmp_path / "scene.usdc"
-    save_mesh(trimesh.creation.box(), mesh_path, config)
+    save_mesh(trimesh.creation.box(), mesh_path, config, up_axis="Y")
 
-    argv = ["merge", str(ply_path), str(mesh_path), "--output", str(tmp_path / "merged")]
+    argv = [
+        "merge",
+        str(ply_path),
+        str(mesh_path),
+        "--ply-up-axis=Y",
+        "--output",
+        str(tmp_path / "merged"),
+    ]
     assert main(argv) == 0
     output = tmp_path / "merged.usdc"
     assert output.is_file()
@@ -2952,13 +2962,14 @@ def test_merge_cli_preserves_up_axis_and_skips_rotation_when_axes_match(tmp_path
     ply_path = tmp_path / "scene.ply"
     write_gaussian_ply(ply_path)
     mesh_path = tmp_path / "scene.usdc"
-    save_mesh(trimesh.creation.box(), mesh_path, config)
+    save_mesh(trimesh.creation.box(), mesh_path, config, up_axis="Y")
     output = tmp_path / "merged.usdc"
 
     argv = [
         "merge",
         str(ply_path),
         str(mesh_path),
+        "--ply-up-axis=Y",
         "--output",
         str(output),
         "--output-up-axis",
@@ -2984,10 +2995,17 @@ def test_merge_cli_rejects_invalid_arguments(tmp_path, case):
     ply_path = tmp_path / "scene.ply"
     write_gaussian_ply(ply_path)
     mesh_path = tmp_path / "scene.usdc"
-    save_mesh(trimesh.creation.box(), mesh_path, config)
+    save_mesh(trimesh.creation.box(), mesh_path, config, up_axis="Y")
     output = tmp_path / "merged.usdc"
 
-    argv = ["merge", str(ply_path), str(mesh_path), "--output", str(output)]
+    argv = [
+        "merge",
+        str(ply_path),
+        str(mesh_path),
+        "--ply-up-axis=Y",
+        "--output",
+        str(output),
+    ]
     if case == "output-usdz":
         argv[-1] = str(tmp_path / "merged.usdz")
     elif case == "output-equals-mesh":
@@ -3010,9 +3028,16 @@ def test_merge_cli_refuses_existing_output_and_overwrites_with_flag(tmp_path):
     ply_path = tmp_path / "scene.ply"
     write_gaussian_ply(ply_path)
     mesh_path = tmp_path / "scene.usdc"
-    save_mesh(trimesh.creation.box(), mesh_path, config)
+    save_mesh(trimesh.creation.box(), mesh_path, config, up_axis="Y")
     output = tmp_path / "merged.usdc"
-    argv = ["merge", str(ply_path), str(mesh_path), "--output", str(output)]
+    argv = [
+        "merge",
+        str(ply_path),
+        str(mesh_path),
+        "--ply-up-axis=Y",
+        "--output",
+        str(output),
+    ]
 
     assert main(argv) == 0
     original = output.read_bytes()
@@ -3034,7 +3059,246 @@ def test_merge_rejects_mesh_usd_without_stage_metadata(tmp_path):
     stage.GetRootLayer().Save()
 
     with pytest.raises(ValueError, match="metadata is missing upAxis"):
-        merge_splat_mesh(ply_path, mesh_path, tmp_path / "merged.usdc")
+        merge_splat_mesh(ply_path, mesh_path, tmp_path / "merged.usdc", ply_up_axis="Y")
+
+
+@pytest.mark.parametrize("layout", ["sibling_only", "empty_xform"])
+def test_merge_cli_rejects_meshless_selected_prim_before_conversion(
+    tmp_path, monkeypatch, capsys, layout
+):
+    pytest.importorskip("pxr")
+    import usd_convert_gsplat
+    from pxr import Gf, Usd, UsdGeom
+
+    ply_path = tmp_path / "scene.ply"
+    write_gaussian_ply(ply_path)
+    mesh_path = tmp_path / f"{layout}.usdc"
+    stage = Usd.Stage.CreateNew(str(mesh_path))
+    UsdGeom.SetStageUpAxis(stage, "Y")
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    root = UsdGeom.Xform.Define(stage, "/Root")
+    stage.SetDefaultPrim(root.GetPrim())
+    if layout == "sibling_only":
+        sib = UsdGeom.Mesh.Define(stage, "/Geometry")
+        sib.CreatePointsAttr([Gf.Vec3f(0, 0, 0), Gf.Vec3f(1, 0, 0), Gf.Vec3f(0, 1, 0)])
+        sib.CreateFaceVertexCountsAttr([3])
+        sib.CreateFaceVertexIndicesAttr([0, 1, 2])
+    stage.GetRootLayer().Save()
+
+    called = False
+
+    def fail_if_called(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("convertPlyUSD must not be called")
+
+    monkeypatch.setattr(usd_convert_gsplat, "convertPlyUSD", fail_if_called)
+
+    output = tmp_path / "merged.usdc"
+    argv = [
+        "merge",
+        str(ply_path),
+        str(mesh_path),
+        "--ply-up-axis=Y",
+        "--output",
+        str(output),
+    ]
+    assert main(argv) == 2
+    err = capsys.readouterr().err
+    assert str(mesh_path) in err
+    assert "/Root" in err
+    assert "UsdGeom.Mesh" in err
+    assert not called
+    assert not output.exists()
+
+    sentinel = b"preserve-existing-output"
+    output.write_bytes(sentinel)
+    assert main([*argv, "--overwrite"]) == 2
+    assert not called
+    assert output.read_bytes() == sentinel
+
+
+def test_merge_cli_accepts_mesh_as_default_prim(tmp_path):
+    pytest.importorskip("pxr")
+    pytest.importorskip("usd_convert_gsplat")
+    from pxr import Gf, Usd, UsdGeom
+
+    ply_path = tmp_path / "scene.ply"
+    write_gaussian_ply(ply_path)
+    mesh_path = tmp_path / "direct_mesh.usdc"
+    stage = Usd.Stage.CreateNew(str(mesh_path))
+    UsdGeom.SetStageUpAxis(stage, "Y")
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    m = UsdGeom.Mesh.Define(stage, "/DirectMesh")
+    m.CreatePointsAttr([Gf.Vec3f(0, 0, 0), Gf.Vec3f(1, 0, 0), Gf.Vec3f(0, 1, 0)])
+    m.CreateFaceVertexCountsAttr([3])
+    m.CreateFaceVertexIndicesAttr([0, 1, 2])
+    stage.SetDefaultPrim(m.GetPrim())
+    stage.GetRootLayer().Save()
+
+    output = tmp_path / "merged.usdc"
+    assert (
+        main(
+            [
+                "merge",
+                str(ply_path),
+                str(mesh_path),
+                "--ply-up-axis=Y",
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    reopened = Usd.Stage.Open(str(output))
+    assert reopened.GetPrimAtPath("/World/Mesh").IsA(UsdGeom.Mesh)
+    assert reopened.GetPrimAtPath("/World/GaussianSplats").IsValid()
+
+
+@pytest.mark.parametrize("alias_kind", ["direct", "symlink", "hardlink"])
+def test_report_path_collision_protects_files(tmp_path, monkeypatch, alias_kind):
+    from gs_tiled_depth import local_shrinkwrap, meshio
+
+    cfg_path = PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml"
+    cfg = sample_config()
+    input_usd = tmp_path / "input.usdc"
+    save_mesh(trimesh.creation.box(), input_usd, cfg)
+    input_bytes = input_usd.read_bytes()
+    output_usd = tmp_path / "output.usdc"
+    save_mesh(trimesh.creation.box(), output_usd, cfg)
+    output_bytes = output_usd.read_bytes()
+    source_ply = tmp_path / "source.ply"
+    write_gaussian_ply(source_ply)
+    source_bytes = source_ply.read_bytes()
+
+    def make_alias(target: Path, name: str) -> Path:
+        if alias_kind == "direct":
+            return target
+        alias = tmp_path / name
+        if alias_kind == "symlink":
+            alias.symlink_to(target)
+        else:
+            os.link(target, alias)
+        return alias
+
+    # validate-topology: input alias & output alias
+    assert (
+        main(
+            [
+                "validate-topology",
+                str(input_usd),
+                "--config",
+                str(cfg_path),
+                "--report",
+                str(make_alias(input_usd, "vt_in.json")),
+            ]
+        )
+        == 2
+    )
+    assert input_usd.read_bytes() == input_bytes
+    assert (
+        main(
+            [
+                "validate-topology",
+                str(input_usd),
+                "--config",
+                str(cfg_path),
+                "--output",
+                str(output_usd),
+                "--overwrite",
+                "--report",
+                str(make_alias(output_usd, "vt_out.json")),
+            ]
+        )
+        == 2
+    )
+    assert output_usd.read_bytes() == output_bytes
+
+    # shrinkwrap: input, output, and --source alias
+    monkeypatch.setattr(local_shrinkwrap, "shrinkwrap_mesh", lambda m, *_a, **_kw: m)
+    for target, label in (
+        (input_usd, "sw_in.json"),
+        (output_usd, "sw_out.json"),
+        (source_ply, "sw_src.json"),
+    ):
+        assert (
+            main(
+                [
+                    "shrinkwrap",
+                    str(input_usd),
+                    "--source",
+                    str(source_ply),
+                    "--config",
+                    str(cfg_path),
+                    "--output",
+                    str(output_usd),
+                    "--overwrite",
+                    "--report",
+                    str(make_alias(target, label)),
+                ]
+            )
+            == 2
+        )
+    assert input_usd.read_bytes() == input_bytes
+    assert output_usd.read_bytes() == output_bytes
+    assert source_ply.read_bytes() == source_bytes
+
+    # reconstruct: input and output alias rejected before processing
+    with pytest.raises(ValueError, match="report path must differ"):
+        stitched._prepare_stitched_run(
+            source_ply,
+            output_usd,
+            cfg,
+            "cuda:0",
+            None,
+            make_alias(source_ply, "rec_in.json"),
+            True,
+            None,
+        )
+    with pytest.raises(ValueError, match="report path must differ"):
+        stitched._prepare_stitched_run(
+            source_ply,
+            output_usd,
+            cfg,
+            "cuda:0",
+            None,
+            make_alias(output_usd, "rec_out.json"),
+            True,
+            None,
+        )
+    assert source_ply.read_bytes() == source_bytes
+    assert output_usd.read_bytes() == output_bytes
+
+    # Atomic JSON write failure leaves existing report untouched
+    report_path = tmp_path / "good_report.json"
+    report_path.write_text('{"ok": true}\n', encoding="utf-8")
+    with (
+        monkeypatch.context() as mp,
+        pytest.raises(TypeError),
+    ):
+        mp.setattr(
+            meshio.json,
+            "dumps",
+            lambda *_a, **_kw: (_ for _ in ()).throw(TypeError("boom")),
+        )
+        meshio.write_json_atomic(report_path, {"ok": False})
+    assert report_path.read_text(encoding="utf-8") == '{"ok": true}\n'
+
+    # Distinct report path succeeds
+    assert (
+        main(
+            [
+                "validate-topology",
+                str(input_usd),
+                "--config",
+                str(cfg_path),
+                "--report",
+                str(report_path),
+            ]
+        )
+        == 0
+    )
+    assert json.loads(report_path.read_text(encoding="utf-8"))["mode"] == "validate"
 
 
 @pytest.mark.parametrize("reason", ["geometry", "float32"])
@@ -3875,3 +4139,166 @@ def test_cli_flatten_planes_stairs_only_skips_plane_flattening(tmp_path, monkeyp
     )
     assert order == ["semantic", "stairs"]
     assert output.is_file()
+
+
+def test_read_gaussian_ply_rejects_non_finite_attributes(tmp_path):
+    ply_path = tmp_path / "bad_attr.ply"
+    dtype = np.dtype(
+        [
+            ("x", "<f4"),
+            ("y", "<f4"),
+            ("z", "<f4"),
+            ("scale_0", "<f4"),
+            ("scale_1", "<f4"),
+            ("scale_2", "<f4"),
+            ("rot_0", "<f4"),
+            ("rot_1", "<f4"),
+            ("rot_2", "<f4"),
+            ("rot_3", "<f4"),
+            ("opacity", "<f4"),
+        ]
+    )
+    header = (
+        "ply\n"
+        "format binary_little_endian 1.0\n"
+        "element vertex 1\n"
+        + "".join(f"property float {name}\n" for name in dtype.names or ())
+        + "end_header\n"
+    ).encode("ascii")
+    record = np.zeros(1, dtype=dtype)
+    record["scale_0"] = np.nan
+    ply_path.write_bytes(header + record.tobytes())
+    with pytest.raises(ValueError, match="non-finite"):
+        read_gaussian_ply(ply_path)
+
+    record["scale_0"] = 0.0
+    record["rot_0"] = np.inf
+    ply_path.write_bytes(header + record.tobytes())
+    with pytest.raises(ValueError, match="non-finite"):
+        read_gaussian_ply(ply_path)
+
+
+def test_gaussian_support_half_extents_rejects_overflow_scales():
+    class _DummyData:
+        count = 1
+        columns = {
+            "scale_0": np.array([400.0], dtype=np.float32),
+            "scale_1": np.array([0.0], dtype=np.float32),
+            "scale_2": np.array([0.0], dtype=np.float32),
+            "rot_0": np.array([1.0], dtype=np.float32),
+            "rot_1": np.array([0.0], dtype=np.float32),
+            "rot_2": np.array([0.0], dtype=np.float32),
+            "rot_3": np.array([0.0], dtype=np.float32),
+            "opacity": np.array([10.0], dtype=np.float32),
+        }
+
+    with pytest.raises(ValueError, match="non-finite support extents"):
+        stitched._gaussian_support_half_extents(_DummyData(), None, 1.0, "Z")
+
+
+def test_tile_buckets_clamp_to_grid_bounds_and_no_zero_width_tiles():
+    from gs_tiled_depth.tiling import _tile_grid, _tile_grid_3d
+
+    tiles_2d = _tile_grid(
+        np.array([0.0, 0.0, 0.0]),
+        np.array([2.0, 2.0, 1.0]),
+        1.0,
+        0.1,
+        None,
+        None,
+    )
+    assert set(tiles_2d.keys()) == {(0, 0), (0, 1), (1, 0), (1, 1)}
+
+    tiles_3d = _tile_grid_3d(
+        np.array([0.0, 0.0, 0.0]),
+        np.array([2.0, 2.0, 2.0]),
+        1.0,
+        1.0,
+        np.array([0.0, 0.0]),
+        0.0,
+    )
+    assert (2, 0, 0) not in tiles_3d
+    assert (1, 1, 1) in tiles_3d
+
+    # Point strictly on maximum boundary plus a huge-support Gaussian must stay in grid_bounds.
+    positions = np.array([[0.5, 0.5, 0.5], [2.0, 2.0, 2.0]], dtype=np.float64)
+    support = np.array([[1000.0, 1000.0, 1000.0], [0.0, 0.0, 0.0]], dtype=np.float64)
+    grid_bounds_2d = (np.array([0, 0]), np.array([1, 1]))
+    core_2d, buckets_2d = stitched._tile_gaussian_buckets_2d(
+        positions[:, 0],
+        positions[:, 1],
+        np.array([0.0, 0.0]),
+        1.0,
+        0.0,
+        None,
+        support,
+        None,
+        grid_bounds_2d,
+    )
+    assert sum(core_2d.values()) == len(positions)
+    assert core_2d[(1, 1)] == 1
+    assert set(buckets_2d.keys()) == {(0, 0), (0, 1), (1, 0), (1, 1)}
+    assert 1 in buckets_2d[(1, 1)]
+
+    grid_bounds_3d = (np.array([0, 0, 0]), np.array([1, 1, 1]))
+    core_3d, buckets_3d = stitched._tile_gaussian_buckets_3d(
+        positions,
+        np.array([0.0, 0.0, 0.0]),
+        np.array([1.0, 1.0, 1.0]),
+        np.zeros(3),
+        None,
+        support,
+        None,
+        grid_bounds_3d,
+    )
+    assert sum(core_3d.values()) == len(positions)
+    assert core_3d[(1, 1, 1)] == 1
+    assert set(buckets_3d.keys()).issubset(set(tiles_3d.keys()))
+    assert 1 in buckets_3d[(1, 1, 1)]
+
+
+def test_generation_metadata_distinguishes_hybrid_median_backend():
+    common = {
+        "source_sha256": "abc",
+        "tile_size": 1.0,
+        "overlap": 0.1,
+        "voxel_size": 0.05,
+        "views": 8,
+        "resolution": (64, 64),
+        "fov_degrees": 60.0,
+        "alpha_threshold": 0.5,
+        "camera_margin": 1.1,
+        "clip_radius_factor": 2.0,
+        "truncation_voxels": 4.0,
+        "anchor_center": None,
+        "anchor_size": None,
+        "weld_match_tolerance_voxels": 0.5,
+        "seam_plane_tolerance_voxels": 0.5,
+        "normalization_scale": 1.0,
+        "normalization_center": np.zeros(3),
+        "normalized_tile_size": 1.0,
+        "normalized_overlap": 0.1,
+        "normalized_voxel_size": 0.05,
+        "depth_method": "hybrid",
+        "camera_layout": "orbit",
+        "nbv_settings": {},
+        "meters_per_unit": 1.0,
+        "tsdf_backend": "open3d_scalable",
+        "tsdf_settings": {},
+        "use_3d_tiling": False,
+        "vertical_tile_size": None,
+        "vertical_overlap": 0.0,
+        "vertical_grid_origin": 0.0,
+        "normalized_vertical_origin": None,
+        "floater_removal": {"enabled": False},
+        "tile_simplification_enabled": False,
+        "tile_simplification_ratio": 1.0,
+        "tile_simplification_preserve_border": True,
+        "up_axis": "Z",
+        "selected_tiles": None,
+        "stereo_settings": {"model": "dummy"},
+    }
+    meta_torch = stitched._build_generation_metadata(**common, median_backend="torch")
+    meta_warp = stitched._build_generation_metadata(**common, median_backend="warp")
+    assert meta_torch != meta_warp
+    assert meta_warp["virtual_depth_median_backend"] == "warp"
