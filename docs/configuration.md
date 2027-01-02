@@ -11,9 +11,12 @@ first reconstruction command.
 
 Start with the [indoor](../pipeline_config.indoor.sample.yaml) or
 [outdoor](../pipeline_config.outdoor.sample.yaml) sample. Set `scene.up_axis`
-and `scene.meters_per_unit` to match the input before tuning. For a scene
-measured in centimeters, set `meters_per_unit: 0.01`. A 3 cm voxel then
-requires `voxel_size: 3.0` because voxel size uses input units.
+(`Y`, `Z`, `"-Y"`, or `"-Z"`) and `scene.meters_per_unit` to match the input
+before tuning. For a SuperSplat PLY exported with `-Y` up, set
+`scene.up_axis: "-Y"`. Reconstructed meshes default to Z-up regardless of the
+input frame; set `output.up_axis: Y` explicitly to keep a Y-up output frame.
+For a scene measured in centimeters, set `meters_per_unit: 0.01`. A 3 cm voxel
+then requires `voxel_size: 3.0` because voxel size uses input units.
 
 Apply the examples below to the matching fields in your existing YAML. Keep
 the other keys and edit each mapping in place. The loader rejects duplicate
@@ -333,8 +336,14 @@ tolerance mode.
 
 | Setting | Purpose and accepted value | Default / template |
 | --- | --- | --- |
-| **up_axis** | Input scene up direction: Y or Z. Output stays in the input coordinate frame. | Required; template Y |
+| **up_axis** | Input scene up direction: `Y`, `Z`, `"-Y"`, or `"-Z"`. Quote negative values in YAML. Changing the sign invalidates incompatible checkpoints. | Required; template Y |
 | **meters_per_unit** | Meters represented by one input-coordinate unit; finite number > 0. | Required; template 1.0 |
+
+### output
+
+| Setting | Purpose and accepted value | Default / template |
+| --- | --- | --- |
+| **up_axis** | Exported mesh up direction: `Y` or `Z` (unsigned). All formats are rotated into this frame and USD records matching `upAxis` metadata. Changing only `output.up_axis` reuses reconstruction checkpoints. | Default Z; template Z |
 
 ### pipelines.reconstruction.floater_removal
 

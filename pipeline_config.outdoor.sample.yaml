@@ -3,8 +3,11 @@
 # Distances use input-coordinate units and areas use squared units.
 
 scene:
-  up_axis: Y                    # Y or Z. Match the input scene's up direction.
+  up_axis: Y                    # Y, Z, "-Y", or "-Z". Match the input scene's up direction (e.g. "-Y" for SuperSplat PLYs).
   meters_per_unit: 1.0          # Finite number > 0. Meters per input unit in USD.
+
+output:
+  up_axis: Z                    # Y or Z (default: Z). Set Y explicitly to keep Y-up output.
 
 pipelines:
   reconstruction:

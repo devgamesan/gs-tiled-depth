@@ -242,7 +242,7 @@ def test_flatten_mesh_planes_box_mode_and_usd_roundtrip(tmp_path: Path) -> None:
     assert metrics["floor_box_replacement"]["box_count"] == 1
 
     out_usd = tmp_path / "floor_box.usdc"
-    save_mesh_atomic(result, out_usd, cfg, overwrite=True)
+    save_mesh_atomic(result, out_usd, cfg, overwrite=True, up_axis="Y")
     assert usd_scene_settings(out_usd) == {"up_axis": "Y", "meters_per_unit": 1.0}
     reloaded = load_mesh(out_usd)
     assert len(reloaded.faces) == len(result.faces)

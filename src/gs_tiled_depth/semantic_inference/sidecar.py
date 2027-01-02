@@ -44,6 +44,9 @@ def _sidecar_cache_key(
     meters_per_unit = float(context.get("meters_per_unit", 1.0))
     if meters_per_unit != 1.0:
         payload["meters_per_unit"] = meters_per_unit
+    ply_up_axis = context.get("ply_up_axis")
+    if ply_up_axis is not None and ply_up_axis != context["up_axis"]:
+        payload["ply_up_axis"] = ply_up_axis
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 

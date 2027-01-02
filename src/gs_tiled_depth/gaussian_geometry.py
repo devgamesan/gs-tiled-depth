@@ -6,15 +6,76 @@ import math
 
 import numpy as np
 
-_UP_Y_TO_Z = np.asarray(
-    (
-        (1.0, 0.0, 0.0),
-        (0.0, 0.0, -1.0),
-        (0.0, 1.0, 0.0),
+INPUT_UP_AXES = ("Y", "Z", "-Y", "-Z")
+OUTPUT_UP_AXES = ("Y", "Z")
+_UP_AXIS_TO_Z_DEGREES = {
+    "Z": 0.0,
+    "Y": 90.0,
+    "-Z": 180.0,
+    "-Y": -90.0,
+}
+_ROTATION_X_MATRICES = {
+    0.0: np.eye(3, dtype=np.float64),
+    90.0: np.asarray(
+        (
+            (1.0, 0.0, 0.0),
+            (0.0, 0.0, -1.0),
+            (0.0, 1.0, 0.0),
+        ),
+        dtype=np.float64,
     ),
-    dtype=np.float64,
-)
+    -90.0: np.asarray(
+        (
+            (1.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0),
+            (0.0, -1.0, 0.0),
+        ),
+        dtype=np.float64,
+    ),
+    180.0: np.asarray(
+        (
+            (1.0, 0.0, 0.0),
+            (0.0, -1.0, 0.0),
+            (0.0, 0.0, -1.0),
+        ),
+        dtype=np.float64,
+    ),
+}
+
+_UP_Y_TO_Z = _ROTATION_X_MATRICES[90.0]
 _UP_Y_TO_Z_QUATERNION = np.asarray((math.sqrt(0.5), math.sqrt(0.5), 0.0, 0.0))
+
+
+def _validate_input_up_axis(up_axis: str) -> str:
+    if up_axis not in _UP_AXIS_TO_Z_DEGREES:
+        raise ValueError(f"up_axis must be Y, Z, -Y, or -Z, got {up_axis!r}")
+    return up_axis
+
+
+def positive_up_axis(up_axis: str) -> str:
+    """Return the positive axis token ('Y' or 'Z') matching a signed up axis."""
+    _validate_input_up_axis(up_axis)
+    return up_axis.lstrip("-")
+
+
+def axis_rotation_x_degrees(source_up_axis: str, target_up_axis: str) -> float:
+    """Return the right-handed X-axis rotation in degrees mapping source to target up axis."""
+    src_deg = _UP_AXIS_TO_Z_DEGREES[_validate_input_up_axis(source_up_axis)]
+    dst_deg = _UP_AXIS_TO_Z_DEGREES[_validate_input_up_axis(target_up_axis)]
+    delta = (src_deg - dst_deg + 180.0) % 360.0 - 180.0
+    if delta == -180.0:
+        return 180.0
+    return 0.0 if delta == 0.0 else float(delta)
+
+
+def axis_rotation_matrix(source_up_axis: str, target_up_axis: str) -> np.ndarray:
+    """Return the exact proper rotation matrix mapping source_up_axis to target_up_axis."""
+    return _ROTATION_X_MATRICES[axis_rotation_x_degrees(source_up_axis, target_up_axis)]
+
+
+def up_axis_to_z_matrix(up_axis: str) -> np.ndarray:
+    """Return the exact proper rotation matrix mapping up_axis to +Z."""
+    return axis_rotation_matrix(up_axis, "Z")
 
 
 def _sigmoid(values: np.ndarray) -> np.ndarray:
@@ -39,12 +100,11 @@ def _activated_opacity(
 
 
 def _normalize_scene_bounds(minimum, maximum, up_axis: str):
-    if up_axis == "Y":
-        rotated_minimum = np.asarray((minimum[0], -maximum[2], minimum[1]), dtype=np.float64)
-        rotated_maximum = np.asarray((maximum[0], -minimum[2], maximum[1]), dtype=np.float64)
-    else:
-        rotated_minimum = np.asarray(minimum, dtype=np.float64)
-        rotated_maximum = np.asarray(maximum, dtype=np.float64)
+    rotation = up_axis_to_z_matrix(up_axis)
+    p1 = rotation @ np.asarray(minimum, dtype=np.float64)
+    p2 = rotation @ np.asarray(maximum, dtype=np.float64)
+    rotated_minimum = np.minimum(p1, p2)
+    rotated_maximum = np.maximum(p1, p2)
     if not (np.isfinite(rotated_minimum).all() and np.isfinite(rotated_maximum).all()):
         raise ValueError("scene bounds must be finite")
     if np.any(rotated_maximum < rotated_minimum):
@@ -106,6 +166,7 @@ def _gaussian_support_half_extents(data, indices, normalization_scale, up_axis):
 
 
 def _transformed_quaternions(data, indices, up_axis: str) -> np.ndarray:
+    _validate_input_up_axis(up_axis)
     source = np.column_stack([data.columns[f"rot_{axis}"][indices] for axis in range(4)]).astype(
         np.float64
     )
@@ -113,10 +174,18 @@ def _transformed_quaternions(data, indices, up_axis: str) -> np.ndarray:
     if up_axis == "Z":
         return source.astype(np.float32, copy=False)
     w, x, y, z = source.T
-    scale = math.sqrt(0.5)
-    transformed = np.column_stack(
-        (scale * (w - x), scale * (w + x), scale * (y - z), scale * (y + z))
-    )
+    if up_axis == "-Z":
+        transformed = np.column_stack((-x, w, -z, y))
+    else:
+        scale = math.sqrt(0.5)
+        if up_axis == "Y":
+            transformed = np.column_stack(
+                (scale * (w - x), scale * (w + x), scale * (y - z), scale * (y + z))
+            )
+        else:  # "-Y"
+            transformed = np.column_stack(
+                (scale * (w + x), scale * (x - w), scale * (y + z), scale * (z - y))
+            )
     transformed /= np.maximum(np.linalg.norm(transformed, axis=1, keepdims=True), 1e-8)
     return transformed.astype(np.float32, copy=False)
 

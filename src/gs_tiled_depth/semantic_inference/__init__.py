@@ -150,12 +150,17 @@ def run_semantic_inference(
     active = context.get("active_indices")
     indices = np.arange(data.count, dtype=np.int64) if active is None else np.asarray(active)
     src_pts = data.positions_at(indices).astype(np.float64, copy=False)
-    pts_norm = _source_to_normalized(src_pts, context).astype(np.float32)
+    ply_transform = context.get("ply_coordinate_transform", context["coordinate_transform"])
+    ply_up_axis = context.get("ply_up_axis", context["up_axis"])
+    pts_norm = (
+        (src_pts @ ply_transform.T - context["normalization_center"])
+        * context["normalization_scale"]
+    ).astype(np.float32)
     scales_log = np.column_stack(
         [data.columns[f"scale_{axis}"][indices] for axis in range(3)]
     ).astype(np.float64)
     scales = (np.exp(scales_log) * float(context["normalization_scale"])).astype(np.float32)
-    quats = _transformed_quaternions(data, indices, context["up_axis"])
+    quats = _transformed_quaternions(data, indices, ply_up_axis)
     opacity = _activated_opacity(data.columns, indices).astype(np.float32)
     sh_dc = np.column_stack([data.columns[f"f_dc_{c}"][indices] for c in range(3)]).astype(
         np.float32

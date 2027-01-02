@@ -19,7 +19,7 @@ from .fvdb_tsdf import (
     DEFAULT_FVDB_WEIGHT_THRESHOLD,
     FvdbSparseTsdfVolume,
 )
-from .gaussian_geometry import _UP_Y_TO_Z, _activated_opacity, _transformed_quaternions
+from .gaussian_geometry import _activated_opacity, _transformed_quaternions, up_axis_to_z_matrix
 from .mesh_simplification import _trim_free_heap_pages
 from .virtual_depth import (
     _AXIAL_6_DIRECTIONS,
@@ -124,7 +124,7 @@ def _render_tile_mesh(
     tile_preprocess_started = time.perf_counter()
     progress = Progress(progress_label, emit=log_message)
     source_points = data.positions_at(indices).astype(np.float64, copy=False)
-    coordinate_transform = _UP_Y_TO_Z if up_axis == "Y" else np.eye(3)
+    coordinate_transform = up_axis_to_z_matrix(up_axis)
     rotated_points = source_points @ coordinate_transform.T
     points = ((rotated_points - normalization_center) * normalization_scale).astype(np.float32)
     del source_points, rotated_points

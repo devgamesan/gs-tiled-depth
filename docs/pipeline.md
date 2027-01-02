@@ -207,9 +207,11 @@ validation details.
 ![The reconstructed mesh is saved in a selected format with an optional JSON report](images/pipeline-output-reporting.svg)
 
 The output extension selects USD (`.usd`, `.usda`, `.usdc`), PLY, GLB, OBJ, or
-STL. USD records `scene.up_axis` and `scene.meters_per_unit` as stage metadata;
-these values describe the source coordinate frame and unit scale. The mesh
-uses a uniform display color where supported and does not inherit the 3DGS
-colors or textures. Pass `--report run.json` to write a JSON report with tile,
-seam, mesh, and timing information. See [Output formats and reporting](../README.md#output-formats-and-reporting)
+STL. Reconstructed meshes are rotated into `output.up_axis` (default `Z`;
+accepts `Y` or `Z`) for every format. USD records `output.up_axis` and
+`scene.meters_per_unit` as stage metadata; these values describe the exported
+coordinate frame and unit scale. The mesh uses a uniform display color where
+supported and does not inherit the 3DGS colors or textures. Pass
+`--report run.json` to write a JSON report with tile, seam, mesh, and timing
+information. See [Output formats and reporting](../README.md#output-formats-and-reporting)
 and the [report field reference](configuration.md#json-run-report).
