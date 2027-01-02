@@ -563,7 +563,7 @@ def _compute_postprocess_stage_keys(
                 },
                 "_seam_tolerance": seam_tolerance,
                 "_keep_shrinkwrap_context": shrinkwrap_enabled,
-                "_validation_version": 1,
+                "_validation_version": 2,
             }
         if (
             shrinkwrap_enabled
