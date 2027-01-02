@@ -563,7 +563,7 @@ def _compute_postprocess_stage_keys(
                 },
                 "_seam_tolerance": seam_tolerance,
                 "_keep_shrinkwrap_context": shrinkwrap_enabled,
-                "_validation_version": 2,
+                "_validation_version": 3,
             }
         if (
             shrinkwrap_enabled
@@ -581,17 +581,19 @@ def _compute_postprocess_stage_keys(
         if name == "smoothing":
             key_settings = {**key_settings, "_smoothing_version": 1}
         if name == "local_shrinkwrap":
-            key_settings = {**key_settings, "_local_shrinkwrap_version": 1}
+            key_settings = {**key_settings, "_local_shrinkwrap_version": 2}
         if name == "plane_flattening":
             key_settings = {**key_settings, "_plane_flattening_version": 2}
         if post_plane_flattening and name == "plane_flattening":
             key_settings = {**key_settings, "_tolerance_face_protection_version": 1}
-        if name == "topology_validation" and stage.get("mode") == "repair":
-            key_settings = {**key_settings, "_repair_version": 1}
+        if name == "topology_validation":
+            key_settings = {**key_settings, "_topology_validation_version": 2}
+            if stage.get("mode") == "repair":
+                key_settings = {**key_settings, "_repair_version": 2}
         if name == "simplification" and str(stage.get("mode", "ratio")) == "tolerance":
             key_settings = {
                 **key_settings,
-                "_tolerance_simplification_version": 1,
+                "_tolerance_simplification_version": 2,
                 "_meters_per_unit": float(config["scene"]["meters_per_unit"]),
                 "_up_axis": config["scene"]["up_axis"],
                 **(

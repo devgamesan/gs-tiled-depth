@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import math
 from collections import Counter
 from typing import Any
 
@@ -701,7 +702,7 @@ def _repair_t_junctions(
         return faces, 0
 
     max_added_faces = (
-        max(1, int(len(faces) * float(max_growth_ratio))) if max_growth_ratio > 0 else 0
+        math.floor(len(faces) * float(max_growth_ratio)) if max_growth_ratio > 0 else 0
     )
     if not max_added_faces:
         for item in t_junctions:
@@ -872,7 +873,7 @@ def _repair_self_intersections(
                 key = (u, v) if u < v else (v, u)
                 if edge_counts.get(key, 0) == 1:
                     b_edges += 1
-            return b_edges >= 2
+            return b_edges == 2
 
         if _is_hanging_sliver(fa, area_a, area_b):
             drop_faces.add(fa)

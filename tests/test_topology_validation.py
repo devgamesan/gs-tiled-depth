@@ -604,6 +604,37 @@ def test_repair_ignores_the_pre_localized_checkpoint(tmp_path, monkeypatch):
     assert reused == []
 
 
+def test_validate_mode_ignores_pre_versioned_checkpoint(tmp_path, monkeypatch):
+    mesh = _open_quad_mesh()
+    config = _base_config()
+    settings = config["pipelines"]["mesh_postprocess"]["topology_validation"]
+    settings.update(enabled=True, mode="validate")
+    stage_key = meshops._postprocess_stage_key
+
+    def old_stage_key(previous_key, name, key_settings, *args, **kwargs):
+        return stage_key(
+            previous_key,
+            name,
+            {
+                key: value
+                for key, value in key_settings.items()
+                if key != "_topology_validation_version"
+            },
+            *args,
+            **kwargs,
+        )
+
+    with monkeypatch.context() as old_version:
+        old_version.setattr(meshops, "_postprocess_stage_key", old_stage_key)
+        apply_pipeline(mesh, config, checkpoint_dir=tmp_path, checkpoint_base_key="test-val")
+
+    reused: list[str] = []
+    apply_pipeline(
+        mesh, config, checkpoint_dir=tmp_path, checkpoint_base_key="test-val", reused_stages=reused
+    )
+    assert reused == []
+
+
 def test_cli_validate_topology_and_usd_readback(tmp_path):
     mesh = _open_quad_mesh()
     cfg = _base_config()
@@ -860,3 +891,391 @@ def test_detect_self_intersections_oversized_sweep_and_prune():
         v_arr, f_arr, valid, voxel_size=0.03, chunk_face_budget=4
     )
     assert pairs == sorted([(normal_hit, large_0), (large_0, large_1)])
+
+
+def test_validate_usd_readback_centered_tolerance_and_metadata(tmp_path):
+    from pxr import Gf, Usd, UsdGeom
+
+    cfg = _base_config()
+    cfg["scene"]["up_axis"] = "Z"
+    cfg["scene"]["meters_per_unit"] = 1.0
+
+    # Valid large-origin round trip passes.
+    origin = np.array([1_000_000.0, 0.0, 0.0], dtype=np.float64)
+    base_tri = trimesh.Trimesh(
+        vertices=np.array(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            dtype=np.float64,
+        )
+        + origin,
+        faces=np.array([[0, 1, 2]], dtype=np.int64),
+        process=False,
+    )
+    large_usd = tmp_path / "large.usdc"
+    save_mesh_atomic(base_tri, large_usd, cfg, overwrite=True)
+    ok_res = validate_usd_readback(
+        large_usd,
+        base_tri,
+        voxel_size=0.03,
+        expected_up_axis="Z",
+        expected_meters_per_unit=1.0,
+    )
+    assert ok_res["passed"] is True
+    assert ok_res["failed_checks"] == []
+    assert ok_res["metadata_match"] is True
+    assert ok_res["coordinate_tolerance"] < 1e-4
+
+    # +1 root X shift fails at BOTH small origin and large origin (1,000,000).
+    for label, shift_origin in (("small", np.zeros(3)), ("large", origin)):
+        tri = trimesh.Trimesh(
+            vertices=np.array(
+                [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                dtype=np.float64,
+            )
+            + shift_origin,
+            faces=np.array([[0, 1, 2]], dtype=np.int64),
+            process=False,
+        )
+        shifted_usd = tmp_path / f"shifted_{label}.usdc"
+        save_mesh_atomic(tri, shifted_usd, cfg, overwrite=True)
+        stage = Usd.Stage.Open(str(shifted_usd))
+        root = UsdGeom.Xform(stage.GetPrimAtPath("/MeshAsset"))
+        for op in root.GetOrderedXformOps():
+            if op.GetOpType() == UsdGeom.XformOp.TypeTranslate:
+                val = op.Get()
+                op.Set(Gf.Vec3d(val[0] + 1.0, val[1], val[2]))
+        stage.GetRootLayer().Save()
+
+        res = validate_usd_readback(
+            shifted_usd,
+            tri,
+            voxel_size=0.03,
+            expected_up_axis="Z",
+            expected_meters_per_unit=1.0,
+        )
+        assert res["passed"] is False
+        assert "coordinate_error_exceeded" in res["failed_checks"]
+
+    # Metadata mismatch checks (upAxis and metersPerUnit).
+    mismatch_res = validate_usd_readback(
+        large_usd,
+        base_tri,
+        voxel_size=0.03,
+        expected_up_axis="Y",
+        expected_meters_per_unit=0.01,
+    )
+    assert mismatch_res["passed"] is False
+    assert mismatch_res["metadata_match"] is False
+    assert "up_axis_mismatch" in mismatch_res["failed_checks"]
+    assert "meters_per_unit_mismatch" in mismatch_res["failed_checks"]
+
+    # Missing metadata check.
+    bare_usd = tmp_path / "bare.usdc"
+    stage = Usd.Stage.CreateNew(str(bare_usd))
+    m = UsdGeom.Mesh.Define(stage, "/Tri")
+    m.CreatePointsAttr([Gf.Vec3f(0, 0, 0), Gf.Vec3f(1, 0, 0), Gf.Vec3f(0, 1, 0)])
+    m.CreateFaceVertexCountsAttr([3])
+    m.CreateFaceVertexIndicesAttr([0, 1, 2])
+    stage.GetRootLayer().Save()
+    bare_tri = trimesh.Trimesh(
+        vertices=np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float64),
+        faces=np.array([[0, 1, 2]], dtype=np.int64),
+        process=False,
+    )
+    missing_res = validate_usd_readback(
+        bare_usd,
+        bare_tri,
+        voxel_size=0.03,
+        expected_up_axis="Z",
+        expected_meters_per_unit=1.0,
+    )
+    assert missing_res["passed"] is False
+    assert "missing_up_axis" in missing_res["failed_checks"]
+    assert "missing_meters_per_unit" in missing_res["failed_checks"]
+
+
+def test_usd_polygon_and_left_handed_import_preserved(tmp_path):
+    from pxr import Gf, Usd, UsdGeom
+
+    from gs_tiled_depth.meshio import load_mesh
+
+    poly_usd = tmp_path / "poly.usdc"
+    stage = Usd.Stage.CreateNew(str(poly_usd))
+    UsdGeom.SetStageUpAxis(stage, "Z")
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    m = UsdGeom.Mesh.Define(stage, "/Quad")
+    m.CreatePointsAttr([Gf.Vec3f(0, 0, 0), Gf.Vec3f(1, 0, 0), Gf.Vec3f(1, 1, 0), Gf.Vec3f(0, 1, 0)])
+    m.CreateFaceVertexCountsAttr([4])
+    m.CreateFaceVertexIndicesAttr([0, 1, 2, 3])
+    m.CreateOrientationAttr(UsdGeom.Tokens.leftHanded)
+    stage.GetRootLayer().Save()
+
+    loaded = load_mesh(poly_usd)
+    np.testing.assert_array_equal(loaded.faces, [[2, 1, 0], [3, 2, 0]])
+
+
+def test_coplanar_single_shared_vertex_overlap_and_point_contact():
+    # Two XY triangles sharing only vertex O=(0,0,0) with positive-area coplanar overlap.
+    overlap = trimesh.Trimesh(
+        vertices=np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [0.0, 2.0, 0.0],
+                [1.5, 0.5, 0.0],
+                [0.5, 1.5, 0.0],
+            ],
+            dtype=np.float64,
+        ),
+        faces=np.array([[0, 1, 2], [0, 3, 4]], dtype=np.int64),
+        process=False,
+    )
+    assert validate_mesh_topology(overlap, voxel_size=0.03)["counts"]["self_intersections"] == 1
+
+    # Point-only contact at O=(0,0,0) in opposite quadrants must remain clean.
+    contact = trimesh.Trimesh(
+        vertices=np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0],
+            ],
+            dtype=np.float64,
+        ),
+        faces=np.array([[0, 1, 2], [0, 3, 4]], dtype=np.int64),
+        process=False,
+    )
+    assert validate_mesh_topology(contact, voxel_size=0.03)["counts"]["self_intersections"] == 0
+
+    # Two coplanar wedges touching along a shared ray on opposite sides must remain clean.
+    adjacent_ray = trimesh.Trimesh(
+        vertices=np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 2.0, 0.0],
+                [-1.0, 0.0, 0.0],
+            ],
+            dtype=np.float64,
+        ),
+        faces=np.array([[0, 1, 2], [0, 3, 4]], dtype=np.int64),
+        process=False,
+    )
+    assert (
+        validate_mesh_topology(adjacent_ray, voxel_size=0.03)["counts"]["self_intersections"] == 0
+    )
+
+
+def test_t_junction_distance_endpoint_exclusion():
+    # Edge (0,1) has length 10.0; vertex 3 sits at x=0.05 (t=0.005 < 0.02, but > tol=0.003).
+    mesh = trimesh.Trimesh(
+        vertices=np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [5.0, 2.0, 0.0],
+                [0.05, 0.0, 0.0],
+                [0.05, -0.5, 0.0],
+                [0.2, -0.5, 0.0],
+            ],
+            dtype=np.float64,
+        ),
+        faces=np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int64),
+        process=False,
+    )
+    report = validate_mesh_topology(mesh, voxel_size=0.03)
+    assert report["counts"]["t_junctions"] == 1
+
+
+def test_repair_keeps_isolated_component_and_floors_growth_budget():
+    from gs_tiled_depth.mesh_repair import repair_mesh_topology
+
+    # Large host triangle crossed by a tiny isolated single-face component (3 boundary edges).
+    isolated = trimesh.Trimesh(
+        vertices=np.array(
+            [
+                [-1.0, -1.0, 0.0],
+                [1.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, -0.02, -0.05],
+                [0.02, -0.02, -0.05],
+                [0.0, 0.02, 0.05],
+            ],
+            dtype=np.float64,
+        ),
+        faces=np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int64),
+        process=False,
+    )
+    metrics_iso: dict = {}
+    repaired_iso = repair_mesh_topology(
+        isolated, {"enabled": True, "mode": "repair"}, voxel_size=0.03, metrics=metrics_iso
+    )
+    assert len(repaired_iso.faces) == 2
+    assert metrics_iso["after"]["counts"]["connected_components"] == 2
+    assert metrics_iso["repairs_applied"]["self_intersection_slivers_removed"] == 0
+
+    # 3-face mesh with 1 T-junction: default 0.05 ratio => floor(3 * 0.05) = 0 rejects split;
+    # ratio 1.0 allows it.
+    tj_mesh = trimesh.Trimesh(
+        vertices=np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, -1.0, 0.0],
+            ],
+            dtype=np.float64,
+        ),
+        faces=np.array([[0, 1, 2], [0, 4, 3], [3, 4, 1]], dtype=np.int64),
+        process=False,
+    )
+    m_default: dict = {}
+    out_default = repair_mesh_topology(
+        tj_mesh,
+        {"enabled": True, "mode": "repair", "max_t_junction_face_growth_ratio": 0.05},
+        voxel_size=0.03,
+        metrics=m_default,
+    )
+    assert len(out_default.faces) == 3
+    assert m_default["repairs_applied"]["t_junctions_split"] == 0
+    assert any(r["reason"] == "face_growth_budget_exhausted" for r in m_default["rejected_regions"])
+
+    m_full: dict = {}
+    out_full = repair_mesh_topology(
+        tj_mesh,
+        {"enabled": True, "mode": "repair", "max_t_junction_face_growth_ratio": 1.0},
+        voxel_size=0.03,
+        metrics=m_full,
+    )
+    assert len(out_full.faces) == 4
+    assert m_full["repairs_applied"]["t_junctions_split"] == 1
+
+    # Validate mode preserves input geometry untouched.
+    out_val = repair_mesh_topology(tj_mesh, {"enabled": True, "mode": "validate"}, voxel_size=0.03)
+    np.testing.assert_array_equal(out_val.vertices, tj_mesh.vertices)
+    np.testing.assert_array_equal(out_val.faces, tj_mesh.faces)
+
+
+def test_self_intersection_single_cell_owner_and_chunk_worker_invariance():
+    from gs_tiled_depth.mesh_validation.intersections import (
+        _detect_self_intersections_chunked,
+        _detect_self_intersections_summary,
+    )
+
+    # Two crossing triangles spanning all 8 cells around (cell_size, cell_size, cell_size).
+    # Add 10 distant tiny faces so p90 keeps cell_size = 0.06 (voxel_size * 2).
+    verts: list[list[float]] = [
+        [0.01, 0.01, 0.01],
+        [0.11, 0.11, 0.01],
+        [0.01, 0.11, 0.11],
+        [0.11, 0.01, 0.11],
+        [0.01, 0.11, 0.01],
+        [0.11, 0.01, 0.01],
+    ]
+    faces: list[list[int]] = [[0, 1, 2], [3, 4, 5]]
+    for i in range(10):
+        base = len(verts)
+        x = 1.0 + i * 0.5
+        verts.extend([[x, 0.0, 0.0], [x + 0.01, 0.0, 0.0], [x, 0.01, 0.0]])
+        faces.append([base, base + 1, base + 2])
+    v_arr = np.asarray(verts, dtype=np.float64)
+    f_arr = np.asarray(faces, dtype=np.int64)
+    valid = np.ones(len(f_arr), dtype=bool)
+    stats: dict = {}
+    pairs = _detect_self_intersections_chunked(
+        v_arr, f_arr, valid, voxel_size=0.03, chunk_face_budget=2, workers_override=1, stats=stats
+    )
+    assert pairs == [(0, 1)]
+    assert stats["tested_pairs"] == 1
+
+    # Invariance across chunk sizes and worker counts on a dense crossing cluster.
+    rng = np.random.default_rng(7)
+    dense_v = []
+    dense_f = []
+    for _ in range(90):
+        center = rng.uniform(-0.01, 0.01, size=3)
+        offsets = rng.uniform(-0.03, 0.03, size=(3, 3))
+        base = len(dense_v)
+        dense_v.extend((center + offsets).tolist())
+        dense_f.append([base, base + 1, base + 2])
+    dv = np.asarray(dense_v, dtype=np.float64)
+    df = np.asarray(dense_f, dtype=np.int64)
+    dvalid = np.ones(len(df), dtype=bool)
+
+    ref_pairs = _detect_self_intersections_chunked(
+        dv, df, dvalid, voxel_size=0.03, chunk_face_budget=250_000, workers_override=1
+    )
+    assert len(ref_pairs) > 20
+    for budget in (4, 16, 250_000):
+        for workers in (1, 4):
+            got_pairs = _detect_self_intersections_chunked(
+                dv, df, dvalid, voxel_size=0.03, chunk_face_budget=budget, workers_override=workers
+            )
+            assert got_pairs == ref_pairs
+            total, sample = _detect_self_intersections_summary(
+                dv,
+                df,
+                dvalid,
+                voxel_size=0.03,
+                chunk_face_budget=budget,
+                max_sample_pairs=10,
+                workers_override=workers,
+            )
+            assert total == len(ref_pairs)
+            assert sample == ref_pairs[:10]
+
+
+def test_hash_fallback_cell_ownership_handles_collisions():
+    from gs_tiled_depth.mesh_validation.intersections import (
+        _cell_key,
+        _scan_sorted_cell_pairs,
+    )
+
+    verts = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.2, 0.2, -0.5],
+            [0.2, 0.2, 0.5],
+            [0.8, 0.2, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    faces = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int64)
+    valid_ids = np.array([0, 1], dtype=np.int64)
+    bmin = np.array([[0.0, 0.0, 0.0], [0.2, 0.2, -0.5]], dtype=np.float64)
+    bmax = np.array([[1.0, 1.0, 0.0], [0.8, 0.2, 0.5]], dtype=np.float64)
+    normal_local = np.array([0, 1], dtype=np.int64)
+    lo_cells = np.array([[0, 0, 0], [0, 0, 0]], dtype=np.int64)
+    hi_cells = np.array([[1, 1, 0], [1, 1, 1]], dtype=np.int64)
+    owner_key = _cell_key(0, 0, 0, False)
+    other_key = _cell_key(1, 0, 0, False)
+
+    # Same pair appearing in both owner cell and a non-owner cell must test once.
+    cell_keys = np.array([owner_key, owner_key, other_key, other_key], dtype=np.uint64)
+    normal_pos = np.array([0, 1, 0, 1], dtype=np.int32)
+    count, tested, pa, pb = _scan_sorted_cell_pairs(
+        cell_keys,
+        normal_pos,
+        normal_local,
+        lo_cells,
+        hi_cells,
+        False,
+        valid_ids,
+        faces,
+        verts,
+        bmin,
+        bmax,
+        0,
+        4,
+        True,
+        0,
+    )
+    assert count == 1
+    assert tested == 1
+    assert list(zip(pa.tolist(), pb.tolist(), strict=True)) == [(0, 1)]

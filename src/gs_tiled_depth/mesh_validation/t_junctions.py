@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import math
 from typing import Any
 
 import numpy as np
@@ -126,8 +127,9 @@ def _detect_t_junctions_chunked(
                 if shares_face:
                     continue
                 pv = cand_pts[hi]
+                edge_len = math.sqrt(len_sq)
                 t = float(np.dot(pv - pa, ab) / len_sq)
-                if t <= _T_JUNCTION_PARAM_EPS or t >= 1.0 - _T_JUNCTION_PARAM_EPS:
+                if t * edge_len <= tolerance or (1.0 - t) * edge_len <= tolerance:
                     continue
                 closest = pa + t * ab
                 dist = float(np.linalg.norm(pv - closest))

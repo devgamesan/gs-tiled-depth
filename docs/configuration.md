@@ -285,6 +285,7 @@ at that path. With no report path, it logs progress and a completion summary.
 | Stitching | Remaining seam boundary counts and lengths. These cover tile seams. |
 | Changes during postprocessing | `mesh_topology` for edge counts and `postprocess_stage_metrics` for stage outcomes. Boundary edges can be intentional. Use topology validation to check self-intersections. |
 | Total resources | `elapsed_seconds`, `cpu_peak_rss_bytes`, and `gpu_peak_memory_bytes`. The GPU value is the largest PyTorch allocation peak among newly computed tiles and is zero when all tiles are reused. |
+| Output and USD readback | `output_elapsed_seconds` for writing the mesh, `output_file_bytes` for the saved file size, and `usd_readback_elapsed_seconds` plus `usd_readback_validation` (including `failed_checks`) when USD readback validation runs. |
 | Reused work | `checkpoint_reused_tiles`, `stitched_checkpoint_reused`, and `postprocess_checkpoint_reused_stages`. Historical GPU measurements are in `tiles[].historical_gpu_peak_memory_bytes` when available. |
 
 Common tile statuses:

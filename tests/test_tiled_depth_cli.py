@@ -3037,6 +3037,226 @@ def test_merge_rejects_mesh_usd_without_stage_metadata(tmp_path):
         merge_splat_mesh(ply_path, mesh_path, tmp_path / "merged.usdc")
 
 
+@pytest.mark.parametrize("layout", ["sibling_only", "empty_xform"])
+def test_merge_cli_rejects_meshless_selected_prim_before_conversion(
+    tmp_path, monkeypatch, capsys, layout
+):
+    pytest.importorskip("pxr")
+    import usd_convert_gsplat
+    from pxr import Gf, Usd, UsdGeom
+
+    ply_path = tmp_path / "scene.ply"
+    write_gaussian_ply(ply_path)
+    mesh_path = tmp_path / f"{layout}.usdc"
+    stage = Usd.Stage.CreateNew(str(mesh_path))
+    UsdGeom.SetStageUpAxis(stage, "Y")
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    root = UsdGeom.Xform.Define(stage, "/Root")
+    stage.SetDefaultPrim(root.GetPrim())
+    if layout == "sibling_only":
+        sib = UsdGeom.Mesh.Define(stage, "/Geometry")
+        sib.CreatePointsAttr([Gf.Vec3f(0, 0, 0), Gf.Vec3f(1, 0, 0), Gf.Vec3f(0, 1, 0)])
+        sib.CreateFaceVertexCountsAttr([3])
+        sib.CreateFaceVertexIndicesAttr([0, 1, 2])
+    stage.GetRootLayer().Save()
+
+    called = False
+
+    def fail_if_called(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("convertPlyUSD must not be called")
+
+    monkeypatch.setattr(usd_convert_gsplat, "convertPlyUSD", fail_if_called)
+
+    output = tmp_path / "merged.usdc"
+    argv = ["merge", str(ply_path), str(mesh_path), "--output", str(output)]
+    assert main(argv) == 2
+    err = capsys.readouterr().err
+    assert str(mesh_path) in err
+    assert "/Root" in err
+    assert "UsdGeom.Mesh" in err
+    assert not called
+    assert not output.exists()
+
+    sentinel = b"preserve-existing-output"
+    output.write_bytes(sentinel)
+    assert main([*argv, "--overwrite"]) == 2
+    assert not called
+    assert output.read_bytes() == sentinel
+
+
+def test_merge_cli_accepts_mesh_as_default_prim(tmp_path):
+    pytest.importorskip("pxr")
+    pytest.importorskip("usd_convert_gsplat")
+    from pxr import Gf, Usd, UsdGeom
+
+    ply_path = tmp_path / "scene.ply"
+    write_gaussian_ply(ply_path)
+    mesh_path = tmp_path / "direct_mesh.usdc"
+    stage = Usd.Stage.CreateNew(str(mesh_path))
+    UsdGeom.SetStageUpAxis(stage, "Y")
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    m = UsdGeom.Mesh.Define(stage, "/DirectMesh")
+    m.CreatePointsAttr([Gf.Vec3f(0, 0, 0), Gf.Vec3f(1, 0, 0), Gf.Vec3f(0, 1, 0)])
+    m.CreateFaceVertexCountsAttr([3])
+    m.CreateFaceVertexIndicesAttr([0, 1, 2])
+    stage.SetDefaultPrim(m.GetPrim())
+    stage.GetRootLayer().Save()
+
+    output = tmp_path / "merged.usdc"
+    assert main(["merge", str(ply_path), str(mesh_path), "--output", str(output)]) == 0
+    reopened = Usd.Stage.Open(str(output))
+    assert reopened.GetPrimAtPath("/World/Mesh").IsA(UsdGeom.Mesh)
+    assert reopened.GetPrimAtPath("/World/GaussianSplats").IsValid()
+
+
+@pytest.mark.parametrize("alias_kind", ["direct", "symlink", "hardlink"])
+def test_report_path_collision_protects_files(tmp_path, monkeypatch, alias_kind):
+    from gs_tiled_depth import local_shrinkwrap, meshio
+
+    cfg_path = PROJECT_ROOT / "pipeline_config.outdoor.sample.yaml"
+    cfg = sample_config()
+    input_usd = tmp_path / "input.usdc"
+    save_mesh(trimesh.creation.box(), input_usd, cfg)
+    input_bytes = input_usd.read_bytes()
+    output_usd = tmp_path / "output.usdc"
+    save_mesh(trimesh.creation.box(), output_usd, cfg)
+    output_bytes = output_usd.read_bytes()
+    source_ply = tmp_path / "source.ply"
+    write_gaussian_ply(source_ply)
+    source_bytes = source_ply.read_bytes()
+
+    def make_alias(target: Path, name: str) -> Path:
+        if alias_kind == "direct":
+            return target
+        alias = tmp_path / name
+        if alias_kind == "symlink":
+            alias.symlink_to(target)
+        else:
+            os.link(target, alias)
+        return alias
+
+    # validate-topology: input alias & output alias
+    assert (
+        main(
+            [
+                "validate-topology",
+                str(input_usd),
+                "--config",
+                str(cfg_path),
+                "--report",
+                str(make_alias(input_usd, "vt_in.json")),
+            ]
+        )
+        == 2
+    )
+    assert input_usd.read_bytes() == input_bytes
+    assert (
+        main(
+            [
+                "validate-topology",
+                str(input_usd),
+                "--config",
+                str(cfg_path),
+                "--output",
+                str(output_usd),
+                "--overwrite",
+                "--report",
+                str(make_alias(output_usd, "vt_out.json")),
+            ]
+        )
+        == 2
+    )
+    assert output_usd.read_bytes() == output_bytes
+
+    # shrinkwrap: input, output, and --source alias
+    monkeypatch.setattr(local_shrinkwrap, "shrinkwrap_mesh", lambda m, *_a, **_kw: m)
+    for target, label in (
+        (input_usd, "sw_in.json"),
+        (output_usd, "sw_out.json"),
+        (source_ply, "sw_src.json"),
+    ):
+        assert (
+            main(
+                [
+                    "shrinkwrap",
+                    str(input_usd),
+                    "--source",
+                    str(source_ply),
+                    "--config",
+                    str(cfg_path),
+                    "--output",
+                    str(output_usd),
+                    "--overwrite",
+                    "--report",
+                    str(make_alias(target, label)),
+                ]
+            )
+            == 2
+        )
+    assert input_usd.read_bytes() == input_bytes
+    assert output_usd.read_bytes() == output_bytes
+    assert source_ply.read_bytes() == source_bytes
+
+    # reconstruct: input and output alias rejected before processing
+    with pytest.raises(ValueError, match="report path must differ"):
+        stitched._prepare_stitched_run(
+            source_ply,
+            output_usd,
+            cfg,
+            "cuda:0",
+            None,
+            make_alias(source_ply, "rec_in.json"),
+            True,
+            None,
+        )
+    with pytest.raises(ValueError, match="report path must differ"):
+        stitched._prepare_stitched_run(
+            source_ply,
+            output_usd,
+            cfg,
+            "cuda:0",
+            None,
+            make_alias(output_usd, "rec_out.json"),
+            True,
+            None,
+        )
+    assert source_ply.read_bytes() == source_bytes
+    assert output_usd.read_bytes() == output_bytes
+
+    # Atomic JSON write failure leaves existing report untouched
+    report_path = tmp_path / "good_report.json"
+    report_path.write_text('{"ok": true}\n', encoding="utf-8")
+    with (
+        monkeypatch.context() as mp,
+        pytest.raises(TypeError),
+    ):
+        mp.setattr(
+            meshio.json,
+            "dumps",
+            lambda *_a, **_kw: (_ for _ in ()).throw(TypeError("boom")),
+        )
+        meshio.write_json_atomic(report_path, {"ok": False})
+    assert report_path.read_text(encoding="utf-8") == '{"ok": true}\n'
+
+    # Distinct report path succeeds
+    assert (
+        main(
+            [
+                "validate-topology",
+                str(input_usd),
+                "--config",
+                str(cfg_path),
+                "--report",
+                str(report_path),
+            ]
+        )
+        == 0
+    )
+    assert json.loads(report_path.read_text(encoding="utf-8"))["mode"] == "validate"
+
+
 @pytest.mark.parametrize("reason", ["geometry", "float32"])
 def test_plane_rejection_is_atomic(monkeypatch, reason):
     from gs_tiled_depth import mesh_geometry, meshops
