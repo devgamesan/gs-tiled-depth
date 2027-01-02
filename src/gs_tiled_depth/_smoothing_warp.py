@@ -307,10 +307,12 @@ def estimate_smoothing_gpu_bytes(
     edge_count: int,
     *,
     has_isolated: bool = False,
+    iterations: int = 2,
 ) -> int:
     """Estimate GPU bytes needed for Warp smoothing buffers plus headroom."""
-    # source, buf_a, buf_b (float64 x 3)
-    vertices_bytes = 3 * vertex_count * 3 * 8
+    # source, buf_a, buf_b, plus buf_c when a second pair is possible (float64 x 3 or 4)
+    vertex_buffers = 4 if iterations > 1 else 3
+    vertices_bytes = vertex_buffers * vertex_count * 3 * 8
     faces_bytes = face_count * 3 * 4
     indptr_bytes = (vertex_count + 1) * 4
     indices_bytes = edge_count * 4
@@ -538,7 +540,11 @@ def smooth_mesh_warp(
         return None
 
     required = estimate_smoothing_gpu_bytes(
-        vertex_count, face_count, edge_count, has_isolated=referenced is not None
+        vertex_count,
+        face_count,
+        edge_count,
+        has_isolated=referenced is not None,
+        iterations=iterations,
     )
     budget = available_smoothing_gpu_budget(torch_device, memory_budget_bytes=memory_budget_bytes)
     if stats is not None:
@@ -557,27 +563,36 @@ def smooth_mesh_warp(
         f"est={required / 1024**2:.1f} MiB, budget={budget / 1024**2:.1f} MiB)"
     )
 
+    oom_message: str | None = None
     try:
-        return _run_smooth_mesh_warp(
-            source,
-            faces,
-            indptr,
-            indices,
-            fixed,
-            referenced,
-            source_origin,
-            iterations,
-            lam,
-            mu,
-            torch_device=torch_device,
-            log=log,
-            stats=stats,
-        )
+        try:
+            return _run_smooth_mesh_warp(
+                source,
+                faces,
+                indptr,
+                indices,
+                fixed,
+                referenced,
+                source_origin,
+                iterations,
+                lam,
+                mu,
+                torch_device=torch_device,
+                log=log,
+                stats=stats,
+            )
+        except torch.cuda.OutOfMemoryError as exc:
+            oom_message = str(exc)
     finally:
         gc.collect()
         if torch.cuda.is_available():
             with torch.cuda.device(torch_device):
                 torch.cuda.empty_cache()
+    log(
+        f"[smoothing] Warp GPU allocation OOM on {torch_device} ({oom_message}); "
+        "falling back to CPU"
+    )
+    return None
 
 
 def _run_smooth_mesh_warp(
@@ -659,15 +674,19 @@ def _run_smooth_mesh_warp(
         progress = Progress("[smoothing] iterations completed", emit=log)
         lam_f = wp.float64(lam)
         mu_f = wp.float64(mu)
+        last_digest: tuple[int, int] | None = None
         for completed in range(iterations):
             progress.update(completed, iterations)
             if stats is not None:
                 stats["iterations_completed"] = completed + 1
             prev_vertices_t = vertices_t
             before_is_source = prev_vertices_t is source_t
-            before_digest = (
-                None if before_is_source else _vertex_digest_gpu(prev_vertices_t, digest_t, stream)
-            )
+            if before_is_source:
+                before_digest = None
+            elif last_digest is not None:
+                before_digest = last_digest
+            else:
+                before_digest = _vertex_digest_gpu(prev_vertices_t, digest_t, stream)
             if before_is_source:
                 lam_buf = buf_a
             elif prev_vertices_t is buf_a:
@@ -761,8 +780,12 @@ def _run_smooth_mesh_warp(
             if before_is_source:
                 if bool(torch.equal(source_t, vertices_t)):
                     break
-            elif _vertex_digest_gpu(vertices_t, digest_t, stream) == before_digest:
-                break
+                last_digest = None
+            else:
+                after_digest = _vertex_digest_gpu(vertices_t, digest_t, stream)
+                if after_digest == before_digest:
+                    break
+                last_digest = after_digest
 
         torch.cuda.current_stream(torch_device).synchronize()
         if vertices_t is source_t:

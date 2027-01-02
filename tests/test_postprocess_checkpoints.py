@@ -1117,3 +1117,53 @@ def test_tolerance_simplification_key_invalidates_previous_geometry():
     )
 
     assert current != legacy
+
+
+def test_smoothing_version_reuses_earlier_stages_only(monkeypatch, tmp_path):
+    from gs_tiled_depth import meshops
+
+    config = _base_config()
+    post = config["pipelines"]["mesh_postprocess"]
+    post["cleaning"]["enabled"] = True
+    post["hole_filling"]["enabled"] = True
+    post["smoothing"]["enabled"] = True
+    post["smoothing"]["iterations"] = 1
+    post["smoothing"]["backend"] = "cpu"
+    post["simplification"]["enabled"] = True
+    post["simplification"]["target_face_ratio"] = 0.5
+    post["plane_flattening"]["floor"] = False
+    post["plane_flattening"]["semantic"]["enabled"] = False
+
+    mesh = trimesh.creation.icosphere(subdivisions=2)
+    real_stage_key = meshops._postprocess_stage_key
+
+    def old_stage_key(previous_key, name, settings, *args, **kwargs):
+        settings = settings.copy()
+        settings.pop("_smoothing_version", None)
+        return real_stage_key(previous_key, name, settings, *args, **kwargs)
+
+    ckpt_dir = tmp_path / "ckpt"
+    with monkeypatch.context() as old:
+        old.setattr(meshops, "_postprocess_stage_key", old_stage_key)
+        apply_pipeline(
+            mesh.copy(),
+            config,
+            checkpoint_dir=ckpt_dir,
+            checkpoint_base_key="base-key",
+        )
+
+    reused: list[str] = []
+    changed: list[str] = []
+    apply_pipeline(
+        mesh.copy(),
+        config,
+        checkpoint_dir=ckpt_dir,
+        checkpoint_base_key="base-key",
+        reused_stages=reused,
+        stage_changed=changed.append,
+    )
+    assert "cleaning" in reused
+    assert "hole_filling" in reused
+    assert "smoothing" not in reused
+    assert "simplification" not in reused
+    assert changed == ["smoothing", "simplification"]
