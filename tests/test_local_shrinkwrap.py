@@ -1084,3 +1084,386 @@ def test_serial_16_candidates_evaluated_once_and_commit_timer_excludes_eval(monk
     assert metrics["accepted_regions"] == 16
     assert metrics["phase_timings"]["region_eval_seconds"] >= 0.05
     assert metrics["phase_timings"]["commit_seconds"] < 0.05
+
+
+def test_prechecks_skip_field_eval_and_projection(monkeypatch) -> None:
+    from gs_tiled_depth import local_shrinkwrap as lsw
+
+    holed = _make_hole_box(hole_radius=0.22)
+
+    def fail_field(*_a, **_kw):
+        raise AssertionError("_evaluate_region_field must not be called when pre-check rejects")
+
+    def fail_proj(*_a, **_kw):
+        raise AssertionError("_project_vertices_bounded must not be called when pre-check rejects")
+
+    monkeypatch.setattr(lsw, "_evaluate_region_field", fail_field)
+    monkeypatch.setattr(lsw, "_project_vertices_bounded", fail_proj)
+
+    # 1. budget_exhausted_extent
+    cfg_extent = default_local_shrinkwrap_settings()
+    cfg_extent.update(
+        {
+            "enabled": True,
+            "auto_propose_candidates": False,
+            "regions": [{"min": [-0.5, -0.5, -0.5], "max": [0.5, 0.5, 0.5]}],
+            "max_region_extent": 0.2,
+        }
+    )
+    m_extent: dict = {}
+    lsw.shrinkwrap_mesh(holed, cfg_extent, voxel_size=0.04, metrics=m_extent, log=lambda _: None)
+    assert m_extent["skipped_regions"] == 1
+    assert m_extent["precheck_rejected_regions"] == 1
+    assert m_extent["regions"][0]["reason"] == "budget_exhausted_extent"
+    assert m_extent["regions"][0]["precheck_rejected"] is True
+
+    # 2. budget_exhausted_voxels
+    cfg_vox = default_local_shrinkwrap_settings()
+    cfg_vox.update(
+        {
+            "enabled": True,
+            "auto_propose_candidates": False,
+            "regions": [{"min": [-0.45, -0.45, 0.2], "max": [0.45, 0.45, 0.5]}],
+            "max_active_voxels": 128,
+        }
+    )
+    m_vox: dict = {}
+    lsw.shrinkwrap_mesh(holed, cfg_vox, voxel_size=0.04, metrics=m_vox, log=lambda _: None)
+    assert m_vox["skipped_regions"] == 1
+    assert m_vox["precheck_rejected_regions"] == 1
+    assert m_vox["regions"][0]["reason"] == "budget_exhausted_voxels"
+
+    # 3. protected_structure_mask
+    cfg_prot = default_local_shrinkwrap_settings()
+    cfg_prot.update(
+        {
+            "enabled": True,
+            "auto_propose_candidates": False,
+            "regions": [{"min": [-0.45, -0.45, 0.2], "max": [0.45, 0.45, 0.5]}],
+        }
+    )
+    prot_mask = np.ones(len(holed.faces), dtype=bool)
+    m_prot: dict = {}
+    lsw.shrinkwrap_mesh(
+        holed,
+        cfg_prot,
+        voxel_size=0.04,
+        protected_face_mask=prot_mask,
+        metrics=m_prot,
+        log=lambda _: None,
+    )
+    assert m_prot["vetoed_regions"] == 1
+    assert m_prot["precheck_rejected_regions"] == 1
+    assert m_prot["regions"][0]["reason"] == "protected_structure_mask"
+
+    # 4. protected_stair_semantic
+    labels = np.full(len(holed.faces), lsw._STAIRS_SEMANTIC_ID, dtype=np.int32)
+    m_stair: dict = {}
+    lsw.shrinkwrap_mesh(
+        holed,
+        cfg_prot,
+        voxel_size=0.04,
+        semantic_data={"labels": labels},
+        metrics=m_stair,
+        log=lambda _: None,
+    )
+    assert m_stair["vetoed_regions"] == 1
+    assert m_stair["precheck_rejected_regions"] == 1
+    assert m_stair["regions"][0]["reason"] == "protected_stair_semantic"
+
+    # 5. unverified_large_opening
+    cfg_open = default_local_shrinkwrap_settings()
+    cfg_open.update(
+        {
+            "enabled": True,
+            "auto_propose_candidates": False,
+            "regions": [{"min": [-0.45, -0.45, 0.2], "max": [0.45, 0.45, 0.5]}],
+            "closing_radius_voxels": 3,
+            "sign_rule": "flood_fill",
+            "conservative_without_evidence": True,
+            "max_unverified_opening_diameter": 0.2,
+            "max_surface_error": 0.15,
+        }
+    )
+    m_open: dict = {}
+    lsw.shrinkwrap_mesh(holed, cfg_open, voxel_size=0.04, metrics=m_open, log=lambda _: None)
+    assert m_open["vetoed_regions"] == 1
+    assert m_open["precheck_rejected_regions"] == 1
+    assert m_open["regions"][0]["reason"].startswith("unverified_large_opening:")
+
+
+def test_unverified_large_opening_precheck_defers_when_free_space_intersects(monkeypatch) -> None:
+    from gs_tiled_depth import local_shrinkwrap as lsw
+
+    holed = _make_hole_box(hole_radius=0.22)
+    calls = {"field": 0}
+    orig_eval = lsw._evaluate_region_field
+
+    def spy_eval(*args, **kwargs):
+        calls["field"] += 1
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(lsw, "_evaluate_region_field", spy_eval)
+    cfg = default_local_shrinkwrap_settings()
+    cfg.update(
+        {
+            "enabled": True,
+            "auto_propose_candidates": False,
+            "regions": [{"min": [-0.45, -0.45, 0.2], "max": [0.45, 0.45, 0.5]}],
+            "closing_radius_voxels": 3,
+            "sign_rule": "flood_fill",
+            "conservative_without_evidence": True,
+            "max_unverified_opening_diameter": 0.2,
+            "max_surface_error": 0.15,
+            "free_space_clearance": 0.05,
+        }
+    )
+
+    # Free-space point inside conservative box must bypass pre-check and reach full evaluation.
+    m_pt: dict = {}
+    lsw.shrinkwrap_mesh(
+        holed,
+        cfg,
+        voxel_size=0.04,
+        free_space_points=np.array([[0.0, 0.0, 0.40]], dtype=np.float64),
+        metrics=m_pt,
+        log=lambda _: None,
+    )
+    assert calls["field"] == 1
+    assert m_pt["precheck_rejected_regions"] == 0
+
+    # Free-space ray intersecting conservative box must also bypass pre-check.
+    calls["field"] = 0
+    m_ray: dict = {}
+    ray = np.array([[[0.0, 0.0, 0.70], [0.0, 0.0, 0.0]]], dtype=np.float64)
+    lsw.shrinkwrap_mesh(
+        holed,
+        cfg,
+        voxel_size=0.04,
+        free_space_rays=ray,
+        metrics=m_ray,
+        log=lambda _: None,
+    )
+    assert calls["field"] == 1
+    assert m_ray["precheck_rejected_regions"] == 0
+
+
+def test_batch_faces_in_aabbs_matches_faces_in_aabb_with_straddling_and_nan() -> None:
+    from gs_tiled_depth import local_shrinkwrap as lsw
+
+    box = _subdivided_box((1.0, 1.0, 1.0), subdivisions=1)
+    verts = np.asarray(box.vertices, dtype=np.float64).copy()
+    faces = np.asarray(box.faces, dtype=np.int64).copy()
+
+    # Add a huge straddling triangle whose vertices lie strictly outside the query box.
+    extra_v = np.array(
+        [[-5.0, -5.0, 0.0], [5.0, -5.0, 0.0], [0.0, 5.0, 0.0]],
+        dtype=np.float64,
+    )
+    # Add a triangle with one NaN vertex and one vertex inside box 0.
+    nan_v = np.array(
+        [[np.nan, 0.0, 0.0], [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]],
+        dtype=np.float64,
+    )
+    # Add a triangle with one NaN vertex and vertices outside all boxes.
+    nan_out_v = np.array(
+        [[np.nan, 5.0, 5.0], [5.0, 5.0, 5.0], [6.0, 6.0, 6.0]],
+        dtype=np.float64,
+    )
+    base = len(verts)
+    verts = np.vstack((verts, extra_v, nan_v, nan_out_v))
+    faces = np.vstack(
+        (
+            faces,
+            np.array(
+                [
+                    [base, base + 1, base + 2],
+                    [base + 3, base + 4, base + 5],
+                    [base + 6, base + 7, base + 8],
+                ],
+                dtype=np.int64,
+            ),
+        )
+    )
+
+    pad_world = 0.2
+    candidates = [
+        {
+            "id": "r0",
+            "kind": "explicit_region",
+            "min": np.array([-0.2, -0.2, -0.2]),
+            "max": np.array([0.2, 0.2, 0.2]),
+        },
+        {
+            "id": "r1_overlap",
+            "kind": "explicit_region",
+            "min": np.array([0.1, 0.1, 0.1]),
+            "max": np.array([0.6, 0.6, 0.6]),
+        },
+        {
+            "id": "r2_disjoint_empty",
+            "kind": "explicit_region",
+            "min": np.array([20.0, 20.0, 20.0]),
+            "max": np.array([20.5, 20.5, 20.5]),
+        },
+        {
+            "id": "r3_budget_skip",
+            "kind": "explicit_region",
+            "min": np.array([-10.0, -10.0, -10.0]),
+            "max": np.array([10.0, 10.0, 10.0]),
+        },
+        {
+            "id": "c0",
+            "kind": "component",
+            "component_id": 0,
+            "min": np.array([-0.5, -0.5, -0.5]),
+            "max": np.array([0.5, 0.5, 0.5]),
+        },
+    ]
+
+    batched = lsw._batch_faces_in_aabbs(
+        verts,
+        faces,
+        candidates,
+        pad_world,
+        local_voxel=0.05,
+        overlap_voxels=3,
+        closing_radius_voxels=1,
+        max_active_voxels=2_000_000,
+        max_region_extent=2.0,
+    )
+    assert set(batched.keys()) == {0, 1, 2}
+    for idx in (0, 1, 2):
+        bmin = candidates[idx]["min"]
+        bmax = candidates[idx]["max"]
+        expected_roi = np.flatnonzero(lsw._faces_in_aabb(verts, faces, bmin, bmax))
+        expected_pad = np.flatnonzero(
+            lsw._faces_in_aabb(verts, faces, bmin - pad_world, bmax + pad_world)
+        )
+        got_roi, got_pad = batched[idx]
+        np.testing.assert_array_equal(got_roi, expected_roi)
+        np.testing.assert_array_equal(got_pad, expected_pad)
+
+
+def test_open_sheet_skips_narrow_band_ray_and_closest_point_queries(monkeypatch) -> None:
+    from gs_tiled_depth import local_shrinkwrap as lsw
+
+    sheet = _make_open_sheet()
+    orig_build_scene = lsw._build_raycasting_scene
+
+    class _SpyScene:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def compute_distance(self, pts):
+            return self._inner.compute_distance(pts)
+
+        def compute_closest_points(self, _pts):
+            raise AssertionError("compute_closest_points must be skipped for open sheet")
+
+        def compute_occupancy(self, _pts):
+            raise AssertionError("compute_occupancy must be skipped for open sheet")
+
+    monkeypatch.setattr(
+        lsw, "_build_raycasting_scene", lambda v, f: _SpyScene(orig_build_scene(v, f))
+    )
+    for sign_rule in ("consensus", "flood_fill"):
+        res = lsw._evaluate_region_field(
+            np.asarray(sheet.vertices, dtype=np.float64),
+            np.asarray(sheet.faces, dtype=np.int64),
+            np.array([-0.3, -0.3, -0.1]),
+            np.array([0.3, 0.3, 0.1]),
+            local_voxel=0.04,
+            overlap_voxels=3,
+            closing_radius_voxels=1,
+            method="occupancy_closing",
+            sign_rule=sign_rule,
+            min_sign_agreement=0.7,
+            max_active_voxels=2_000_000,
+            max_region_extent=2.0,
+            remove_internal_faces=True,
+        )
+        assert res["status"] == "skipped"
+        assert res["reason"] == "ambiguous_sign_open_sheet"
+        assert res["sign_comparison"]["interior_core_voxels"] == 0
+        assert res["sign_comparison"]["normal_interior_voxels"] == 0
+        assert res["sign_comparison"]["raycast_interior_voxels"] == 0
+
+
+def test_mixed_regions_serial_parallel_parity_with_prechecks() -> None:
+    box_a = _make_hole_box(hole_radius=0.09)
+    box_b = _make_hole_box(hole_radius=0.22)
+    box_b.apply_translation([2.5, 0.0, 0.0])
+    combined = trimesh.Trimesh(
+        vertices=np.vstack((box_a.vertices, box_b.vertices)),
+        faces=np.vstack((box_a.faces, box_b.faces + len(box_a.vertices))),
+        process=False,
+    )
+    cfg = default_local_shrinkwrap_settings()
+    cfg.update(
+        {
+            "enabled": True,
+            "method": "occupancy_closing",
+            "sign_rule": "flood_fill",
+            "auto_propose_candidates": False,
+            "regions": [
+                # Accepted on box_a
+                {"min": [-0.45, -0.45, 0.2], "max": [0.45, 0.45, 0.5]},
+                # Skipped empty_region
+                {"min": [10.0, 10.0, 10.0], "max": [10.5, 10.5, 10.5]},
+                # Vetoed unverified_large_opening on box_b
+                {"min": [2.05, -0.45, 0.2], "max": [2.95, 0.45, 0.5]},
+                # Skipped budget_exhausted_extent
+                {"min": [-5.0, -5.0, -5.0], "max": [5.0, 5.0, 5.0]},
+            ],
+            "closing_radius_voxels": 3,
+            "conservative_without_evidence": True,
+            "max_unverified_opening_diameter": 0.2,
+            "max_surface_error": 0.15,
+            "max_region_extent": 2.0,
+        }
+    )
+    evidence = {
+        "positions": np.array([[0.0, 0.0, 0.4], [0.0, 0.0, 0.2]], dtype=np.float64),
+        "tolerance": 1.0,
+    }
+    m_seq: dict = {}
+    out_seq = shrinkwrap_mesh(
+        combined,
+        cfg,
+        voxel_size=0.04,
+        evidence=evidence,
+        max_workers=1,
+        metrics=m_seq,
+        log=lambda _: None,
+    )
+    m_par: dict = {}
+    out_par = shrinkwrap_mesh(
+        combined,
+        cfg,
+        voxel_size=0.04,
+        evidence=evidence,
+        max_workers=4,
+        metrics=m_par,
+        log=lambda _: None,
+    )
+
+    assert [(r["id"], r["status"], r.get("reason")) for r in m_par["regions"]] == [
+        (r["id"], r["status"], r.get("reason")) for r in m_seq["regions"]
+    ]
+    assert (
+        m_seq["regions"][0]["status"] == "rolled_back"
+        or m_seq["regions"][0]["status"] == "accepted"
+    )
+    assert m_seq["regions"][0].get("precheck_rejected") is not True
+    assert m_seq["regions"][1]["reason"] == "empty_region"
+    assert m_seq["regions"][2]["reason"].startswith("unverified_large_opening:")
+    assert m_seq["regions"][3]["reason"] == "budget_exhausted_extent"
+    assert m_seq["precheck_rejected_regions"] == 3
+    assert m_par["precheck_rejected_regions"] == 3
+    assert m_seq["skipped_regions"] == 2
+    assert m_seq["vetoed_regions"] == 1
+    np.testing.assert_array_equal(
+        np.sort(out_par.vertices.view("f8,f8,f8").ravel()),
+        np.sort(out_seq.vertices.view("f8,f8,f8").ravel()),
+    )
