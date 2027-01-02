@@ -70,6 +70,39 @@ def _clearance(centers, ring):
     return np.linalg.norm(delta, axis=2).min(axis=1)
 
 
+def _clearance_with_rim(centers, ring):
+    """Return distances, nearest rim points, and unit centroid-to-rim directions."""
+    edges = np.roll(ring, -1, axis=0) - ring
+    # Bound pairwise temporaries on long contours.
+    batch = max(1, 100_000 // len(ring))
+    if len(centers) > batch:
+        parts = [
+            _clearance_with_rim(centers[i : i + batch], ring) for i in range(0, len(centers), batch)
+        ]
+        return (
+            np.concatenate([part[0] for part in parts]),
+            np.concatenate([part[1] for part in parts], axis=0),
+            np.concatenate([part[2] for part in parts], axis=0),
+        )
+    edge_len_sq = np.sum(edges**2, axis=1)
+    safe_len_sq = np.where(edge_len_sq > 0.0, edge_len_sq, 1.0)
+    relative = centers[:, None] - ring
+    t = np.where(edge_len_sq > 0.0, np.sum(relative * edges, axis=2) / safe_len_sq, 0.0)
+    proj = ring + np.clip(t, 0.0, 1.0)[..., None] * edges
+    delta = centers[:, None] - proj
+    dists = np.linalg.norm(delta, axis=2)
+    best_idx = np.argmin(dists, axis=1)
+    rows = np.arange(len(centers))
+    best_dists = dists[rows, best_idx]
+    best_rim = proj[rows, best_idx]
+    best_delta = delta[rows, best_idx]
+    unit_dirs = np.zeros_like(best_delta, dtype=np.float64)
+    nonzero = best_dists > 0.0
+    if np.any(nonzero):
+        unit_dirs[nonzero] = best_delta[nonzero] / best_dists[nonzero, None]
+    return best_dists, best_rim, unit_dirs
+
+
 class _IncrementalTopologyGuard:
     """Validate candidate caps one by one against existing and accepted faces."""
 

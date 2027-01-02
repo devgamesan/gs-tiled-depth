@@ -317,6 +317,95 @@ def test_fill_holes_geometry_requires_opt_in_and_small_diameter(
         assert metrics["rejected"]["no_surface_evidence"] == 1
 
 
+@pytest.mark.parametrize("offset_x", [0.0, 262144.0])
+def test_fill_holes_accepts_exact_evidence_with_perpendicular_offset(offset_x):
+    side = 3.0 / 64.0
+    mesh = _box_without_top()
+    # Rotate opening from +Z to +X, scale to side, shift opening plane to x=offset_x.
+    rot = trimesh.transformations.rotation_matrix(np.pi / 2.0, [0.0, 1.0, 0.0])
+    mesh.apply_transform(rot)
+    mesh.apply_scale(side)
+    mesh.apply_translation([offset_x - 0.5 * side, 0.0, 0.0])
+    positions = np.asarray(
+        [
+            [offset_x, -1.0 / 128.0, -1.0 / 128.0],
+            [offset_x, -1.0 / 128.0, 1.0 / 128.0],
+            [offset_x, 1.0 / 128.0, -1.0 / 128.0],
+            [offset_x, 1.0 / 128.0, 1.0 / 128.0],
+        ],
+        dtype=np.float32,
+    )
+    settings = {
+        "max_boundary_edges": 32,
+        "max_diameter": 0.1,
+        "geometric_fill_max_diameter": 0.04,
+    }
+    evidence = {"positions": positions, "tolerance": 0.02}
+    metrics = {}
+    result = fill_holes(mesh, settings, evidence=evidence, metrics=metrics)
+    assert result is not mesh
+    assert result.is_watertight
+    assert metrics["accepted"]["loops"] == 1
+    assert metrics["accepted"]["triangles"] == 2
+    assert metrics["fills"][0]["unsupported_centroids"] == 0
+
+
+def test_fill_holes_builds_evidence_tree_lazily(monkeypatch):
+    from scipy.spatial import cKDTree as real_ckdtree
+
+    build_count = 0
+
+    def counting_tree(data, *args, **kwargs):
+        nonlocal build_count
+        build_count += 1
+        return real_ckdtree(data, *args, **kwargs)
+
+    monkeypatch.setattr("gs_tiled_depth.mesh_hole_filling.cKDTree", counting_tree)
+
+    # All candidates fail pre-query duplicate guard -> zero tree builds.
+    triangle = trimesh.Trimesh(
+        vertices=np.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+        faces=np.asarray([[0, 1, 2]]),
+        process=False,
+    )
+    nonempty = {"positions": np.array([[0.25, 0.25, 0.0]], dtype=np.float32), "tolerance": 0.5}
+    metrics = {}
+    result = fill_holes(triangle, _SETTINGS, evidence=nonempty, metrics=metrics)
+    assert result is triangle
+    assert metrics["rejected"] == {"duplicate_faces": 1}
+    assert build_count == 0
+
+    # Multiple queried loops -> exactly one tree build.
+    box_a = _box_without_top()
+    box_b = _box_without_top()
+    box_b.apply_translation([5.0, 0.0, 0.0])
+    combined = trimesh.util.concatenate([box_a, box_b])
+    ev_a = _top_evidence(0.6)["positions"]
+    ev_b = ev_a + np.asarray([5.0, 0.0, 0.0], dtype=np.float32)
+    evidence = {"positions": np.vstack((ev_a, ev_b)), "tolerance": 0.6}
+    metrics = {}
+    filled = fill_holes(combined, _SETTINGS, evidence=evidence, metrics=metrics)
+    assert filled is not combined
+    assert metrics["accepted"]["loops"] == 2
+    assert build_count == 1
+
+    # Absent evidence skips tree build and fills; empty evidence queries and rejects.
+    build_count = 0
+    metrics = {}
+    absent_res = fill_holes(box_a, _SETTINGS, evidence=None, metrics=metrics)
+    assert absent_res.is_watertight
+    assert metrics["accepted"]["loops"] == 1
+    assert build_count == 0
+
+    build_count = 0
+    empty_ev = {"positions": np.empty((0, 3), dtype=np.float32), "tolerance": 1.0}
+    metrics = {}
+    empty_res = fill_holes(box_a, _SETTINGS, evidence=empty_ev, metrics=metrics)
+    assert empty_res is box_a
+    assert metrics["rejected"] == {"no_surface_evidence": 1}
+    assert build_count == 1
+
+
 def test_fill_holes_geometry_rejects_sharp_open_rim():
     mesh = _box_without_top()
     mesh.apply_scale(0.02)
