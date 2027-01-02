@@ -202,10 +202,12 @@ def smooth_mesh(
     else:
         keys, order = _sorted_edge_keys_and_indices(faces)
         _pin_packed_creases(source, faces, keys, order, fixed)
-        del order
-        from ._smoothing import packed_neighbors
+        from ._smoothing import packed_neighbors, pin_packed_boundaries
 
-        indptr, indices = packed_neighbors(keys, vertex_count, fixed, settings["preserve_boundary"])
+        if settings["preserve_boundary"]:
+            pin_packed_boundaries(keys, order, len(faces), fixed)
+        del order
+        indptr, indices = packed_neighbors(keys, vertex_count, fixed, False)
         del keys
         _trim_free_heap_pages()
     isolated = indptr[1:] == indptr[:-1]
@@ -268,13 +270,19 @@ def smooth_mesh(
     buf_a = np.empty_like(source)
     buf_b: np.ndarray | None = None
     buf_c: np.ndarray | None = None
+    last_digest: tuple[np.uint64, np.uint64] | None = None
     log(f"[smoothing] running up to {iterations:,} iterations")
     progress = Progress("[smoothing] iterations completed", emit=log)
     for completed in range(iterations):
         progress.update(completed, iterations)
         prev_vertices = vertices
         before_is_source = prev_vertices is source
-        before_digest = None if before_is_source else _vertex_digest(prev_vertices)
+        if before_is_source:
+            before_digest = None
+        elif last_digest is not None:
+            before_digest = last_digest
+        else:
+            before_digest = _vertex_digest(prev_vertices)
         # Pick writable candidate buffers distinct from source and prev_vertices.
         if before_is_source:
             lam_buf = buf_a
@@ -316,8 +324,12 @@ def smooth_mesh(
         if before_is_source:
             if np.array_equal(source, vertices):
                 break
-        elif _vertex_digest(vertices) == before_digest:
-            break
+            last_digest = None
+        else:
+            after_digest = _vertex_digest(vertices)
+            if after_digest == before_digest:
+                break
+            last_digest = after_digest
     del indptr, indices, buf_a, buf_b, buf_c
     if consume_input and vertices is not source:
         mesh.vertices = None

@@ -578,6 +578,8 @@ def _compute_postprocess_stage_keys(
             and str(stage.get("mode", "ratio")) != "tolerance"
         ):
             key_settings = {**key_settings, "_protected_simplification_version": 1}
+        if name == "smoothing":
+            key_settings = {**key_settings, "_smoothing_version": 1}
         if name == "local_shrinkwrap":
             key_settings = {**key_settings, "_local_shrinkwrap_version": 1}
         if name == "plane_flattening":

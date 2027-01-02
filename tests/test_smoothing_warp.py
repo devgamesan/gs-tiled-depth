@@ -240,3 +240,135 @@ def test_warp_smoothing_usd_recentering_matches_cpu():
     gpu = smooth_mesh(mesh, {**_BASE_SETTINGS, "iterations": 3, "backend": "cuda"}, device="cuda:0")
     np.testing.assert_array_equal(gpu.faces, cpu.faces)
     np.testing.assert_allclose(gpu.vertices, cpu.vertices, rtol=1e-12, atol=1e-12)
+
+
+def test_estimate_smoothing_gpu_bytes_accounts_for_second_pair_buffer():
+    vertex_count = 10_000
+    one_pair = _smoothing_warp.estimate_smoothing_gpu_bytes(
+        vertex_count, 20_000, 60_000, iterations=1
+    )
+    two_pairs = _smoothing_warp.estimate_smoothing_gpu_bytes(
+        vertex_count, 20_000, 60_000, iterations=2
+    )
+    extra_buf = vertex_count * 3 * 8
+    expected_delta = extra_buf + int(extra_buf * _smoothing_warp._BUDGET_HEADROOM_FRACTION)
+    assert two_pairs > one_pair
+    assert abs((two_pairs - one_pair) - expected_delta) <= 1
+
+
+def test_smoothing_cuda_oom_falls_back_to_cpu_and_propagates_other_errors(monkeypatch):
+    mesh = _profile_mesh([(x, 0) for x in range(5)])
+    x, _, z = mesh.vertices.T
+    interior = (x > 0) & (x < 4) & (z > 0) & (z < 4)
+    mesh.vertices[interior, 1] = np.where((x[interior] + z[interior]) % 2 == 0, 0.05, -0.05)
+    original = mesh.vertices.copy()
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev: (10 * 1024**3, 12 * 1024**3))
+    monkeypatch.setattr(_smoothing_warp.wp, "init", lambda: None)
+    monkeypatch.setattr(_smoothing_warp.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(_smoothing_warp.torch.cuda, "device", lambda _d: _NoOpContext())
+
+    def raise_oom(*_args, **_kwargs):
+        raise torch.cuda.OutOfMemoryError("simulated OOM")
+
+    cpu_result = smooth_mesh(mesh, {**_BASE_SETTINGS, "iterations": 4, "backend": "cpu"})
+    monkeypatch.setattr(_smoothing_warp, "_run_smooth_mesh_warp", raise_oom)
+    logs: list[str] = []
+    fallback_result = smooth_mesh(
+        mesh,
+        {**_BASE_SETTINGS, "iterations": 4, "backend": "cuda"},
+        device="cuda:0",
+        log=logs.append,
+    )
+    assert any("allocation OOM" in line and "falling back to CPU" in line for line in logs)
+    np.testing.assert_array_equal(mesh.vertices, original)
+    np.testing.assert_array_equal(fallback_result.faces, cpu_result.faces)
+    np.testing.assert_array_equal(fallback_result.vertices, cpu_result.vertices)
+
+    def raise_unrelated(*_args, **_kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(_smoothing_warp, "_run_smooth_mesh_warp", raise_unrelated)
+    with pytest.raises(RuntimeError, match="boom"):
+        smooth_mesh(mesh, {**_BASE_SETTINGS, "iterations": 4, "backend": "cuda"}, device="cuda:0")
+
+
+class _NoOpContext:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *_exc):
+        return False
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for Warp parity")
+def test_warp_smoothing_reuses_vertex_digest_across_fifteen_pairs(monkeypatch):
+    from gs_tiled_depth._smoothing import build_smoothing_graph_linear
+
+    mesh = _profile_mesh([(x, 0) for x in range(5)])
+    x, _, z = mesh.vertices.T
+    interior = (x > 0) & (x < 4) & (z > 0) & (z < 4)
+    mesh.vertices[interior, 1] = np.where((x[interior] + z[interior]) % 2 == 0, 0.06, -0.06)
+
+    fixed = np.zeros(len(mesh.vertices), dtype=bool)
+    indptr, indices = build_smoothing_graph_linear(
+        mesh.vertices, np.asarray(mesh.faces, dtype=np.int32), len(mesh.vertices), fixed, True
+    )
+    digest_calls = 0
+    orig_digest = _smoothing_warp._vertex_digest_gpu
+
+    def counted_digest(*args, **kwargs):
+        nonlocal digest_calls
+        digest_calls += 1
+        return orig_digest(*args, **kwargs)
+
+    monkeypatch.setattr(_smoothing_warp, "_vertex_digest_gpu", counted_digest)
+    stats: dict = {}
+    gpu_vertices = _smoothing_warp.smooth_mesh_warp(
+        mesh.vertices,
+        np.asarray(mesh.faces, dtype=np.int32),
+        indptr,
+        indices,
+        fixed,
+        None,
+        np.zeros(3),
+        15,
+        0.5,
+        -0.53,
+        device="cuda:0",
+        stats=stats,
+    )
+    cpu = smooth_mesh(mesh, {**_BASE_SETTINGS, "iterations": 15, "backend": "cpu"})
+    assert gpu_vertices is not None
+    assert stats["iterations_completed"] == 15
+    assert digest_calls == 15
+    np.testing.assert_allclose(gpu_vertices, cpu.vertices, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for Warp parity")
+def test_warp_smoothing_matches_cpu_on_degenerate_and_high_degree_fan():
+    deg_vertices = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+    deg_faces = np.array([[0, 1, 1]], dtype=np.int32)
+    deg_mesh = trimesh.Trimesh(vertices=deg_vertices, faces=deg_faces, process=False)
+    cpu_deg = smooth_mesh(deg_mesh, {**_BASE_SETTINGS, "backend": "cpu"})
+    gpu_deg = smooth_mesh(deg_mesh, {**_BASE_SETTINGS, "backend": "cuda"}, device="cuda:0")
+    np.testing.assert_array_equal(gpu_deg.vertices, deg_vertices)
+    np.testing.assert_array_equal(gpu_deg.vertices, cpu_deg.vertices)
+
+    degree = 10_000
+    angles = np.linspace(0.0, np.pi, degree, endpoint=True)
+    ring = np.column_stack((np.cos(angles), np.sin(angles), np.zeros(degree)))
+    fan_vertices = np.vstack(([0.0, 0.0, 0.0], ring))
+    fan_faces = np.column_stack(
+        (
+            np.zeros(degree - 1, dtype=np.int32),
+            np.arange(1, degree, dtype=np.int32),
+            np.arange(2, degree + 1, dtype=np.int32),
+        )
+    )
+    fan_mesh = trimesh.Trimesh(vertices=fan_vertices, faces=fan_faces, process=False)
+    cpu_fan = smooth_mesh(fan_mesh, {**_BASE_SETTINGS, "backend": "cpu"})
+    gpu_fan = smooth_mesh(fan_mesh, {**_BASE_SETTINGS, "backend": "cuda"}, device="cuda:0")
+    np.testing.assert_array_equal(gpu_fan.vertices, fan_vertices)
+    np.testing.assert_array_equal(gpu_fan.vertices, cpu_fan.vertices)
